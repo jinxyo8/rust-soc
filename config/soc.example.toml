@@ -1,0 +1,55 @@
+# rust-soc example configuration / 示例配置
+# Every module has its own section; remove a section to switch the module off.
+# 每个模块有自己的配置段；删除某段即关闭该模块。
+
+data_dir = "./data"
+
+[api]
+listen = "127.0.0.1:8080"
+
+[wal]
+segment_bytes = 67108864   # 64 MiB
+
+[pipeline]
+batch_size = 1000
+flush_interval_ms = 1000
+
+[store]
+# "local" (Parquet on DataFusion) or "greptimedb"
+backend = "local"
+# url = "http://127.0.0.1:4000"
+# database = "public"
+
+[query]
+max_rows = 10000
+max_range_days = 31
+timeout_secs = 30
+
+[ai]
+# OpenAI-compatible endpoint: DeepSeek, a proxy API, vLLM or Ollama
+# 兼容 OpenAI 的接口：DeepSeek、代理 API、vLLM 或 Ollama
+base_url = "https://api.deepseek.com/v1"
+model = "deepseek-chat"
+api_key_env = "SOC_AI_API_KEY"
+mask_fields = true
+
+[[sources]]
+name = "syslog_udp"
+type = "syslog"
+listen = "0.0.0.0:5514"
+protocol = "udp"
+
+[[sources]]
+name = "http_json"
+type = "http"            # POST /api/v1/ingest/http_json
+
+# Bucket-based logs (CloudTrail, AWS WAF, GCP Cloud Armor) / 存储桶日志
+# [[sources]]
+# name = "aws_waf"
+# type = "object_store"
+# url = "s3://my-waf-logs/AWSLogs/"
+# notify = "poll"          # poll | sqs | pubsub
+# poll_interval_secs = 60
+# compression = "gzip"
+# framing = "json_lines"
+# parser = "aws_waf"

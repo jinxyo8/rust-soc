@@ -1,0 +1,10 @@
+[package]
+name = "soc-server"
+description = "Server binary that wires the modules together"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]

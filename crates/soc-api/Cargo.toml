@@ -1,0 +1,10 @@
+[package]
+name = "soc-api"
+description = "Versioned REST API (/api/v1)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]

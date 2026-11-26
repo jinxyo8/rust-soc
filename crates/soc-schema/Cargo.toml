@@ -1,0 +1,10 @@
+[package]
+name = "soc-schema"
+description = "OCSF-oriented event schema and Arrow mapping (stable contract)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+repository.workspace = true
+
+[dependencies]

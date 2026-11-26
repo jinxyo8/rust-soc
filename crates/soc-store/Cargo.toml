@@ -1,0 +1,10 @@
+[package]
+name = "soc-store"
+description = "Storage trait with GreptimeDB and local backends"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]

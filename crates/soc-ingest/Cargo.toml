@@ -1,0 +1,10 @@
+[package]
+name = "soc-ingest"
+description = "Source trait, SourceContext and built-in sources (syslog, HTTP, object storage)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
