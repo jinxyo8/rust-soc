@@ -1,0 +1,306 @@
+//! Core services every source receives instead of building its own.
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use chrono::Utc;
+use serde::Serialize;
+use soc_schema::{Event, encode_event};
+use soc_wal::Wal;
+use tokio_util::sync::CancellationToken;
+
+use crate::Result;
+
+/// What a source gets from the platform.
+#[derive(Clone)]
+pub struct SourceContext {
+    /// Name of the source instance this context belongs to.
+    pub source_name: String,
+    /// Where events go. `send` returns once the WAL has stored them.
+    pub out: EventSink,
+    /// Progress markers ("file X processed", "offset Y"), shared by all sources.
+    pub checkpoints: Checkpoints,
+    /// Credentials, never read from config files directly.
+    pub secrets: Arc<dyn Secrets>,
+    /// Lag, errors and event rate for the health page.
+    pub metrics: Arc<SourceMetrics>,
+    /// Input that could not be parsed.
+    pub dead_letter: DeadLetter,
+    /// Cancelled when the server shuts down.
+    pub shutdown: CancellationToken,
+}
+
+/// Hands events to the WAL.
+#[derive(Clone)]
+pub struct EventSink {
+    wal: Wal,
+    metrics: Option<Arc<SourceMetrics>>,
+}
+
+impl EventSink {
+    pub fn new(wal: Wal) -> Self {
+        Self { wal, metrics: None }
+    }
+
+    /// The same sink, counting into `metrics`.
+    pub fn with_metrics(&self, metrics: Arc<SourceMetrics>) -> Self {
+        Self {
+            wal: self.wal.clone(),
+            metrics: Some(metrics),
+        }
+    }
+
+    /// Stores events durably. Sets `received_time` to now. Returns only after
+    /// the WAL has synced them; ack your input after this, never before.
+    pub async fn send(&self, mut events: Vec<Event>) -> Result<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        let now = Utc::now();
+        let mut newest = i64::MIN;
+        let payloads = events
+            .iter_mut()
+            .map(|e| {
+                e.received_time = now;
+                newest = newest.max(e.time.timestamp_millis());
+                encode_event(e)
+            })
+            .collect();
+        self.wal.append_async(payloads).await?;
+        if let Some(m) = &self.metrics {
+            m.events.fetch_add(events.len() as u64, Ordering::Relaxed);
+            m.last_event_time_ms.fetch_max(newest, Ordering::Relaxed);
+            m.last_received_ms
+                .store(now.timestamp_millis(), Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
+/// Counters for one source.
+#[derive(Debug, Default, Serialize)]
+pub struct SourceMetrics {
+    pub events: AtomicU64,
+    pub bytes: AtomicU64,
+    pub parse_errors: AtomicU64,
+    pub errors: AtomicU64,
+    /// Newest event time seen (ms since epoch); lag = received - this.
+    pub last_event_time_ms: AtomicI64,
+    pub last_received_ms: AtomicI64,
+}
+
+/// Durable key-value progress markers, namespaced by source.
+///
+/// Stored as one JSON file that is replaced atomically on every change.
+#[derive(Clone)]
+pub struct Checkpoints {
+    inner: Arc<Mutex<CheckpointsInner>>,
+}
+
+struct CheckpointsInner {
+    path: Option<PathBuf>,
+    map: HashMap<String, String>,
+}
+
+impl Checkpoints {
+    /// Opens (or creates) the checkpoint file.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let map = match std::fs::read(&path) {
+            Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Self {
+            inner: Arc::new(Mutex::new(CheckpointsInner {
+                path: Some(path),
+                map,
+            })),
+        })
+    }
+
+    /// Checkpoints that live only in memory (tests).
+    pub fn in_memory() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(CheckpointsInner {
+                path: None,
+                map: HashMap::new(),
+            })),
+        }
+    }
+
+    fn key(source: &str, key: &str) -> String {
+        format!("{source}/{key}")
+    }
+
+    pub fn get(&self, source: &str, key: &str) -> Option<String> {
+        let g = self.inner.lock().expect("checkpoint lock");
+        g.map.get(&Self::key(source, key)).cloned()
+    }
+
+    pub fn contains(&self, source: &str, key: &str) -> bool {
+        self.get(source, key).is_some()
+    }
+
+    /// Saves a marker durably.
+    pub fn set(&self, source: &str, key: &str, value: &str) -> Result<()> {
+        let mut g = self.inner.lock().expect("checkpoint lock");
+        g.map.insert(Self::key(source, key), value.to_string());
+        g.persist()
+    }
+}
+
+impl CheckpointsInner {
+    fn persist(&self) -> Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("tmp");
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(&serde_json::to_vec(&self.map).expect("map serializes"))?;
+            f.sync_all()?;
+        }
+        std::fs::rename(tmp, path)?;
+        Ok(())
+    }
+}
+
+/// Where credentials come from.
+pub trait Secrets: Send + Sync {
+    fn get(&self, name: &str) -> Option<String>;
+}
+
+/// Reads secrets from environment variables. The encrypted secret store
+/// lands with local accounts; it implements this same trait.
+pub struct EnvSecrets;
+
+impl Secrets for EnvSecrets {
+    fn get(&self, name: &str) -> Option<String> {
+        std::env::var(name).ok()
+    }
+}
+
+/// Records input that failed to parse, one JSON line per item.
+#[derive(Clone)]
+pub struct DeadLetter {
+    dir: Option<PathBuf>,
+    lock: Arc<Mutex<()>>,
+    count: Arc<AtomicU64>,
+}
+
+#[derive(Serialize)]
+struct DeadLetterEntry<'a> {
+    time: String,
+    source: &'a str,
+    origin: &'a str,
+    reason: &'a str,
+    input: &'a str,
+}
+
+impl DeadLetter {
+    pub fn new(dir: impl AsRef<Path>) -> Self {
+        Self {
+            dir: Some(dir.as_ref().to_path_buf()),
+            lock: Arc::default(),
+            count: Arc::default(),
+        }
+    }
+
+    /// Dead letter that only counts (tests).
+    pub fn counting() -> Self {
+        Self {
+            dir: None,
+            lock: Arc::default(),
+            count: Arc::default(),
+        }
+    }
+
+    /// Records one failed input. `origin` says where it came from (a file
+    /// name and line, a peer address).
+    pub fn record(&self, source: &str, origin: &str, reason: &str, input: &str) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        let Some(dir) = &self.dir else {
+            return;
+        };
+        let entry = DeadLetterEntry {
+            time: Utc::now().to_rfc3339(),
+            source,
+            origin,
+            reason,
+            input,
+        };
+        let _g = self.lock.lock().expect("dead letter lock");
+        let res = std::fs::create_dir_all(dir).and_then(|_| {
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join(format!("{source}.jsonl")))?;
+            let mut line = serde_json::to_vec(&entry).expect("entry serializes");
+            line.push(b'\n');
+            f.write_all(&line)
+        });
+        if let Err(e) = res {
+            tracing::error!(error = %e, source, "could not write dead letter");
+        }
+    }
+
+    pub fn count(&self) -> u64 {
+        self.count.load(Ordering::Relaxed)
+    }
+}
+
+impl SourceContext {
+    /// A context for tests: in-memory checkpoints, counting dead letter.
+    pub fn for_test(source_name: &str, wal: Wal) -> Self {
+        let metrics = Arc::new(SourceMetrics::default());
+        Self {
+            source_name: source_name.to_string(),
+            out: EventSink::new(wal).with_metrics(metrics.clone()),
+            checkpoints: Checkpoints::in_memory(),
+            secrets: Arc::new(EnvSecrets),
+            metrics,
+            dead_letter: DeadLetter::counting(),
+            shutdown: CancellationToken::new(),
+        }
+    }
+
+    /// Records a parse failure in metrics and the dead letter.
+    pub fn parse_failed(&self, origin: &str, reason: &str, input: &str) {
+        self.metrics.parse_errors.fetch_add(1, Ordering::Relaxed);
+        self.dead_letter
+            .record(&self.source_name, origin, reason, input);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkpoints_survive_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("cp.json");
+        let c = Checkpoints::open(&p).unwrap();
+        c.set("s3", "file-a", "etag1").unwrap();
+        let c = Checkpoints::open(&p).unwrap();
+        assert_eq!(c.get("s3", "file-a").as_deref(), Some("etag1"));
+        assert!(!c.contains("other", "file-a"));
+    }
+
+    #[test]
+    fn dead_letter_writes_jsonl() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = DeadLetter::new(dir.path());
+        d.record("waf", "file.gz:3", "bad json", "{oops");
+        assert_eq!(d.count(), 1);
+        let text = std::fs::read_to_string(dir.path().join("waf.jsonl")).unwrap();
+        assert!(text.contains("bad json"));
+    }
+}
