@@ -1,0 +1,25 @@
+services:
+  greptimedb:
+    image: greptime/greptimedb:latest
+    command: standalone start --http-addr 0.0.0.0:4000 --rpc-bind-addr 0.0.0.0:4001 --mysql-addr 0.0.0.0:4002 --postgres-addr 0.0.0.0:4003
+    volumes:
+      - greptime-data:/greptimedb_data
+    restart: unless-stopped
+
+  soc:
+    build: .
+    depends_on:
+      - greptimedb
+    environment:
+      SOC_API_TOKEN: ${SOC_API_TOKEN:?set SOC_API_TOKEN}
+      SOC_AI_API_KEY: ${SOC_AI_API_KEY:-}
+    ports:
+      - "8080:8080"
+      - "5514:5514/udp"
+    volumes:
+      - soc-data:/var/lib/soc
+    restart: unless-stopped
+
+volumes:
+  greptime-data:
+  soc-data:

@@ -1,0 +1,26 @@
+# Config used by the Docker image and docker-compose.yml.
+# Docker 镜像与 docker-compose.yml 使用的配置。
+data_dir = "/var/lib/soc"
+
+[api]
+listen = "0.0.0.0:8080"
+
+[store]
+backend = "greptimedb"
+url = "http://greptimedb:4000"
+
+[ai]
+base_url = "https://api.deepseek.com/v1"
+model = "deepseek-chat"
+api_key_env = "SOC_AI_API_KEY"
+
+[[sources]]
+name = "syslog_udp"
+type = "syslog"
+listen = "0.0.0.0:5514"
+protocol = "udp"
+
+[[sources]]
+name = "vector"
+type = "http"
+parser = "json"

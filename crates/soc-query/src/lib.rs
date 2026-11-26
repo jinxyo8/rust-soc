@@ -1,1 +1,591 @@
-//! QueryFrontend trait and the guarded SQL frontend on DataFusion.
+//! Query layer: the [`QueryFrontend`] trait and the guarded SQL engine.
+//!
+//! SQL is the base layer. Every way of searching (SQL today, AI ask mode,
+//! later piped and filter modes) produces SQL that this crate checks by
+//! parsing and planning it on DataFusion against the events catalogue,
+//! before anything runs. The checks are the guardrails from the design:
+//!
+//! - **Read-only.** Exactly one `SELECT` (or `WITH ... SELECT`) statement.
+//! - **Known fields.** The plan must resolve against the catalogue.
+//! - **Time range.** Every scan of the events table needs a lower bound on
+//!   `time`, and the range may not exceed [`QueryLimits::max_range`].
+//! - **Budget.** Results are capped at [`QueryLimits::max_rows`] and queries
+//!   time out after [`QueryLimits::timeout`].
+//!
+//! Saved searches, dashboards and detection rules store the checked SQL,
+//! never the natural-language question, so results are repeatable.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use datafusion::common::ScalarValue;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::datasource::MemTable;
+use datafusion::logical_expr::utils::split_conjunction;
+use datafusion::logical_expr::{BinaryExpr, Expr, LogicalPlan, Operator};
+use datafusion::prelude::SessionContext;
+use serde::{Deserialize, Serialize};
+use soc_schema::{EVENTS_TABLE, FIELDS, FieldDef, arrow_schema};
+use soc_store::{QueryResult, Store};
+use sqlparser::ast::Statement;
+use sqlparser::dialect::GenericDialect;
+use sqlparser::parser::Parser;
+
+/// Query errors. Messages are written for analysts.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum QueryError {
+    #[error("SQL syntax error: {0}")]
+    Syntax(String),
+    #[error("only one SELECT statement is allowed")]
+    NotReadOnly,
+    #[error("query does not match the catalogue: {0}")]
+    Plan(String),
+    #[error("add a time range on `time`, for example: WHERE time > now() - INTERVAL '1 day'")]
+    MissingTimeRange,
+    #[error("time range of {got_days:.1} days is longer than the limit of {max_days} days")]
+    RangeTooLong { got_days: f64, max_days: u64 },
+    #[error("query timed out after {0} seconds")]
+    Timeout(u64),
+    #[error("query failed: {0}")]
+    Execution(String),
+    #[error("{0}")]
+    Frontend(String),
+}
+
+pub type Result<T> = std::result::Result<T, QueryError>;
+
+/// The engine's budget for one query.
+#[derive(Debug, Clone)]
+pub struct QueryLimits {
+    pub max_rows: usize,
+    pub max_range: Duration,
+    pub timeout: Duration,
+}
+
+impl Default for QueryLimits {
+    fn default() -> Self {
+        Self {
+            max_rows: 10_000,
+            max_range: Duration::from_secs(31 * 86_400),
+            timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+/// The tables and fields a query may use.
+#[derive(Clone)]
+pub struct Catalog {
+    ctx: SessionContext,
+}
+
+impl Default for Catalog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Catalog {
+    /// The events catalogue from `soc-schema`.
+    pub fn new() -> Self {
+        let ctx = SessionContext::new();
+        let table = MemTable::try_new(arrow_schema(), vec![vec![]]).expect("valid schema");
+        ctx.register_table(EVENTS_TABLE, Arc::new(table))
+            .expect("register events");
+        Self { ctx }
+    }
+
+    pub fn fields(&self) -> &'static [FieldDef] {
+        FIELDS
+    }
+
+    /// The catalogue as `CREATE TABLE` text, for prompts.
+    pub fn ddl(&self) -> String {
+        soc_schema::catalog_ddl()
+    }
+}
+
+/// A query that passed every check.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CheckedQuery {
+    /// The SQL as written; this is what saved searches store.
+    pub sql: String,
+    /// Start of the time range.
+    pub from: DateTime<Utc>,
+    /// End of the time range (now when open-ended).
+    pub to: DateTime<Utc>,
+}
+
+/// Turns some input into checked SQL. SQL, AI ask, piped and filter modes
+/// are frontends; all of them end in [`QueryEngine::check`].
+#[async_trait]
+pub trait QueryFrontend: Send + Sync {
+    fn name(&self) -> &'static str;
+    async fn to_sql(&self, input: &str, engine: &QueryEngine) -> Result<CheckedQuery>;
+}
+
+/// The plain SQL frontend.
+pub struct SqlFrontend;
+
+#[async_trait]
+impl QueryFrontend for SqlFrontend {
+    fn name(&self) -> &'static str {
+        "sql"
+    }
+    async fn to_sql(&self, input: &str, engine: &QueryEngine) -> Result<CheckedQuery> {
+        engine.check(input).await
+    }
+}
+
+/// Rows plus what the analyst needs to trust them.
+#[derive(Debug, Clone, Serialize)]
+pub struct QueryOutput {
+    pub query: CheckedQuery,
+    #[serde(flatten)]
+    pub result: QueryResult,
+    pub elapsed_ms: u64,
+}
+
+/// Checks and runs queries against a [`Store`].
+#[derive(Clone)]
+pub struct QueryEngine {
+    catalog: Catalog,
+    store: Arc<dyn Store>,
+    limits: QueryLimits,
+}
+
+impl QueryEngine {
+    pub fn new(store: Arc<dyn Store>, limits: QueryLimits) -> Self {
+        Self {
+            catalog: Catalog::new(),
+            store,
+            limits,
+        }
+    }
+
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    pub fn limits(&self) -> &QueryLimits {
+        &self.limits
+    }
+
+    /// Parses and plans `sql` without running it.
+    pub async fn check(&self, sql: &str) -> Result<CheckedQuery> {
+        let sql = sql.trim().trim_end_matches(';').trim().to_string();
+        let stmts = Parser::parse_sql(&GenericDialect {}, &sql)
+            .map_err(|e| QueryError::Syntax(e.to_string()))?;
+        if stmts.len() != 1 || !matches!(stmts[0], Statement::Query(_)) {
+            return Err(QueryError::NotReadOnly);
+        }
+        let state = self.catalog.ctx.state();
+        let plan = state
+            .create_logical_plan(&sql)
+            .await
+            .map_err(|e| QueryError::Plan(clean_df_error(&e.to_string())))?;
+        if !is_read_only(&plan) {
+            return Err(QueryError::NotReadOnly);
+        }
+        // Constant folding turns `now() - INTERVAL '1 day'` into a literal.
+        let optimized = state
+            .optimize(&plan)
+            .map_err(|e| QueryError::Plan(clean_df_error(&e.to_string())))?;
+        let now = Utc::now();
+        let (from, to) = time_range(&optimized, now)?;
+        let got = (to - from).num_seconds().max(0) as u64;
+        if got > self.limits.max_range.as_secs() {
+            return Err(QueryError::RangeTooLong {
+                got_days: got as f64 / 86_400.0,
+                max_days: self.limits.max_range.as_secs() / 86_400,
+            });
+        }
+        Ok(CheckedQuery { sql, from, to })
+    }
+
+    /// Checks and runs SQL.
+    pub async fn run(&self, sql: &str) -> Result<QueryOutput> {
+        let checked = self.check(sql).await?;
+        self.execute(checked).await
+    }
+
+    /// Runs input through a frontend, then executes it.
+    pub async fn run_frontend(&self, f: &dyn QueryFrontend, input: &str) -> Result<QueryOutput> {
+        let checked = f.to_sql(input, self).await?;
+        self.execute(checked).await
+    }
+
+    async fn execute(&self, checked: CheckedQuery) -> Result<QueryOutput> {
+        let started = Instant::now();
+        // Cap rows inside the backend, not only after the fact.
+        let capped = with_row_cap(&checked.sql, self.limits.max_rows + 1)?;
+        let fut = self.store.query(&capped, self.limits.max_rows);
+        let result = tokio::time::timeout(self.limits.timeout, fut)
+            .await
+            .map_err(|_| QueryError::Timeout(self.limits.timeout.as_secs()))?
+            .map_err(|e| QueryError::Execution(e.to_string()))?;
+        Ok(QueryOutput {
+            query: checked,
+            result,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+}
+
+/// Sets the outer `LIMIT` to `cap`, or keeps a smaller one already there.
+fn with_row_cap(sql: &str, cap: usize) -> Result<String> {
+    use sqlparser::ast::{Expr as SqlExpr, LimitClause, Value};
+    let mut stmts = Parser::parse_sql(&GenericDialect {}, sql)
+        .map_err(|e| QueryError::Syntax(e.to_string()))?;
+    let Some(Statement::Query(q)) = stmts.first_mut() else {
+        return Err(QueryError::NotReadOnly);
+    };
+    let cap_expr = SqlExpr::value(Value::Number(cap.to_string(), false));
+    let small_enough = |e: &SqlExpr| e.to_string().parse::<usize>().is_ok_and(|n| n <= cap);
+    match &mut q.limit_clause {
+        None => {
+            q.limit_clause = Some(LimitClause::LimitOffset {
+                limit: Some(cap_expr),
+                offset: None,
+                limit_by: vec![],
+            })
+        }
+        Some(LimitClause::LimitOffset { limit, .. }) => {
+            if !limit.as_ref().is_some_and(small_enough) {
+                *limit = Some(cap_expr);
+            }
+        }
+        Some(LimitClause::OffsetCommaLimit { limit, .. }) => {
+            if !small_enough(limit) {
+                *limit = cap_expr;
+            }
+        }
+    }
+    Ok(q.to_string())
+}
+
+fn clean_df_error(s: &str) -> String {
+    s.trim_start_matches("Error during planning: ")
+        .trim_start_matches("Schema error: ")
+        .to_string()
+}
+
+fn is_read_only(plan: &LogicalPlan) -> bool {
+    let mut ok = true;
+    let _ = plan.apply(|p| {
+        if matches!(
+            p,
+            LogicalPlan::Dml(_)
+                | LogicalPlan::Ddl(_)
+                | LogicalPlan::Copy(_)
+                | LogicalPlan::Statement(_)
+                | LogicalPlan::Extension(_)
+        ) {
+            ok = false;
+        }
+        Ok(TreeNodeRecursion::Continue)
+    });
+    ok
+}
+
+/// Time bounds for one scan, in ms since epoch.
+#[derive(Debug, Default, Clone, Copy)]
+struct Bounds {
+    lower: Option<i64>,
+    upper: Option<i64>,
+}
+
+impl Bounds {
+    fn lower(&mut self, v: i64) {
+        self.lower = Some(self.lower.map_or(v, |x| x.max(v)));
+    }
+    fn upper(&mut self, v: i64) {
+        self.upper = Some(self.upper.map_or(v, |x| x.min(v)));
+    }
+}
+
+/// Finds the time range each scan of the events table is limited to, and
+/// returns the widest one. Fails if any scan has no lower bound.
+fn time_range(plan: &LogicalPlan, now: DateTime<Utc>) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
+    let mut scans: Vec<Bounds> = Vec::new();
+    collect_scans(plan, Bounds::default(), &mut scans);
+    if scans.is_empty() {
+        // No events scan (e.g. `SELECT 1`): nothing to bound.
+        return Ok((now, now));
+    }
+    let mut from = i64::MAX;
+    let mut to = i64::MIN;
+    for b in scans {
+        let lower = b.lower.ok_or(QueryError::MissingTimeRange)?;
+        let upper = b.upper.unwrap_or(now.timestamp_millis());
+        from = from.min(lower);
+        to = to.max(upper);
+    }
+    let ms = |v: i64| DateTime::<Utc>::from_timestamp_millis(v).unwrap_or(now);
+    Ok((ms(from), ms(to.max(from))))
+}
+
+/// Walks the plan; filters seen on the way down to a scan bound that scan.
+fn collect_scans(plan: &LogicalPlan, mut bounds: Bounds, out: &mut Vec<Bounds>) {
+    match plan {
+        LogicalPlan::TableScan(scan) => {
+            if scan.table_name.table() == EVENTS_TABLE {
+                for f in &scan.filters {
+                    add_bounds(f, &mut bounds);
+                }
+                out.push(bounds);
+            }
+        }
+        LogicalPlan::Filter(f) => {
+            add_bounds(&f.predicate, &mut bounds);
+            collect_scans(&f.input, bounds, out);
+        }
+        // Bounds only pass through nodes that keep rows one-to-one.
+        LogicalPlan::Projection(_)
+        | LogicalPlan::SubqueryAlias(_)
+        | LogicalPlan::Sort(_)
+        | LogicalPlan::Limit(_)
+        | LogicalPlan::Aggregate(_)
+        | LogicalPlan::Distinct(_)
+        | LogicalPlan::Window(_) => {
+            for i in plan.inputs() {
+                collect_scans(i, bounds, out);
+            }
+        }
+        _ => {
+            for i in plan.inputs() {
+                collect_scans(i, Bounds::default(), out);
+            }
+        }
+    }
+    // Subqueries inside expressions (IN, EXISTS, scalar) scan on their own.
+    for e in plan.expressions() {
+        let _ = e.apply(|x| {
+            match x {
+                Expr::ScalarSubquery(s) => collect_scans(&s.subquery, Bounds::default(), out),
+                Expr::InSubquery(s) => collect_scans(&s.subquery.subquery, Bounds::default(), out),
+                Expr::Exists(s) => collect_scans(&s.subquery.subquery, Bounds::default(), out),
+                _ => {}
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+    }
+}
+
+fn add_bounds(predicate: &Expr, b: &mut Bounds) {
+    for e in split_conjunction(predicate) {
+        match e {
+            Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
+                if is_time_col(left)
+                    && let Some(v) = ts_literal(right)
+                {
+                    match op {
+                        Operator::Gt | Operator::GtEq => b.lower(v),
+                        Operator::Lt | Operator::LtEq => b.upper(v),
+                        Operator::Eq => {
+                            b.lower(v);
+                            b.upper(v);
+                        }
+                        _ => {}
+                    }
+                } else if is_time_col(right)
+                    && let Some(v) = ts_literal(left)
+                {
+                    match op {
+                        Operator::Lt | Operator::LtEq => b.lower(v),
+                        Operator::Gt | Operator::GtEq => b.upper(v),
+                        Operator::Eq => {
+                            b.lower(v);
+                            b.upper(v);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Expr::Between(between) if !between.negated && is_time_col(&between.expr) => {
+                if let Some(v) = ts_literal(&between.low) {
+                    b.lower(v);
+                }
+                if let Some(v) = ts_literal(&between.high) {
+                    b.upper(v);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn unwrap_cast(e: &Expr) -> &Expr {
+    match e {
+        Expr::Cast(c) => unwrap_cast(&c.expr),
+        Expr::TryCast(c) => unwrap_cast(&c.expr),
+        Expr::Alias(a) => unwrap_cast(&a.expr),
+        other => other,
+    }
+}
+
+fn is_time_col(e: &Expr) -> bool {
+    matches!(unwrap_cast(e), Expr::Column(c) if c.name == "time")
+}
+
+fn ts_literal(e: &Expr) -> Option<i64> {
+    match unwrap_cast(e) {
+        Expr::Literal(v, _) => match v {
+            ScalarValue::TimestampSecond(Some(x), _) => Some(x * 1000),
+            ScalarValue::TimestampMillisecond(Some(x), _) => Some(*x),
+            ScalarValue::TimestampMicrosecond(Some(x), _) => Some(x / 1000),
+            ScalarValue::TimestampNanosecond(Some(x), _) => Some(x / 1_000_000),
+            ScalarValue::Date32(Some(d)) => Some(*d as i64 * 86_400_000),
+            ScalarValue::Utf8(Some(s)) => DateTime::parse_from_rfc3339(s)
+                .ok()
+                .map(|d| d.timestamp_millis()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration as CDuration;
+    use soc_schema::{Event, ocsf, to_record_batch};
+    use soc_store::local::LocalStore;
+
+    async fn engine() -> (QueryEngine, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(LocalStore::new(dir.path()));
+        store.init().await.unwrap();
+        let now = Utc::now();
+        let mut events = Vec::new();
+        for (i, user) in ["alice", "bob", "alice"].iter().enumerate() {
+            let mut e = Event::new(now - CDuration::hours(i as i64 + 1), "ct", "aws:cloudtrail")
+                .with_class(ocsf::class::API_ACTIVITY, ocsf::activity::CREATE);
+            e.api_operation = Some("CreateAccessKey".into());
+            e.actor_user_name = Some(user.to_string());
+            events.push(e);
+        }
+        store
+            .write(to_record_batch(&events).unwrap())
+            .await
+            .unwrap();
+        let limits = QueryLimits {
+            max_rows: 2,
+            ..Default::default()
+        };
+        (QueryEngine::new(store, limits), dir)
+    }
+
+    #[tokio::test]
+    async fn runs_bounded_query() {
+        let (e, _d) = engine().await;
+        let out = e
+            .run("SELECT actor_user_name, count(*) AS n FROM events WHERE api_operation = 'CreateAccessKey' AND time > now() - INTERVAL '7 days' GROUP BY 1 ORDER BY n DESC")
+            .await
+            .unwrap();
+        assert_eq!(out.result.rows[0][0], serde_json::json!("alice"));
+        assert_eq!(out.result.rows[0][1], serde_json::json!(2));
+        let days = (out.query.to - out.query.from).num_days();
+        assert_eq!(days, 7);
+    }
+
+    #[test]
+    fn row_cap_rewrites_limit() {
+        assert_eq!(
+            with_row_cap("SELECT a FROM t ORDER BY a", 11).unwrap(),
+            "SELECT a FROM t ORDER BY a LIMIT 11"
+        );
+        assert_eq!(
+            with_row_cap("SELECT a FROM t LIMIT 5", 11).unwrap(),
+            "SELECT a FROM t LIMIT 5"
+        );
+        assert_eq!(
+            with_row_cap("SELECT a FROM t LIMIT 500 OFFSET 2", 11).unwrap(),
+            "SELECT a FROM t LIMIT 11 OFFSET 2"
+        );
+    }
+
+    #[tokio::test]
+    async fn caps_rows() {
+        let (e, _d) = engine().await;
+        let out = e
+            .run("SELECT * FROM events WHERE time >= now() - INTERVAL '1 day'")
+            .await
+            .unwrap();
+        assert_eq!(out.result.rows.len(), 2);
+        assert!(out.result.truncated);
+    }
+
+    #[tokio::test]
+    async fn rejects_writes_and_multiple_statements() {
+        let (e, _d) = engine().await;
+        for sql in [
+            "DELETE FROM events",
+            "DROP TABLE events",
+            "INSERT INTO events (uid) VALUES ('x')",
+            "SELECT 1; SELECT 2",
+            "CREATE TABLE x AS SELECT * FROM events",
+        ] {
+            let err = e.check(sql).await.unwrap_err();
+            assert_eq!(err, QueryError::NotReadOnly, "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn requires_time_range() {
+        let (e, _d) = engine().await;
+        assert_eq!(
+            e.check("SELECT count(*) FROM events").await.unwrap_err(),
+            QueryError::MissingTimeRange
+        );
+        assert_eq!(
+            e.check("SELECT count(*) FROM events WHERE time < now()")
+                .await
+                .unwrap_err(),
+            QueryError::MissingTimeRange
+        );
+        // A subquery needs its own range.
+        assert_eq!(
+            e.check("SELECT * FROM events WHERE time > now() - INTERVAL '1 hour' AND actor_user_name IN (SELECT actor_user_name FROM events)")
+                .await
+                .unwrap_err(),
+            QueryError::MissingTimeRange
+        );
+    }
+
+    #[tokio::test]
+    async fn accepts_range_forms() {
+        let (e, _d) = engine().await;
+        for sql in [
+            "SELECT * FROM events WHERE time BETWEEN TIMESTAMP '2026-11-01T00:00:00Z' AND TIMESTAMP '2026-11-08T00:00:00Z'",
+            "SELECT * FROM events WHERE now() - INTERVAL '2 hours' < time",
+            "SELECT * FROM events WHERE time >= '2026-11-20T00:00:00Z' AND time < '2026-11-21T00:00:00Z'",
+            "WITH x AS (SELECT * FROM events WHERE time > now() - INTERVAL '1 day') SELECT count(*) FROM x",
+            "SELECT 1",
+        ] {
+            e.check(sql)
+                .await
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_long_ranges_and_unknown_fields() {
+        let (e, _d) = engine().await;
+        assert!(matches!(
+            e.check("SELECT * FROM events WHERE time > now() - INTERVAL '90 days'")
+                .await,
+            Err(QueryError::RangeTooLong { .. })
+        ));
+        assert!(matches!(
+            e.check("SELECT nope FROM events WHERE time > now() - INTERVAL '1 day'")
+                .await,
+            Err(QueryError::Plan(_))
+        ));
+        assert!(matches!(
+            e.check("SELEC 1").await,
+            Err(QueryError::Syntax(_))
+        ));
+    }
+}

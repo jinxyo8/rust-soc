@@ -1,0 +1,30 @@
+# Vector as the Phase 1 log collector for Linux, Kubernetes and Docker.
+# Vector 作为第一阶段的日志采集器（Linux、Kubernetes、Docker）。
+# Sends events as JSON lines to the rust-soc HTTP source named "vector".
+
+[sources.journald]
+type = "journald"
+
+[sources.docker]
+type = "docker_logs"
+
+# [sources.k8s]
+# type = "kubernetes_logs"
+
+[transforms.shape]
+type = "remap"
+inputs = ["journald", "docker"]
+source = '''
+.time = .timestamp
+.host = .host || .hostname
+'''
+
+[sinks.soc]
+type = "http"
+inputs = ["shape"]
+uri = "http://soc.example.internal:8080/api/v1/ingest/vector"
+method = "post"
+encoding.codec = "json"
+framing.method = "newline_delimited"
+batch.max_events = 1000
+request.retry_attempts = 1000000

@@ -8,3 +8,24 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+soc-ai.workspace = true
+soc-api.workspace = true
+soc-ingest.workspace = true
+soc-pipeline.workspace = true
+soc-query.workspace = true
+soc-store.workspace = true
+soc-wal.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+tempfile.workspace = true

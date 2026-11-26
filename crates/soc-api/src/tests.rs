@@ -1,0 +1,217 @@
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use axum::body::{Body, to_bytes};
+use axum::http::{Method, Request, StatusCode};
+use serde_json::{Value, json};
+use soc_ai::{AskOptions, LlmProvider, NoAudit, Prompt};
+use soc_ingest::{Source, SourceContext, SourceRegistry};
+use soc_store::Store;
+use soc_store::local::LocalStore;
+use tower::ServiceExt;
+
+use super::*;
+
+struct FixedLlm;
+
+#[async_trait]
+impl LlmProvider for FixedLlm {
+    fn name(&self) -> String {
+        "fixed".into()
+    }
+    async fn complete(&self, _: Prompt) -> soc_ai::Result<String> {
+        Ok(
+            "```sql\nSELECT count(*) AS n FROM events WHERE time > now() - INTERVAL '1 day'\n```"
+                .into(),
+        )
+    }
+}
+
+struct Fixture {
+    app: Router,
+    _dir: tempfile::TempDir,
+    wal: soc_wal::Wal,
+}
+
+async fn fixture(token: Option<&str>) -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(LocalStore::new(dir.path().join("store")));
+    store.init().await.unwrap();
+    let engine = QueryEngine::new(store, Default::default());
+    let reg = SourceRegistry::with_builtins();
+    let wal = soc_wal::Wal::open(
+        dir.path().join("wal"),
+        soc_wal::WalOptions {
+            sync: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cfg = serde_json::from_value(json!({"name": "app", "type": "http"})).unwrap();
+    let src: Arc<dyn Source> = reg.build(&cfg).unwrap();
+    let ctx = SourceContext::for_test("app", wal.clone());
+    tokio::spawn(async move { src.run(ctx).await });
+    let receivers = reg.http_receivers();
+    while receivers.get("app").is_none() {
+        tokio::task::yield_now().await;
+    }
+    let state = AppState {
+        engine,
+        ask: Some(Arc::new(AskMode::new(
+            Arc::new(FixedLlm),
+            Arc::new(NoAudit),
+            AskOptions::default(),
+        ))),
+        http_sources: receivers,
+        saved: SavedSearches::in_memory(),
+        audit: AuditLog::disabled(),
+        health: Arc::new(|| json!({"status": "ok"})),
+        api_token: token.map(str::to_string),
+    };
+    Fixture {
+        app: router(state),
+        _dir: dir,
+        wal,
+    }
+}
+
+async fn call(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+    token: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut req = Request::builder().method(method).uri(uri);
+    if let Some(t) = token {
+        req = req.header("authorization", format!("Bearer {t}"));
+    }
+    let req = match body {
+        Some(b) => req
+            .header("content-type", "application/json")
+            .body(Body::from(b.to_string())),
+        None => req.body(Body::empty()),
+    }
+    .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    let v = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, v)
+}
+
+#[tokio::test]
+async fn query_check_and_errors() {
+    let f = fixture(None).await;
+    let (s, v) = call(&f.app, Method::POST, "/api/v1/query", Some(json!({"sql": "SELECT count(*) AS n FROM events WHERE time > now() - INTERVAL '1 day'"})), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["rows"][0][0], json!(0));
+    let (s, v) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/query",
+        Some(json!({"sql": "DROP TABLE events"})),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v["error"].as_str().unwrap().contains("SELECT"));
+    let (s, _) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/query/check",
+        Some(json!({"sql": "SELECT * FROM events"})),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn ask_returns_sql_without_running_it() {
+    let f = fixture(None).await;
+    let (s, v) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/ask",
+        Some(json!({"question": "今天有多少事件？"})),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v["sql"].as_str().unwrap().starts_with("SELECT count(*)"));
+    assert!(v.get("rows").is_none());
+}
+
+#[tokio::test]
+async fn saved_searches_store_checked_sql() {
+    let f = fixture(None).await;
+    let sql = "SELECT * FROM events WHERE time > now() - INTERVAL '1 day'";
+    let (s, v) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/saved-searches",
+        Some(json!({"name": "recent", "sql": sql})),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let id = v["id"].as_str().unwrap().to_string();
+    let (_, list) = call(&f.app, Method::GET, "/api/v1/saved-searches", None, None).await;
+    assert_eq!(list[0]["sql"], json!(sql));
+    let (s, _) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/saved-searches",
+        Some(json!({"name": "bad", "sql": "SELECT * FROM events"})),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = call(
+        &f.app,
+        Method::DELETE,
+        &format!("/api/v1/saved-searches/{id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn token_guards_api_but_not_health_or_ingest() {
+    let f = fixture(Some("secret")).await;
+    let (s, _) = call(&f.app, Method::GET, "/api/v1/catalog", None, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, v) = call(&f.app, Method::GET, "/api/v1/catalog", None, Some("secret")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(v["tables"][0]["fields"].as_array().unwrap().len() > 10);
+    let (s, _) = call(&f.app, Method::GET, "/api/v1/health", None, None).await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn ingest_reaches_the_wal() {
+    let f = fixture(None).await;
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/ingest/app")
+        .body(Body::from("{\"msg\":\"a\"}\n{\"msg\":\"b\"}\n"))
+        .unwrap();
+    let resp = f.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(f.wal.last_seq(), 2);
+    let (s, _) = call(&f.app, Method::POST, "/api/v1/ingest/nope", None, None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn serves_search_page() {
+    let f = fixture(None).await;
+    let req = Request::builder().uri("/").body(Body::empty()).unwrap();
+    let resp = f.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    assert!(std::str::from_utf8(&html).unwrap().contains("向日志提问"));
+}
