@@ -8,3 +8,18 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+soc-schema.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+datafusion.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+futures.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -31,3 +31,15 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 tempfile = "3"
+arrow = { version = "60", default-features = false, features = ["prettyprint"] }
+datafusion = { version = "56", default-features = false, features = ["sql", "parquet", "nested_expressions", "datetime_expressions", "string_expressions", "unicode_expressions", "regex_expressions", "crypto_expressions"] }
+object_store = { version = "0.14", default-features = false }
+sqlparser = "0.63"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "query", "form"] }
+axum = "0.8"
+tower = "0.5"
+crc32fast = "1"
+flate2 = "1"
+toml = "1"
+futures = "0.3"
+tokio-util = "0.7"
