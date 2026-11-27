@@ -7,6 +7,10 @@
 //!
 //! - **Read-only.** Exactly one `SELECT` (or `WITH ... SELECT`) statement.
 //! - **Known fields.** The plan must resolve against the catalogue.
+//! - **Known functions.** DataFusion's built-ins, plus the backend-specific
+//!   functions (such as GreptimeDB's `matches_term`) that the active
+//!   [`Store`] reports it can run. The checker plans those with placeholders
+//!   that never run here; calls to ones the backend lacks are refused.
 //! - **Time range.** Every scan of the events table needs a lower bound on
 //!   `time`, and the range may not exceed [`QueryLimits::max_range`].
 //! - **Budget.** Results are capped at [`QueryLimits::max_rows`] and queries
@@ -20,15 +24,20 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use datafusion::common::ScalarValue;
+use datafusion::arrow::datatypes::DataType;
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::{ScalarValue, exec_err};
 use datafusion::datasource::MemTable;
 use datafusion::logical_expr::utils::split_conjunction;
-use datafusion::logical_expr::{BinaryExpr, Expr, LogicalPlan, Operator};
+use datafusion::logical_expr::{
+    BinaryExpr, ColumnarValue, Expr, LogicalPlan, Operator, ScalarFunctionArgs, ScalarUDF,
+    ScalarUDFImpl, Signature, Volatility,
+};
 use datafusion::prelude::SessionContext;
 use serde::{Deserialize, Serialize};
 use soc_schema::{EVENTS_TABLE, FIELDS, FieldDef, arrow_schema};
-use soc_store::{QueryResult, Store};
+use soc_store::functions::BACKEND_FUNCTIONS;
+use soc_store::{QueryResult, SqlFunction, Store};
 use sqlparser::ast::Statement;
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
@@ -42,6 +51,8 @@ pub enum QueryError {
     NotReadOnly,
     #[error("query does not match the catalogue: {0}")]
     Plan(String),
+    #[error("function `{function}` is not available on the {backend} storage backend")]
+    Unsupported { function: String, backend: String },
     #[error("add a time range on `time`, for example: WHERE time > now() - INTERVAL '1 day'")]
     MissingTimeRange,
     #[error("time range of {got_days:.1} days is longer than the limit of {max_days} days")]
@@ -74,10 +85,11 @@ impl Default for QueryLimits {
     }
 }
 
-/// The tables and fields a query may use.
+/// The tables, fields and functions a query may use.
 #[derive(Clone)]
 pub struct Catalog {
     ctx: SessionContext,
+    functions: &'static [SqlFunction],
 }
 
 impl Default for Catalog {
@@ -87,22 +99,80 @@ impl Default for Catalog {
 }
 
 impl Catalog {
-    /// The events catalogue from `soc-schema`.
+    /// The events catalogue from `soc-schema`, with no backend functions.
     pub fn new() -> Self {
+        Self::with_functions(&[])
+    }
+
+    /// The events catalogue plus the backend functions in `functions`.
+    pub fn with_functions(functions: &'static [SqlFunction]) -> Self {
         let ctx = SessionContext::new();
         let table = MemTable::try_new(arrow_schema(), vec![vec![]]).expect("valid schema");
         ctx.register_table(EVENTS_TABLE, Arc::new(table))
             .expect("register events");
-        Self { ctx }
+        // Every known backend function plans, so a call the backend lacks
+        // gets a clear error instead of "Invalid function".
+        for f in BACKEND_FUNCTIONS {
+            ctx.register_udf(PlanOnly::udf(f));
+        }
+        Self { ctx, functions }
     }
 
     pub fn fields(&self) -> &'static [FieldDef] {
         FIELDS
     }
 
+    /// The backend functions queries may call, beyond DataFusion's built-ins.
+    pub fn functions(&self) -> &'static [SqlFunction] {
+        self.functions
+    }
+
+    /// Whether queries may call the backend function `name`.
+    pub fn has_function(&self, name: &str) -> bool {
+        self.functions.iter().any(|f| f.name == name)
+    }
+
     /// The catalogue as `CREATE TABLE` text, for prompts.
     pub fn ddl(&self) -> String {
         soc_schema::catalog_ddl()
+    }
+}
+
+/// Stands in for a backend function while planning. It is never run: the
+/// backend runs the SQL text, not this plan.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct PlanOnly {
+    name: &'static str,
+    signature: Signature,
+}
+
+impl PlanOnly {
+    fn udf(f: &SqlFunction) -> ScalarUDF {
+        ScalarUDF::new_from_impl(Self {
+            name: f.name,
+            signature: Signature::string(f.args, Volatility::Immutable),
+        })
+    }
+}
+
+impl ScalarUDFImpl for PlanOnly {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _: &[DataType]) -> datafusion::common::Result<DataType> {
+        Ok(DataType::Boolean)
+    }
+
+    fn invoke_with_args(&self, _: ScalarFunctionArgs) -> datafusion::common::Result<ColumnarValue> {
+        exec_err!(
+            "{} runs in the storage backend, not in the query checker",
+            self.name
+        )
     }
 }
 
@@ -158,7 +228,7 @@ pub struct QueryEngine {
 impl QueryEngine {
     pub fn new(store: Arc<dyn Store>, limits: QueryLimits) -> Self {
         Self {
-            catalog: Catalog::new(),
+            catalog: Catalog::with_functions(store.functions()),
             store,
             limits,
         }
@@ -187,6 +257,12 @@ impl QueryEngine {
             .map_err(|e| QueryError::Plan(clean_df_error(&e.to_string())))?;
         if !is_read_only(&plan) {
             return Err(QueryError::NotReadOnly);
+        }
+        if let Some(function) = unsupported_function(&plan, self.catalog.functions) {
+            return Err(QueryError::Unsupported {
+                function: function.to_string(),
+                backend: self.store.name().to_string(),
+            });
         }
         // Constant folding turns `now() - INTERVAL '1 day'` into a literal.
         let optimized = state
@@ -287,6 +363,27 @@ fn is_read_only(plan: &LogicalPlan) -> bool {
         Ok(TreeNodeRecursion::Continue)
     });
     ok
+}
+
+/// The first backend function in `plan` (subqueries included) that is not
+/// in `supported`.
+fn unsupported_function(plan: &LogicalPlan, supported: &[SqlFunction]) -> Option<&'static str> {
+    let mut found = None;
+    let _ = plan.apply_with_subqueries(|p| {
+        p.apply_expressions(|e| {
+            e.apply(|x| {
+                if let Expr::ScalarFunction(call) = x
+                    && let Some(f) = BACKEND_FUNCTIONS.iter().find(|f| f.name == call.name())
+                    && !supported.contains(f)
+                {
+                    found = Some(f.name);
+                    return Ok(TreeNodeRecursion::Stop);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })
+        })
+    });
+    found
 }
 
 /// Time bounds for one scan, in ms since epoch.
@@ -464,6 +561,7 @@ mod tests {
                 .with_class(ocsf::class::API_ACTIVITY, ocsf::activity::CREATE);
             e.api_operation = Some("CreateAccessKey".into());
             e.actor_user_name = Some(user.to_string());
+            e.message = Some(format!("CreateAccessKey failed for {user}"));
             events.push(e);
         }
         store
@@ -587,5 +685,123 @@ mod tests {
             e.check("SELEC 1").await,
             Err(QueryError::Syntax(_))
         ));
+    }
+
+    /// Records the SQL it is asked to run; reports GreptimeDB's functions.
+    #[derive(Default)]
+    struct Recording(std::sync::Mutex<Vec<String>>);
+
+    #[async_trait]
+    impl Store for Recording {
+        fn name(&self) -> &'static str {
+            "recording"
+        }
+        async fn init(&self) -> soc_store::Result<()> {
+            Ok(())
+        }
+        async fn write(&self, _: soc_store::RecordBatch) -> soc_store::Result<()> {
+            Ok(())
+        }
+        async fn query(&self, sql: &str, _: usize) -> soc_store::Result<QueryResult> {
+            self.0.lock().unwrap().push(sql.to_string());
+            Ok(QueryResult::default())
+        }
+        fn functions(&self) -> &'static [SqlFunction] {
+            &[
+                soc_store::functions::MATCHES_TERM,
+                soc_store::functions::MATCHES,
+            ]
+        }
+        async fn health(&self) -> soc_store::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn full_text_functions_plan_and_reach_the_backend() {
+        let store = Arc::new(Recording::default());
+        let e = QueryEngine::new(store.clone(), Default::default());
+        for sql in [
+            "SELECT count(*) FROM events WHERE time > now() - INTERVAL '1 day' AND matches_term(message, 'failed')",
+            "SELECT * FROM events WHERE time > now() - INTERVAL '1 day' AND matches_term(lower(raw_data), 'failed password')",
+            "SELECT * FROM events WHERE time > now() - INTERVAL '1 day' AND (matches(message, 'error OR timeout') OR NOT matches_term(message, 'ok'))",
+            // All-literal arguments are not folded by running the placeholder.
+            "SELECT * FROM events WHERE time > now() - INTERVAL '1 day' AND matches_term('a b', 'a')",
+            "SELECT matches_term(message, 'x') AS hit FROM events WHERE time > now() - INTERVAL '1 hour'",
+        ] {
+            e.check(sql)
+                .await
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+        }
+        e.run("SELECT count(*) FROM events WHERE time > now() - INTERVAL '1 day' AND matches_term(message, 'failed')")
+            .await
+            .unwrap();
+        let sent = store.0.lock().unwrap().pop().unwrap();
+        assert!(sent.contains("matches_term(message, 'failed')"), "{sent}");
+        assert!(sent.ends_with("LIMIT 10001"), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn full_text_functions_keep_the_guardrails() {
+        let e = QueryEngine::new(Arc::new(Recording::default()), Default::default());
+        assert_eq!(
+            e.check("SELECT * FROM events WHERE matches_term(message, 'failed')")
+                .await
+                .unwrap_err(),
+            QueryError::MissingTimeRange
+        );
+        // OR with a full-text predicate is no time range.
+        assert_eq!(
+            e.check("SELECT * FROM events WHERE time > now() - INTERVAL '1 day' OR matches_term(message, 'failed')")
+                .await
+                .unwrap_err(),
+            QueryError::MissingTimeRange
+        );
+        assert!(matches!(
+            e.check("SELECT * FROM events WHERE time > now() - INTERVAL '90 days' AND matches_term(message, 'x')")
+                .await,
+            Err(QueryError::RangeTooLong { .. })
+        ));
+        assert!(matches!(
+            e.check("SELECT * FROM events WHERE time > now() - INTERVAL '1 day' AND matches_term(nope, 'x')")
+                .await,
+            Err(QueryError::Plan(_))
+        ));
+        assert!(matches!(
+            e.check("SELECT * FROM events WHERE time > now() - INTERVAL '1 day' AND matches_term(message)")
+                .await,
+            Err(QueryError::Plan(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn local_runs_matches_term_and_refuses_matches() {
+        let (e, _d) = engine().await;
+        assert!(e.catalog().has_function("matches_term"));
+        assert!(!e.catalog().has_function("matches"));
+        let out = e
+            .run("SELECT count(*) FROM events WHERE time > now() - INTERVAL '1 day' AND matches_term(message, 'failed')")
+            .await
+            .unwrap();
+        assert_eq!(out.result.rows[0][0], serde_json::json!(3));
+        let out = e
+            .run("SELECT count(*) FROM events WHERE time > now() - INTERVAL '1 day' AND matches_term(message, 'bob')")
+            .await
+            .unwrap();
+        assert_eq!(out.result.rows[0][0], serde_json::json!(1));
+        let unsupported = QueryError::Unsupported {
+            function: "matches".into(),
+            backend: "local".into(),
+        };
+        for sql in [
+            "SELECT * FROM events WHERE time > now() - INTERVAL '1 day' AND matches(message, 'failed')",
+            "SELECT * FROM events WHERE time > now() - INTERVAL '1 day' AND uid IN (SELECT uid FROM events WHERE time > now() - INTERVAL '1 day' AND matches(message, 'x'))",
+        ] {
+            assert_eq!(e.check(sql).await.unwrap_err(), unsupported, "{sql}");
+        }
+        assert_eq!(
+            unsupported.to_string(),
+            "function `matches` is not available on the local storage backend"
+        );
     }
 }
