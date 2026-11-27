@@ -29,6 +29,74 @@ pub struct Config {
     /// Alert channels (`[[notify]]`); rules refer to them by name.
     #[serde(default)]
     pub notify: Vec<soc_notify::ChannelConfig>,
+    #[serde(default)]
+    pub auth: AuthConfig,
+}
+
+/// Local accounts. Users are managed with `soc-server create-admin` and the API.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthConfig {
+    /// Users must set up multi-factor sign-in before using anything else.
+    #[serde(default = "yes")]
+    pub require_mfa: bool,
+    #[serde(default = "default_idle")]
+    pub session_idle_hours: u64,
+    #[serde(default = "default_session_max")]
+    pub session_max_hours: u64,
+    #[serde(default = "default_attempts")]
+    pub max_failed_attempts: u32,
+    #[serde(default = "default_lockout")]
+    pub lockout_minutes: u64,
+    #[serde(default = "default_pw_len")]
+    pub min_password_len: usize,
+    /// Mark the session cookie Secure; turn on when served over HTTPS.
+    #[serde(default)]
+    pub cookie_secure: bool,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            require_mfa: true,
+            session_idle_hours: default_idle(),
+            session_max_hours: default_session_max(),
+            max_failed_attempts: default_attempts(),
+            lockout_minutes: default_lockout(),
+            min_password_len: default_pw_len(),
+            cookie_secure: false,
+        }
+    }
+}
+
+impl AuthConfig {
+    pub fn options(&self) -> soc_auth::AuthOptions {
+        soc_auth::AuthOptions {
+            require_mfa: self.require_mfa,
+            session_idle: chrono::Duration::hours(self.session_idle_hours.max(1) as i64),
+            session_max: chrono::Duration::hours(self.session_max_hours.max(1) as i64),
+            max_failed_attempts: self.max_failed_attempts.max(1),
+            lockout: chrono::Duration::minutes(self.lockout_minutes as i64),
+            min_password_len: self.min_password_len.max(8),
+            ..Default::default()
+        }
+    }
+}
+
+fn default_idle() -> u64 {
+    8
+}
+fn default_session_max() -> u64 {
+    24
+}
+fn default_attempts() -> u32 {
+    5
+}
+fn default_lockout() -> u64 {
+    15
+}
+fn default_pw_len() -> usize {
+    12
 }
 
 /// The alert scheduler. Rules themselves are managed through the API.
@@ -246,6 +314,7 @@ mod tests {
         assert!(c.ai.is_some());
         assert!(c.sources.iter().any(|s| s.kind == "syslog"));
         assert!(c.alerts.enabled);
+        assert!(c.auth.require_mfa);
         assert!(!c.notify.is_empty());
     }
 

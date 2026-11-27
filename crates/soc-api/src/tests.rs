@@ -46,6 +46,7 @@ struct Fixture {
     app: Router,
     _dir: tempfile::TempDir,
     wal: soc_wal::Wal,
+    auth: soc_auth::AuthService,
 }
 
 async fn fixture(token: Option<&str>) -> Fixture {
@@ -73,6 +74,7 @@ async fn fixture(token: Option<&str>) -> Fixture {
     while receivers.get("app").is_none() {
         tokio::task::yield_now().await;
     }
+    let auth = soc_auth::AuthService::in_memory(Default::default());
     let state = AppState {
         engine,
         ask: Some(Arc::new(AskMode::new(
@@ -86,11 +88,14 @@ async fn fixture(token: Option<&str>) -> Fixture {
         audit: AuditLog::disabled(),
         health: Arc::new(|| json!({"status": "ok"})),
         api_token: token.map(str::to_string),
+        auth: auth.clone(),
+        cookie_secure: false,
     };
     Fixture {
         app: router(state),
         _dir: dir,
         wal,
+        auth,
     }
 }
 
@@ -370,4 +375,377 @@ async fn alert_rule_validation_errors() {
     )
     .await;
     assert!(s.is_client_error());
+}
+
+// ---- local accounts ----
+
+const PW: &str = "correct horse battery";
+
+/// A raw request; returns status, headers and JSON body.
+async fn raw(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+    headers: &[(&str, &str)],
+) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let mut req = Request::builder().method(method).uri(uri);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let req = match body {
+        Some(b) => req
+            .header("content-type", "application/json")
+            .body(Body::from(b.to_string())),
+        None => req.body(Body::empty()),
+    }
+    .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let (status, headers) = (resp.status(), resp.headers().clone());
+    let bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    (
+        status,
+        headers,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+fn totp_now(secret: &str) -> String {
+    let now = chrono::Utc::now().timestamp();
+    soc_auth::totp::code_at(
+        &soc_auth::totp::base32_decode(secret).unwrap(),
+        soc_auth::totp::step(now),
+    )
+}
+
+/// Signs `user` in, sets up MFA, and returns a full session token.
+async fn signed_in(f: &Fixture, user: &str) -> String {
+    let (s, _, v) = raw(
+        &f.app,
+        Method::POST,
+        "/api/v1/auth/login",
+        Some(json!({"username": user, "password": PW})),
+        &[],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let token = v["token"].as_str().unwrap().to_string();
+    let auth = format!("Bearer {token}");
+    let (_, _, setup) = raw(
+        &f.app,
+        Method::POST,
+        "/api/v1/auth/mfa/setup",
+        None,
+        &[("authorization", &auth)],
+    )
+    .await;
+    let code = totp_now(setup["secret"].as_str().unwrap());
+    let (s, _, v) = raw(
+        &f.app,
+        Method::POST,
+        "/api/v1/auth/mfa/confirm",
+        Some(json!({"code": code})),
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    token
+}
+
+#[tokio::test]
+async fn open_until_the_first_user_exists() {
+    let f = fixture(None).await;
+    let (s, _) = call(&f.app, Method::GET, "/api/v1/catalog", None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    f.auth
+        .create_user("root", None, soc_auth::Role::Admin, PW)
+        .unwrap();
+    let (s, v) = call(&f.app, Method::GET, "/api/v1/catalog", None, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{v}");
+    // Health and sign-in stay reachable.
+    let (s, _) = call(&f.app, Method::GET, "/api/v1/health", None, None).await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn mfa_must_be_set_up_before_anything_else() {
+    let f = fixture(None).await;
+    f.auth
+        .create_user("root", None, soc_auth::Role::Admin, PW)
+        .unwrap();
+    let (_, headers, v) = raw(
+        &f.app,
+        Method::POST,
+        "/api/v1/auth/login",
+        Some(json!({"username": "root", "password": PW})),
+        &[],
+    )
+    .await;
+    assert_eq!(v["mfa_setup_required"], true);
+    let cookie = headers["set-cookie"].to_str().unwrap();
+    assert!(
+        cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"),
+        "{cookie}"
+    );
+    let auth = format!("Bearer {}", v["token"].as_str().unwrap());
+    let (s, _, v) = raw(
+        &f.app,
+        Method::GET,
+        "/api/v1/catalog",
+        None,
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(v["error"].as_str().unwrap().contains("multi-factor"));
+    let (s, _, v) = raw(
+        &f.app,
+        Method::GET,
+        "/api/v1/auth/me",
+        None,
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert_eq!(
+        (s, v["principal"]["mfa_ok"].clone()),
+        (StatusCode::OK, json!(false))
+    );
+
+    let token = signed_in(&f, "root").await;
+    let auth = format!("Bearer {token}");
+    let (s, _, _) = raw(
+        &f.app,
+        Method::GET,
+        "/api/v1/catalog",
+        None,
+        &[("authorization", &auth)],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    // Second sign-in asks for a code.
+    let (_, _, v) = raw(
+        &f.app,
+        Method::POST,
+        "/api/v1/auth/login",
+        Some(json!({"username": "root", "password": PW})),
+        &[],
+    )
+    .await;
+    assert_eq!(v["result"], "mfa_required");
+    let (s, _, _) = raw(
+        &f.app,
+        Method::POST,
+        "/api/v1/auth/mfa",
+        Some(json!({"challenge": v["challenge"], "code": "000000"})),
+        &[],
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn roles_limit_what_users_can_do() {
+    let f = fixture(None).await;
+    for (u, r) in [
+        ("root", soc_auth::Role::Admin),
+        ("ann", soc_auth::Role::Analyst),
+        ("vic", soc_auth::Role::Viewer),
+    ] {
+        f.auth.create_user(u, None, r, PW).unwrap();
+    }
+    let rule = json!({"name": "x", "sql": "SELECT 1 AS a FROM events WHERE time > now() - INTERVAL '1 hour'"});
+    let query = json!({"sql": "SELECT count(*) FROM events WHERE time > now() - INTERVAL '1 day'"});
+    for (user, can_query, can_write_rules, can_admin) in [
+        ("vic", true, false, false),
+        ("ann", true, true, false),
+        ("root", true, true, true),
+    ] {
+        let t = signed_in(&f, user).await;
+        let tok = Some(t.as_str());
+        let (s, _) = call(
+            &f.app,
+            Method::POST,
+            "/api/v1/query",
+            Some(query.clone()),
+            tok,
+        )
+        .await;
+        assert_eq!(s == StatusCode::OK, can_query, "{user} query");
+        let (s, _) = call(&f.app, Method::GET, "/api/v1/alerts/rules", None, tok).await;
+        assert_eq!(s, StatusCode::OK, "{user} reads rules");
+        let (s, _) = call(
+            &f.app,
+            Method::POST,
+            "/api/v1/alerts/rules",
+            Some(rule.clone()),
+            tok,
+        )
+        .await;
+        assert_eq!(
+            s == StatusCode::CREATED,
+            can_write_rules,
+            "{user} creates rule: {s}"
+        );
+        let (s, _) = call(&f.app, Method::GET, "/api/v1/users", None, tok).await;
+        assert_eq!(s == StatusCode::OK, can_admin, "{user} lists users: {s}");
+    }
+}
+
+#[tokio::test]
+async fn cookie_sessions_need_the_csrf_header_for_changes() {
+    let f = fixture(None).await;
+    f.auth
+        .create_user("ann", None, soc_auth::Role::Analyst, PW)
+        .unwrap();
+    let token = signed_in(&f, "ann").await;
+    let cookie = format!("soc_session={token}");
+    let body = json!({"name": "s", "sql": "SELECT 1 AS a FROM events WHERE time > now() - INTERVAL '1 hour'"});
+    let (s, _, _) = raw(
+        &f.app,
+        Method::GET,
+        "/api/v1/saved-searches",
+        None,
+        &[("cookie", &cookie)],
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _, v) = raw(
+        &f.app,
+        Method::POST,
+        "/api/v1/saved-searches",
+        Some(body.clone()),
+        &[("cookie", &cookie)],
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    let (s, _, _) = raw(
+        &f.app,
+        Method::POST,
+        "/api/v1/saved-searches",
+        Some(body),
+        &[("cookie", &cookie), ("x-soc-request", "1")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+
+    let (s, h, _) = raw(
+        &f.app,
+        Method::POST,
+        "/api/v1/auth/logout",
+        None,
+        &[("cookie", &cookie), ("x-soc-request", "1")],
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert!(h["set-cookie"].to_str().unwrap().contains("Max-Age=0"));
+    let (s, _, _) = raw(
+        &f.app,
+        Method::GET,
+        "/api/v1/saved-searches",
+        None,
+        &[("cookie", &cookie)],
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn admins_manage_users_and_the_api_token_still_works() {
+    let f = fixture(Some("svc-token")).await;
+    let svc = Some("svc-token");
+    let (s, v) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/users",
+        Some(json!({"username": "Bea", "role": "viewer", "password": PW})),
+        svc,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["username"], "bea");
+    assert!(v.get("password_hash").is_none());
+    let id = v["id"].as_str().unwrap().to_string();
+    let (s, _, v) = raw(
+        &f.app,
+        Method::PATCH,
+        &format!("/api/v1/users/{id}"),
+        Some(json!({"role": "analyst"})),
+        &[("authorization", "Bearer svc-token")],
+    )
+    .await;
+    assert_eq!((s, v["role"].clone()), (StatusCode::OK, json!("analyst")));
+    let (s, _) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/users",
+        Some(json!({"username": "bea", "role": "viewer", "password": PW})),
+        svc,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, v) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/users",
+        Some(json!({"username": "cy", "role": "viewer", "password": "short"})),
+        svc,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    // The service token is not a user session.
+    let (s, _) = call(&f.app, Method::POST, "/api/v1/auth/mfa/setup", None, svc).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = call(
+        &f.app,
+        Method::DELETE,
+        &format!("/api/v1/users/{id}"),
+        None,
+        svc,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn wrong_passwords_lock_the_account() {
+    let f = fixture(None).await;
+    f.auth
+        .create_user("root", None, soc_auth::Role::Admin, PW)
+        .unwrap();
+    for _ in 0..5 {
+        let (s, _) = call(
+            &f.app,
+            Method::POST,
+            "/api/v1/auth/login",
+            Some(json!({"username": "root", "password": "nope nope nope"})),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+    let (s, v) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/auth/login",
+        Some(json!({"username": "root", "password": PW})),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{v}");
+    let (s, v) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/auth/login",
+        Some(json!({"username": "ghost", "password": PW})),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (s, v["error"].clone()),
+        (
+            StatusCode::UNAUTHORIZED,
+            json!("wrong username or password")
+        )
+    );
 }

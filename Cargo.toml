@@ -20,6 +20,7 @@ soc-ai = { path = "crates/soc-ai" }
 soc-api = { path = "crates/soc-api" }
 soc-notify = { path = "crates/soc-notify" }
 soc-detect = { path = "crates/soc-detect" }
+soc-auth = { path = "crates/soc-auth" }
 
 anyhow = "1"
 async-trait = "0.1"
@@ -50,6 +51,9 @@ lettre = { version = "0.11", default-features = false, features = ["tokio1-rustl
 hmac = "0.13"
 sha2 = "0.11"
 hex = "0.4"
+argon2 = "0.6"
+sha1 = "0.11"
+getrandom = "0.4"
 
 # DataFusion makes every test binary large; full debug info filled the CI
 # runner's disk. Keep line tables for our crates and none for dependencies.
@@ -58,3 +62,11 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# Password hashing is deliberately slow; unoptimized it takes seconds per
+# hash and makes tests crawl. Same strength, compiled with optimizations.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
