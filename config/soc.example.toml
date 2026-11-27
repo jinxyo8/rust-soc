@@ -105,3 +105,10 @@ max_failed_attempts = 5   # then locked for lockout_minutes / 之后锁定 locko
 lockout_minutes = 15
 min_password_len = 12
 cookie_secure = false     # set true when served over HTTPS / 通过 HTTPS 提供服务时设为 true
+
+# Master key for the encrypted secret store and TOTP secrets.
+# 加密密钥存储与 TOTP 密钥使用的主密钥。
+[secrets]
+key_env = "SOC_MASTER_KEY"   # wins when set: 64 hex chars or base64 / 设置后优先使用：64 位十六进制或 base64
+# key_file = "/etc/soc/master.key"   # default: master.key in data_dir / 默认：data_dir 中的 master.key
+create_key_file = true       # create the key file on first start / 首次启动时创建密钥文件

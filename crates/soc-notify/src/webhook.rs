@@ -19,7 +19,7 @@ use serde::Deserialize;
 use serde_json::json;
 use sha2::Sha256;
 
-use crate::{ALERT_VERSION, Alert, Notifier, NotifyError, env_secret};
+use crate::{ALERT_VERSION, Alert, Notifier, NotifyError, Secrets, secret};
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -28,10 +28,10 @@ pub struct WebhookConfig {
     /// The URL. Use `url_env` instead when the URL itself holds a token.
     #[serde(default)]
     pub url: Option<String>,
-    /// Environment variable holding the URL.
+    /// Secret (store or environment variable) holding the URL.
     #[serde(default)]
     pub url_env: Option<String>,
-    /// Environment variable holding the signing key. Unset: requests are not signed.
+    /// Secret (store or environment variable) holding the signing key. Unset: requests are not signed.
     #[serde(default)]
     pub secret_env: Option<String>,
     #[serde(default = "default_timeout")]
@@ -50,10 +50,10 @@ pub struct Webhook {
 }
 
 impl Webhook {
-    pub fn new(c: WebhookConfig) -> Result<Self, NotifyError> {
+    pub fn new(c: WebhookConfig, secrets: &dyn Secrets) -> Result<Self, NotifyError> {
         let url = match (&c.url, &c.url_env) {
             (Some(u), None) => u.clone(),
-            (None, Some(var)) => env_secret(var, &format!("webhook {}", c.name))?,
+            (None, Some(var)) => secret(secrets, var, &format!("webhook {}", c.name))?,
             _ => {
                 return Err(NotifyError::Config(format!(
                     "webhook {}: set exactly one of `url` or `url_env`",
@@ -68,7 +68,11 @@ impl Webhook {
             )));
         }
         let secret = match &c.secret_env {
-            Some(var) => Some(env_secret(var, &format!("webhook {} signing key", c.name))?),
+            Some(var) => Some(secret(
+                secrets,
+                var,
+                &format!("webhook {} signing key", c.name),
+            )?),
             None => None,
         };
         let http = reqwest::Client::builder()
@@ -155,6 +159,10 @@ mod tests {
     use axum::routing::post;
     use std::sync::{Arc, Mutex};
 
+    fn mk(c: WebhookConfig) -> Result<Webhook, NotifyError> {
+        Webhook::new(c, &soc_secrets::EnvSecrets)
+    }
+
     #[test]
     fn signature_is_stable() {
         // Receivers in any language can check against this vector.
@@ -179,23 +187,23 @@ mod tests {
             secret_env: None,
             timeout_secs: 5,
         };
-        assert!(Webhook::new(base.clone()).is_err());
+        assert!(mk(base.clone()).is_err());
         assert!(
-            Webhook::new(WebhookConfig {
+            mk(WebhookConfig {
                 url: Some("ftp://x".into()),
                 ..base.clone()
             })
             .is_err()
         );
         assert!(
-            Webhook::new(WebhookConfig {
+            mk(WebhookConfig {
                 url: Some("https://example.com".into()),
                 ..base.clone()
             })
             .is_ok()
         );
         assert!(
-            Webhook::new(WebhookConfig {
+            mk(WebhookConfig {
                 url_env: Some("SOC_TEST_SURELY_UNSET_VAR".into()),
                 ..base
             })
@@ -229,7 +237,7 @@ mod tests {
         let (url, seen) = receiver(StatusCode::OK).await;
         // SAFETY: test-only variable with a name no other test uses.
         unsafe { std::env::set_var("SOC_TEST_WEBHOOK_SECRET_1", "s3cret") };
-        let w = Webhook::new(WebhookConfig {
+        let w = mk(WebhookConfig {
             name: "h".into(),
             url: Some(url),
             url_env: None,
@@ -260,7 +268,7 @@ mod tests {
             (StatusCode::UNAUTHORIZED, false),
         ] {
             let (url, _) = receiver(status).await;
-            let w = Webhook::new(WebhookConfig {
+            let w = mk(WebhookConfig {
                 name: "h".into(),
                 url: Some(url),
                 url_env: None,

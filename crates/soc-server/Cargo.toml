@@ -11,6 +11,7 @@ repository.workspace = true
 soc-ai.workspace = true
 soc-api.workspace = true
 soc-auth.workspace = true
+soc-secrets.workspace = true
 soc-detect.workspace = true
 soc-notify.workspace = true
 soc-ingest.workspace = true

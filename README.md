@@ -31,6 +31,7 @@ An open-source security operations platform written in Rust: a SIEM first, growi
 | `soc-detect` | Scheduled-query alert rules, scheduler and alert history |
 | `soc-notify` | `Notifier` trait; webhook (HMAC-signed) and email channels |
 | `soc-auth` | Local accounts: Argon2id passwords, TOTP MFA, recovery codes, sessions, roles |
+| `soc-secrets` | `Secrets` trait; master key and encrypted secret store (XChaCha20-Poly1305) |
 | `soc-api` | REST API under `/api/v1` |
 | `soc-server` | The server binary |
 
@@ -60,6 +61,20 @@ open http://localhost:8080          # sign in, then set up multi-factor sign-in
 - **Roles:** `viewer` searches and reads alerts; `analyst` also uses AI ask, saves searches and manages alert rules; `admin` also manages users (`/api/v1/users`).
 - **Protection:** Argon2id password hashes, lockout after 5 failed attempts for 15 minutes, sessions end after 8 idle hours or 24 hours, HttpOnly SameSite=Strict session cookie, and every action is in the audit log with the user who did it. Set `cookie_secure = true` under `[auth]` when serving over HTTPS.
 - **Scripts:** `SOC_API_TOKEN` still works as `Authorization: Bearer <token>` with the admin role. Before any user exists and with no token set, the API stays open, so create the admin before exposing the server.
+
+### Secrets
+
+Passwords and keys (M365 client secret, SMTP password, webhook keys, AI key, GreptimeDB password, the API token) live in an encrypted store, not in config files. Config refers to them by name (`client_secret_env`, `password_env`, `secret_env`, `api_key_env`, `token_env`); a stored secret wins over an environment variable of the same name, so existing setups keep working.
+
+```sh
+soc-server secret set SOC_M365_CLIENT_SECRET   # value from stdin or SOC_SECRET_VALUE
+soc-server secret list                          # names only
+soc-server secret delete SOC_M365_CLIENT_SECRET
+```
+
+Run these with the server stopped, or use the admin API (`GET /api/v1/secrets`, `PUT/DELETE /api/v1/secrets/{name}`), which never returns values. Restart after a change; the M365 source picks up its secret at the next sign-in.
+
+The **master key** encrypts the store and users' TOTP secrets. It comes from `SOC_MASTER_KEY` (64 hex characters or base64, e.g. `openssl rand -hex 32`) or else from `master.key`, which is created in the data directory on first start. Keep the key apart from the data and back it up: without it, stored secrets and MFA cannot be read. A wrong key stops startup with a clear error.
 
 From source, with the local Parquet store:
 
@@ -116,7 +131,7 @@ curl -H "Authorization: Bearer $SOC_API_TOKEN" -H 'content-type: application/jso
 | M365 audit connector (Entra ID sign-ins, Exchange, SharePoint, Teams) | Done |
 | Scheduled-query alerts (email, signed webhook) | Done |
 | Local accounts, TOTP MFA, roles, audit by user | Done |
-| Encrypted secret store | Next |
+| Encrypted secret store (master key, CLI and admin API) | Done |
 | VRL parsers, charts in the search page | Next |
 
 ### Roadmap
@@ -159,6 +174,7 @@ Server crates: AGPL-3.0. `soc-schema` (the SDK contract): Apache-2.0. Add-ons fo
 | `soc-detect` | 定时查询告警规则、调度器与告警历史 |
 | `soc-notify` | `Notifier` trait；Webhook（HMAC 签名）与邮件通道 |
 | `soc-auth` | 本地账号：Argon2id 密码、TOTP 多因素登录、恢复码、会话、角色 |
+| `soc-secrets` | `Secrets` trait；主密钥与加密密钥存储（XChaCha20-Poly1305） |
 | `soc-api` | `/api/v1` 下的 REST API |
 | `soc-server` | 服务端可执行程序 |
 
@@ -181,6 +197,20 @@ open http://localhost:8080          # 登录后设置多因素登录
 - **角色：** `viewer` 可搜索、查看告警；`analyst` 还可使用 AI 提问、保存搜索、管理告警规则；`admin` 还可管理用户（`/api/v1/users`）。
 - **防护：** Argon2id 密码哈希；连续 5 次失败后锁定 15 分钟；会话空闲 8 小时或总计 24 小时后失效；会话 Cookie 为 HttpOnly、SameSite=Strict；审计日志记录每个操作及其执行用户。通过 HTTPS 提供服务时，在 `[auth]` 中设置 `cookie_secure = true`。
 - **脚本：** `SOC_API_TOKEN` 仍可作为 `Authorization: Bearer <令牌>` 使用，具有管理员角色。在没有任何用户且未设置令牌时 API 保持开放，因此请在对外提供服务前先创建管理员。
+
+### 密钥
+
+密码和密钥（M365 客户端密钥、SMTP 密码、Webhook 密钥、AI 密钥、GreptimeDB 密码、API 令牌）保存在加密存储中，而不是配置文件里。配置通过名称引用它们（`client_secret_env`、`password_env`、`secret_env`、`api_key_env`、`token_env`）；存储中的密钥优先于同名环境变量，因此现有配置仍可使用。
+
+```sh
+soc-server secret set SOC_M365_CLIENT_SECRET   # 值从标准输入或 SOC_SECRET_VALUE 读取
+soc-server secret list                          # 只列出名称
+soc-server secret delete SOC_M365_CLIENT_SECRET
+```
+
+请在服务停止时运行以上命令，或使用管理 API（`GET /api/v1/secrets`、`PUT/DELETE /api/v1/secrets/{name}`），API 从不返回密钥的值。修改后需重启服务；M365 数据源在下次登录时读取新密钥。
+
+**主密钥** 用于加密密钥存储和用户的 TOTP 密钥。它来自 `SOC_MASTER_KEY`（64 位十六进制或 base64，例如 `openssl rand -hex 32`），否则来自首次启动时在数据目录中创建的 `master.key`。请将主密钥与数据分开保存并备份：没有它，已存储的密钥和多因素登录都无法读取。密钥错误时服务会拒绝启动并给出明确提示。
 
 从源码运行（使用本地 Parquet 存储）：
 
@@ -217,7 +247,7 @@ cargo run -p soc-server -- --config config/soc.example.toml
 | M365 审计日志连接器（Entra ID 登录、Exchange、SharePoint、Teams） | 已完成 |
 | 定时查询告警（邮件、带签名的 Webhook） | 已完成 |
 | 本地账号、TOTP 多因素登录、角色、按用户审计 | 已完成 |
-| 加密密钥存储 | 下一步 |
+| 加密密钥存储（主密钥、命令行与管理 API） | 已完成 |
 | VRL 解析器、搜索页面图表 | 下一步 |
 
 ### 路线图

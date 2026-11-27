@@ -31,6 +31,37 @@ pub struct Config {
     pub notify: Vec<soc_notify::ChannelConfig>,
     #[serde(default)]
     pub auth: AuthConfig,
+    #[serde(default)]
+    pub secrets: SecretsConfig,
+}
+
+/// The master key that encrypts the secret store and TOTP secrets.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretsConfig {
+    /// Environment variable holding the key (64 hex characters or base64). Wins when set.
+    #[serde(default = "default_key_env")]
+    pub key_env: String,
+    /// Key file used otherwise. Default: `master.key` in the data directory.
+    #[serde(default)]
+    pub key_file: Option<PathBuf>,
+    /// Create the key file on first start when neither exists.
+    #[serde(default = "yes")]
+    pub create_key_file: bool,
+}
+
+impl Default for SecretsConfig {
+    fn default() -> Self {
+        Self {
+            key_env: default_key_env(),
+            key_file: None,
+            create_key_file: true,
+        }
+    }
+}
+
+fn default_key_env() -> String {
+    "SOC_MASTER_KEY".into()
 }
 
 /// Local accounts. Users are managed with `soc-server create-admin` and the API.

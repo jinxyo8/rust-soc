@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+soc-secrets.workspace = true
 argon2.workspace = true
 chrono.workspace = true
 getrandom.workspace = true

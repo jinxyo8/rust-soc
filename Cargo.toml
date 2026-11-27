@@ -21,6 +21,7 @@ soc-api = { path = "crates/soc-api" }
 soc-notify = { path = "crates/soc-notify" }
 soc-detect = { path = "crates/soc-detect" }
 soc-auth = { path = "crates/soc-auth" }
+soc-secrets = { path = "crates/soc-secrets" }
 
 anyhow = "1"
 async-trait = "0.1"
@@ -54,6 +55,8 @@ hex = "0.4"
 argon2 = "0.6"
 sha1 = "0.11"
 getrandom = "0.4"
+chacha20poly1305 = "0.11"
+base64 = "0.23"
 
 # DataFusion makes every test binary large; full debug info filled the CI
 # runner's disk. Keep line tables for our crates and none for dependencies.
