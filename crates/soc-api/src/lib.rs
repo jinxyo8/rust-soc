@@ -4,7 +4,7 @@
 //! |---|---|---|
 //! | GET | `/` | Search page (ask, SQL editor, results, saved searches) |
 //! | GET | `/api/v1/health` | Store, WAL, pipeline and source status |
-//! | GET | `/api/v1/catalog` | Tables and fields |
+//! | GET | `/api/v1/catalog` | Tables, fields and backend functions |
 //! | POST | `/api/v1/query` | Check and run SQL `{ "sql": ... }` |
 //! | POST | `/api/v1/query/check` | Check SQL without running it |
 //! | POST | `/api/v1/ask` | Question to SQL `{ "question": ... }`; does not run it |
@@ -161,6 +161,7 @@ async fn catalog(State(s): State<AppState>) -> Json<Value> {
     Json(json!({
         "schema_version": soc_schema::SCHEMA_VERSION,
         "tables": [{ "name": soc_schema::EVENTS_TABLE, "fields": s.engine.catalog().fields() }],
+        "functions": s.engine.catalog().functions(),
         "ai_enabled": s.ask.is_some(),
     }))
 }

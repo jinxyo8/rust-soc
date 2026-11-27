@@ -19,7 +19,9 @@ use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use serde::{Deserialize, Serialize};
 
 pub use datafusion::arrow::array::RecordBatch;
+pub use functions::SqlFunction;
 
+pub mod functions;
 pub mod greptime;
 pub mod local;
 
@@ -70,6 +72,12 @@ pub trait Store: Send + Sync + 'static {
     /// Runs a read-only SQL query that the query layer has checked, returning
     /// at most `max_rows` rows.
     async fn query(&self, sql: &str, max_rows: usize) -> Result<QueryResult>;
+
+    /// The functions from [`functions::BACKEND_FUNCTIONS`] this backend can
+    /// run. Checked SQL may call these; the query layer refuses the others.
+    fn functions(&self) -> &'static [SqlFunction] {
+        &[]
+    }
 
     /// Checks that the backend can be reached.
     async fn health(&self) -> Result<()>;

@@ -103,6 +103,8 @@ curl -H "Authorization: Bearer $SOC_API_TOKEN" -H 'content-type: application/jso
 
 Every query needs a time range on `time`, is read-only, and is capped in rows and run time.
 
+For keyword search in `message` and `raw_data`, use `matches_term(message, 'failed')`. It matches whole words and phrases and is case-sensitive; write `matches_term(lower(message), 'failed')` to match any case. On GreptimeDB it uses the full-text index; the local store runs it as a scan. GreptimeDB's `matches(message, 'error OR timeout')` query syntax works on GreptimeDB only; the local store refuses it when the query is checked.
+
 ### Alerts
 
 Configure channels under `[[notify]]` in the config (webhook or email; secrets come from environment variables), then create a rule:
@@ -228,6 +230,8 @@ cargo run -p soc-server -- --config config/soc.example.toml
 - **Microsoft 365**（Entra ID 登录、Exchange、SharePoint、Teams）：`m365` 数据源，读取 Office 365 Management Activity API。注册一个 Entra 应用，授予 `ActivityFeed.Read` 应用权限并经管理员同意，将客户端密钥放入环境变量 `SOC_M365_CLIENT_SECRET`。
 
 提问或直接写 SQL：见上方英文部分的 `curl` 示例。每条查询都必须在 `time` 字段上指定时间范围，只读，并限制返回行数和执行时间。
+
+在 `message` 和 `raw_data` 中按关键词搜索，请使用 `matches_term(message, 'failed')`。它匹配完整的词或短语，区分大小写；如需忽略大小写，写成 `matches_term(lower(message), 'failed')`。在 GreptimeDB 上它使用全文索引；本地存储则逐行扫描。GreptimeDB 的 `matches(message, 'error OR timeout')` 查询语法只能在 GreptimeDB 上使用；本地存储会在检查查询时拒绝它。
 
 ### 告警
 

@@ -143,6 +143,23 @@ impl AskMode {
     pub fn build_prompt(&self, question: &str, engine: &QueryEngine) -> Prompt {
         let now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
         let max_days = engine.limits().max_range.as_secs() / 86_400;
+        let catalog = engine.catalog();
+        let full_text = catalog.has_function("matches_term");
+        let search_rule = if full_text {
+            "- To find a word or phrase in `message` or `raw_data`, use \
+             matches_term(lower(message), 'word') with the word in lowercase: it matches whole words \
+             and uses the full-text index. Use ILIKE '%text%' only for part of a word. \
+             Compare other strings exactly."
+        } else {
+            "- Compare strings exactly unless the question asks for a partial match (then use ILIKE)."
+        };
+        let mut functions = String::new();
+        if !catalog.functions().is_empty() {
+            functions.push_str("\n\nFunctions besides DataFusion's:\n");
+            for f in catalog.functions() {
+                functions.push_str(&format!("- {}\n", f.usage));
+            }
+        }
         let system = format!(
             "You write SQL for a security log search engine (Apache DataFusion dialect).\n\
              Rules:\n\
@@ -151,12 +168,12 @@ impl AskMode {
              - Always filter on the `time` column with a lower bound, e.g. \
                time > now() - INTERVAL '1 day'. If the question gives no period, use the last 24 hours. \
                The range may not exceed {max_days} days.\n\
-             - Compare strings exactly unless the question asks for a partial match (then use ILIKE).\n\
+             {search_rule}\n\
              - Tokens like IP_1, EMAIL_1, ACCOUNT_1 are masked values: copy them verbatim as string literals.\n\
              - Questions may be in English or Chinese; column names stay in English.\n\
              - The current time is {now} (UTC).\n\n\
-             Schema:\n{}",
-            engine.catalog().ddl()
+             Schema:\n{}{functions}",
+            catalog.ddl()
         );
         let mut messages = vec![Message {
             role: Role::System,
@@ -169,7 +186,7 @@ impl AskMode {
             });
             messages.push(Message {
                 role: Role::Assistant,
-                content: format!("```sql\n{}\n```", ex.sql),
+                content: format!("```sql\n{}\n```", ex.sql(full_text)),
             });
         }
         messages.push(Message {
@@ -415,5 +432,47 @@ mod tests {
         assert!(p.messages[0].content.contains("api_operation"));
         assert!(p.messages.len() > 3);
         assert_eq!(p.messages.last().unwrap().content, "本周谁创建了访问密钥？");
+    }
+
+    #[tokio::test]
+    async fn prompt_prefers_full_text_search_when_available() {
+        let (engine, _d) = engine().await;
+        let ask = AskMode::new(scripted(&[]), Arc::new(NoAudit), AskOptions::default());
+        let p = ask.build_prompt("logs mentioning segfault", &engine);
+        let all: String = p.messages.iter().map(|m| m.content.as_str()).collect();
+        assert!(
+            p.messages[0]
+                .content
+                .contains("matches_term(lower(message), 'word')")
+        );
+        assert!(all.contains("matches_term(lower(message), 'segfault')"));
+        assert!(!all.contains("ILIKE '%segfault%'"));
+        // Every example still passes the checks on this backend.
+        for ex in examples::EXAMPLES {
+            for full_text in [false, true] {
+                engine
+                    .check(ex.sql(full_text))
+                    .await
+                    .unwrap_or_else(|e| panic!("{}: {e}", ex.question));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn repairs_unsupported_function() {
+        let (engine, _d) = engine().await;
+        let llm = scripted(&[
+            "```sql\nSELECT * FROM events WHERE matches(message, 'error') AND time > now() - INTERVAL '1 day'\n```",
+            "```sql\nSELECT * FROM events WHERE matches_term(lower(message), 'error') AND time > now() - INTERVAL '1 day'\n```",
+        ]);
+        let ask = AskMode::new(llm.clone(), Arc::new(NoAudit), AskOptions::default());
+        let r = ask.ask("errors today", &engine, None).await.unwrap();
+        assert!(r.sql.contains("matches_term"));
+        let second = &llm.seen.lock().unwrap()[1];
+        let last = &second.messages.last().unwrap().content;
+        assert!(
+            last.contains("`matches` is not available on the local"),
+            "{last}"
+        );
     }
 }

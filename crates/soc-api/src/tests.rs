@@ -214,6 +214,7 @@ async fn token_guards_api_but_not_health_or_ingest() {
     let (s, v) = call(&f.app, Method::GET, "/api/v1/catalog", None, Some("secret")).await;
     assert_eq!(s, StatusCode::OK);
     assert!(v["tables"][0]["fields"].as_array().unwrap().len() > 10);
+    assert_eq!(v["functions"][0]["name"], "matches_term");
     let (s, _) = call(&f.app, Method::GET, "/api/v1/health", None, None).await;
     assert_eq!(s, StatusCode::OK);
 }
