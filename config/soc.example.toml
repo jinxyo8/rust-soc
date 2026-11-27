@@ -94,3 +94,14 @@ url = "http://127.0.0.1:9000/alerts"   # or url_env = "SOC_WEBHOOK_URL" when the
 # password_env = "SOC_SMTP_PASSWORD"
 # from = "rust-soc <alerts@example.com>"
 # to = ["secops@example.com"]
+
+# Local accounts. Create the first admin with `soc-server create-admin <name>`.
+# 本地账号。用 `soc-server create-admin <用户名>` 创建第一个管理员。
+[auth]
+require_mfa = true        # users set up TOTP before anything else / 用户须先设置 TOTP
+session_idle_hours = 8
+session_max_hours = 24
+max_failed_attempts = 5   # then locked for lockout_minutes / 之后锁定 lockout_minutes 分钟
+lockout_minutes = 15
+min_password_len = 12
+cookie_secure = false     # set true when served over HTTPS / 通过 HTTPS 提供服务时设为 true

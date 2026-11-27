@@ -30,6 +30,7 @@ An open-source security operations platform written in Rust: a SIEM first, growi
 | `soc-ai` | `LlmProvider` trait; AI ask mode (question to SQL) with field masking |
 | `soc-detect` | Scheduled-query alert rules, scheduler and alert history |
 | `soc-notify` | `Notifier` trait; webhook (HMAC-signed) and email channels |
+| `soc-auth` | Local accounts: Argon2id passwords, TOTP MFA, recovery codes, sessions, roles |
 | `soc-api` | REST API under `/api/v1` |
 | `soc-server` | The server binary |
 
@@ -45,11 +46,20 @@ An open-source security operations platform written in Rust: a SIEM first, growi
 With Docker (GreptimeDB plus rust-soc):
 
 ```sh
-export SOC_API_TOKEN=$(openssl rand -hex 16)
+export SOC_API_TOKEN=$(openssl rand -hex 16)   # service token for scripts and integrations
 export SOC_AI_API_KEY=sk-...        # optional: DeepSeek or another OpenAI-compatible API
+docker compose run --rm soc create-admin admin # first admin; type a password (12+ characters)
 docker compose up -d
-open http://localhost:8080          # search page; paste the API token at the top
+open http://localhost:8080          # sign in, then set up multi-factor sign-in
 ```
+
+### Accounts and sign-in
+
+- **First admin:** `soc-server create-admin <name>` (or `docker compose run --rm soc create-admin <name>`) with the server stopped. The password comes from `SOC_ADMIN_PASSWORD` or standard input, never the command line.
+- **Multi-factor sign-in** is required by default: at first sign-in, add the shown key to an authenticator app (Microsoft Authenticator, Google Authenticator, 1Password…) and enter its code. Ten one-time recovery codes are shown once.
+- **Roles:** `viewer` searches and reads alerts; `analyst` also uses AI ask, saves searches and manages alert rules; `admin` also manages users (`/api/v1/users`).
+- **Protection:** Argon2id password hashes, lockout after 5 failed attempts for 15 minutes, sessions end after 8 idle hours or 24 hours, HttpOnly SameSite=Strict session cookie, and every action is in the audit log with the user who did it. Set `cookie_secure = true` under `[auth]` when serving over HTTPS.
+- **Scripts:** `SOC_API_TOKEN` still works as `Authorization: Bearer <token>` with the admin role. Before any user exists and with no token set, the API stays open, so create the admin before exposing the server.
 
 From source, with the local Parquet store:
 
@@ -105,7 +115,8 @@ curl -H "Authorization: Bearer $SOC_API_TOKEN" -H 'content-type: application/jso
 | SQS and Pub/Sub notifications for bucket sources | Next |
 | M365 audit connector (Entra ID sign-ins, Exchange, SharePoint, Teams) | Done |
 | Scheduled-query alerts (email, signed webhook) | Done |
-| Local accounts, MFA, encrypted secrets | Next |
+| Local accounts, TOTP MFA, roles, audit by user | Done |
+| Encrypted secret store | Next |
 | VRL parsers, charts in the search page | Next |
 
 ### Roadmap
@@ -147,6 +158,7 @@ Server crates: AGPL-3.0. `soc-schema` (the SDK contract): Apache-2.0. Add-ons fo
 | `soc-ai` | `LlmProvider` trait；AI 提问模式（问题转 SQL），带字段脱敏 |
 | `soc-detect` | 定时查询告警规则、调度器与告警历史 |
 | `soc-notify` | `Notifier` trait；Webhook（HMAC 签名）与邮件通道 |
+| `soc-auth` | 本地账号：Argon2id 密码、TOTP 多因素登录、恢复码、会话、角色 |
 | `soc-api` | `/api/v1` 下的 REST API |
 | `soc-server` | 服务端可执行程序 |
 
@@ -155,11 +167,20 @@ Server crates: AGPL-3.0. `soc-schema` (the SDK contract): Apache-2.0. Add-ons fo
 使用 Docker（GreptimeDB 加 rust-soc）：
 
 ```sh
-export SOC_API_TOKEN=$(openssl rand -hex 16)
+export SOC_API_TOKEN=$(openssl rand -hex 16)   # 供脚本和集成使用的服务令牌
 export SOC_AI_API_KEY=sk-...        # 可选：DeepSeek 或其他兼容 OpenAI 的 API
+docker compose run --rm soc create-admin admin # 创建第一个管理员；输入密码（至少 12 个字符）
 docker compose up -d
-open http://localhost:8080          # 搜索页面；在顶部填入 API 令牌
+open http://localhost:8080          # 登录后设置多因素登录
 ```
+
+### 账号与登录
+
+- **第一个管理员：** 在服务停止时运行 `soc-server create-admin <用户名>`（或 `docker compose run --rm soc create-admin <用户名>`）。密码从 `SOC_ADMIN_PASSWORD` 环境变量或标准输入读取，不会出现在命令行中。
+- **多因素登录** 默认必须开启：首次登录时，把页面显示的密钥添加到验证器应用（Microsoft Authenticator、Google Authenticator、1Password 等）并输入验证码。系统会一次性显示 10 个恢复码。
+- **角色：** `viewer` 可搜索、查看告警；`analyst` 还可使用 AI 提问、保存搜索、管理告警规则；`admin` 还可管理用户（`/api/v1/users`）。
+- **防护：** Argon2id 密码哈希；连续 5 次失败后锁定 15 分钟；会话空闲 8 小时或总计 24 小时后失效；会话 Cookie 为 HttpOnly、SameSite=Strict；审计日志记录每个操作及其执行用户。通过 HTTPS 提供服务时，在 `[auth]` 中设置 `cookie_secure = true`。
+- **脚本：** `SOC_API_TOKEN` 仍可作为 `Authorization: Bearer <令牌>` 使用，具有管理员角色。在没有任何用户且未设置令牌时 API 保持开放，因此请在对外提供服务前先创建管理员。
 
 从源码运行（使用本地 Parquet 存储）：
 
@@ -195,7 +216,8 @@ cargo run -p soc-server -- --config config/soc.example.toml
 | 存储桶数据源的 SQS 与 Pub/Sub 通知 | 下一步 |
 | M365 审计日志连接器（Entra ID 登录、Exchange、SharePoint、Teams） | 已完成 |
 | 定时查询告警（邮件、带签名的 Webhook） | 已完成 |
-| 本地账号、MFA、加密密钥存储 | 下一步 |
+| 本地账号、TOTP 多因素登录、角色、按用户审计 | 已完成 |
+| 加密密钥存储 | 下一步 |
 | VRL 解析器、搜索页面图表 | 下一步 |
 
 ### 路线图

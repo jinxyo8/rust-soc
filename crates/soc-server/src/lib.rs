@@ -69,6 +69,12 @@ fn build_store(cfg: &Config) -> anyhow::Result<Arc<dyn Store>> {
     })
 }
 
+/// Opens the user store (`users.json` in the data directory).
+pub fn open_accounts(cfg: &Config) -> anyhow::Result<soc_auth::AuthService> {
+    soc_auth::AuthService::open(cfg.data_dir.join("users.json"), cfg.auth.options())
+        .context("opening user accounts")
+}
+
 /// Starts every module and returns once the API is listening.
 pub async fn start(cfg: Config) -> anyhow::Result<Server> {
     std::fs::create_dir_all(&cfg.data_dir)
@@ -270,12 +276,16 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         })
     };
 
-    // API.
+    // Accounts and API.
+    let auth = open_accounts(&cfg)?;
     let api_token = std::env::var(&cfg.api.token_env)
         .ok()
         .filter(|t| !t.is_empty());
-    if api_token.is_none() {
-        tracing::warn!("no API token set ({}); the API is open", cfg.api.token_env);
+    if api_token.is_none() && !auth.has_users() {
+        tracing::warn!(
+            "no users and no API token ({}): the API is open. Create the first admin with `soc-server create-admin <name>` while the server is stopped",
+            cfg.api.token_env
+        );
     }
     let state = AppState {
         engine,
@@ -286,6 +296,8 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         audit,
         health,
         api_token,
+        auth,
+        cookie_secure: cfg.auth.cookie_secure,
     };
     let listener = tokio::net::TcpListener::bind(&cfg.api.listen)
         .await

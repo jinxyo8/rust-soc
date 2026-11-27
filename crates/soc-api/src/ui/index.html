@@ -11,7 +11,14 @@
   body { margin:0; font:14px/1.5 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; background:var(--bg); color:var(--fg); }
   header { padding:12px 16px; border-bottom:1px solid var(--line); display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
   header h1 { font-size:16px; margin:0; }
-  header input { margin-left:auto; width:220px; }
+  #who { margin-left:auto; display:flex; gap:8px; align-items:center; }
+  .gate { max-width:380px; margin:8vh auto; background:var(--card); border:1px solid var(--line); border-radius:8px; padding:20px; }
+  .gate h2 { font-size:16px; margin:0 0 12px; }
+  .gate input { width:100%; margin:6px 0; }
+  .gate button { width:100%; margin-top:8px; }
+  .secret { font-family: ui-monospace, Menlo, Consolas, monospace; font-size:15px; letter-spacing:1px; word-break:normal; overflow-wrap:anywhere; background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:8px; }
+  .codes { columns:2; font-family: ui-monospace, Menlo, Consolas, monospace; }
+  [hidden] { display:none !important; }
   main { display:grid; grid-template-columns: 1fr 260px; gap:16px; padding:16px; }
   @media (max-width: 800px) { main { grid-template-columns: 1fr; } }
   section, aside { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:12px; min-width:0; }
@@ -36,9 +43,44 @@
 <header>
   <h1>rust-soc</h1>
   <span class="muted">Ask your logs / 向日志提问</span>
-  <input id="token" type="password" placeholder="API token (optional) / API 令牌">
+  <span id="who" hidden><span id="whoname" class="muted"></span><button id="logout" class="secondary">Sign out / 退出</button></span>
 </header>
-<main>
+
+<div id="login" class="gate" hidden>
+  <h2>Sign in / 登录</h2>
+  <form id="loginform">
+    <input id="username" autocomplete="username" placeholder="Username / 用户名" required>
+    <input id="password" type="password" autocomplete="current-password" placeholder="Password / 密码" required>
+    <button>Sign in / 登录</button>
+  </form>
+  <form id="mfaform" hidden>
+    <div class="muted">Enter the 6-digit code from your authenticator app, or a recovery code. / 输入验证器应用中的 6 位验证码，或一个恢复码。</div>
+    <input id="mfacode" autocomplete="one-time-code" inputmode="numeric" placeholder="123456" required>
+    <button>Verify / 验证</button>
+  </form>
+  <div id="loginerr" class="err"></div>
+</div>
+
+<div id="enroll" class="gate" hidden>
+  <h2>Set up multi-factor sign-in / 设置多因素登录</h2>
+  <div id="enrollstep1">
+    <p class="muted">Add this key to an authenticator app (Microsoft Authenticator, Google Authenticator, 1Password…), then enter the code it shows. / 将此密钥添加到验证器应用，然后输入应用显示的验证码。</p>
+    <div id="secret" class="secret"></div>
+    <p class="muted"><a id="otpauth" href="#">Open in authenticator app / 在验证器应用中打开</a></p>
+    <form id="enrollform">
+      <input id="enrollcode" autocomplete="one-time-code" inputmode="numeric" placeholder="123456" required>
+      <button>Confirm / 确认</button>
+    </form>
+  </div>
+  <div id="enrollstep2" hidden>
+    <p>Save these recovery codes somewhere safe. Each works once if you lose your phone. They will not be shown again. / 请妥善保存这些恢复码。手机丢失时每个可用一次，之后不会再显示。</p>
+    <div id="codes" class="codes"></div>
+    <button id="enrolldone">I saved them / 已保存</button>
+  </div>
+  <div id="enrollerr" class="err"></div>
+</div>
+
+<main id="app" hidden>
   <section>
     <div class="row">
       <input id="question" placeholder="Ask in English or Chinese, e.g. Who created access keys this week? / 本周谁创建了访问密钥？">
@@ -65,18 +107,75 @@ LIMIT 100</textarea>
 </main>
 <script>
 const $ = (id) => document.getElementById(id);
-try { $("token").value = localStorage.getItem("soc_token") || ""; } catch (_) {}
-$("token").addEventListener("change", () => { try { localStorage.setItem("soc_token", $("token").value); } catch (_) {} });
+const show = (id, on) => { $(id).hidden = !on; };
+
+class AuthError extends Error {}
 
 async function api(method, path, body) {
-  const headers = { "Content-Type": "application/json" };
-  const t = $("token").value.trim();
-  if (t) headers["Authorization"] = "Bearer " + t;
-  const r = await fetch("/api/v1" + path, { method, headers, body: body ? JSON.stringify(body) : undefined });
+  // The session is an HttpOnly cookie; X-SOC-Request guards against cross-site requests.
+  const headers = { "Content-Type": "application/json", "X-SOC-Request": "1" };
+  const r = await fetch("/api/v1" + path, { method, headers, credentials: "same-origin", body: body ? JSON.stringify(body) : undefined });
   if (r.status === 204) return null;
   const data = await r.json().catch(() => ({}));
+  if (r.status === 401 && !path.startsWith("/auth/")) { showLogin(); throw new AuthError(data.error || "Sign in again / 请重新登录"); }
   if (!r.ok) throw new Error(data.error || r.statusText);
   return data;
+}
+
+function screen(name) {
+  for (const id of ["login", "enroll", "app"]) show(id, id === name);
+}
+
+function showLogin() {
+  screen("login"); show("who", false); show("loginform", true); show("mfaform", false);
+  $("loginerr").textContent = ""; $("password").value = ""; $("username").focus();
+}
+
+let challenge = null;
+$("loginform").onsubmit = async (e) => {
+  e.preventDefault(); $("loginerr").textContent = "";
+  try {
+    const r = await api("POST", "/auth/login", { username: $("username").value, password: $("password").value });
+    $("password").value = "";
+    if (r.result === "mfa_required") { challenge = r.challenge; show("loginform", false); show("mfaform", true); $("mfacode").focus(); }
+    else start();
+  } catch (err) { $("loginerr").textContent = err.message; }
+};
+$("mfaform").onsubmit = async (e) => {
+  e.preventDefault(); $("loginerr").textContent = "";
+  try { await api("POST", "/auth/mfa", { challenge, code: $("mfacode").value }); $("mfacode").value = ""; start(); }
+  catch (err) { $("loginerr").textContent = err.message; $("mfacode").value = ""; if (/expired|过期/.test(err.message)) showLogin(); }
+};
+
+async function enroll() {
+  screen("enroll"); show("enrollstep1", true); show("enrollstep2", false); $("enrollerr").textContent = "";
+  try {
+    const s = await api("POST", "/auth/mfa/setup");
+    $("secret").textContent = s.secret.replace(/(.{4})/g, "$1 ").trim();
+    $("otpauth").href = s.otpauth_uri;
+    $("enrollcode").focus();
+  } catch (err) { $("enrollerr").textContent = err.message; }
+}
+$("enrollform").onsubmit = async (e) => {
+  e.preventDefault(); $("enrollerr").textContent = "";
+  try {
+    const r = await api("POST", "/auth/mfa/confirm", { code: $("enrollcode").value });
+    $("codes").replaceChildren(...r.recovery_codes.map((c) => Object.assign(document.createElement("div"), { textContent: c })));
+    show("enrollstep1", false); show("enrollstep2", true);
+  } catch (err) { $("enrollerr").textContent = err.message; }
+};
+$("enrolldone").onclick = () => start();
+
+$("logout").onclick = async () => { await api("POST", "/auth/logout").catch(() => {}); showLogin(); };
+
+async function start() {
+  let me;
+  try { me = await api("GET", "/auth/me"); } catch (_) { showLogin(); return; }
+  if (!me.principal.mfa_ok) { enroll(); return; }
+  $("whoname").textContent = me.principal.username + " · " + me.principal.role;
+  show("who", me.principal.user_id !== "open");
+  screen("app");
+  loadSaved();
 }
 
 function showError(e) { $("error").textContent = e ? String(e.message || e) : ""; }
@@ -130,7 +229,7 @@ async function loadSaved() {
     if (!items.length) ul.innerHTML = '<li class="muted">None yet / 暂无</li>';
   } catch (e) { ul.innerHTML = ""; }
 }
-loadSaved();
+start();
 </script>
 </body>
 </html>
