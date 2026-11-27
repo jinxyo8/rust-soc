@@ -8,7 +8,7 @@ use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
 use serde::Deserialize;
 
-use crate::{Alert, Notifier, NotifyError, env_secret, render_text};
+use crate::{Alert, Notifier, NotifyError, Secrets, render_text, secret};
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
@@ -33,7 +33,7 @@ pub struct EmailConfig {
     pub tls: SmtpTls,
     #[serde(default)]
     pub username: Option<String>,
-    /// Environment variable holding the SMTP password.
+    /// Secret (store or environment variable) holding the SMTP password.
     #[serde(default)]
     pub password_env: Option<String>,
     /// Sender, e.g. `rust-soc <alerts@example.com>`.
@@ -61,7 +61,7 @@ pub struct Email {
 }
 
 impl Email {
-    pub fn new(c: EmailConfig) -> Result<Self, NotifyError> {
+    pub fn new(c: EmailConfig, secrets: &dyn Secrets) -> Result<Self, NotifyError> {
         let bad = |what: &str, e: &dyn std::fmt::Display| {
             NotifyError::Config(format!("email {}: {what}: {e}", c.name))
         };
@@ -86,7 +86,7 @@ impl Email {
         .port(c.smtp_port);
         match (&c.username, &c.password_env) {
             (Some(user), Some(var)) => {
-                let pw = env_secret(var, &format!("email {} password", c.name))?;
+                let pw = secret(secrets, var, &format!("email {} password", c.name))?;
                 b = b.credentials(Credentials::new(user.clone(), pw));
             }
             (None, None) => {}
@@ -162,6 +162,10 @@ mod tests {
     use super::*;
     use crate::sample_alert;
 
+    fn mk(c: EmailConfig) -> Result<Email, NotifyError> {
+        Email::new(c, &soc_secrets::EnvSecrets)
+    }
+
     fn cfg() -> EmailConfig {
         EmailConfig {
             name: "mail".into(),
@@ -197,7 +201,7 @@ mod tests {
     #[test]
     fn builds_message_to_every_recipient() {
         let raw = String::from_utf8(
-            Email::new(cfg())
+            mk(cfg())
                 .unwrap()
                 .message(&sample_alert())
                 .unwrap()
@@ -215,28 +219,28 @@ mod tests {
     #[test]
     fn config_errors_found_at_startup() {
         assert!(
-            Email::new(EmailConfig {
+            mk(EmailConfig {
                 to: vec![],
                 ..cfg()
             })
             .is_err()
         );
         assert!(
-            Email::new(EmailConfig {
+            mk(EmailConfig {
                 from: "not an address".into(),
                 ..cfg()
             })
             .is_err()
         );
         assert!(
-            Email::new(EmailConfig {
+            mk(EmailConfig {
                 username: Some("u".into()),
                 ..cfg()
             })
             .is_err()
         );
         assert!(
-            Email::new(EmailConfig {
+            mk(EmailConfig {
                 username: Some("u".into()),
                 password_env: Some("SOC_TEST_SURELY_UNSET_PW".into()),
                 ..cfg()

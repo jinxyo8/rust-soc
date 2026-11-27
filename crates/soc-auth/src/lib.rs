@@ -11,8 +11,8 @@
 //!    MFA up (`mfa_setup`, then `mfa_confirm`), which then unlocks it.
 //!
 //! Only SHA-256 hashes of session tokens and recovery codes are stored.
-//! TOTP secrets are stored as-is in the user file (mode 0600); the encrypted
-//! secret store will hold them once it lands.
+//! TOTP secrets are encrypted with the master key (see `soc-secrets`) when
+//! the service has a cipher ([`AuthService::with_cipher`]), as the server does.
 
 pub mod totp;
 
@@ -24,6 +24,7 @@ use argon2::{Argon2, PasswordHasher, PasswordVerifier};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use soc_secrets::Cipher;
 
 /// What a user may do. Each role includes the ones below it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -224,6 +225,8 @@ pub struct AuthService {
     opts: AuthOptions,
     /// Verified against for unknown users, so they take as long as known ones.
     dummy_hash: Arc<String>,
+    /// Encrypts TOTP secrets at rest when set.
+    cipher: Option<Arc<Cipher>>,
 }
 
 const CHALLENGE_TTL_MINUTES: i64 = 5;
@@ -303,7 +306,56 @@ impl AuthService {
             challenges: Arc::default(),
             opts,
             dummy_hash: Arc::new(dummy),
+            cipher: None,
         }
+    }
+
+    /// Encrypts TOTP secrets with the master key from now on, and encrypts
+    /// any stored in plain text by an earlier version right away.
+    pub fn with_cipher(mut self, cipher: Arc<Cipher>) -> Result<Self> {
+        self.cipher = Some(cipher.clone());
+        let plain = self.read(|s| {
+            s.users.iter().any(|u| {
+                [&u.totp_secret, &u.totp_pending]
+                    .into_iter()
+                    .flatten()
+                    .any(|v| !Cipher::is_sealed(v))
+            })
+        });
+        if plain {
+            self.update(|s| {
+                for u in &mut s.users {
+                    for slot in [&mut u.totp_secret, &mut u.totp_pending] {
+                        if let Some(v) = slot.as_ref().filter(|v| !Cipher::is_sealed(v)) {
+                            *slot = Some(cipher.encrypt(&totp_context(&u.id), v));
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+            tracing::info!("encrypted stored TOTP secrets with the master key");
+        }
+        Ok(self)
+    }
+
+    /// Stores a TOTP secret: sealed when a cipher is set.
+    fn seal(&self, user_id: &str, secret: &str) -> String {
+        match &self.cipher {
+            Some(c) => c.encrypt(&totp_context(user_id), secret),
+            None => secret.to_string(),
+        }
+    }
+
+    /// Reads a stored TOTP secret, sealed or (from older versions) plain.
+    fn unseal(&self, user_id: &str, stored: &str) -> Result<String> {
+        if !Cipher::is_sealed(stored) {
+            return Ok(stored.to_string());
+        }
+        let c = self.cipher.as_ref().ok_or_else(|| {
+            AuthError::Io("TOTP secrets are encrypted but no master key is loaded".into())
+        })?;
+        c.decrypt(&totp_context(user_id), stored)
+            .map_err(|e| AuthError::Io(e.to_string()))
     }
 
     pub fn options(&self) -> &AuthOptions {
@@ -606,7 +658,8 @@ impl AuthService {
             {
                 return Err(AuthError::Locked(until));
             }
-            let secret = u.totp_secret.clone().ok_or(AuthError::ChallengeExpired)?;
+            let stored = u.totp_secret.clone().ok_or(AuthError::ChallengeExpired)?;
+            let secret = self.unseal(&u.id, &stored)?;
             if let Some(step) = totp::verify(&secret, code, now.timestamp(), u.totp_last_step) {
                 u.totp_last_step = Some(step);
                 return Ok(true);
@@ -717,7 +770,7 @@ impl AuthService {
                     "MFA is already set up; an admin can reset it".into(),
                 ));
             }
-            u.totp_pending = Some(secret.clone());
+            u.totp_pending = Some(self.seal(&u.id, &secret));
             Ok(MfaSetup {
                 otpauth_uri: totp::otpauth_uri(&issuer, &u.username, &secret),
                 secret: secret.clone(),
@@ -744,7 +797,7 @@ impl AuthService {
                 .totp_pending
                 .clone()
                 .ok_or_else(|| AuthError::Invalid("start MFA setup first".into()))?;
-            let step = totp::verify(&pending, code, now.timestamp(), None)
+            let step = totp::verify(&self.unseal(&u.id, &pending)?, code, now.timestamp(), None)
                 .ok_or(AuthError::InvalidCode)?;
             u.totp_secret = Some(pending);
             u.totp_pending = None;
@@ -757,6 +810,11 @@ impl AuthService {
         })?;
         Ok(codes)
     }
+}
+
+/// Binds an encrypted TOTP secret to its user, so it cannot be copied to another.
+fn totp_context(user_id: &str) -> String {
+    format!("totp:{user_id}")
 }
 
 fn has_admin(users: &[UserRecord]) -> bool {

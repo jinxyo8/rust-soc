@@ -332,3 +332,52 @@ fn persists_privately_and_stores_no_tokens() {
         "sessions survive a restart"
     );
 }
+
+#[test]
+fn totp_secrets_are_encrypted_at_rest_and_old_ones_migrate() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("users.json");
+    let cipher = Arc::new(Cipher::from_key([9; 32]));
+
+    // A user enrolled by a version without encryption.
+    let old = AuthService::open(&p, AuthOptions::default()).unwrap();
+    old.create_user("hal", None, Role::Admin, PW).unwrap();
+    let now = Utc::now();
+    let s = session(old.login("hal", PW, now).unwrap());
+    let secret = old.mfa_setup(&s.token).unwrap().secret;
+    old.mfa_confirm(&s.token, &code(&secret, now), now).unwrap();
+    assert!(std::fs::read_to_string(&p).unwrap().contains(&secret));
+
+    // Opening with a key encrypts it on disk; sign-in still works.
+    let a = AuthService::open(&p, AuthOptions::default())
+        .unwrap()
+        .with_cipher(cipher.clone())
+        .unwrap();
+    let text = std::fs::read_to_string(&p).unwrap();
+    assert!(
+        !text.contains(&secret),
+        "TOTP secret must not be stored in plain text"
+    );
+    assert!(text.contains("enc:v1:"));
+    let later = now + Duration::seconds(30);
+    let ch = challenge(a.login("hal", PW, later).unwrap());
+    a.verify_mfa(&ch, &code(&secret, later), later).unwrap();
+
+    // New enrollments are encrypted from the start.
+    a.create_user("ivy", None, Role::Viewer, PW).unwrap();
+    let s = session(a.login("ivy", PW, now).unwrap());
+    let ivy_secret = a.mfa_setup(&s.token).unwrap().secret;
+    assert!(!std::fs::read_to_string(&p).unwrap().contains(&ivy_secret));
+    a.mfa_confirm(&s.token, &code(&ivy_secret, now), now)
+        .unwrap();
+    assert!(!std::fs::read_to_string(&p).unwrap().contains(&ivy_secret));
+
+    // Without the key, encrypted secrets cannot be used: sign-in fails closed.
+    let no_key = AuthService::open(&p, AuthOptions::default()).unwrap();
+    let ch = challenge(no_key.login("hal", PW, later).unwrap());
+    assert!(
+        no_key
+            .verify_mfa(&ch, &code(&secret, later), later)
+            .is_err()
+    );
+}

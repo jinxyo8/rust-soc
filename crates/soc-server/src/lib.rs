@@ -12,12 +12,12 @@ use anyhow::Context;
 use serde_json::json;
 use soc_ai::{AskMode, AskOptions, OpenAiCompatible, OpenAiConfig};
 use soc_api::{AppState, AuditLog, SavedSearches};
-use soc_ingest::context::EnvSecrets;
 use soc_ingest::{
     Checkpoints, DeadLetter, EventSink, SourceContext, SourceMetrics, SourceRegistry,
 };
 use soc_pipeline::{Pipeline, PipelineOptions};
 use soc_query::{QueryEngine, QueryLimits};
+use soc_secrets::{SecretStore, Secrets};
 use soc_store::Store;
 use soc_store::greptime::{GreptimeConfig, GreptimeStore};
 use soc_store::local::LocalStore;
@@ -47,7 +47,7 @@ impl Server {
     }
 }
 
-fn build_store(cfg: &Config) -> anyhow::Result<Arc<dyn Store>> {
+fn build_store(cfg: &Config, secrets: &dyn Secrets) -> anyhow::Result<Arc<dyn Store>> {
     Ok(match cfg.store.backend {
         config::Backend::Local => Arc::new(LocalStore::new(cfg.data_dir.join("store"))),
         config::Backend::Greptimedb => {
@@ -63,15 +63,31 @@ fn build_store(cfg: &Config) -> anyhow::Result<Arc<dyn Store>> {
                 .store
                 .password_env
                 .as_ref()
-                .and_then(|e| std::env::var(e).ok());
+                .and_then(|name| secrets.get(name));
             Arc::new(GreptimeStore::new(g)?)
         }
     })
 }
 
-/// Opens the user store (`users.json` in the data directory).
-pub fn open_accounts(cfg: &Config) -> anyhow::Result<soc_auth::AuthService> {
+/// Loads the master key and opens the encrypted secret store (`secrets.json`).
+pub fn open_secrets(cfg: &Config) -> anyhow::Result<SecretStore> {
+    let source = soc_secrets::KeySource {
+        env: cfg.secrets.key_env.clone(),
+        file: cfg
+            .secrets
+            .key_file
+            .clone()
+            .unwrap_or_else(|| cfg.data_dir.join("master.key")),
+        create: cfg.secrets.create_key_file,
+    };
+    let cipher = Arc::new(source.load().context("loading the master key")?);
+    SecretStore::open(cfg.data_dir.join("secrets.json"), cipher).context("opening the secret store")
+}
+
+/// Opens the user store (`users.json`), with TOTP secrets encrypted by the master key.
+pub fn open_accounts(cfg: &Config, secrets: &SecretStore) -> anyhow::Result<soc_auth::AuthService> {
     soc_auth::AuthService::open(cfg.data_dir.join("users.json"), cfg.auth.options())
+        .and_then(|a| a.with_cipher(secrets.cipher()))
         .context("opening user accounts")
 }
 
@@ -82,8 +98,11 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
     let shutdown = CancellationToken::new();
     let mut tasks = JoinSet::new();
 
+    // Secrets first: everything below may need one.
+    let secrets = Arc::new(open_secrets(&cfg)?);
+
     // Storage.
-    let store = build_store(&cfg)?;
+    let store = build_store(&cfg, secrets.as_ref())?;
     store
         .init()
         .await
@@ -140,7 +159,6 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
     let checkpoints = Checkpoints::open(cfg.data_dir.join("checkpoints.json"))?;
     let dead_letter = DeadLetter::new(cfg.data_dir.join("dead_letter"));
     let sink = EventSink::new(wal.clone());
-    let secrets = Arc::new(EnvSecrets);
     let mut source_metrics: Vec<(String, Arc<SourceMetrics>)> = Vec::new();
     let mut source_tasks = JoinSet::new();
     for sc in cfg.sources.iter().filter(|s| s.enabled) {
@@ -187,9 +205,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
     let audit = AuditLog::new(cfg.data_dir.join("audit.jsonl"));
     let ask = match &cfg.ai {
         Some(ai) => {
-            let key = std::env::var(&ai.api_key_env)
-                .ok()
-                .filter(|k| !k.is_empty());
+            let key = secrets.get(&ai.api_key_env).filter(|k| !k.is_empty());
             if key.is_none() && ai.external {
                 tracing::warn!(env = %ai.api_key_env, "AI key not set; ask mode may be refused by the provider");
             }
@@ -213,7 +229,8 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
     };
 
     // Alerts.
-    let channels = soc_notify::Channels::build(&cfg.notify).context("notification channels")?;
+    let channels = soc_notify::Channels::build(&cfg.notify, secrets.as_ref())
+        .context("notification channels")?;
     let alerts = soc_detect::AlertService::open(
         engine.clone(),
         channels,
@@ -277,10 +294,8 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
     };
 
     // Accounts and API.
-    let auth = open_accounts(&cfg)?;
-    let api_token = std::env::var(&cfg.api.token_env)
-        .ok()
-        .filter(|t| !t.is_empty());
+    let auth = open_accounts(&cfg, &secrets)?;
+    let api_token = secrets.get(&cfg.api.token_env).filter(|t| !t.is_empty());
     if api_token.is_none() && !auth.has_users() {
         tracing::warn!(
             "no users and no API token ({}): the API is open. Create the first admin with `soc-server create-admin <name>` while the server is stopped",
@@ -298,6 +313,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         api_token,
         auth,
         cookie_secure: cfg.auth.cookie_secure,
+        secrets: secrets.as_ref().clone(),
     };
     let listener = tokio::net::TcpListener::bind(&cfg.api.listen)
         .await

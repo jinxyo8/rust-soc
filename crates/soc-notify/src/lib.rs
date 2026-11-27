@@ -7,8 +7,8 @@
 //!
 //! Channels are configured once in the server config and referred to by
 //! name from alert rules. Secrets (SMTP passwords, webhook signing keys,
-//! webhook URLs that embed tokens) are read from environment variables,
-//! never from the config file.
+//! webhook URLs that embed tokens) are looked up by name in the secret store
+//! (which falls back to environment variables), never from the config file.
 
 pub mod email;
 pub mod webhook;
@@ -21,6 +21,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+pub use soc_secrets::Secrets;
 
 /// Version of the [`Alert`] payload.
 pub const ALERT_VERSION: u32 = 1;
@@ -124,12 +125,12 @@ pub struct Channels {
 impl Channels {
     /// Builds every channel; fails on a duplicate name or a missing secret,
     /// so a misconfigured channel is found at startup, not during an incident.
-    pub fn build(configs: &[ChannelConfig]) -> Result<Self, NotifyError> {
+    pub fn build(configs: &[ChannelConfig], secrets: &dyn Secrets) -> Result<Self, NotifyError> {
         let mut by_name: BTreeMap<String, Arc<dyn Notifier>> = BTreeMap::new();
         for c in configs {
             let n: Arc<dyn Notifier> = match c {
-                ChannelConfig::Webhook(w) => Arc::new(webhook::Webhook::new(w.clone())?),
-                ChannelConfig::Email(e) => Arc::new(email::Email::new(e.clone())?),
+                ChannelConfig::Webhook(w) => Arc::new(webhook::Webhook::new(w.clone(), secrets)?),
+                ChannelConfig::Email(e) => Arc::new(email::Email::new(e.clone(), secrets)?),
             };
             if by_name.insert(c.name().to_string(), n).is_some() {
                 return Err(NotifyError::Config(format!(
@@ -229,14 +230,13 @@ pub async fn deliver(n: &dyn Notifier, alert: &Alert, policy: &RetryPolicy) -> D
     }
 }
 
-/// Reads a secret from an environment variable named in config.
-pub(crate) fn env_secret(var: &str, what: &str) -> Result<String, NotifyError> {
-    std::env::var(var)
-        .ok()
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| {
-            NotifyError::Config(format!("{what}: environment variable {var} is not set"))
-        })
+/// Looks up a secret named in config (secret store, then environment).
+pub(crate) fn secret(secrets: &dyn Secrets, name: &str, what: &str) -> Result<String, NotifyError> {
+    secrets.get(name).filter(|v| !v.is_empty()).ok_or_else(|| {
+        NotifyError::Config(format!(
+            "{what}: secret {name} is not set (secret store or environment)"
+        ))
+    })
 }
 
 /// Plain-text rendering shared by channels that need text (email, chat).
@@ -385,7 +385,7 @@ mod tests {
             secret_env: None,
             timeout_secs: 10,
         });
-        assert!(Channels::build(&[c.clone(), c]).is_err());
+        assert!(Channels::build(&[c.clone(), c], &soc_secrets::EnvSecrets).is_err());
     }
 
     struct Flaky {

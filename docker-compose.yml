@@ -13,6 +13,8 @@ services:
     environment:
       SOC_API_TOKEN: ${SOC_API_TOKEN:?set SOC_API_TOKEN}
       SOC_AI_API_KEY: ${SOC_AI_API_KEY:-}
+      # Master key for the secret store; keep it outside the data volume (openssl rand -hex 32).
+      SOC_MASTER_KEY: ${SOC_MASTER_KEY:-}
     ports:
       - "8080:8080"
       - "5514:5514/udp"

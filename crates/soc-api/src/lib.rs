@@ -14,18 +14,20 @@
 //! | * | `/api/v1/alerts/...` | Scheduled-query alert rules and history; see [`alerts`] |
 //!
 //! | * | `/api/v1/auth/...`, `/api/v1/users/...` | Sign-in, MFA, sessions, users; see [`auth`] |
+//! | * | `/api/v1/secrets/...` | Encrypted secrets, admin only, values never returned; see [`secrets`] |
 //!
 //! Every route except `health`, `ingest` (per-source tokens) and sign-in needs
 //! a session (cookie or bearer) or the API token. Roles:
 //!
 //! - **viewer**: search, catalog, saved searches, alert rules and history (read);
 //! - **analyst**: also AI ask, save or delete searches, create and change alert rules;
-//! - **admin**: also manage users.
+//! - **admin**: also manage users and secrets.
 
 pub mod alerts;
 pub mod audit;
 pub mod auth;
 pub mod saved;
+pub mod secrets;
 
 use std::sync::Arc;
 
@@ -63,6 +65,8 @@ pub struct AppState {
     pub auth: AuthService,
     /// Mark the session cookie `Secure` (serve over HTTPS).
     pub cookie_secure: bool,
+    /// Encrypted secret store (admin API; values are never returned).
+    pub secrets: soc_secrets::SecretStore,
 }
 
 /// API errors as `{ "error": "..." }` with a fitting status.
@@ -107,7 +111,9 @@ pub fn router(state: AppState) -> Router {
         .route("/saved-searches/{id}", delete(delete_saved))
         .merge(alerts::write_routes())
         .route_layer(role(Role::Analyst));
-    let admin = auth::admin_routes().route_layer(role(Role::Admin));
+    let admin = auth::admin_routes()
+        .merge(secrets::routes())
+        .route_layer(role(Role::Admin));
     // Role layers run inside authentication, which sets the principal.
     let protected = auth::self_routes()
         .merge(viewer)

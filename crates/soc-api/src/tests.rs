@@ -90,6 +90,9 @@ async fn fixture(token: Option<&str>) -> Fixture {
         api_token: token.map(str::to_string),
         auth: auth.clone(),
         cookie_secure: false,
+        secrets: soc_secrets::SecretStore::in_memory(Arc::new(soc_secrets::Cipher::from_key(
+            [3; 32],
+        ))),
     };
     Fixture {
         app: router(state),
@@ -748,4 +751,67 @@ async fn wrong_passwords_lock_the_account() {
             json!("wrong username or password")
         )
     );
+}
+
+#[tokio::test]
+async fn admins_manage_secrets_and_values_never_come_back() {
+    let f = fixture(Some("svc-token")).await;
+    let svc = Some("svc-token");
+    let (s, _) = call(
+        &f.app,
+        Method::PUT,
+        "/api/v1/secrets/SOC_SMTP_PASSWORD",
+        Some(json!({"value": "p@ss-w0rd-value"})),
+        svc,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, v) = call(&f.app, Method::GET, "/api/v1/secrets", None, svc).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v[0]["name"], "SOC_SMTP_PASSWORD");
+    assert!(!v.to_string().contains("p@ss-w0rd-value"));
+    let (s, _) = call(
+        &f.app,
+        Method::PUT,
+        "/api/v1/secrets/bad%20name",
+        Some(json!({"value": "x"})),
+        svc,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = call(
+        &f.app,
+        Method::DELETE,
+        "/api/v1/secrets/SOC_SMTP_PASSWORD",
+        None,
+        svc,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _) = call(
+        &f.app,
+        Method::DELETE,
+        "/api/v1/secrets/SOC_SMTP_PASSWORD",
+        None,
+        svc,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // Analysts cannot see or change secrets.
+    f.auth
+        .create_user("ann", None, soc_auth::Role::Analyst, PW)
+        .unwrap();
+    let t = signed_in(&f, "ann").await;
+    let (s, _) = call(&f.app, Method::GET, "/api/v1/secrets", None, Some(&t)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = call(
+        &f.app,
+        Method::PUT,
+        "/api/v1/secrets/X",
+        Some(json!({"value": "y"})),
+        Some(&t),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
 }
