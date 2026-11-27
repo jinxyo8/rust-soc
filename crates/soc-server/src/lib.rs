@@ -206,8 +206,29 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         None => None,
     };
 
+    // Alerts.
+    let channels = soc_notify::Channels::build(&cfg.notify).context("notification channels")?;
+    let alerts = soc_detect::AlertService::open(
+        engine.clone(),
+        channels,
+        &cfg.data_dir,
+        soc_detect::DetectOptions {
+            tick: Duration::from_secs(cfg.alerts.tick_secs.max(1)),
+            settle: Duration::from_secs(cfg.alerts.settle_secs),
+            max_catch_up: Duration::from_secs(cfg.alerts.max_catch_up_hours.max(1) * 3600),
+            ..Default::default()
+        },
+    )
+    .context("opening alert rules")?;
+    if cfg.alerts.enabled {
+        tasks.spawn(alerts.clone().run(shutdown.clone()));
+    } else {
+        tracing::info!("alert scheduler disabled in config; rules can still be managed");
+    }
+
     // Health.
     let health = {
+        let alerts = alerts.clone();
         let wal = wal.clone();
         let store_name = store.name();
         let pm = pipeline_metrics.clone();
@@ -244,6 +265,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
                 },
                 "dead_letter": dl.count(),
                 "sources": sources,
+                "alerts": alerts.health(),
             })
         })
     };
@@ -260,6 +282,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         ask,
         http_sources: registry.http_receivers(),
         saved: SavedSearches::open(cfg.data_dir.join("saved_searches.json"))?,
+        alerts,
         audit,
         health,
         api_token,

@@ -53,3 +53,30 @@ type = "http"            # POST /api/v1/ingest/http_json
 # compression = "gzip"
 # framing = "json_lines"
 # parser = "aws_waf"
+
+# Scheduled-query alerts. Rules are managed through /api/v1/alerts/rules.
+# 定时查询告警。告警规则通过 /api/v1/alerts/rules 管理。
+[alerts]
+enabled = true
+tick_secs = 10           # how often to look for due rules / 检查到期规则的间隔
+settle_secs = 60         # $window_end lags now by this much / $window_end 比当前时间晚多少
+max_catch_up_hours = 24  # longest backlog a rule catches up on / 规则最多补跑多长时间
+
+# Alert channels. Secrets come from environment variables, never this file.
+# 告警通道。密钥只从环境变量读取，不写在本文件中。
+[[notify]]
+name = "soc-webhook"
+type = "webhook"
+url = "http://127.0.0.1:9000/alerts"   # or url_env = "SOC_WEBHOOK_URL" when the URL holds a token
+# secret_env = "SOC_WEBHOOK_SECRET"    # signs requests: X-Soc-Signature / 请求签名
+
+# [[notify]]
+# name = "soc-email"
+# type = "email"
+# smtp_host = "smtp.example.com"
+# smtp_port = 587
+# tls = "starttls"                     # starttls | tls | none
+# username = "alerts@example.com"
+# password_env = "SOC_SMTP_PASSWORD"
+# from = "rust-soc <alerts@example.com>"
+# to = ["secops@example.com"]

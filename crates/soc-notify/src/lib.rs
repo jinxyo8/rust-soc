@@ -1,0 +1,458 @@
+//! Alert delivery: the [`Notifier`] trait and the phase 1 channels,
+//! [`webhook::Webhook`] and [`email::Email`].
+//!
+//! The [`Alert`] payload is a contract with outside systems (webhook
+//! receivers, ticketing): add fields freely, rename or remove only with a
+//! new `version`.
+//!
+//! Channels are configured once in the server config and referred to by
+//! name from alert rules. Secrets (SMTP passwords, webhook signing keys,
+//! webhook URLs that embed tokens) are read from environment variables,
+//! never from the config file.
+
+pub mod email;
+pub mod webhook;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Version of the [`Alert`] payload.
+pub const ALERT_VERSION: u32 = 1;
+
+/// How serious an alert is. Matches OCSF severity names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Info,
+    Low,
+    #[default]
+    Medium,
+    High,
+    Critical,
+}
+
+impl Severity {
+    pub fn label(self) -> &'static str {
+        match self {
+            Severity::Info => "INFO",
+            Severity::Low => "LOW",
+            Severity::Medium => "MEDIUM",
+            Severity::High => "HIGH",
+            Severity::Critical => "CRITICAL",
+        }
+    }
+}
+
+/// One fired alert, as delivered to every channel.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Alert {
+    pub id: String,
+    pub rule_id: String,
+    pub rule_name: String,
+    pub severity: Severity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub fired_at: DateTime<Utc>,
+    /// Time range the rule's SQL covered.
+    pub window_from: DateTime<Utc>,
+    pub window_to: DateTime<Utc>,
+    /// Rows the query returned (before sampling).
+    pub row_count: usize,
+    /// True when the query hit the row limit, so `row_count` is a floor.
+    pub truncated: bool,
+    pub columns: Vec<String>,
+    /// The first rows of the result, at most [`MAX_SAMPLE_ROWS`].
+    pub rows: Vec<Vec<Value>>,
+    /// The rule's SQL, so a receiver can rerun it.
+    pub sql: String,
+}
+
+/// Rows copied into an alert; the rest stay one query away.
+pub const MAX_SAMPLE_ROWS: usize = 20;
+
+#[derive(Debug, thiserror::Error)]
+pub enum NotifyError {
+    #[error("channel config: {0}")]
+    Config(String),
+    /// Worth retrying: network errors, timeouts, 5xx, 408, 429.
+    #[error("delivery failed (will retry): {0}")]
+    Transient(String),
+    /// Not worth retrying: rejected request, bad address, auth failure.
+    #[error("delivery failed: {0}")]
+    Permanent(String),
+}
+
+/// A place alerts go.
+#[async_trait]
+pub trait Notifier: Send + Sync {
+    /// Name from config; rules refer to channels by this name.
+    fn name(&self) -> &str;
+    /// Channel type, e.g. `webhook`, `email`.
+    fn kind(&self) -> &'static str;
+    async fn send(&self, alert: &Alert) -> Result<(), NotifyError>;
+}
+
+/// Channel settings in the server config (`[[notify]]` tables).
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum ChannelConfig {
+    Webhook(webhook::WebhookConfig),
+    Email(email::EmailConfig),
+}
+
+impl ChannelConfig {
+    pub fn name(&self) -> &str {
+        match self {
+            ChannelConfig::Webhook(c) => &c.name,
+            ChannelConfig::Email(c) => &c.name,
+        }
+    }
+}
+
+/// All configured channels, by name.
+#[derive(Clone, Default)]
+pub struct Channels {
+    by_name: BTreeMap<String, Arc<dyn Notifier>>,
+}
+
+impl Channels {
+    /// Builds every channel; fails on a duplicate name or a missing secret,
+    /// so a misconfigured channel is found at startup, not during an incident.
+    pub fn build(configs: &[ChannelConfig]) -> Result<Self, NotifyError> {
+        let mut by_name: BTreeMap<String, Arc<dyn Notifier>> = BTreeMap::new();
+        for c in configs {
+            let n: Arc<dyn Notifier> = match c {
+                ChannelConfig::Webhook(w) => Arc::new(webhook::Webhook::new(w.clone())?),
+                ChannelConfig::Email(e) => Arc::new(email::Email::new(e.clone())?),
+            };
+            if by_name.insert(c.name().to_string(), n).is_some() {
+                return Err(NotifyError::Config(format!(
+                    "two channels are named `{}`",
+                    c.name()
+                )));
+            }
+        }
+        Ok(Self { by_name })
+    }
+
+    /// For tests and add-ons that bring their own notifiers.
+    pub fn insert(&mut self, n: Arc<dyn Notifier>) {
+        self.by_name.insert(n.name().to_string(), n);
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Arc<dyn Notifier>> {
+        self.by_name.get(name)
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.by_name.contains_key(name)
+    }
+
+    /// `(name, kind)` of every channel, for the API. No settings or secrets.
+    pub fn list(&self) -> Vec<(String, &'static str)> {
+        self.by_name
+            .iter()
+            .map(|(n, c)| (n.clone(), c.kind()))
+            .collect()
+    }
+}
+
+/// Outcome of delivering one alert to one channel.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Delivery {
+    pub channel: String,
+    pub ok: bool,
+    pub attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Delivery retry policy.
+#[derive(Debug, Clone)]
+pub struct RetryPolicy {
+    pub attempts: u32,
+    pub first_backoff: Duration,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            attempts: 3,
+            first_backoff: Duration::from_secs(2),
+        }
+    }
+}
+
+/// Sends with retries on transient errors (backoff doubles each time).
+pub async fn deliver(n: &dyn Notifier, alert: &Alert, policy: &RetryPolicy) -> Delivery {
+    let mut backoff = policy.first_backoff;
+    let attempts = policy.attempts.max(1);
+    let mut last = None;
+    for attempt in 1..=attempts {
+        match n.send(alert).await {
+            Ok(()) => {
+                return Delivery {
+                    channel: n.name().to_string(),
+                    ok: true,
+                    attempts: attempt,
+                    error: None,
+                };
+            }
+            Err(e) => {
+                let transient = matches!(e, NotifyError::Transient(_));
+                tracing::warn!(channel = n.name(), attempt, error = %e, "alert delivery failed");
+                last = Some(e.to_string());
+                if !transient || attempt == attempts {
+                    return Delivery {
+                        channel: n.name().to_string(),
+                        ok: false,
+                        attempts: attempt,
+                        error: last,
+                    };
+                }
+                tokio::time::sleep(backoff).await;
+                backoff *= 2;
+            }
+        }
+    }
+    Delivery {
+        channel: n.name().to_string(),
+        ok: false,
+        attempts,
+        error: last,
+    }
+}
+
+/// Reads a secret from an environment variable named in config.
+pub(crate) fn env_secret(var: &str, what: &str) -> Result<String, NotifyError> {
+    std::env::var(var)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            NotifyError::Config(format!("{what}: environment variable {var} is not set"))
+        })
+}
+
+/// Plain-text rendering shared by channels that need text (email, chat).
+pub fn render_text(a: &Alert) -> String {
+    let mut s = String::new();
+    s.push_str(&format!("Rule: {}\n", a.rule_name));
+    s.push_str(&format!("Severity: {}\n", a.severity.label()));
+    s.push_str(&format!(
+        "Fired at: {}\n",
+        a.fired_at.format("%Y-%m-%d %H:%M:%S UTC")
+    ));
+    s.push_str(&format!(
+        "Results: {}{} row{}, events from {} to {}\n",
+        a.row_count,
+        if a.truncated { "+" } else { "" },
+        if a.row_count == 1 { "" } else { "s" },
+        a.window_from.format("%Y-%m-%d %H:%M UTC"),
+        a.window_to.format("%Y-%m-%d %H:%M UTC"),
+    ));
+    if let Some(d) = &a.description {
+        s.push_str(&format!("\n{d}\n"));
+    }
+    if !a.rows.is_empty() {
+        s.push('\n');
+        s.push_str(&render_table(&a.columns, &a.rows));
+        if a.row_count > a.rows.len() {
+            s.push_str(&format!(
+                "... {} more rows; rerun the SQL below to see all.\n",
+                a.row_count - a.rows.len()
+            ));
+        }
+    }
+    s.push_str(&format!("\nSQL:\n{}\n\nAlert ID: {}\n", a.sql, a.id));
+    s
+}
+
+fn cell(v: &Value) -> String {
+    let t = match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    // Keep tables readable: one line per row, long values cut.
+    let t = t.replace(['\n', '\r', '\t'], " ");
+    if t.chars().count() > 60 {
+        format!("{}…", t.chars().take(59).collect::<String>())
+    } else {
+        t
+    }
+}
+
+fn render_table(columns: &[String], rows: &[Vec<Value>]) -> String {
+    let cells: Vec<Vec<String>> = rows.iter().map(|r| r.iter().map(cell).collect()).collect();
+    let mut widths: Vec<usize> = columns.iter().map(|c| c.chars().count()).collect();
+    for r in &cells {
+        for (i, c) in r.iter().enumerate() {
+            if i < widths.len() {
+                widths[i] = widths[i].max(c.chars().count());
+            }
+        }
+    }
+    let line = |vals: &[String]| -> String {
+        let parts: Vec<String> = vals
+            .iter()
+            .enumerate()
+            .map(|(i, v)| format!("{v:<w$}", w = widths.get(i).copied().unwrap_or(0)))
+            .collect();
+        parts.join("  ").trim_end().to_string() + "\n"
+    };
+    let mut out = line(columns);
+    out.push_str(&line(
+        &widths.iter().map(|w| "-".repeat(*w)).collect::<Vec<_>>(),
+    ));
+    for r in &cells {
+        out.push_str(&line(r));
+    }
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn sample_alert() -> Alert {
+    Alert {
+        id: "a1".into(),
+        rule_id: "r1".into(),
+        rule_name: "Failed console logins".into(),
+        severity: Severity::High,
+        description: Some("More than 5 failed AWS console logins from one IP.".into()),
+        fired_at: "2026-11-27T03:00:00Z".parse().unwrap(),
+        window_from: "2026-11-27T02:55:00Z".parse().unwrap(),
+        window_to: "2026-11-27T03:00:00Z".parse().unwrap(),
+        row_count: 2,
+        truncated: false,
+        columns: vec!["src_ip".into(), "failures".into()],
+        rows: vec![
+            vec![Value::from("198.51.100.20"), Value::from(7)],
+            vec![Value::from("203.0.113.7"), Value::from(6)],
+        ],
+        sql: "SELECT src_endpoint_ip AS src_ip, count(*) AS failures FROM events WHERE time > now() - INTERVAL '5 minutes' GROUP BY 1".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn text_has_table_and_sql() {
+        let t = render_text(&sample_alert());
+        assert!(t.contains("Severity: HIGH"));
+        assert!(t.contains("src_ip         failures"), "{t}");
+        assert!(t.contains("198.51.100.20  7"), "{t}");
+        assert!(t.contains("SQL:\nSELECT"));
+    }
+
+    #[test]
+    fn long_cells_are_cut() {
+        assert_eq!(cell(&Value::from("x".repeat(100))).chars().count(), 60);
+        assert_eq!(cell(&Value::from("a\nb")), "a b");
+    }
+
+    #[test]
+    fn channel_config_parses_from_toml() {
+        #[derive(Deserialize)]
+        struct Wrap {
+            notify: Vec<ChannelConfig>,
+        }
+        let w: Wrap = toml_like(
+            r#"{"notify":[{"type":"webhook","name":"hook","url":"https://example.com/h"},
+                {"type":"email","name":"mail","smtp_host":"smtp.example.com","from":"soc@example.com","to":["a@example.com"]}]}"#,
+        );
+        assert_eq!(w.notify[0].name(), "hook");
+        assert!(matches!(&w.notify[1], ChannelConfig::Email(e) if e.smtp_port == 587));
+    }
+
+    fn toml_like<T: for<'de> Deserialize<'de>>(json: &str) -> T {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn duplicate_channel_names_rejected() {
+        let c = ChannelConfig::Webhook(webhook::WebhookConfig {
+            name: "x".into(),
+            url: Some("https://example.com".into()),
+            url_env: None,
+            secret_env: None,
+            timeout_secs: 10,
+        });
+        assert!(Channels::build(&[c.clone(), c]).is_err());
+    }
+
+    struct Flaky {
+        fails: Mutex<u32>,
+        transient: bool,
+    }
+
+    #[async_trait]
+    impl Notifier for Flaky {
+        fn name(&self) -> &str {
+            "flaky"
+        }
+        fn kind(&self) -> &'static str {
+            "test"
+        }
+        async fn send(&self, _: &Alert) -> Result<(), NotifyError> {
+            let mut f = self.fails.lock().unwrap();
+            if *f > 0 {
+                *f -= 1;
+                return Err(if self.transient {
+                    NotifyError::Transient("down".into())
+                } else {
+                    NotifyError::Permanent("bad".into())
+                });
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_transient_not_permanent() {
+        let p = RetryPolicy {
+            attempts: 3,
+            first_backoff: Duration::from_millis(1),
+        };
+        let d = deliver(
+            &Flaky {
+                fails: Mutex::new(2),
+                transient: true,
+            },
+            &sample_alert(),
+            &p,
+        )
+        .await;
+        assert!(d.ok);
+        assert_eq!(d.attempts, 3);
+        let d = deliver(
+            &Flaky {
+                fails: Mutex::new(1),
+                transient: false,
+            },
+            &sample_alert(),
+            &p,
+        )
+        .await;
+        assert!(!d.ok);
+        assert_eq!(d.attempts, 1);
+        let d = deliver(
+            &Flaky {
+                fails: Mutex::new(5),
+                transient: true,
+            },
+            &sample_alert(),
+            &p,
+        )
+        .await;
+        assert!(!d.ok);
+        assert_eq!(d.attempts, 3);
+    }
+}

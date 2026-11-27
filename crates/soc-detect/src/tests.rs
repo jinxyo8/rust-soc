@@ -1,0 +1,317 @@
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use soc_notify::{Notifier, NotifyError, Severity};
+use soc_query::QueryLimits;
+use soc_store::{ColumnInfo, QueryResult, RecordBatch, Store, StoreError};
+
+use super::*;
+
+/// Store that records the SQL it receives and returns `rows` rows.
+#[derive(Default)]
+struct FakeStore {
+    rows: Mutex<usize>,
+    fail: Mutex<bool>,
+    seen: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl Store for FakeStore {
+    fn name(&self) -> &'static str {
+        "fake"
+    }
+    async fn init(&self) -> soc_store::Result<()> {
+        Ok(())
+    }
+    async fn write(&self, _: RecordBatch) -> soc_store::Result<()> {
+        Ok(())
+    }
+    async fn query(&self, sql: &str, _max: usize) -> soc_store::Result<QueryResult> {
+        self.seen.lock().unwrap().push(sql.to_string());
+        if *self.fail.lock().unwrap() {
+            return Err(StoreError::Query("backend down".into()));
+        }
+        let n = *self.rows.lock().unwrap();
+        Ok(QueryResult {
+            columns: vec![ColumnInfo {
+                name: "src_ip".into(),
+                data_type: "Utf8".into(),
+            }],
+            rows: (0..n)
+                .map(|i| vec![serde_json::Value::from(format!("198.51.100.{i}"))])
+                .collect(),
+            truncated: false,
+        })
+    }
+    async fn health(&self) -> soc_store::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Recorder {
+    got: Mutex<Vec<Alert>>,
+}
+
+#[async_trait]
+impl Notifier for Recorder {
+    fn name(&self) -> &str {
+        "rec"
+    }
+    fn kind(&self) -> &'static str {
+        "test"
+    }
+    async fn send(&self, a: &Alert) -> std::result::Result<(), NotifyError> {
+        self.got.lock().unwrap().push(a.clone());
+        Ok(())
+    }
+}
+
+struct Setup {
+    svc: AlertService,
+    store: Arc<FakeStore>,
+    rec: Arc<Recorder>,
+}
+
+fn setup() -> Setup {
+    let store = Arc::new(FakeStore::default());
+    let engine = QueryEngine::new(store.clone(), QueryLimits::default());
+    let rec = Arc::new(Recorder::default());
+    let mut ch = Channels::default();
+    ch.insert(rec.clone());
+    let opts = DetectOptions {
+        settle: Duration::from_secs(60),
+        ..Default::default()
+    };
+    Setup {
+        svc: AlertService::in_memory(engine, ch, opts),
+        store,
+        rec,
+    }
+}
+
+const WINDOWED: &str = "SELECT src_endpoint_ip FROM events WHERE time > now() - INTERVAL '1 day' \
+     AND received_time >= $window_start AND received_time < $window_end";
+
+fn input(sql: &str) -> RuleInput {
+    RuleInput {
+        name: "Failed logins".into(),
+        description: None,
+        sql: sql.into(),
+        interval_secs: 300,
+        threshold: 0,
+        severity: Severity::High,
+        channels: vec!["rec".into()],
+        throttle_secs: 0,
+        enabled: true,
+    }
+}
+
+fn t(s: &str) -> DateTime<Utc> {
+    s.parse().unwrap()
+}
+
+#[tokio::test]
+async fn validation() {
+    let s = setup();
+    assert!(s.svc.create(input(WINDOWED)).await.is_ok());
+    let bad = |f: fn(&mut RuleInput)| {
+        let mut i = input(WINDOWED);
+        f(&mut i);
+        i
+    };
+    for i in [
+        bad(|i| i.name = " ".into()),
+        bad(|i| i.interval_secs = 10),
+        bad(|i| i.throttle_secs = 30 * 86_400),
+        bad(|i| i.channels = vec!["nope".into()]),
+        bad(|i| i.sql = "SELECT 1 FROM events WHERE received_time >= $window_start".into()),
+    ] {
+        assert!(matches!(
+            s.svc.create(i).await,
+            Err(DetectError::Invalid(_))
+        ));
+    }
+    // The query guard applies: a time bound is required, writes are refused.
+    assert!(matches!(
+        s.svc.create(input("SELECT * FROM events")).await,
+        Err(DetectError::Query(_))
+    ));
+    assert!(matches!(
+        s.svc.create(input("DELETE FROM events")).await,
+        Err(DetectError::Query(_))
+    ));
+}
+
+#[tokio::test]
+async fn windows_cover_every_event_once() {
+    let s = setup();
+    let r = s.svc.create(input(WINDOWED)).await.unwrap();
+
+    s.svc.run_due(t("2026-11-27T03:00:00Z")).await;
+    // Not due again until the interval has passed.
+    assert!(s.svc.run_due(t("2026-11-27T03:04:00Z")).await.is_empty());
+    s.svc.run_due(t("2026-11-27T03:05:30Z")).await;
+
+    let seen = s.store.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    // First window: one interval back from now minus the 60 s settle delay.
+    assert!(seen[0].contains("received_time >= '2026-11-27T02:54:00.000Z' AND received_time < '2026-11-27T02:59:00.000Z'"), "{}", seen[0]);
+    // Second window starts exactly where the first ended.
+    assert!(seen[1].contains("received_time >= '2026-11-27T02:59:00.000Z' AND received_time < '2026-11-27T03:04:30.000Z'"), "{}", seen[1]);
+    assert_eq!(
+        s.svc.get(&r.id).unwrap().state.last_window_end,
+        Some(t("2026-11-27T03:04:30Z"))
+    );
+}
+
+#[tokio::test]
+async fn failed_run_retries_the_same_window() {
+    let s = setup();
+    let r = s.svc.create(input(WINDOWED)).await.unwrap();
+    *s.store.fail.lock().unwrap() = true;
+    let o = s.svc.run_due(t("2026-11-27T03:00:00Z")).await;
+    assert!(matches!(o[0].1, Outcome::Error(_)));
+    let st = s.svc.get(&r.id).unwrap().state;
+    assert_eq!(st.consecutive_errors, 1);
+    // The failed first window's start is pinned.
+    assert_eq!(st.last_window_end, Some(t("2026-11-27T02:54:00Z")));
+
+    *s.store.fail.lock().unwrap() = false;
+    s.svc.run_due(t("2026-11-27T03:05:00Z")).await;
+    let seen = s.store.seen.lock().unwrap().clone();
+    // The retry covers the failed window too: nothing is skipped.
+    assert!(seen[1].contains("received_time >= '2026-11-27T02:54:00.000Z' AND received_time < '2026-11-27T03:04:00.000Z'"), "{}", seen[1]);
+    assert!(s.svc.get(&r.id).unwrap().state.last_error.is_none());
+}
+
+#[tokio::test]
+async fn fires_above_threshold_and_notifies() {
+    let s = setup();
+    let mut i = input(WINDOWED);
+    i.threshold = 2;
+    let r = s.svc.create(i).await.unwrap();
+
+    *s.store.rows.lock().unwrap() = 2;
+    let o = s.svc.run_due(t("2026-11-27T03:00:00Z")).await;
+    assert_eq!(o[0].1, Outcome::NoMatch { rows: 2 });
+    assert!(s.rec.got.lock().unwrap().is_empty());
+
+    *s.store.rows.lock().unwrap() = 3;
+    let o = s.svc.run_due(t("2026-11-27T03:05:00Z")).await;
+    let Outcome::Fired { deliveries, .. } = &o[0].1 else {
+        panic!("{o:?}")
+    };
+    assert!(deliveries[0].ok);
+
+    let got = s.rec.got.lock().unwrap().clone();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].row_count, 3);
+    assert_eq!(got[0].severity, Severity::High);
+    assert_eq!(got[0].window_to, t("2026-11-27T03:04:00Z"));
+    // The alert carries the rule's SQL with placeholders, so it can be rerun for any window.
+    assert!(got[0].sql.contains("$window_start"));
+
+    let h = s.svc.history().recent(10, Some(&r.id)).unwrap();
+    assert_eq!(h.len(), 1);
+    assert_eq!(s.svc.get(&r.id).unwrap().state.fires, 1);
+}
+
+#[tokio::test]
+async fn throttle_holds_back_repeats() {
+    let s = setup();
+    let mut i =
+        input("SELECT src_endpoint_ip FROM events WHERE time > now() - INTERVAL '15 minutes'");
+    i.throttle_secs = 3600;
+    let r = s.svc.create(i).await.unwrap();
+    *s.store.rows.lock().unwrap() = 1;
+
+    let base = t("2026-11-27T03:00:00Z");
+    for k in 0..4 {
+        s.svc.run_due(base + chrono::Duration::minutes(5 * k)).await;
+    }
+    assert_eq!(s.rec.got.lock().unwrap().len(), 1);
+    assert_eq!(s.svc.get(&r.id).unwrap().state.suppressed, 3);
+    // After the throttle ends, it fires again.
+    s.svc.run_due(base + chrono::Duration::minutes(61)).await;
+    assert_eq!(s.rec.got.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn long_outage_skips_ahead_to_catch_up_limit() {
+    let s = setup();
+    let r = s.svc.create(input(WINDOWED)).await.unwrap();
+    s.svc.run_due(t("2026-11-20T00:00:00Z")).await;
+    s.svc.run_due(t("2026-11-27T03:00:00Z")).await;
+    let seen = s.store.seen.lock().unwrap().clone();
+    assert!(
+        seen[1].contains("received_time >= '2026-11-26T02:59:00.000Z'"),
+        "{}",
+        seen[1]
+    );
+    assert!(s.svc.get(&r.id).unwrap().state.last_error.is_none());
+}
+
+#[tokio::test]
+async fn disabled_rules_do_not_run_and_test_does_not_notify() {
+    let s = setup();
+    let r = s.svc.create(input(WINDOWED)).await.unwrap();
+    s.svc.set_enabled(&r.id, false).unwrap();
+    assert!(s.svc.run_due(t("2026-11-27T03:00:00Z")).await.is_empty());
+
+    *s.store.rows.lock().unwrap() = 4;
+    let tr = s.svc.test(&r.id).await.unwrap();
+    assert!(tr.would_fire);
+    assert_eq!(tr.row_count, 4);
+    assert!(!tr.sql.contains("$window"));
+    assert!(s.rec.got.lock().unwrap().is_empty());
+    assert_eq!(s.svc.get(&r.id).unwrap().state.runs, 0);
+}
+
+#[tokio::test]
+async fn rules_and_state_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(FakeStore::default());
+    let rec = Arc::new(Recorder::default());
+    let mut ch = Channels::default();
+    ch.insert(rec.clone());
+    let open = || {
+        AlertService::open(
+            QueryEngine::new(store.clone(), QueryLimits::default()),
+            ch.clone(),
+            dir.path(),
+            DetectOptions::default(),
+        )
+        .unwrap()
+    };
+    let svc = open();
+    let r = svc.create(input(WINDOWED)).await.unwrap();
+    *store.rows.lock().unwrap() = 1;
+    svc.run_due(t("2026-11-27T03:00:00Z")).await;
+
+    let again = open();
+    let v = again.get(&r.id).unwrap();
+    assert_eq!(v.rule.name, "Failed logins");
+    assert_eq!(v.state.fires, 1);
+    assert_eq!(again.history().recent(5, None).unwrap().len(), 1);
+    again.delete(&r.id).unwrap();
+    assert!(open().list().is_empty());
+}
+
+#[tokio::test]
+async fn replace_keeps_window_position() {
+    let s = setup();
+    let r = s.svc.create(input(WINDOWED)).await.unwrap();
+    s.svc.run_due(t("2026-11-27T03:00:00Z")).await;
+    let mut i = input(WINDOWED);
+    i.name = "Renamed".into();
+    i.severity = Severity::Critical;
+    let r2 = s.svc.replace(&r.id, i).await.unwrap();
+    assert_eq!(r2.name, "Renamed");
+    assert_eq!(r2.created, r.created);
+    assert!(s.svc.get(&r.id).unwrap().state.last_window_end.is_some());
+    assert!(matches!(
+        s.svc.replace("missing", input(WINDOWED)).await,
+        Err(DetectError::NotFound(_))
+    ));
+}
