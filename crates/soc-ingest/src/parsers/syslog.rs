@@ -1,0 +1,251 @@
+//! Syslog parser for RFC 5424 and RFC 3164 (BSD) messages.
+
+use chrono::{DateTime, Datelike, NaiveDateTime, Utc};
+use soc_schema::{Event, ocsf};
+
+use super::{ParseError, Parser};
+
+pub struct SyslogParser;
+
+/// OCSF severity for a syslog severity (0 emerg .. 7 debug).
+fn severity(sev: u8) -> i32 {
+    match sev {
+        0 => ocsf::severity::FATAL,
+        1 | 2 => ocsf::severity::CRITICAL,
+        3 => ocsf::severity::HIGH,
+        4 => ocsf::severity::MEDIUM,
+        5 => ocsf::severity::LOW,
+        _ => ocsf::severity::INFORMATIONAL,
+    }
+}
+
+/// A parsed syslog line.
+#[derive(Debug, Default, PartialEq)]
+pub struct SyslogMessage {
+    pub facility: u8,
+    pub severity: u8,
+    pub time: Option<DateTime<Utc>>,
+    pub hostname: Option<String>,
+    pub app_name: Option<String>,
+    pub proc_id: Option<String>,
+    pub message: String,
+}
+
+fn nil(s: &str) -> Option<String> {
+    (s != "-" && !s.is_empty()).then(|| s.to_string())
+}
+
+/// Parses one syslog line.
+pub fn parse_line(line: &str, now: DateTime<Utc>) -> Result<SyslogMessage, ParseError> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let rest = line
+        .strip_prefix('<')
+        .ok_or_else(|| ParseError::new("missing <PRI>"))?;
+    let end = rest
+        .find('>')
+        .filter(|i| *i <= 3)
+        .ok_or_else(|| ParseError::new("bad <PRI>"))?;
+    let pri: u8 = rest[..end]
+        .parse()
+        .map_err(|_| ParseError::new("bad <PRI>"))?;
+    if pri > 191 {
+        return Err(ParseError::new("PRI out of range"));
+    }
+    let rest = &rest[end + 1..];
+    let mut msg = SyslogMessage {
+        facility: pri / 8,
+        severity: pri % 8,
+        ..Default::default()
+    };
+
+    if let Some(r) = rest.strip_prefix("1 ") {
+        // RFC 5424: VERSION SP TIMESTAMP SP HOSTNAME SP APP-NAME SP PROCID SP MSGID SP SD [SP MSG]
+        let mut parts = r.splitn(6, ' ');
+        let ts = parts.next().unwrap_or("-");
+        msg.time = DateTime::parse_from_rfc3339(ts)
+            .ok()
+            .map(|d| d.with_timezone(&Utc));
+        msg.hostname = parts.next().and_then(nil);
+        msg.app_name = parts.next().and_then(nil);
+        msg.proc_id = parts.next().and_then(nil);
+        let _msgid = parts.next();
+        let tail = parts.next().unwrap_or("");
+        msg.message = skip_structured_data(tail)
+            .trim_start_matches('\u{feff}')
+            .to_string();
+    } else {
+        // RFC 3164: "Mmm dd hh:mm:ss HOST TAG[pid]: MSG"
+        if rest.len() >= 16 {
+            let ts = &rest[..15];
+            let with_year = format!("{} {}", now.year(), ts);
+            if let Ok(t) = NaiveDateTime::parse_from_str(&with_year, "%Y %b %e %H:%M:%S") {
+                let mut t = t.and_utc();
+                // A December line read in January belongs to last year.
+                if t > now + chrono::Duration::days(1)
+                    && let Some(prev) = t.with_year(now.year() - 1)
+                {
+                    t = prev;
+                }
+                msg.time = Some(t);
+                let r = rest[16..].trim_start();
+                let (host, r) = r.split_once(' ').unwrap_or((r, ""));
+                msg.hostname = nil(host);
+                let (tag, body) = match r.split_once(": ") {
+                    Some((tag, body)) if !tag.contains(' ') => (Some(tag), body),
+                    _ => (None, r),
+                };
+                if let Some(tag) = tag {
+                    match tag.split_once('[') {
+                        Some((app, pid)) => {
+                            msg.app_name = nil(app);
+                            msg.proc_id = nil(pid.trim_end_matches(']'));
+                        }
+                        None => msg.app_name = nil(tag),
+                    }
+                }
+                msg.message = body.to_string();
+                return Ok(msg);
+            }
+        }
+        msg.message = rest.to_string();
+    }
+    Ok(msg)
+}
+
+fn skip_structured_data(s: &str) -> &str {
+    if let Some(r) = s.strip_prefix("- ") {
+        return r;
+    }
+    if s == "-" {
+        return "";
+    }
+    if !s.starts_with('[') {
+        return s;
+    }
+    // Skip [..][..] elements, honouring \] escapes.
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i] == b'[' {
+        i += 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b']' => {
+                    i += 1;
+                    break;
+                }
+                _ => i += 1,
+            }
+        }
+    }
+    s[i.min(s.len())..].trim_start()
+}
+
+impl Parser for SyslogParser {
+    fn source_type(&self) -> &'static str {
+        "syslog"
+    }
+
+    fn parse(&self, source_name: &str, record: &str) -> Result<Vec<Event>, ParseError> {
+        let now = Utc::now();
+        let m = parse_line(record, now)?;
+        let mut e = Event::new(m.time.unwrap_or(now), source_name, self.source_type());
+        e.severity_id = severity(m.severity);
+        e.device_hostname = m.hostname;
+        e.product_name = m.app_name.clone();
+        e.message = Some(m.message);
+        let mut extra = serde_json::Map::new();
+        extra.insert("facility".into(), m.facility.into());
+        extra.insert("syslog_severity".into(), m.severity.into());
+        if let Some(p) = m.proc_id {
+            extra.insert("proc_id".into(), p.into());
+        }
+        // Linux auth logs: classify sshd logins as OCSF Authentication.
+        if m.app_name.as_deref() == Some("sshd")
+            && let Some((status, user, ip)) = e.message.as_deref().and_then(sshd_login)
+        {
+            e = e.with_class(ocsf::class::AUTHENTICATION, ocsf::activity::LOGON);
+            e.status = Some(status.into());
+            e.actor_user_name = Some(user);
+            e.src_endpoint_ip = Some(ip);
+        }
+        e.unmapped = Some(serde_json::Value::Object(extra));
+        e.raw_data = Some(record.to_string());
+        Ok(vec![e])
+    }
+}
+
+/// "Accepted password for bob from 10.0.0.1 port 22 ssh2" and
+/// "Failed password for invalid user bob from 10.0.0.1 port 22 ssh2".
+fn sshd_login(msg: &str) -> Option<(&'static str, String, String)> {
+    let (status, rest) = if let Some(r) = msg.strip_prefix("Accepted ") {
+        ("Success", r)
+    } else {
+        ("Failure", msg.strip_prefix("Failed ")?)
+    };
+    let (_, after_for) = rest.split_once(" for ")?;
+    let after_for = after_for.strip_prefix("invalid user ").unwrap_or(after_for);
+    let (user, after_user) = after_for.split_once(" from ")?;
+    let ip = after_user.split_whitespace().next()?;
+    Some((status, user.to_string(), ip.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn parses_rfc5424() {
+        let now = Utc::now();
+        let m = parse_line(
+            r#"<34>1 2026-11-26T10:00:00.003Z web1 su 77 ID47 [exampleSDID@32473 iut="3" eventSource="App\]x"] 'su root' failed"#,
+            now,
+        )
+        .unwrap();
+        assert_eq!(m.facility, 4);
+        assert_eq!(m.severity, 2);
+        assert_eq!(m.hostname.as_deref(), Some("web1"));
+        assert_eq!(m.app_name.as_deref(), Some("su"));
+        assert_eq!(m.message, "'su root' failed");
+        assert_eq!(m.time.unwrap().timestamp_millis() % 1000, 3);
+    }
+
+    #[test]
+    fn parses_rfc3164() {
+        let now = Utc.with_ymd_and_hms(2026, 11, 26, 12, 0, 0).unwrap();
+        let m = parse_line("<38>Nov 26 10:01:02 web1 sshd[123]: Accepted password for bob from 10.0.0.9 port 51000 ssh2", now).unwrap();
+        assert_eq!(m.hostname.as_deref(), Some("web1"));
+        assert_eq!(m.app_name.as_deref(), Some("sshd"));
+        assert_eq!(m.proc_id.as_deref(), Some("123"));
+        assert_eq!(
+            m.time.unwrap(),
+            Utc.with_ymd_and_hms(2026, 11, 26, 10, 1, 2).unwrap()
+        );
+    }
+
+    #[test]
+    fn december_line_in_january_is_last_year() {
+        let now = Utc.with_ymd_and_hms(2027, 1, 1, 0, 5, 0).unwrap();
+        let m = parse_line("<13>Dec 31 23:59:00 h app: hi", now).unwrap();
+        assert_eq!(m.time.unwrap().year(), 2026);
+    }
+
+    #[test]
+    fn sshd_login_becomes_authentication() {
+        let ev = SyslogParser
+            .parse("syslog", "<38>Nov 26 10:01:02 web1 sshd[123]: Failed password for invalid user admin from 203.0.113.5 port 4242 ssh2")
+            .unwrap();
+        let e = &ev[0];
+        assert_eq!(e.class_uid, ocsf::class::AUTHENTICATION);
+        assert_eq!(e.status.as_deref(), Some("Failure"));
+        assert_eq!(e.actor_user_name.as_deref(), Some("admin"));
+        assert_eq!(e.src_endpoint_ip.as_deref(), Some("203.0.113.5"));
+    }
+
+    #[test]
+    fn rejects_garbage() {
+        assert!(parse_line("hello", Utc::now()).is_err());
+        assert!(parse_line("<999>x", Utc::now()).is_err());
+    }
+}
