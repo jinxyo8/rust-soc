@@ -1,0 +1,289 @@
+//! Wires the modules into one server. Each module is switched on by its
+//! config section; add-ons register extra sources, parsers or stores here.
+
+pub mod config;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use anyhow::Context;
+use serde_json::json;
+use soc_ai::{AskMode, AskOptions, OpenAiCompatible, OpenAiConfig};
+use soc_api::{AppState, AuditLog, SavedSearches};
+use soc_ingest::context::EnvSecrets;
+use soc_ingest::{
+    Checkpoints, DeadLetter, EventSink, SourceContext, SourceMetrics, SourceRegistry,
+};
+use soc_pipeline::{Pipeline, PipelineOptions};
+use soc_query::{QueryEngine, QueryLimits};
+use soc_store::Store;
+use soc_store::greptime::{GreptimeConfig, GreptimeStore};
+use soc_store::local::LocalStore;
+use soc_wal::{Wal, WalOptions};
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+
+pub use config::Config;
+
+/// A running server.
+pub struct Server {
+    pub addr: SocketAddr,
+    pub shutdown: CancellationToken,
+    tasks: JoinSet<()>,
+}
+
+impl Server {
+    /// Stops sources first, then lets the pipeline drain the WAL.
+    pub async fn stop(mut self) {
+        self.shutdown.cancel();
+        while self.tasks.join_next().await.is_some() {}
+    }
+
+    /// Waits until every task ends (after `shutdown` is cancelled).
+    pub async fn wait(mut self) {
+        while self.tasks.join_next().await.is_some() {}
+    }
+}
+
+fn build_store(cfg: &Config) -> anyhow::Result<Arc<dyn Store>> {
+    Ok(match cfg.store.backend {
+        config::Backend::Local => Arc::new(LocalStore::new(cfg.data_dir.join("store"))),
+        config::Backend::Greptimedb => {
+            let mut g = GreptimeConfig::default();
+            if let Some(u) = &cfg.store.url {
+                g.url = u.clone();
+            }
+            if let Some(d) = &cfg.store.database {
+                g.database = d.clone();
+            }
+            g.username = cfg.store.username.clone();
+            g.password = cfg
+                .store
+                .password_env
+                .as_ref()
+                .and_then(|e| std::env::var(e).ok());
+            Arc::new(GreptimeStore::new(g)?)
+        }
+    })
+}
+
+/// Starts every module and returns once the API is listening.
+pub async fn start(cfg: Config) -> anyhow::Result<Server> {
+    std::fs::create_dir_all(&cfg.data_dir)
+        .with_context(|| format!("creating {}", cfg.data_dir.display()))?;
+    let shutdown = CancellationToken::new();
+    let mut tasks = JoinSet::new();
+
+    // Storage.
+    let store = build_store(&cfg)?;
+    store
+        .init()
+        .await
+        .with_context(|| format!("initializing {} store", store.name()))?;
+
+    // WAL and pipeline.
+    let wal = Wal::open(
+        cfg.data_dir.join("wal"),
+        WalOptions {
+            segment_bytes: cfg.wal.segment_bytes,
+            sync: cfg.wal.sync,
+        },
+    )
+    .context("opening WAL")?;
+    let pipeline = Pipeline::new(
+        wal.clone(),
+        store.clone(),
+        PipelineOptions {
+            batch_size: cfg.pipeline.batch_size.max(1),
+            flush_interval: Duration::from_millis(cfg.pipeline.flush_interval_ms),
+            ..Default::default()
+        },
+    );
+    let pipeline_metrics = pipeline.metrics();
+    // The pipeline stops after sources, so it drains what they wrote.
+    let pipeline_stop = CancellationToken::new();
+    {
+        let stop = pipeline_stop.clone();
+        tasks.spawn(pipeline.run(stop));
+    }
+
+    // Retention for the local backend.
+    if cfg.store.backend == config::Backend::Local {
+        let local = LocalStore::new(cfg.data_dir.join("store"));
+        let days = cfg.store.retention_days.unwrap_or(30);
+        let stop = shutdown.clone();
+        tasks.spawn(async move {
+            loop {
+                match local.apply_retention(days, chrono::Utc::now()) {
+                    Ok(n) if n > 0 => tracing::info!(days_removed = n, "retention applied"),
+                    Err(e) => tracing::warn!(error = %e, "retention failed"),
+                    _ => {}
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(3600)) => {}
+                    _ = stop.cancelled() => return,
+                }
+            }
+        });
+    }
+
+    // Sources.
+    let registry = SourceRegistry::with_builtins();
+    let checkpoints = Checkpoints::open(cfg.data_dir.join("checkpoints.json"))?;
+    let dead_letter = DeadLetter::new(cfg.data_dir.join("dead_letter"));
+    let sink = EventSink::new(wal.clone());
+    let secrets = Arc::new(EnvSecrets);
+    let mut source_metrics: Vec<(String, Arc<SourceMetrics>)> = Vec::new();
+    let mut source_tasks = JoinSet::new();
+    for sc in cfg.sources.iter().filter(|s| s.enabled) {
+        let source = registry
+            .build(sc)
+            .with_context(|| format!("source {}", sc.name))?;
+        let metrics = Arc::new(SourceMetrics::default());
+        source_metrics.push((sc.name.clone(), metrics.clone()));
+        let ctx = SourceContext {
+            source_name: sc.name.clone(),
+            out: sink.with_metrics(metrics.clone()),
+            checkpoints: checkpoints.clone(),
+            secrets: secrets.clone(),
+            metrics,
+            dead_letter: dead_letter.clone(),
+            shutdown: shutdown.clone(),
+        };
+        let name = sc.name.clone();
+        source_tasks.spawn(async move {
+            if let Err(e) = source.run(ctx).await {
+                tracing::error!(source = %name, error = %e, "source stopped with an error");
+            }
+        });
+    }
+    {
+        let stop = shutdown.clone();
+        let pipeline_stop = pipeline_stop.clone();
+        tasks.spawn(async move {
+            stop.cancelled().await;
+            while source_tasks.join_next().await.is_some() {}
+            pipeline_stop.cancel();
+        });
+    }
+
+    // Query and AI.
+    let engine = QueryEngine::new(
+        store.clone(),
+        QueryLimits {
+            max_rows: cfg.query.max_rows,
+            max_range: Duration::from_secs(cfg.query.max_range_days * 86_400),
+            timeout: Duration::from_secs(cfg.query.timeout_secs),
+        },
+    );
+    let audit = AuditLog::new(cfg.data_dir.join("audit.jsonl"));
+    let ask = match &cfg.ai {
+        Some(ai) => {
+            let key = std::env::var(&ai.api_key_env)
+                .ok()
+                .filter(|k| !k.is_empty());
+            if key.is_none() && ai.external {
+                tracing::warn!(env = %ai.api_key_env, "AI key not set; ask mode may be refused by the provider");
+            }
+            let provider = OpenAiCompatible::new(OpenAiConfig {
+                base_url: ai.base_url.clone(),
+                model: ai.model.clone(),
+                api_key: key,
+                timeout: Duration::from_secs(ai.timeout_secs),
+                external: ai.external,
+            })?;
+            Some(Arc::new(AskMode::new(
+                Arc::new(provider),
+                Arc::new(audit.clone()),
+                AskOptions {
+                    mask_fields: ai.mask_fields,
+                    ..Default::default()
+                },
+            )))
+        }
+        None => None,
+    };
+
+    // Health.
+    let health = {
+        let wal = wal.clone();
+        let store_name = store.name();
+        let pm = pipeline_metrics.clone();
+        let dl = dead_letter.clone();
+        Arc::new(move || {
+            let w = wal.stats();
+            let sources: serde_json::Map<String, serde_json::Value> = source_metrics
+                .iter()
+                .map(|(n, m)| {
+                    let last_event = m.last_event_time_ms.load(Ordering::Relaxed);
+                    let last_recv = m.last_received_ms.load(Ordering::Relaxed);
+                    (
+                        n.clone(),
+                        json!({
+                            "events": m.events.load(Ordering::Relaxed),
+                            "bytes": m.bytes.load(Ordering::Relaxed),
+                            "parse_errors": m.parse_errors.load(Ordering::Relaxed),
+                            "errors": m.errors.load(Ordering::Relaxed),
+                            "lag_ms": if last_event > 0 { last_recv - last_event } else { 0 },
+                        }),
+                    )
+                })
+                .collect();
+            json!({
+                "status": "ok",
+                "store": store_name,
+                "wal": { "next_seq": w.next_seq, "committed": w.committed, "segments": w.segments,
+                         "backlog": w.next_seq.saturating_sub(w.committed + 1) },
+                "pipeline": {
+                    "events_written": pm.events_written.load(Ordering::Relaxed),
+                    "batches_written": pm.batches_written.load(Ordering::Relaxed),
+                    "store_errors": pm.store_errors.load(Ordering::Relaxed),
+                    "decode_errors": pm.decode_errors.load(Ordering::Relaxed),
+                },
+                "dead_letter": dl.count(),
+                "sources": sources,
+            })
+        })
+    };
+
+    // API.
+    let api_token = std::env::var(&cfg.api.token_env)
+        .ok()
+        .filter(|t| !t.is_empty());
+    if api_token.is_none() {
+        tracing::warn!("no API token set ({}); the API is open", cfg.api.token_env);
+    }
+    let state = AppState {
+        engine,
+        ask,
+        http_sources: registry.http_receivers(),
+        saved: SavedSearches::open(cfg.data_dir.join("saved_searches.json"))?,
+        audit,
+        health,
+        api_token,
+    };
+    let listener = tokio::net::TcpListener::bind(&cfg.api.listen)
+        .await
+        .with_context(|| format!("binding {}", cfg.api.listen))?;
+    let addr = listener.local_addr()?;
+    let app = soc_api::router(state);
+    {
+        let stop = shutdown.clone();
+        tasks.spawn(async move {
+            let r = axum::serve(listener, app)
+                .with_graceful_shutdown(async move { stop.cancelled().await })
+                .await;
+            if let Err(e) = r {
+                tracing::error!(error = %e, "API server failed");
+            }
+        });
+    }
+    tracing::info!(%addr, store = store.name(), "rust-soc started");
+    Ok(Server {
+        addr,
+        shutdown,
+        tasks,
+    })
+}

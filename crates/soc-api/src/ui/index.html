@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rust-soc search</title>
+<style>
+  :root { --bg:#fafafa; --fg:#1d1d1f; --muted:#6b6b70; --line:#dcdce0; --accent:#2457c5; --err:#b3261e; --card:#fff; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#141416; --fg:#ececef; --muted:#9a9aa2; --line:#34343a; --accent:#7ea2ff; --err:#ff8a80; --card:#1c1c1f; } }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.5 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; background:var(--bg); color:var(--fg); }
+  header { padding:12px 16px; border-bottom:1px solid var(--line); display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+  header h1 { font-size:16px; margin:0; }
+  header input { margin-left:auto; width:220px; }
+  main { display:grid; grid-template-columns: 1fr 260px; gap:16px; padding:16px; }
+  @media (max-width: 800px) { main { grid-template-columns: 1fr; } }
+  section, aside { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:12px; min-width:0; }
+  input, textarea, button { font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:6px 8px; }
+  textarea { width:100%; font-family: ui-monospace, Menlo, Consolas, monospace; min-height:120px; }
+  button { cursor:pointer; background:var(--accent); color:#fff; border-color:var(--accent); }
+  button.secondary { background:transparent; color:var(--accent); }
+  .row { display:flex; gap:8px; margin:8px 0; flex-wrap:wrap; }
+  .row input { flex:1; min-width:200px; }
+  .muted { color:var(--muted); font-size:12px; }
+  .err { color:var(--err); white-space:pre-wrap; }
+  .table-wrap { overflow:auto; max-height:60vh; border:1px solid var(--line); border-radius:6px; margin-top:8px; }
+  table { border-collapse:collapse; width:100%; font-size:13px; }
+  th, td { text-align:left; padding:4px 8px; border-bottom:1px solid var(--line); white-space:nowrap; max-width:420px; overflow:hidden; text-overflow:ellipsis; }
+  th { position:sticky; top:0; background:var(--card); }
+  ul { list-style:none; padding:0; margin:0; }
+  li { padding:6px 0; border-bottom:1px solid var(--line); display:flex; justify-content:space-between; gap:6px; }
+  li a { color:var(--accent); cursor:pointer; overflow:hidden; text-overflow:ellipsis; }
+</style>
+</head>
+<body>
+<header>
+  <h1>rust-soc</h1>
+  <span class="muted">Ask your logs / 向日志提问</span>
+  <input id="token" type="password" placeholder="API token (optional) / API 令牌">
+</header>
+<main>
+  <section>
+    <div class="row">
+      <input id="question" placeholder="Ask in English or Chinese, e.g. Who created access keys this week? / 本周谁创建了访问密钥？">
+      <button id="ask">Ask / 提问</button>
+    </div>
+    <div class="muted">The AI writes SQL. Review or edit it, then run it. / AI 生成 SQL，请检查或修改后再执行。</div>
+    <textarea id="sql" spellcheck="false">SELECT time, source_type, actor_user_name, api_operation, src_endpoint_ip, message
+FROM events
+WHERE time > now() - INTERVAL '1 hour'
+ORDER BY time DESC
+LIMIT 100</textarea>
+    <div class="row">
+      <button id="run">Run / 执行</button>
+      <button id="save" class="secondary">Save / 保存</button>
+      <span id="status" class="muted"></span>
+    </div>
+    <div id="error" class="err"></div>
+    <div class="table-wrap"><table id="results"></table></div>
+  </section>
+  <aside>
+    <strong>Saved searches / 已保存的搜索</strong>
+    <ul id="saved"></ul>
+  </aside>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+try { $("token").value = localStorage.getItem("soc_token") || ""; } catch (_) {}
+$("token").addEventListener("change", () => { try { localStorage.setItem("soc_token", $("token").value); } catch (_) {} });
+
+async function api(method, path, body) {
+  const headers = { "Content-Type": "application/json" };
+  const t = $("token").value.trim();
+  if (t) headers["Authorization"] = "Bearer " + t;
+  const r = await fetch("/api/v1" + path, { method, headers, body: body ? JSON.stringify(body) : undefined });
+  if (r.status === 204) return null;
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || r.statusText);
+  return data;
+}
+
+function showError(e) { $("error").textContent = e ? String(e.message || e) : ""; }
+
+function render(out) {
+  const t = $("results");
+  t.replaceChildren();
+  const head = t.createTHead().insertRow();
+  for (const c of out.columns) { const th = document.createElement("th"); th.textContent = c.name; head.appendChild(th); }
+  const body = t.createTBody();
+  for (const row of out.rows) {
+    const tr = body.insertRow();
+    for (const v of row) { const td = tr.insertCell(); td.textContent = v === null ? "" : (typeof v === "object" ? JSON.stringify(v) : v); td.title = td.textContent; }
+  }
+  $("status").textContent = `${out.rows.length} rows${out.truncated ? " (truncated / 已截断)" : ""} · ${out.elapsed_ms} ms`;
+}
+
+$("ask").onclick = async () => {
+  showError(); $("status").textContent = "Asking… / 生成中…";
+  try { const r = await api("POST", "/ask", { question: $("question").value }); $("sql").value = r.sql; $("status").textContent = "SQL ready, review and run / SQL 已生成"; }
+  catch (e) { showError(e); $("status").textContent = ""; }
+};
+$("question").addEventListener("keydown", (e) => { if (e.key === "Enter") $("ask").click(); });
+
+$("run").onclick = async () => {
+  showError(); $("status").textContent = "Running… / 执行中…";
+  try { render(await api("POST", "/query", { sql: $("sql").value })); }
+  catch (e) { showError(e); $("status").textContent = ""; }
+};
+
+$("save").onclick = async () => {
+  const name = prompt("Name / 名称");
+  if (!name) return;
+  showError();
+  try { await api("POST", "/saved-searches", { name, sql: $("sql").value }); loadSaved(); }
+  catch (e) { showError(e); }
+};
+
+async function loadSaved() {
+  const ul = $("saved");
+  try {
+    const items = await api("GET", "/saved-searches");
+    ul.replaceChildren();
+    for (const s of items) {
+      const li = document.createElement("li");
+      const a = document.createElement("a"); a.textContent = s.name; a.title = s.sql; a.onclick = () => { $("sql").value = s.sql; };
+      const del = document.createElement("button"); del.className = "secondary"; del.textContent = "×";
+      del.onclick = async () => { await api("DELETE", "/saved-searches/" + s.id).catch(showError); loadSaved(); };
+      li.append(a, del); ul.appendChild(li);
+    }
+    if (!items.length) ul.innerHTML = '<li class="muted">None yet / 暂无</li>';
+  } catch (e) { ul.innerHTML = ""; }
+}
+loadSaved();
+</script>
+</body>
+</html>

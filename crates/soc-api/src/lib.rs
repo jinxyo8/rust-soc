@@ -1,1 +1,262 @@
-//! Versioned REST API (/api/v1).
+//! Versioned REST API (`/api/v1`) and the built-in search page.
+//!
+//! | Method | Path | Purpose |
+//! |---|---|---|
+//! | GET | `/` | Search page (ask, SQL editor, results, saved searches) |
+//! | GET | `/api/v1/health` | Store, WAL, pipeline and source status |
+//! | GET | `/api/v1/catalog` | Tables and fields |
+//! | POST | `/api/v1/query` | Check and run SQL `{ "sql": ... }` |
+//! | POST | `/api/v1/query/check` | Check SQL without running it |
+//! | POST | `/api/v1/ask` | Question to SQL `{ "question": ... }`; does not run it |
+//! | GET/POST | `/api/v1/saved-searches` | List or save a search (SQL only) |
+//! | DELETE | `/api/v1/saved-searches/{id}` | Delete a saved search |
+//! | POST | `/api/v1/ingest/{source}` | Push events to an HTTP source |
+//!
+//! When an API token is configured, every `/api/v1` route except `health`
+//! and `ingest` (which uses per-source tokens) needs
+//! `Authorization: Bearer <token>`. Local accounts with MFA replace this.
+
+pub mod audit;
+pub mod saved;
+
+use std::sync::Arc;
+
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use soc_ai::{AiError, AskMode};
+use soc_ingest::sources::http::HttpReceivers;
+use soc_query::{QueryEngine, QueryError};
+
+pub use audit::AuditLog;
+pub use saved::{SavedSearch, SavedSearches};
+
+/// Supplies the health page with status from modules the API does not own.
+pub type HealthFn = Arc<dyn Fn() -> Value + Send + Sync>;
+
+/// Shared state for handlers.
+#[derive(Clone)]
+pub struct AppState {
+    pub engine: QueryEngine,
+    pub ask: Option<Arc<AskMode>>,
+    pub http_sources: HttpReceivers,
+    pub saved: SavedSearches,
+    pub audit: AuditLog,
+    pub health: HealthFn,
+    pub api_token: Option<String>,
+}
+
+/// API errors as `{ "error": "..." }` with a fitting status.
+pub struct ApiError(StatusCode, String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({ "error": self.1 }))).into_response()
+    }
+}
+
+impl From<QueryError> for ApiError {
+    fn from(e: QueryError) -> Self {
+        let status = match e {
+            QueryError::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
+            QueryError::Execution(_) => StatusCode::BAD_GATEWAY,
+            _ => StatusCode::BAD_REQUEST,
+        };
+        ApiError(status, e.to_string())
+    }
+}
+
+type ApiResult<T> = Result<Json<T>, ApiError>;
+
+/// Builds the router.
+pub fn router(state: AppState) -> Router {
+    let protected = Router::new()
+        .route("/catalog", get(catalog))
+        .route("/query", post(run_query))
+        .route("/query/check", post(check_query))
+        .route("/ask", post(ask))
+        .route("/saved-searches", get(list_saved).post(create_saved))
+        .route("/saved-searches/{id}", delete(delete_saved))
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
+    let open = Router::new()
+        .route("/health", get(health))
+        .route("/ingest/{source}", post(ingest));
+    Router::new()
+        .route("/", get(index))
+        .nest("/api/v1", protected.merge(open))
+        .with_state(state)
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+}
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+            == 0
+}
+
+async fn require_token(
+    State(s): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    if let Some(token) = &s.api_token
+        && !bearer(req.headers()).is_some_and(|b| ct_eq(b, token))
+    {
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "missing or wrong API token".into(),
+        ));
+    }
+    Ok(next.run(req).await)
+}
+
+async fn index() -> impl IntoResponse {
+    Html(include_str!("ui/index.html"))
+}
+
+async fn health(State(s): State<AppState>) -> Json<Value> {
+    Json((s.health)())
+}
+
+async fn catalog(State(s): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "schema_version": soc_schema::SCHEMA_VERSION,
+        "tables": [{ "name": soc_schema::EVENTS_TABLE, "fields": s.engine.catalog().fields() }],
+        "ai_enabled": s.ask.is_some(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct SqlBody {
+    sql: String,
+}
+
+async fn run_query(State(s): State<AppState>, Json(b): Json<SqlBody>) -> ApiResult<Value> {
+    let out = s.engine.run(&b.sql).await;
+    s.audit
+        .record("query", None, json!({ "sql": b.sql, "ok": out.is_ok() }));
+    Ok(Json(serde_json::to_value(out?).expect("output serializes")))
+}
+
+async fn check_query(State(s): State<AppState>, Json(b): Json<SqlBody>) -> ApiResult<Value> {
+    let q = s.engine.check(&b.sql).await?;
+    Ok(Json(serde_json::to_value(q).expect("query serializes")))
+}
+
+#[derive(Deserialize)]
+struct AskBody {
+    question: String,
+}
+
+async fn ask(State(s): State<AppState>, Json(b): Json<AskBody>) -> ApiResult<Value> {
+    let Some(ask) = &s.ask else {
+        return Err(ApiError(
+            StatusCode::NOT_IMPLEMENTED,
+            "no AI model is configured; use the SQL editor".into(),
+        ));
+    };
+    match ask.ask(&b.question, &s.engine, None).await {
+        Ok(r) => Ok(Json(serde_json::to_value(r).expect("result serializes"))),
+        Err(AiError::Provider(e)) => Err(ApiError(
+            StatusCode::BAD_GATEWAY,
+            format!("AI provider error: {e}"),
+        )),
+        Err(e) => Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, e.to_string())),
+    }
+}
+
+async fn list_saved(State(s): State<AppState>) -> Json<Vec<SavedSearch>> {
+    Json(s.saved.list())
+}
+
+#[derive(Deserialize)]
+struct SaveBody {
+    name: String,
+    sql: String,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+async fn create_saved(
+    State(s): State<AppState>,
+    Json(b): Json<SaveBody>,
+) -> Result<(StatusCode, Json<SavedSearch>), ApiError> {
+    if b.name.trim().is_empty() {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "name is required".into()));
+    }
+    // Saved searches hold SQL that passes the same checks as a live query.
+    let checked = s.engine.check(&b.sql).await?;
+    let saved = s
+        .saved
+        .add(b.name.trim(), &checked.sql, b.description)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    s.audit.record(
+        "saved_search.create",
+        None,
+        json!({ "id": saved.id, "name": saved.name }),
+    );
+    Ok((StatusCode::CREATED, Json(saved)))
+}
+
+async fn delete_saved(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    match s.saved.remove(&id) {
+        Ok(true) => {
+            s.audit
+                .record("saved_search.delete", None, json!({ "id": id }));
+            Ok(StatusCode::NO_CONTENT)
+        }
+        Ok(false) => Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "no such saved search".into(),
+        )),
+        Err(e) => Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    }
+}
+
+async fn ingest(
+    State(s): State<AppState>,
+    Path(source): Path<String>,
+    headers: HeaderMap,
+    body: String,
+) -> ApiResult<Value> {
+    let Some(r) = s.http_sources.get(&source) else {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("no HTTP source named {source}"),
+        ));
+    };
+    if !r.authorize(bearer(&headers)) {
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "missing or wrong source token".into(),
+        ));
+    }
+    // The reply is sent only after the WAL stored the events.
+    let summary = r
+        .ingest(&body)
+        .await
+        .map_err(|e| ApiError(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
+    Ok(Json(
+        serde_json::to_value(summary).expect("summary serializes"),
+    ))
+}
+
+#[cfg(test)]
+mod tests;

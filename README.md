@@ -38,12 +38,58 @@ An open-source security operations platform written in Rust: a SIEM first, growi
                    └──────── soc-schema (shared by all) ─────────
 ```
 
-### Build and run
+### Quick start
+
+With Docker (GreptimeDB plus rust-soc):
+
+```sh
+export SOC_API_TOKEN=$(openssl rand -hex 16)
+export SOC_AI_API_KEY=sk-...        # optional: DeepSeek or another OpenAI-compatible API
+docker compose up -d
+open http://localhost:8080          # search page; paste the API token at the top
+```
+
+From source, with the local Parquet store:
 
 ```sh
 cargo test --workspace
 cargo run -p soc-server -- --config config/soc.example.toml
 ```
+
+Send logs:
+
+- **Syslog:** UDP port 5514 (RFC 5424 and RFC 3164).
+- **Vector** (Linux, Docker, Kubernetes): see `deploy/vector.toml`; it posts JSON lines to `/api/v1/ingest/vector`.
+- **Any app:** `curl -X POST localhost:8080/api/v1/ingest/http_json --data-binary @events.jsonl`
+- **Cloud buckets** (CloudTrail, AWS WAF, GCP logs in Cloud Storage): an `object_store` source in the config, see `config/soc.example.toml`.
+
+Ask a question, or write SQL:
+
+```sh
+curl -H "Authorization: Bearer $SOC_API_TOKEN" -d '{"question":"本周谁创建了访问密钥？"}' \
+     -H 'content-type: application/json' localhost:8080/api/v1/ask
+curl -H "Authorization: Bearer $SOC_API_TOKEN" -H 'content-type: application/json' \
+     -d "{\"sql\":\"SELECT actor_user_name, count(*) FROM events WHERE api_operation = 'CreateAccessKey' AND time > now() - INTERVAL '7 days' GROUP BY 1\"}" \
+     localhost:8080/api/v1/query
+```
+
+Every query needs a time range on `time`, is read-only, and is capped in rows and run time.
+
+### Phase 1 status
+
+| Item | Status |
+|---|---|
+| OCSF schema, WAL with crash recovery, pipeline | Done |
+| GreptimeDB store, local Parquet store | Done |
+| Syslog, HTTP and Vector input | Done |
+| Bucket source (S3, GCS) with polling and backfill | Done |
+| CloudTrail, AWS WAF, Cloud Armor, GCP audit parsers | Done |
+| Guarded SQL, AI ask mode with masking, saved searches, search page | Done |
+| SQS and Pub/Sub notifications for bucket sources | Next |
+| M365 audit connector | Next |
+| Scheduled-query alerts (email, webhook) | Next |
+| Local accounts, MFA, encrypted secrets | Next |
+| VRL parsers, charts in the search page | Next |
 
 ### Roadmap
 
@@ -85,12 +131,48 @@ Server crates: AGPL-3.0. `soc-schema` (the SDK contract): Apache-2.0. Add-ons fo
 | `soc-api` | `/api/v1` 下的 REST API |
 | `soc-server` | 服务端可执行程序 |
 
-### 构建与运行
+### 快速开始
+
+使用 Docker（GreptimeDB 加 rust-soc）：
+
+```sh
+export SOC_API_TOKEN=$(openssl rand -hex 16)
+export SOC_AI_API_KEY=sk-...        # 可选：DeepSeek 或其他兼容 OpenAI 的 API
+docker compose up -d
+open http://localhost:8080          # 搜索页面；在顶部填入 API 令牌
+```
+
+从源码运行（使用本地 Parquet 存储）：
 
 ```sh
 cargo test --workspace
 cargo run -p soc-server -- --config config/soc.example.toml
 ```
+
+发送日志：
+
+- **Syslog：** UDP 5514 端口（RFC 5424 与 RFC 3164）。
+- **Vector**（Linux、Docker、Kubernetes）：见 `deploy/vector.toml`，以 JSON 行格式发送到 `/api/v1/ingest/vector`。
+- **任意应用：** `curl -X POST localhost:8080/api/v1/ingest/http_json --data-binary @events.jsonl`
+- **云存储桶**（CloudTrail、AWS WAF、导出到 Cloud Storage 的 GCP 日志）：在配置中添加 `object_store` 数据源，见 `config/soc.example.toml`。
+
+提问或直接写 SQL：见上方英文部分的 `curl` 示例。每条查询都必须在 `time` 字段上指定时间范围，只读，并限制返回行数和执行时间。
+
+### 第一阶段进度
+
+| 项目 | 状态 |
+|---|---|
+| OCSF 模式、带崩溃恢复的 WAL、管道 | 已完成 |
+| GreptimeDB 存储、本地 Parquet 存储 | 已完成 |
+| Syslog、HTTP 与 Vector 接入 | 已完成 |
+| 存储桶数据源（S3、GCS），支持轮询和历史回填 | 已完成 |
+| CloudTrail、AWS WAF、Cloud Armor、GCP 审计日志解析器 | 已完成 |
+| 受保护的 SQL、带脱敏的 AI 提问模式、保存搜索、搜索页面 | 已完成 |
+| 存储桶数据源的 SQS 与 Pub/Sub 通知 | 下一步 |
+| M365 审计日志连接器 | 下一步 |
+| 定时查询告警（邮件、Webhook） | 下一步 |
+| 本地账号、MFA、加密密钥存储 | 下一步 |
+| VRL 解析器、搜索页面图表 | 下一步 |
 
 ### 路线图
 

@@ -1,0 +1,20 @@
+{"q":"Who created AWS access keys in the last 7 days?","expect":"alice"}
+{"q":"过去 7 天谁创建了 AWS 访问密钥？","expect":"alice"}
+{"q":"How many requests did our WAFs (AWS WAF and Cloud Armor) block in the last 7 days?","expect":2}
+{"q":"过去 7 天 WAF（AWS WAF 和 Cloud Armor）一共拦截了多少请求？","expect":2}
+{"q":"Which user had failed AWS console logins in the last 7 days?","expect":"bob"}
+{"q":"过去 7 天哪个用户的 AWS 控制台登录失败了？","expect":"bob"}
+{"q":"Which client IP did AWS WAF block in the last week?","expect":"198.51.100.7"}
+{"q":"上周 AWS WAF 拦截了哪个客户端 IP？","expect":"198.51.100.7"}
+{"q":"Who created a GCP service account key in the last 7 days?","expect":"ops@example.com"}
+{"q":"过去 7 天谁创建了 GCP 服务账号密钥？","expect":"ops@example.com"}
+{"q":"Which user tried to delete an S3 bucket and failed in the last 7 days?","expect":"deploy-bot"}
+{"q":"过去 7 天谁尝试删除 S3 存储桶但失败了？","expect":"deploy-bot"}
+{"q":"How many CloudTrail events were there in the last 7 days?","expect":3}
+{"q":"过去 7 天有多少条 CloudTrail 事件？","expect":3}
+{"q":"Which GCP project had Cloud Armor denials in the last 7 days?","expect":"my-project"}
+{"q":"过去 7 天哪个 GCP 项目有 Cloud Armor 拒绝记录？","expect":"my-project"}
+{"q":"What user agent did the request blocked by AWS WAF use in the last 7 days?","expect":"sqlmap/1.7"}
+{"q":"过去 7 天被 AWS WAF 拦截的请求使用了什么 User-Agent？","expect":"sqlmap/1.7"}
+{"q":"How many distinct source IPs appear in CloudTrail in the last 7 days?","expect":3}
+{"q":"过去 7 天 CloudTrail 中出现了多少个不同的来源 IP？","expect":3}
