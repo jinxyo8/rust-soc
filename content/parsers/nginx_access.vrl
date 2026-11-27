@@ -1,0 +1,36 @@
+# nginx access log ("combined" format) -> OCSF HTTP Activity (4002).
+# nginx 访问日志（combined 格式）-> OCSF HTTP Activity（4002）。
+#
+# Input: one log line as .message. Output: fields named like the events
+# table's columns; anything else goes to `unmapped`.
+
+line = string!(.message)
+parsed = parse_nginx_log!(line, "combined")
+
+.time = parsed.timestamp
+.class_uid = 4002
+# "GET /path?q HTTP/1.1" -> method, path, protocol (odd request lines keep defaults)
+req = parse_regex(parsed.request, r'^(?P<method>[A-Za-z]+) (?P<path>\S+)(?: (?P<protocol>\S+))?$') ?? {}
+method = upcase(string(req.method) ?? "")
+ids = {"CONNECT": 1, "DELETE": 2, "GET": 3, "HEAD": 4, "OPTIONS": 5, "POST": 6, "PUT": 7, "TRACE": 8}
+.activity_id = get(ids, [method]) ?? 99
+
+code = to_int(parsed.status)
+.http_response_code = code
+.http_request_method = if method == "" { null } else { method }
+.http_request_url = req.path
+.http_request_user_agent = parsed.agent
+.src_endpoint_ip = parsed.client
+.product_name = "nginx"
+.status = if code > 0 && code < 400 { "Success" } else { "Failure" }
+# 5xx: the server failed; 4xx: refused requests, often scans.
+.severity_id = if code >= 500 { 3 } else if code >= 400 { 2 } else { 1 }
+.message = join!(compact([method, req.path, to_string(code)]), " ")
+.raw_data = line
+
+# Kept in `unmapped`.
+.size = parsed.size
+.referer = parsed.referer
+.protocol = req.protocol
+.request = if req == {} { parsed.request } else { null }
+.remote_user = parsed.user

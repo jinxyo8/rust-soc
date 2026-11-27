@@ -115,3 +115,11 @@ cookie_secure = false     # set true when served over HTTPS / 通过 HTTPS 提�
 key_env = "SOC_MASTER_KEY"   # wins when set: 64 hex chars or base64 / 设置后优先使用：64 位十六进制或 base64
 # key_file = "/etc/soc/master.key"   # default: master.key in data_dir / 默认：data_dir 中的 master.key
 create_key_file = true       # create the key file on first start / 首次启动时创建密钥文件
+
+# Parsers written in VRL (https://vrl.dev). Sources use them by name.
+# 用 VRL 编写的解析器。数据源按名称使用。
+# Test one with: soc-server parser test my_app samples.log
+# [[parsers]]
+# name = "my_app"
+# file = "parsers/my_app.vrl"
+# source_type = "myapp:auth"

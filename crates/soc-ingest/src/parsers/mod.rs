@@ -10,6 +10,7 @@ mod gcp;
 mod json;
 mod m365;
 pub mod syslog;
+pub mod vrl;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -23,6 +24,7 @@ pub use gcp::{GcpAuditParser, GcpCloudArmorParser};
 pub use json::JsonParser;
 pub use m365::M365AuditParser;
 pub use syslog::SyslogParser;
+pub use vrl::{VrlCompileError, VrlParser};
 
 /// Why a record could not be parsed.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -44,6 +46,13 @@ pub trait Parser: Send + Sync {
     fn parse(&self, source_name: &str, record: &str) -> Result<Vec<Event>, ParseError>;
 }
 
+/// VRL parsers shipped with the platform: (name, source_type, program).
+pub const BUNDLED_VRL: &[(&str, &str, &str)] = &[(
+    "nginx_access",
+    "nginx:access",
+    include_str!("../../../../content/parsers/nginx_access.vrl"),
+)];
+
 /// Parsers by name.
 #[derive(Clone)]
 pub struct ParserRegistry {
@@ -63,6 +72,13 @@ impl ParserRegistry {
         r.register("gcp_audit", GcpAuditParser);
         r.register("gcp_cloud_armor", GcpCloudArmorParser);
         r.register("m365", M365AuditParser);
+        // Bundled VRL content.
+        for (name, st, src) in BUNDLED_VRL {
+            match VrlParser::compile(name, src, Some(st)) {
+                Ok(p) => r.register(name, p),
+                Err(e) => tracing::error!(error = %e, "bundled parser does not compile"),
+            }
+        }
         r
     }
 
@@ -159,6 +175,7 @@ mod tests {
             "gcp_audit",
             "gcp_cloud_armor",
             "m365",
+            "nginx_access",
         ] {
             assert!(r.get(n).is_some(), "{n}");
         }

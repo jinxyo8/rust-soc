@@ -106,6 +106,27 @@ Every query needs a time range on `time`, is read-only, and is capped in rows an
 
 For keyword search in `message` and `raw_data`, use `matches_term(message, 'failed')`. It matches whole words and phrases and is case-sensitive; write `matches_term(lower(message), 'failed')` to match any case. On GreptimeDB it uses the full-text index; the local store runs it as a scan. GreptimeDB's `matches(message, 'error OR timeout')` query syntax works on GreptimeDB only; the local store refuses it when the query is checked.
 
+### Parsers
+
+Built-in parsers: `json`, `syslog`, `cloudtrail`, `aws_waf`, `gcp_audit`, `gcp_cloud_armor`, `m365`, and `nginx_access` (nginx "combined" access logs, written in VRL: `content/parsers/nginx_access.vrl`).
+
+New log formats are VRL programs ([Vector Remap Language](https://vrl.dev)), added in config without code:
+
+```toml
+[[parsers]]
+name = "my_app"
+file = "parsers/my_app.vrl"      # or: source = '''...'''
+source_type = "myapp:auth"        # optional; default vrl:<name>
+```
+
+The program gets each record as `.` (the JSON object, or `{"message": "<line>"}` for text) and sets fields named like the events table's columns: `.time`, `.class_uid`, `.activity_id`, `.severity_id`, `.actor_user_name`, `.src_endpoint_ip`, `.http_response_code`, and so on. Other fields are kept in `unmapped`. `abort` drops a record; setting `.` to an array makes several events. Sources use the parser by name (`parser = "my_app"`). A program that does not compile stops startup with VRL's error message. Network, environment, system and crypto functions are left out, so a parser cannot make requests or read secrets.
+
+Try a parser on sample lines before using it:
+
+```sh
+soc-server parser test my_app samples.log --config soc.toml
+```
+
 ### Alerts
 
 Configure channels under `[[notify]]` in the config (webhook or email; secrets come from environment variables), then create a rule:
@@ -136,7 +157,7 @@ curl -H "Authorization: Bearer $SOC_API_TOKEN" -H 'content-type: application/jso
 | Local accounts, TOTP MFA, roles, audit by user | Done |
 | Encrypted secret store (master key, CLI and admin API) | Done |
 | Charts in the search page (time series, top values) | Done |
-| VRL parsers | Next |
+| VRL parsers (config content, bundled nginx parser) | Done |
 
 ### Roadmap
 
@@ -236,6 +257,14 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 在 `message` 和 `raw_data` 中按关键词搜索，请使用 `matches_term(message, 'failed')`。它匹配完整的词或短语，区分大小写；如需忽略大小写，写成 `matches_term(lower(message), 'failed')`。在 GreptimeDB 上它使用全文索引；本地存储则逐行扫描。GreptimeDB 的 `matches(message, 'error OR timeout')` 查询语法只能在 GreptimeDB 上使用；本地存储会在检查查询时拒绝它。
 
+### 解析器
+
+内置解析器：`json`、`syslog`、`cloudtrail`、`aws_waf`、`gcp_audit`、`gcp_cloud_armor`、`m365`，以及 `nginx_access`（nginx "combined" 格式访问日志，用 VRL 编写：`content/parsers/nginx_access.vrl`）。
+
+新的日志格式用 VRL 程序（[Vector Remap Language](https://vrl.dev)）编写，在配置中添加，无需改代码（配置示例见英文部分）。程序把每条记录作为 `.` 接收（JSON 对象，或文本行的 `{"message": "<行>"}`），并设置与事件表列同名的字段：`.time`、`.class_uid`、`.activity_id`、`.severity_id`、`.actor_user_name`、`.src_endpoint_ip`、`.http_response_code` 等；其他字段保存在 `unmapped` 中。`abort` 丢弃该记录；把 `.` 设为数组会生成多个事件。数据源通过名称使用解析器（`parser = "my_app"`）。程序无法编译时，服务会拒绝启动并显示 VRL 的错误信息。网络、环境变量、系统和加密函数均未编译进来，因此解析器无法发起请求或读取密钥。
+
+使用前可先用样例行测试解析器：`soc-server parser test my_app samples.log --config soc.toml`。
+
 ### 告警
 
 在配置文件的 `[[notify]]` 中设置告警通道（Webhook 或邮件；密钥从环境变量读取），然后通过 `POST /api/v1/alerts/rules` 创建规则（示例见英文部分）。规则 SQL 中的 `$window_start` 和 `$window_end` 让每次运行只检查新到达的事件，且每个事件只检查一次，延迟到达的日志也不会遗漏。`POST /api/v1/alerts/rules/{id}/test` 试运行规则但不发送通知；`GET /api/v1/alerts/history` 查看已触发的告警。设置 `secret_env` 后，Webhook 请求带有 `X-Soc-Signature` 签名头。
@@ -256,7 +285,7 @@ cargo run -p soc-server -- --config config/soc.example.toml
 | 本地账号、TOTP 多因素登录、角色、按用户审计 | 已完成 |
 | 加密密钥存储（主密钥、命令行与管理 API） | 已完成 |
 | 搜索页面图表（时间序列、Top 值） | 已完成 |
-| VRL 解析器 | 下一步 |
+| VRL 解析器（配置中的内容，内置 nginx 解析器） | 已完成 |
 
 ### 路线图
 
