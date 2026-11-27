@@ -1,0 +1,198 @@
+//! End to end: events arrive over HTTP, an alert rule matches them, and a
+//! signed webhook reaches a receiver. A second run sees no new events, so it
+//! does not fire again.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::http::HeaderMap;
+use axum::routing::post;
+use serde_json::{Value, json};
+use soc_server::{Config, start};
+
+type Seen = Arc<Mutex<Vec<(HeaderMap, Value)>>>;
+
+async fn webhook_receiver() -> (String, Seen) {
+    let seen: Seen = Arc::default();
+    let s = seen.clone();
+    let app = axum::Router::new().route(
+        "/alerts",
+        post(move |h: HeaderMap, b: Bytes| {
+            let s = s.clone();
+            async move {
+                s.lock()
+                    .unwrap()
+                    .push((h, serde_json::from_slice(&b).unwrap()));
+                "ok"
+            }
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/alerts", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    (url, seen)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rule_fires_signed_webhook_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hook, seen) = webhook_receiver().await;
+    // SAFETY: test-only variable name, set before the server reads it.
+    unsafe { std::env::set_var("SOC_TEST_ALERT_SECRET", "e2e-secret") };
+    let cfg = Config::from_toml(&format!(
+        r#"
+data_dir = "{data}"
+[api]
+listen = "127.0.0.1:0"
+token_env = "SOC_TEST_TOKEN_UNSET"
+[wal]
+sync = false
+[pipeline]
+batch_size = 100
+flush_interval_ms = 50
+[alerts]
+tick_secs = 1
+settle_secs = 0
+
+[[sources]]
+name = "app"
+type = "http"
+
+[[notify]]
+name = "hook"
+type = "webhook"
+url = "{hook}"
+secret_env = "SOC_TEST_ALERT_SECRET"
+"#,
+        data = dir.path().display()
+    ))
+    .unwrap();
+    let server = start(cfg).await.unwrap();
+    let base = format!("http://{}", server.addr);
+    let http = reqwest::Client::new();
+
+    // Three failed root logins arrive.
+    let body: String = (0..3)
+        .map(|i| json!({"time": chrono::Utc::now().to_rfc3339(), "message": format!("Failed password for root attempt {i}"), "user": "root"}).to_string() + "\n")
+        .collect();
+    let r = http
+        .post(format!("{base}/api/v1/ingest/app"))
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success());
+    // Wait until the pipeline has stored them.
+    for _ in 0..100 {
+        let v: Value = http
+            .post(format!("{base}/api/v1/query"))
+            .json(&json!({"sql": "SELECT count(*) FROM events WHERE time > now() - INTERVAL '1 hour'"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if v["rows"][0][0] == json!(3) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let rule = json!({
+        "name": "Root login failures",
+        "sql": "SELECT actor_user_name, count(*) AS failures FROM events \
+                WHERE time > now() - INTERVAL '1 day' \
+                AND received_time >= $window_start AND received_time < $window_end \
+                AND actor_user_name = 'root' GROUP BY actor_user_name",
+        "interval_secs": 60,
+        "severity": "high",
+        "channels": ["hook"]
+    });
+    let r = http
+        .post(format!("{base}/api/v1/alerts/rules"))
+        .json(&rule)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "{}", r.text().await.unwrap());
+    let rule: Value = r.json().await.unwrap();
+    let id = rule["id"].as_str().unwrap();
+
+    // The scheduler runs a new rule on its next tick.
+    for _ in 0..50 {
+        if !seen.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let (headers, payload) = seen
+        .lock()
+        .unwrap()
+        .first()
+        .cloned()
+        .expect("webhook received");
+    assert_eq!(payload["type"], "alert.fired");
+    assert_eq!(payload["alert"]["rule_name"], "Root login failures");
+    assert_eq!(payload["alert"]["severity"], "high");
+    assert_eq!(payload["alert"]["rows"], json!([["root", 3]]));
+
+    // The signature checks out against the exact bytes sent.
+    let ts: i64 = headers["x-soc-timestamp"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let sent = serde_json::to_vec(&payload).unwrap();
+    assert_eq!(
+        headers["x-soc-signature"].to_str().unwrap(),
+        soc_notify::webhook::sign("e2e-secret", ts, &sent)
+    );
+
+    // History and state agree.
+    let h: Value = http
+        .get(format!("{base}/api/v1/alerts/history"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        h[0]["deliveries"],
+        json!([{"channel": "hook", "ok": true, "attempts": 1}])
+    );
+    let v: Value = http
+        .get(format!("{base}/api/v1/alerts/rules/{id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["state"]["fires"], 1);
+    let health: Value = http
+        .get(format!("{base}/api/v1/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["alerts"]["rules"], 1);
+
+    // A dry run now covers only events after the first window: nothing new.
+    let t: Value = http
+        .post(format!("{base}/api/v1/alerts/rules/{id}/test"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(t["would_fire"], false, "{t}");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+
+    server.stop().await;
+}

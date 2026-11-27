@@ -27,6 +27,21 @@ impl LlmProvider for FixedLlm {
     }
 }
 
+struct NullChannel;
+
+#[async_trait]
+impl soc_notify::Notifier for NullChannel {
+    fn name(&self) -> &str {
+        "ops"
+    }
+    fn kind(&self) -> &'static str {
+        "test"
+    }
+    async fn send(&self, _: &soc_notify::Alert) -> Result<(), soc_notify::NotifyError> {
+        Ok(())
+    }
+}
+
 struct Fixture {
     app: Router,
     _dir: tempfile::TempDir,
@@ -38,6 +53,9 @@ async fn fixture(token: Option<&str>) -> Fixture {
     let store = Arc::new(LocalStore::new(dir.path().join("store")));
     store.init().await.unwrap();
     let engine = QueryEngine::new(store, Default::default());
+    let mut channels = soc_notify::Channels::default();
+    channels.insert(Arc::new(NullChannel));
+    let alerts = soc_detect::AlertService::in_memory(engine.clone(), channels, Default::default());
     let reg = SourceRegistry::with_builtins();
     let wal = soc_wal::Wal::open(
         dir.path().join("wal"),
@@ -64,6 +82,7 @@ async fn fixture(token: Option<&str>) -> Fixture {
         ))),
         http_sources: receivers,
         saved: SavedSearches::in_memory(),
+        alerts,
         audit: AuditLog::disabled(),
         health: Arc::new(|| json!({"status": "ok"})),
         api_token: token.map(str::to_string),
@@ -214,4 +233,141 @@ async fn serves_search_page() {
     assert_eq!(resp.status(), StatusCode::OK);
     let html = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
     assert!(std::str::from_utf8(&html).unwrap().contains("向日志提问"));
+}
+
+#[tokio::test]
+async fn alert_rule_lifecycle() {
+    let f = fixture(Some("t0k")).await;
+    let tok = Some("t0k");
+    let rule = json!({
+        "name": "Root logins",
+        "sql": "SELECT actor_user_name FROM events WHERE time > now() - INTERVAL '1 day' AND received_time >= $window_start AND received_time < $window_end",
+        "interval_secs": 300,
+        "severity": "critical",
+        "channels": ["ops"]
+    });
+    // Protected like every other route.
+    let (s, _) = call(&f.app, Method::GET, "/api/v1/alerts/rules", None, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    let (s, v) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/alerts/rules",
+        Some(rule.clone()),
+        tok,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let id = v["id"].as_str().unwrap().to_string();
+    assert_eq!(v["severity"], "critical");
+
+    let (s, v) = call(&f.app, Method::GET, "/api/v1/alerts/rules", None, tok).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v[0]["name"], "Root logins");
+    assert_eq!(v[0]["state"]["runs"], 0);
+
+    let (s, v) = call(
+        &f.app,
+        Method::POST,
+        &format!("/api/v1/alerts/rules/{id}/test"),
+        None,
+        tok,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["would_fire"], false);
+    assert!(!v["sql"].as_str().unwrap().contains("$window"));
+
+    let (s, v) = call(
+        &f.app,
+        Method::POST,
+        &format!("/api/v1/alerts/rules/{id}/disable"),
+        None,
+        tok,
+    )
+    .await;
+    assert_eq!((s, v["enabled"].clone()), (StatusCode::OK, json!(false)));
+
+    let mut changed = rule.clone();
+    changed["name"] = json!("Root console logins");
+    let (s, v) = call(
+        &f.app,
+        Method::PUT,
+        &format!("/api/v1/alerts/rules/{id}"),
+        Some(changed),
+        tok,
+    )
+    .await;
+    assert_eq!(
+        (s, v["name"].clone()),
+        (StatusCode::OK, json!("Root console logins"))
+    );
+
+    let (s, v) = call(&f.app, Method::GET, "/api/v1/alerts/channels", None, tok).await;
+    assert_eq!(
+        (s, v),
+        (StatusCode::OK, json!([{"name": "ops", "type": "test"}]))
+    );
+    let (s, v) = call(&f.app, Method::GET, "/api/v1/alerts/history", None, tok).await;
+    assert_eq!((s, v), (StatusCode::OK, json!([])));
+
+    let (s, _) = call(
+        &f.app,
+        Method::DELETE,
+        &format!("/api/v1/alerts/rules/{id}"),
+        None,
+        tok,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _) = call(
+        &f.app,
+        Method::GET,
+        &format!("/api/v1/alerts/rules/{id}"),
+        None,
+        tok,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn alert_rule_validation_errors() {
+    let f = fixture(None).await;
+    for (body, needle) in [
+        (
+            json!({"name": "x", "sql": "SELECT * FROM events"}),
+            "time range",
+        ),
+        (
+            json!({"name": "x", "sql": "SELECT 1 AS a FROM events WHERE time > now() - INTERVAL '1 hour'", "channels": ["nope"]}),
+            "nope",
+        ),
+        (
+            json!({"name": "x", "sql": "SELECT 1 AS a FROM events WHERE time > now() - INTERVAL '1 hour'", "interval_secs": 5}),
+            "interval_secs",
+        ),
+    ] {
+        let (s, v) = call(
+            &f.app,
+            Method::POST,
+            "/api/v1/alerts/rules",
+            Some(body),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["error"].as_str().unwrap().contains(needle), "{v}");
+    }
+    // Unknown fields are refused rather than silently ignored.
+    let (s, _) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/alerts/rules",
+        Some(json!({"name": "x", "sql": "SELECT 1", "treshold": 3})),
+        None,
+    )
+    .await;
+    assert!(s.is_client_error());
 }

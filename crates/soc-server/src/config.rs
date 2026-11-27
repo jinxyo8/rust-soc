@@ -24,6 +24,49 @@ pub struct Config {
     pub ai: Option<AiConfig>,
     #[serde(default)]
     pub sources: Vec<SourceConfig>,
+    #[serde(default)]
+    pub alerts: AlertsConfig,
+    /// Alert channels (`[[notify]]`); rules refer to them by name.
+    #[serde(default)]
+    pub notify: Vec<soc_notify::ChannelConfig>,
+}
+
+/// The alert scheduler. Rules themselves are managed through the API.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertsConfig {
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// How often the scheduler looks for due rules.
+    #[serde(default = "default_tick")]
+    pub tick_secs: u64,
+    /// `$window_end` lags now by this much, so stored data has settled.
+    #[serde(default = "default_settle")]
+    pub settle_secs: u64,
+    /// A rule that fell further behind than this resumes from now minus this.
+    #[serde(default = "default_catch_up")]
+    pub max_catch_up_hours: u64,
+}
+
+impl Default for AlertsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            tick_secs: default_tick(),
+            settle_secs: default_settle(),
+            max_catch_up_hours: default_catch_up(),
+        }
+    }
+}
+
+fn default_tick() -> u64 {
+    10
+}
+fn default_settle() -> u64 {
+    60
+}
+fn default_catch_up() -> u64 {
+    24
 }
 
 fn default_data_dir() -> PathBuf {
@@ -202,6 +245,8 @@ mod tests {
         assert_eq!(c.store.backend, Backend::Local);
         assert!(c.ai.is_some());
         assert!(c.sources.iter().any(|s| s.kind == "syslog"));
+        assert!(c.alerts.enabled);
+        assert!(!c.notify.is_empty());
     }
 
     #[test]

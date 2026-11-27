@@ -1,0 +1,164 @@
+//! Alert rules and their run state, each kept in one JSON file and replaced
+//! atomically on change.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Utc};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use soc_notify::Severity;
+
+/// A scheduled-query alert rule.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AlertRule {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Checked SQL. May use `$window_start` and `$window_end`.
+    pub sql: String,
+    /// How often the rule runs.
+    pub interval_secs: u64,
+    /// Fire when the query returns more than this many rows.
+    pub threshold: usize,
+    pub severity: Severity,
+    /// Channel names from the server config.
+    pub channels: Vec<String>,
+    /// After firing, do not notify again for this long (0 = never hold back).
+    pub throttle_secs: u64,
+    pub enabled: bool,
+    pub created: DateTime<Utc>,
+    pub updated: DateTime<Utc>,
+}
+
+/// Fields a client sends to create or replace a rule.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleInput {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub sql: String,
+    #[serde(default = "default_interval")]
+    pub interval_secs: u64,
+    #[serde(default)]
+    pub threshold: usize,
+    #[serde(default)]
+    pub severity: Severity,
+    #[serde(default)]
+    pub channels: Vec<String>,
+    #[serde(default)]
+    pub throttle_secs: u64,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+fn default_interval() -> u64 {
+    300
+}
+
+fn yes() -> bool {
+    true
+}
+
+pub const MIN_INTERVAL_SECS: u64 = 60;
+pub const MAX_INTERVAL_SECS: u64 = 86_400;
+pub const MAX_THROTTLE_SECS: u64 = 7 * 86_400;
+
+/// What happened the last times a rule ran. Shown in the API and health page.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RuleState {
+    pub last_run: Option<DateTime<Utc>>,
+    /// End of the last `$window_start`/`$window_end` window; the next starts here.
+    pub last_window_end: Option<DateTime<Utc>>,
+    pub last_fired: Option<DateTime<Utc>>,
+    pub last_row_count: Option<usize>,
+    pub last_error: Option<String>,
+    pub consecutive_errors: u32,
+    pub runs: u64,
+    pub fires: u64,
+    /// Matches held back by the throttle.
+    pub suppressed: u64,
+}
+
+/// A JSON file holding a value, written atomically (temp file, then rename).
+#[derive(Clone)]
+pub(crate) struct JsonFile<T> {
+    path: Option<PathBuf>,
+    value: Arc<Mutex<T>>,
+}
+
+impl<T: Serialize + DeserializeOwned + Default + Clone> JsonFile<T> {
+    pub fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        let value = match std::fs::read(&path) {
+            Ok(b) => serde_json::from_slice(&b).map_err(std::io::Error::other)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => T::default(),
+            Err(e) => return Err(e),
+        };
+        Ok(Self {
+            path: Some(path),
+            value: Arc::new(Mutex::new(value)),
+        })
+    }
+
+    pub fn in_memory() -> Self {
+        Self {
+            path: None,
+            value: Arc::default(),
+        }
+    }
+
+    pub fn get(&self) -> T {
+        self.value.lock().expect("json file lock").clone()
+    }
+
+    /// Changes the value and persists it; the change is kept only if the write succeeds.
+    pub fn update<R>(&self, f: impl FnOnce(&mut T) -> R) -> std::io::Result<R> {
+        let mut g = self.value.lock().expect("json file lock");
+        let mut next = g.clone();
+        let r = f(&mut next);
+        if let Some(path) = &self.path {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let tmp = path.with_extension("tmp");
+            std::fs::write(
+                &tmp,
+                serde_json::to_vec_pretty(&next).map_err(std::io::Error::other)?,
+            )?;
+            std::fs::rename(tmp, path)?;
+        }
+        *g = next;
+        Ok(r)
+    }
+}
+
+pub(crate) type Rules = JsonFile<Vec<AlertRule>>;
+pub(crate) type States = JsonFile<BTreeMap<String, RuleState>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_file_persists_and_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("x.json");
+        let f: JsonFile<Vec<u32>> = JsonFile::open(&p).unwrap();
+        f.update(|v| v.push(7)).unwrap();
+        assert_eq!(JsonFile::<Vec<u32>>::open(&p).unwrap().get(), vec![7]);
+    }
+
+    #[test]
+    fn input_defaults() {
+        let i: RuleInput = serde_json::from_str(r#"{"name":"n","sql":"SELECT 1"}"#).unwrap();
+        assert_eq!(i.interval_secs, 300);
+        assert_eq!(i.threshold, 0);
+        assert_eq!(i.severity, Severity::Medium);
+        assert!(i.enabled);
+        assert!(serde_json::from_str::<RuleInput>(r#"{"name":"n","sql":"x","bogus":1}"#).is_err());
+    }
+}

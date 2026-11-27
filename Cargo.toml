@@ -18,6 +18,8 @@ soc-store = { path = "crates/soc-store" }
 soc-query = { path = "crates/soc-query" }
 soc-ai = { path = "crates/soc-ai" }
 soc-api = { path = "crates/soc-api" }
+soc-notify = { path = "crates/soc-notify" }
+soc-detect = { path = "crates/soc-detect" }
 
 anyhow = "1"
 async-trait = "0.1"
@@ -44,6 +46,10 @@ toml = "1"
 futures = "0.3"
 tokio-util = "0.7"
 regex = "1"
+lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls", "aws-lc-rs", "rustls-native-certs", "smtp-transport", "builder", "hostname"] }
+hmac = "0.13"
+sha2 = "0.11"
+hex = "0.4"
 
 # DataFusion makes every test binary large; full debug info filled the CI
 # runner's disk. Keep line tables for our crates and none for dependencies.

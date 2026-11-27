@@ -11,11 +11,13 @@
 //! | GET/POST | `/api/v1/saved-searches` | List or save a search (SQL only) |
 //! | DELETE | `/api/v1/saved-searches/{id}` | Delete a saved search |
 //! | POST | `/api/v1/ingest/{source}` | Push events to an HTTP source |
+//! | * | `/api/v1/alerts/...` | Scheduled-query alert rules and history; see [`alerts`] |
 //!
 //! When an API token is configured, every `/api/v1` route except `health`
 //! and `ingest` (which uses per-source tokens) needs
 //! `Authorization: Bearer <token>`. Local accounts with MFA replace this.
 
+pub mod alerts;
 pub mod audit;
 pub mod saved;
 
@@ -46,6 +48,7 @@ pub struct AppState {
     pub ask: Option<Arc<AskMode>>,
     pub http_sources: HttpReceivers,
     pub saved: SavedSearches,
+    pub alerts: soc_detect::AlertService,
     pub audit: AuditLog,
     pub health: HealthFn,
     pub api_token: Option<String>,
@@ -82,6 +85,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ask", post(ask))
         .route("/saved-searches", get(list_saved).post(create_saved))
         .route("/saved-searches/{id}", delete(delete_saved))
+        .merge(alerts::routes())
         .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
     let open = Router::new()
         .route("/health", get(health))

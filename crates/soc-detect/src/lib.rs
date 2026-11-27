@@ -1,0 +1,509 @@
+//! Detection, phase 1: scheduled-query alert rules.
+//!
+//! A rule is checked SQL that runs on a schedule. When it returns more rows
+//! than the rule's threshold, an [`Alert`] goes to the rule's channels
+//! (see `soc-notify`) and into the alert history.
+//!
+//! ## Windows: each event checked once
+//!
+//! A rule can use two placeholders, replaced on every run:
+//!
+//! - `$window_start`: where the previous run's window ended;
+//! - `$window_end`: now, minus a short settle delay.
+//!
+//! Filtering `received_time >= $window_start AND received_time < $window_end`
+//! looks at every newly arrived event exactly once, with no gaps or overlaps,
+//! across restarts and for logs that arrive late (bucket logs often lag by
+//! minutes). The settle delay leaves time for events the WAL accepted to
+//! reach storage. Rules still need a bound on `time`, like every query.
+//!
+//! Without placeholders a rule is a plain lookback search, such as
+//! `time > now() - INTERVAL '15 minutes'`; use `throttle_secs` to avoid
+//! repeated alerts for the same events.
+
+pub mod history;
+pub mod rules;
+
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use soc_notify::{Alert, Channels, Delivery, MAX_SAMPLE_ROWS, RetryPolicy, deliver};
+use soc_query::{QueryEngine, QueryError};
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
+
+pub use history::{AlertHistory, HistoryEntry};
+pub use rules::{AlertRule, RuleInput, RuleState};
+use rules::{MAX_INTERVAL_SECS, MAX_THROTTLE_SECS, MIN_INTERVAL_SECS, Rules, States};
+
+pub const WINDOW_START: &str = "$window_start";
+pub const WINDOW_END: &str = "$window_end";
+
+#[derive(Debug, thiserror::Error)]
+pub enum DetectError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error(transparent)]
+    Query(#[from] QueryError),
+    #[error("no alert rule with id {0}")]
+    NotFound(String),
+    #[error("saving alert rules: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+pub type Result<T> = std::result::Result<T, DetectError>;
+
+#[derive(Debug, Clone)]
+pub struct DetectOptions {
+    /// How often the scheduler looks for due rules.
+    pub tick: Duration,
+    /// `$window_end` is this far behind now, so stored data has settled.
+    pub settle: Duration,
+    /// A rule that was down longer than this resumes from `now - max_catch_up`.
+    pub max_catch_up: Duration,
+    pub retry: RetryPolicy,
+}
+
+impl Default for DetectOptions {
+    fn default() -> Self {
+        Self {
+            tick: Duration::from_secs(10),
+            settle: Duration::from_secs(60),
+            max_catch_up: Duration::from_secs(86_400),
+            retry: RetryPolicy::default(),
+        }
+    }
+}
+
+/// A rule with its run state, as the API shows it.
+#[derive(Debug, Clone, Serialize)]
+pub struct RuleView {
+    #[serde(flatten)]
+    pub rule: AlertRule,
+    pub state: RuleState,
+}
+
+/// Result of a dry run: what the rule would do now, without notifying.
+#[derive(Debug, Clone, Serialize)]
+pub struct TestResult {
+    pub would_fire: bool,
+    pub row_count: usize,
+    pub truncated: bool,
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<serde_json::Value>>,
+    /// The SQL that ran, with placeholders filled in.
+    pub sql: String,
+    pub elapsed_ms: u64,
+}
+
+/// What one scheduled evaluation did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    NoMatch {
+        rows: usize,
+    },
+    Fired {
+        alert_id: String,
+        deliveries: Vec<Delivery>,
+    },
+    Suppressed {
+        rows: usize,
+    },
+    Error(String),
+}
+
+/// Rules, their state, the scheduler and the history.
+#[derive(Clone)]
+pub struct AlertService {
+    engine: QueryEngine,
+    channels: Channels,
+    rules: Rules,
+    states: States,
+    history: AlertHistory,
+    opts: DetectOptions,
+}
+
+impl AlertService {
+    /// Rules, state and history live in `dir`.
+    pub fn open(
+        engine: QueryEngine,
+        channels: Channels,
+        dir: &std::path::Path,
+        opts: DetectOptions,
+    ) -> Result<Self> {
+        Ok(Self {
+            engine,
+            channels,
+            rules: Rules::open(dir.join("alert_rules.json"))?,
+            states: States::open(dir.join("alert_state.json"))?,
+            history: AlertHistory::open(dir.join("alert_history.jsonl")),
+            opts,
+        })
+    }
+
+    pub fn in_memory(engine: QueryEngine, channels: Channels, opts: DetectOptions) -> Self {
+        Self {
+            engine,
+            channels,
+            rules: Rules::in_memory(),
+            states: States::in_memory(),
+            history: AlertHistory::in_memory(),
+            opts,
+        }
+    }
+
+    pub fn channels(&self) -> &Channels {
+        &self.channels
+    }
+
+    pub fn history(&self) -> &AlertHistory {
+        &self.history
+    }
+
+    pub fn list(&self) -> Vec<RuleView> {
+        let states = self.states.get();
+        self.rules
+            .get()
+            .into_iter()
+            .map(|r| RuleView {
+                state: states.get(&r.id).cloned().unwrap_or_default(),
+                rule: r,
+            })
+            .collect()
+    }
+
+    pub fn get(&self, id: &str) -> Result<RuleView> {
+        self.list()
+            .into_iter()
+            .find(|v| v.rule.id == id)
+            .ok_or_else(|| DetectError::NotFound(id.into()))
+    }
+
+    /// Checks the input: limits, known channels, and SQL that passes the query guard.
+    async fn validate(&self, i: &RuleInput) -> Result<String> {
+        if i.name.trim().is_empty() {
+            return Err(DetectError::Invalid("name is required".into()));
+        }
+        if !(MIN_INTERVAL_SECS..=MAX_INTERVAL_SECS).contains(&i.interval_secs) {
+            return Err(DetectError::Invalid(format!(
+                "interval_secs must be between {MIN_INTERVAL_SECS} and {MAX_INTERVAL_SECS}"
+            )));
+        }
+        if i.throttle_secs > MAX_THROTTLE_SECS {
+            return Err(DetectError::Invalid(format!(
+                "throttle_secs may be at most {MAX_THROTTLE_SECS}"
+            )));
+        }
+        for c in &i.channels {
+            if !self.channels.contains(c) {
+                return Err(DetectError::Invalid(format!(
+                    "no notification channel named `{c}`"
+                )));
+            }
+        }
+        let has_start = i.sql.contains(WINDOW_START);
+        if has_start != i.sql.contains(WINDOW_END) {
+            return Err(DetectError::Invalid(format!(
+                "use both {WINDOW_START} and {WINDOW_END}, or neither"
+            )));
+        }
+        // Check with a sample window so placeholders do not trip the parser.
+        let now = Utc::now();
+        let sample = fill_window(
+            &i.sql,
+            now - chrono::Duration::seconds(i.interval_secs as i64),
+            now,
+        );
+        self.engine.check(&sample).await?;
+        Ok(i.sql.trim().trim_end_matches(';').trim().to_string())
+    }
+
+    pub async fn create(&self, i: RuleInput) -> Result<AlertRule> {
+        let sql = self.validate(&i).await?;
+        let now = Utc::now();
+        let rule = AlertRule {
+            id: uuid::Uuid::now_v7().to_string(),
+            name: i.name.trim().to_string(),
+            description: i.description,
+            sql,
+            interval_secs: i.interval_secs,
+            threshold: i.threshold,
+            severity: i.severity,
+            channels: i.channels,
+            throttle_secs: i.throttle_secs,
+            enabled: i.enabled,
+            created: now,
+            updated: now,
+        };
+        let r = rule.clone();
+        self.rules.update(|v| v.push(r))?;
+        Ok(rule)
+    }
+
+    /// Replaces a rule's settings. Its run state (and window position) is kept.
+    pub async fn replace(&self, id: &str, i: RuleInput) -> Result<AlertRule> {
+        let sql = self.validate(&i).await?;
+        self.rules
+            .update(|v| {
+                let r = v.iter_mut().find(|r| r.id == id)?;
+                r.name = i.name.trim().to_string();
+                r.description = i.description;
+                r.sql = sql;
+                r.interval_secs = i.interval_secs;
+                r.threshold = i.threshold;
+                r.severity = i.severity;
+                r.channels = i.channels;
+                r.throttle_secs = i.throttle_secs;
+                r.enabled = i.enabled;
+                r.updated = Utc::now();
+                Some(r.clone())
+            })?
+            .ok_or_else(|| DetectError::NotFound(id.into()))
+    }
+
+    pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<AlertRule> {
+        self.rules
+            .update(|v| {
+                let r = v.iter_mut().find(|r| r.id == id)?;
+                r.enabled = enabled;
+                r.updated = Utc::now();
+                Some(r.clone())
+            })?
+            .ok_or_else(|| DetectError::NotFound(id.into()))
+    }
+
+    pub fn delete(&self, id: &str) -> Result<()> {
+        let removed = self.rules.update(|v| {
+            let before = v.len();
+            v.retain(|r| r.id != id);
+            v.len() != before
+        })?;
+        if !removed {
+            return Err(DetectError::NotFound(id.into()));
+        }
+        self.states.update(|s| s.remove(id))?;
+        Ok(())
+    }
+
+    /// The window the next run of `rule` covers.
+    fn window(
+        &self,
+        rule: &AlertRule,
+        state: &RuleState,
+        now: DateTime<Utc>,
+    ) -> (DateTime<Utc>, DateTime<Utc>) {
+        let end = now - chrono::Duration::from_std(self.opts.settle).unwrap_or_default();
+        let earliest = end - chrono::Duration::from_std(self.opts.max_catch_up).unwrap_or_default();
+        let start = match state.last_window_end {
+            Some(prev) if prev < earliest => {
+                tracing::warn!(rule = %rule.name, missed_from = %prev, "alert rule was behind by more than the catch-up limit; skipping ahead");
+                earliest
+            }
+            Some(prev) => prev.min(end),
+            None => end - chrono::Duration::seconds(rule.interval_secs as i64),
+        };
+        (start, end)
+    }
+
+    /// Runs a rule once without notifying or changing its state.
+    pub async fn test(&self, id: &str) -> Result<TestResult> {
+        let v = self.get(id)?;
+        let (from, to) = self.window(&v.rule, &v.state, Utc::now());
+        let sql = fill_window(&v.rule.sql, from, to);
+        let out = self.engine.run(&sql).await?;
+        Ok(TestResult {
+            would_fire: out.result.rows.len() > v.rule.threshold,
+            row_count: out.result.rows.len(),
+            truncated: out.result.truncated,
+            columns: out.result.columns.into_iter().map(|c| c.name).collect(),
+            rows: out.result.rows.into_iter().take(MAX_SAMPLE_ROWS).collect(),
+            sql,
+            elapsed_ms: out.elapsed_ms,
+        })
+    }
+
+    fn is_due(rule: &AlertRule, state: &RuleState, now: DateTime<Utc>) -> bool {
+        rule.enabled
+            && state
+                .last_run
+                .is_none_or(|t| now >= t + chrono::Duration::seconds(rule.interval_secs as i64))
+    }
+
+    /// Runs every due rule, one at a time so rules never pile up on the store.
+    pub async fn run_due(&self, now: DateTime<Utc>) -> Vec<(String, Outcome)> {
+        let states = self.states.get();
+        let mut out = Vec::new();
+        for rule in self.rules.get() {
+            let state = states.get(&rule.id).cloned().unwrap_or_default();
+            if Self::is_due(&rule, &state, now) {
+                let o = self.evaluate(&rule, state, now).await;
+                out.push((rule.id.clone(), o));
+            }
+        }
+        out
+    }
+
+    async fn evaluate(
+        &self,
+        rule: &AlertRule,
+        mut state: RuleState,
+        now: DateTime<Utc>,
+    ) -> Outcome {
+        let uses_window = rule.sql.contains(WINDOW_START);
+        let (from, to) = self.window(rule, &state, now);
+        let sql = fill_window(&rule.sql, from, to);
+        state.last_run = Some(now);
+        state.runs += 1;
+
+        let output = match self.engine.run(&sql).await {
+            Ok(o) => o,
+            Err(e) => {
+                // The window does not move, so the next run retries these events.
+                // On a first run, pin where the window starts so none are skipped.
+                if uses_window && state.last_window_end.is_none() {
+                    state.last_window_end = Some(from);
+                }
+                state.last_error = Some(e.to_string());
+                state.consecutive_errors += 1;
+                tracing::warn!(rule = %rule.name, error = %e, "alert rule failed");
+                self.save_state(&rule.id, state);
+                return Outcome::Error(e.to_string());
+            }
+        };
+        state.last_error = None;
+        state.consecutive_errors = 0;
+        if uses_window {
+            state.last_window_end = Some(to);
+        }
+        let rows = output.result.rows.len();
+        state.last_row_count = Some(rows);
+
+        if rows <= rule.threshold {
+            self.save_state(&rule.id, state);
+            return Outcome::NoMatch { rows };
+        }
+        let throttled = rule.throttle_secs > 0
+            && state
+                .last_fired
+                .is_some_and(|t| now < t + chrono::Duration::seconds(rule.throttle_secs as i64));
+        if throttled {
+            state.suppressed += 1;
+            self.save_state(&rule.id, state);
+            return Outcome::Suppressed { rows };
+        }
+
+        let (window_from, window_to) = if uses_window {
+            (from, to)
+        } else {
+            (output.query.from, output.query.to)
+        };
+        let alert = Alert {
+            id: uuid::Uuid::now_v7().to_string(),
+            rule_id: rule.id.clone(),
+            rule_name: rule.name.clone(),
+            severity: rule.severity,
+            description: rule.description.clone(),
+            fired_at: now,
+            window_from,
+            window_to,
+            row_count: rows,
+            truncated: output.result.truncated,
+            columns: output.result.columns.into_iter().map(|c| c.name).collect(),
+            rows: output
+                .result
+                .rows
+                .into_iter()
+                .take(MAX_SAMPLE_ROWS)
+                .collect(),
+            sql: rule.sql.clone(),
+        };
+        // Record the fire before delivering, so a crash mid-delivery does not fire twice.
+        state.last_fired = Some(now);
+        state.fires += 1;
+        self.save_state(&rule.id, state);
+
+        let deliveries = self.deliver_all(&alert, &rule.channels).await;
+        if let Err(e) = self.history.append(&HistoryEntry {
+            alert: alert.clone(),
+            deliveries: deliveries.clone(),
+        }) {
+            tracing::error!(error = %e, "writing alert history");
+        }
+        tracing::info!(rule = %rule.name, rows, alert = %alert.id, "alert fired");
+        Outcome::Fired {
+            alert_id: alert.id,
+            deliveries,
+        }
+    }
+
+    /// Delivers to all channels at once; one slow channel does not delay the others.
+    async fn deliver_all(&self, alert: &Alert, channels: &[String]) -> Vec<Delivery> {
+        let mut set = JoinSet::new();
+        for name in channels {
+            match self.channels.get(name) {
+                Some(n) => {
+                    let (n, a, p) = (n.clone(), alert.clone(), self.opts.retry.clone());
+                    set.spawn(async move { deliver(n.as_ref(), &a, &p).await });
+                }
+                None => {
+                    // The channel was removed from config after the rule was saved.
+                    let d = Delivery {
+                        channel: name.clone(),
+                        ok: false,
+                        attempts: 0,
+                        error: Some("channel is not configured".into()),
+                    };
+                    set.spawn(async move { d });
+                }
+            }
+        }
+        let mut out: Vec<Delivery> = set.join_all().await;
+        out.sort_by(|a, b| a.channel.cmp(&b.channel));
+        out
+    }
+
+    fn save_state(&self, id: &str, s: RuleState) {
+        if let Err(e) = self.states.update(|m| m.insert(id.to_string(), s)) {
+            tracing::error!(error = %e, "saving alert rule state");
+        }
+    }
+
+    /// Summary for the health page.
+    pub fn health(&self) -> serde_json::Value {
+        let views = self.list();
+        let failing: Vec<&str> = views
+            .iter()
+            .filter(|v| v.state.last_error.is_some())
+            .map(|v| v.rule.name.as_str())
+            .collect();
+        serde_json::json!({
+            "rules": views.len(),
+            "enabled": views.iter().filter(|v| v.rule.enabled).count(),
+            "failing": failing,
+            "channels": self.channels.list().len(),
+        })
+    }
+
+    /// The scheduler loop. Stops when `shutdown` is cancelled.
+    pub async fn run(self, shutdown: CancellationToken) {
+        tracing::info!(rules = self.rules.get().len(), "alert scheduler started");
+        loop {
+            self.run_due(Utc::now()).await;
+            tokio::select! {
+                _ = tokio::time::sleep(self.opts.tick) => {}
+                _ = shutdown.cancelled() => return,
+            }
+        }
+    }
+}
+
+/// Replaces `$window_start` / `$window_end` with timestamp literals.
+pub fn fill_window(sql: &str, from: DateTime<Utc>, to: DateTime<Utc>) -> String {
+    let lit = |t: DateTime<Utc>| format!("'{}'", t.format("%Y-%m-%dT%H:%M:%S%.3fZ"));
+    sql.replace(WINDOW_START, &lit(from))
+        .replace(WINDOW_END, &lit(to))
+}
+
+#[cfg(test)]
+mod tests;
