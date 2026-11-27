@@ -73,6 +73,11 @@ impl SourceRegistry {
         self.builders.insert(kind, builder);
     }
 
+    /// Parsers available to sources.
+    pub fn parsers(&self) -> &ParserRegistry {
+        &self.env.parsers
+    }
+
     /// Parsers available to sources; add-ons can register more.
     pub fn parsers_mut(&mut self) -> &mut ParserRegistry {
         &mut self.env.parsers

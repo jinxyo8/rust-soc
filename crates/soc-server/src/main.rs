@@ -2,13 +2,15 @@ use anyhow::Context;
 use soc_server::{Config, start};
 use tracing_subscriber::EnvFilter;
 
-const USAGE: &str = "usage:\n  soc-server [--config <path>]\n  soc-server create-admin <username> [--config <path>]\n  soc-server secret set <name> | list | delete <name> [--config <path>]\n\n\
+const USAGE: &str = "usage:\n  soc-server [--config <path>]\n  soc-server create-admin <username> [--config <path>]\n  soc-server secret set <name> | list | delete <name> [--config <path>]\n  soc-server parser test <name> [file] [--config <path>]\n\n\
 Starts rust-soc. Without --config, ./soc.toml is used if it exists, \
 otherwise built-in defaults (local store, API on 127.0.0.1:8080, no sources).\n\n\
 create-admin adds an admin account and exits. The password is read from \
 SOC_ADMIN_PASSWORD, or from standard input.\n\n\
 secret manages the encrypted secret store. `set` reads the value from \
 SOC_SECRET_VALUE, or from standard input; values are never printed.\n\n\
+parser test runs a parser (built-in or from [[parsers]]) on each line of \
+the file, or of standard input, and prints the events as JSON.\n\n\
 Run create-admin and secret while the server is stopped.";
 
 /// One-shot commands that edit stored state and exit.
@@ -17,6 +19,7 @@ enum Command {
     SecretSet(String),
     SecretList,
     SecretDelete(String),
+    ParserTest(String, Option<String>),
 }
 
 #[tokio::main]
@@ -51,6 +54,27 @@ async fn main() -> anyhow::Result<()> {
                     }
                     _ => anyhow::bail!("secret needs set <name>, list or delete <name>\n\n{USAGE}"),
                 })
+            }
+            "parser" => {
+                anyhow::ensure!(
+                    args.next().as_deref() == Some("test"),
+                    "usage: parser test <name> [file]"
+                );
+                let name = args.next().context("parser test needs a parser name")?;
+                // An optional file, unless the next word is a flag.
+                let mut rest: Vec<String> = args.by_ref().collect();
+                let file = (!rest.is_empty() && !rest[0].starts_with('-')).then(|| rest.remove(0));
+                let mut it = rest.into_iter();
+                while let Some(a) = it.next() {
+                    match a.as_str() {
+                        "--config" | "-c" => {
+                            path = Some(it.next().context("--config needs a path")?)
+                        }
+                        other => anyhow::bail!("unknown argument {other}\n\n{USAGE}"),
+                    }
+                }
+                command = Some(Command::ParserTest(name, file));
+                break;
             }
             other => anyhow::bail!("unknown argument {other}\n\n{USAGE}"),
         }
@@ -93,6 +117,7 @@ async fn main() -> anyhow::Result<()> {
             }
             anyhow::bail!("no stored secret named {name}");
         }
+        Some(Command::ParserTest(name, file)) => return parser_test(&cfg, &name, file.as_deref()),
         None => {}
     }
 
@@ -117,6 +142,49 @@ fn create_admin_user(cfg: &Config, name: &str) -> anyhow::Result<()> {
         "Created admin {}. Start the server, sign in, and set up multi-factor sign-in.",
         user.username
     );
+    Ok(())
+}
+
+/// Prints the events a parser makes from each input line, or why it failed.
+fn parser_test(cfg: &Config, name: &str, file: Option<&str>) -> anyhow::Result<()> {
+    use std::io::BufRead;
+    let registry = soc_server::build_registry(cfg)?;
+    let parser = registry.parsers().get(name).with_context(|| {
+        format!(
+            "no parser named {name} (known: {})",
+            registry.parsers().names().join(", ")
+        )
+    })?;
+    let input: Box<dyn BufRead> = match file {
+        Some(f) => Box::new(std::io::BufReader::new(
+            std::fs::File::open(f).with_context(|| format!("opening {f}"))?,
+        )),
+        None => Box::new(std::io::stdin().lock()),
+    };
+    let (mut ok, mut failed) = (0, 0);
+    for (i, line) in input.lines().enumerate() {
+        let line = line?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        match parser.parse("test", &line) {
+            Ok(events) if events.is_empty() => println!("line {}: dropped", i + 1),
+            Ok(events) => {
+                for e in events {
+                    println!("{}", serde_json::to_string(&e)?);
+                    ok += 1;
+                }
+            }
+            Err(e) => {
+                eprintln!("line {}: {}", i + 1, e.0);
+                failed += 1;
+            }
+        }
+    }
+    eprintln!("{ok} events, {failed} lines failed");
+    if failed > 0 {
+        std::process::exit(1);
+    }
     Ok(())
 }
 

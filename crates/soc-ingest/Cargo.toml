@@ -27,6 +27,9 @@ tokio-util.workspace = true
 tracing.workspace = true
 url = "2"
 uuid.workspace = true
+# VRL without network, environment, system or crypto functions: parsers
+# transform records and must not reach out of the process.
+vrl = { version = "0.39", default-features = false, features = ["compiler", "stdlib-base"] }
 
 [dev-dependencies]
 axum.workspace = true
