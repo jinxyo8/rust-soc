@@ -1,0 +1,20 @@
+title: M365 Directory Role Assigned
+id: 5651413f-d7d1-59b8-93e8-a3e5a8e74cf2
+status: experimental
+description: A user was added to an Entra ID directory role.
+author: rust-soc
+date: 2026-11-27
+tags:
+  - attack.privilege_escalation
+  - attack.t1098.003
+logsource:
+  product: m365
+  service: audit
+detection:
+  selection:
+    Workload: AzureActiveDirectory
+    Operation: Add member to role.
+  condition: selection
+falsepositives:
+  - Approved role assignments
+level: medium

@@ -14,6 +14,7 @@ soc-auth.workspace = true
 soc-secrets.workspace = true
 soc-detect.workspace = true
 soc-notify.workspace = true
+soc-sigma.workspace = true
 soc-ingest.workspace = true
 soc-pipeline.workspace = true
 soc-query.workspace = true
@@ -29,6 +30,7 @@ tokio-util.workspace = true
 toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 reqwest.workspace = true

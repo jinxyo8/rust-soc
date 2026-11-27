@@ -14,4 +14,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Start GreptimeDB for the backend tests
+        run: |
+          docker run -d --name greptime --network host greptime/greptimedb:v1.3.1 \
+            standalone start --http-addr 127.0.0.1:4000 --rpc-bind-addr 127.0.0.1:4001 \
+            --mysql-addr 127.0.0.1:4002 --postgres-addr 127.0.0.1:4003
+          for i in $(seq 1 60); do curl -sf 127.0.0.1:4000/health && exit 0; sleep 1; done
+          docker logs greptime; exit 1
       - run: cargo test --workspace
+        env:
+          SOC_GREPTIME_URL: http://127.0.0.1:4000

@@ -1,0 +1,22 @@
+title: M365 Mailbox SMTP Forwarding Set
+id: b1637d1e-cd02-5a84-99da-cffcae547e2c
+status: experimental
+description: Mailbox-level forwarding to an SMTP address was set.
+author: rust-soc
+date: 2026-11-27
+tags:
+  - attack.collection
+  - attack.t1114.003
+logsource:
+  product: m365
+  service: audit
+detection:
+  selection:
+    Operation: Set-Mailbox
+  forwarding:
+    - ForwardingSmtpAddress
+    - ForwardingAddress
+  condition: selection and forwarding
+falsepositives:
+  - Forwarding set by an admin for a leaver's mailbox
+level: high

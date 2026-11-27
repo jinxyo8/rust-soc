@@ -1,0 +1,24 @@
+title: AWS GuardDuty Disabled
+id: b73ac7cd-9986-5dd9-af77-3b23d6e608af
+status: experimental
+description: GuardDuty threat detection was deleted, detached or stopped.
+author: rust-soc
+date: 2026-11-27
+tags:
+  - attack.defense_evasion
+  - attack.t1562.001
+logsource:
+  product: aws
+  service: cloudtrail
+detection:
+  selection:
+    eventSource: guardduty.amazonaws.com
+    eventName:
+      - DeleteDetector
+      - DisassociateFromMasterAccount
+      - DisassociateFromAdministratorAccount
+      - StopMonitoringMembers
+  condition: selection
+falsepositives:
+  - Planned decommissioning of an account
+level: high

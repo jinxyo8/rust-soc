@@ -1,0 +1,21 @@
+title: GCP Logging Sink Deleted or Changed
+id: ae9945ae-769d-5b88-a6b9-5efe77e37244
+status: experimental
+description: A log sink was deleted or changed, which can stop logs reaching their destination.
+author: rust-soc
+date: 2026-11-27
+tags:
+  - attack.defense_evasion
+  - attack.t1562.008
+logsource:
+  product: gcp
+  service: gcp.audit
+detection:
+  selection:
+    protoPayload.methodName|endswith:
+      - DeleteSink
+      - UpdateSink
+  condition: selection
+falsepositives:
+  - Planned logging changes
+level: medium

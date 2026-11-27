@@ -1,0 +1,26 @@
+title: Web Probe for Sensitive Files
+id: 7ca43e5e-df15-511b-84fc-c094de05fb1f
+status: experimental
+description: A request asked for a file that commonly holds secrets or source code.
+author: rust-soc
+date: 2026-11-27
+tags:
+  - attack.reconnaissance
+  - attack.t1595.003
+logsource:
+  category: webserver
+detection:
+  selection:
+    c-uri|endswith:
+      - '/.env'
+      - '/.git/config'
+      - '/.git/HEAD'
+      - '/wp-config.php'
+      - '/.aws/credentials'
+      - '/id_rsa'
+      - '/.htpasswd'
+      - '/server-status'
+  condition: selection
+falsepositives:
+  - Uptime checks that request these paths
+level: medium

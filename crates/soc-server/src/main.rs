@@ -2,7 +2,7 @@ use anyhow::Context;
 use soc_server::{Config, start};
 use tracing_subscriber::EnvFilter;
 
-const USAGE: &str = "usage:\n  soc-server [--config <path>]\n  soc-server create-admin <username> [--config <path>]\n  soc-server secret set <name> | list | delete <name> [--config <path>]\n  soc-server parser test <name> [file] [--config <path>]\n\n\
+const USAGE: &str = "usage:\n  soc-server [--config <path>]\n  soc-server create-admin <username> [--config <path>]\n  soc-server secret set <name> | list | delete <name> [--config <path>]\n  soc-server parser test <name> [file] [--config <path>]\n  soc-server sigma test <file>... [--config <path>]\n\n\
 Starts rust-soc. Without --config, ./soc.toml is used if it exists, \
 otherwise built-in defaults (local store, API on 127.0.0.1:8080, no sources).\n\n\
 create-admin adds an admin account and exits. The password is read from \
@@ -11,6 +11,8 @@ secret manages the encrypted secret store. `set` reads the value from \
 SOC_SECRET_VALUE, or from standard input; values are never printed.\n\n\
 parser test runs a parser (built-in or from [[parsers]]) on each line of \
 the file, or of standard input, and prints the events as JSON.\n\n\
+sigma test translates Sigma rule files with the configured mappings and \
+prints the alert SQL each would run, or why it cannot be used.\n\n\
 Run create-admin and secret while the server is stopped.";
 
 /// One-shot commands that edit stored state and exit.
@@ -20,6 +22,7 @@ enum Command {
     SecretList,
     SecretDelete(String),
     ParserTest(String, Option<String>),
+    SigmaTest(Vec<String>),
 }
 
 #[tokio::main]
@@ -76,6 +79,23 @@ async fn main() -> anyhow::Result<()> {
                 command = Some(Command::ParserTest(name, file));
                 break;
             }
+            "sigma" => {
+                anyhow::ensure!(
+                    args.next().as_deref() == Some("test"),
+                    "usage: sigma test <file>..."
+                );
+                let mut files = Vec::new();
+                while let Some(a) = args.next() {
+                    match a.as_str() {
+                        "--config" | "-c" => {
+                            path = Some(args.next().context("--config needs a path")?)
+                        }
+                        _ => files.push(a),
+                    }
+                }
+                anyhow::ensure!(!files.is_empty(), "sigma test needs at least one rule file");
+                command = Some(Command::SigmaTest(files));
+            }
             other => anyhow::bail!("unknown argument {other}\n\n{USAGE}"),
         }
     }
@@ -118,6 +138,7 @@ async fn main() -> anyhow::Result<()> {
             anyhow::bail!("no stored secret named {name}");
         }
         Some(Command::ParserTest(name, file)) => return parser_test(&cfg, &name, file.as_deref()),
+        Some(Command::SigmaTest(files)) => return sigma_test(&cfg, &files),
         None => {}
     }
 
@@ -146,6 +167,41 @@ fn create_admin_user(cfg: &Config, name: &str) -> anyhow::Result<()> {
 }
 
 /// Prints the events a parser makes from each input line, or why it failed.
+/// Translates rule files and prints their SQL. Fails if any file cannot be used.
+fn sigma_test(cfg: &Config, files: &[String]) -> anyhow::Result<()> {
+    let mappings = soc_server::detections::mappings(&cfg.detections)?;
+    let mut texts = Vec::new();
+    for f in files {
+        texts.push((
+            f.clone(),
+            std::fs::read_to_string(f).with_context(|| format!("reading {f}"))?,
+        ));
+    }
+    let (ok, bad) = soc_sigma::load(texts, &mappings);
+    for l in &ok {
+        let m = soc_server::detections::managed_rule(l, &cfg.detections);
+        println!(
+            "# {} ({})\n# id {}  severity {:?}  sources {}",
+            l.origin,
+            m.name,
+            m.id,
+            m.severity,
+            l.translated.source_types.join(", ")
+        );
+        println!("{}\n", m.sql);
+    }
+    for (origin, e) in &bad {
+        eprintln!("{origin}: {e}");
+    }
+    anyhow::ensure!(
+        bad.is_empty(),
+        "{} of {} rule files cannot be used",
+        bad.len(),
+        files.len()
+    );
+    Ok(())
+}
+
 fn parser_test(cfg: &Config, name: &str, file: Option<&str>) -> anyhow::Result<()> {
     use std::io::BufRead;
     let registry = soc_server::build_registry(cfg)?;

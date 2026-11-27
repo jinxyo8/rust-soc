@@ -315,3 +315,87 @@ async fn replace_keeps_window_position() {
         Err(DetectError::NotFound(_))
     ));
 }
+
+fn managed(id: &str, sql: &str) -> ManagedRule {
+    ManagedRule {
+        id: id.into(),
+        origin: format!("sigma:{id}.yml"),
+        name: format!("Rule {id}"),
+        description: None,
+        sql: sql.into(),
+        severity: Severity::High,
+        interval_secs: 300,
+        channels: vec!["rec".into()],
+        throttle_secs: 0,
+        enabled_when_new: true,
+    }
+}
+
+#[tokio::test]
+async fn managed_rules_sync_keep_enabled_state_and_refuse_edits() {
+    let s = setup();
+    let api_rule = s.svc.create(input(WINDOWED)).await.unwrap();
+    let r = s
+        .svc
+        .sync_managed(
+            "sigma:",
+            vec![managed("a", WINDOWED), managed("b", WINDOWED)],
+        )
+        .await
+        .unwrap();
+    assert_eq!((r.added, r.updated, r.removed), (2, 0, 0));
+
+    // A user switches one off; the next sync with a changed rule keeps that.
+    s.svc.set_enabled("a", false).unwrap();
+    let mut a2 = managed("a", WINDOWED);
+    a2.name = "Renamed in file".into();
+    let r = s
+        .svc
+        .sync_managed("sigma:", vec![a2.clone(), managed("b", WINDOWED)])
+        .await
+        .unwrap();
+    assert_eq!((r.added, r.updated, r.removed), (0, 1, 0));
+    let a = s.svc.get("a").unwrap().rule;
+    assert_eq!(a.name, "Renamed in file");
+    assert!(!a.enabled);
+
+    // Unchanged sync does nothing; a removed file removes its rule only.
+    let r = s.svc.sync_managed("sigma:", vec![a2]).await.unwrap();
+    assert_eq!((r.added, r.updated, r.removed), (0, 0, 1));
+    assert!(s.svc.get("b").is_err());
+    assert!(s.svc.get(&api_rule.id).is_ok(), "API rules are not touched");
+
+    // Bad channel or SQL: skipped with a reason, others still synced.
+    let mut bad_channel = managed("c", WINDOWED);
+    bad_channel.channels = vec!["nope".into()];
+    let r = s
+        .svc
+        .sync_managed(
+            "sigma:",
+            vec![
+                managed("a", WINDOWED),
+                bad_channel,
+                managed("d", "SELECT * FROM events"),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.failed.len(), 2, "{:?}", r.failed);
+    assert!(
+        r.failed
+            .iter()
+            .any(|(o, e)| o == "sigma:c.yml" && e.contains("nope"))
+    );
+    assert!(
+        r.failed
+            .iter()
+            .any(|(o, e)| o == "sigma:d.yml" && e.contains("time range"))
+    );
+
+    // Managed rules can be switched on and off, not changed or deleted.
+    assert!(
+        matches!(s.svc.replace("a", input(WINDOWED)).await, Err(DetectError::Invalid(m)) if m.contains("sigma:a.yml"))
+    );
+    assert!(matches!(s.svc.delete("a"), Err(DetectError::Invalid(_))));
+    assert!(s.svc.set_enabled("a", true).unwrap().enabled);
+}

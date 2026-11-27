@@ -1,0 +1,20 @@
+# Events each bundled rule must match in these samples; every other
+# sample is normal activity that no rule may match.
+# 每条内置规则在样例中应命中的事件数；其余样例为正常活动，不得命中。
+aws_root_account_usage.yml: 1
+aws_console_login_without_mfa.yml: 2
+aws_iam_admin_policy_attached.yml: 1
+aws_access_key_created.yml: 1
+aws_cloudtrail_logging_stopped.yml: 1
+aws_s3_public_access.yml: 2
+aws_guardduty_disabled.yml: 1
+aws_user_added_to_admin_group.yml: 1
+gcp_service_account_key_created.yml: 1
+gcp_owner_role_granted.yml: 1
+gcp_logging_sink_changed.yml: 1
+m365_inbox_rule_forwarding.yml: 1
+m365_mailbox_smtp_forwarding.yml: 1
+m365_admin_role_assigned.yml: 1
+web_scanner_user_agent.yml: 1
+web_sensitive_file_probe.yml: 1
+web_path_traversal.yml: 2

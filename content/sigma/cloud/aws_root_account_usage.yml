@@ -1,0 +1,22 @@
+title: AWS Root Account Used
+id: 7e38fbd7-1b38-5c2e-8fd3-d260fc5e85ad
+status: experimental
+description: The root user signed in or made an API call. Root should be used only for break-glass tasks.
+author: rust-soc
+date: 2026-11-27
+tags:
+  - attack.privilege_escalation
+  - attack.t1078.004
+logsource:
+  product: aws
+  service: cloudtrail
+detection:
+  selection:
+    userIdentity.type: Root
+  filter_service:
+    eventType: AwsServiceEvent
+  condition: selection and not filter_service
+falsepositives:
+  - Planned break-glass access
+  - Account setup tasks that require root
+level: high

@@ -1,0 +1,23 @@
+title: AWS Administrator Policy Attached
+id: f397e5b7-4e12-503d-bfad-87e6822ed9ab
+status: experimental
+description: AdministratorAccess was attached to a user, group or role.
+author: rust-soc
+date: 2026-11-27
+tags:
+  - attack.privilege_escalation
+  - attack.t1098
+logsource:
+  product: aws
+  service: cloudtrail
+detection:
+  selection:
+    eventName:
+      - AttachUserPolicy
+      - AttachGroupPolicy
+      - AttachRolePolicy
+    requestParameters.policyArn|endswith: '/AdministratorAccess'
+  condition: selection
+falsepositives:
+  - Approved administrator onboarding
+level: high

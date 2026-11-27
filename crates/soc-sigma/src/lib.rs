@@ -77,9 +77,12 @@ pub struct SigmaRule {
 pub fn parse_rule(yaml: &str) -> Result<SigmaRule> {
     let v: Yaml = serde_yaml_ng::from_str(yaml).map_err(|e| SigmaError::Parse(e.to_string()))?;
     if v.get("correlation").is_some() {
-        return Err(SigmaError::Unsupported("correlation rules are not supported yet".into()));
+        return Err(SigmaError::Unsupported(
+            "correlation rules are not supported yet".into(),
+        ));
     }
-    let r: SigmaRule = serde_yaml_ng::from_value(v).map_err(|e| SigmaError::Parse(e.to_string()))?;
+    let r: SigmaRule =
+        serde_yaml_ng::from_value(v).map_err(|e| SigmaError::Parse(e.to_string()))?;
     if !r.detection.contains_key("condition") {
         return Err(SigmaError::Parse("detection has no condition".into()));
     }
@@ -121,7 +124,10 @@ impl SourceMap {
     }
 
     fn specificity(&self) -> usize {
-        [&self.product, &self.service, &self.category].iter().filter(|x| x.is_some()).count()
+        [&self.product, &self.service, &self.category]
+            .iter()
+            .filter(|x| x.is_some())
+            .count()
     }
 }
 
@@ -133,11 +139,14 @@ pub struct Mappings {
 
 impl Mappings {
     pub fn from_yaml(yaml: &str) -> Result<Self> {
-        let m: Mappings = serde_yaml_ng::from_str(yaml).map_err(|e| SigmaError::Parse(format!("mappings: {e}")))?;
+        let m: Mappings = serde_yaml_ng::from_str(yaml)
+            .map_err(|e| SigmaError::Parse(format!("mappings: {e}")))?;
         for s in &m.sources {
             for col in s.fields.values() {
                 if !FIELDS.iter().any(|f| f.name == col) {
-                    return Err(SigmaError::Invalid(format!("mappings: {col} is not an events column")));
+                    return Err(SigmaError::Invalid(format!(
+                        "mappings: {col} is not an events column"
+                    )));
                 }
             }
         }
@@ -146,7 +155,8 @@ impl Mappings {
 
     /// The bundled mappings.
     pub fn bundled() -> Self {
-        Self::from_yaml(include_str!("../../../content/sigma/mappings.yml")).expect("bundled mappings are valid")
+        Self::from_yaml(include_str!("../../../content/sigma/mappings.yml"))
+            .expect("bundled mappings are valid")
     }
 
     /// The most specific map for a log source.
@@ -193,7 +203,10 @@ pub fn translate(rule: &SigmaRule, mappings: &Mappings) -> Result<Translated> {
     let cond = match rule.detection.get("condition") {
         Some(Yaml::String(c)) => c.clone(),
         Some(Yaml::Sequence(list)) => {
-            let parts: Vec<String> = list.iter().filter_map(|c| c.as_str().map(|c| format!("({c})"))).collect();
+            let parts: Vec<String> = list
+                .iter()
+                .filter_map(|c| c.as_str().map(|c| format!("({c})")))
+                .collect();
             if parts.len() != list.len() {
                 return Err(SigmaError::Parse("condition list must hold strings".into()));
             }
@@ -202,14 +215,23 @@ pub fn translate(rule: &SigmaRule, mappings: &Mappings) -> Result<Translated> {
         _ => return Err(SigmaError::Parse("condition must be a string".into())),
     };
     if rule.detection.contains_key("timeframe") {
-        return Err(SigmaError::Unsupported("timeframe needs a correlation rule, which is not supported yet".into()));
+        return Err(SigmaError::Unsupported(
+            "timeframe needs a correlation rule, which is not supported yet".into(),
+        ));
     }
     let expr = Condition::parse(&cond, &selections)?;
     let source = format!(
         "source_type IN ({})",
-        map.source_types.iter().map(|s| lit(s)).collect::<Vec<_>>().join(", ")
+        map.source_types
+            .iter()
+            .map(|s| lit(s))
+            .collect::<Vec<_>>()
+            .join(", ")
     );
-    Ok(Translated { condition: format!("{source} AND ({expr})"), source_types: map.source_types.clone() })
+    Ok(Translated {
+        condition: format!("{source} AND ({expr})"),
+        source_types: map.source_types.clone(),
+    })
 }
 
 struct Ctx<'a> {
@@ -234,11 +256,23 @@ impl Ctx<'_> {
             .map(String::as_str)
             .or_else(|| FIELDS.iter().find(|f| f.name == name).map(|f| f.name));
         if let Some(col) = column {
-            let numeric = FIELDS.iter().any(|f| f.name == col && !matches!(f.kind, FieldKind::String));
-            return Ok(if numeric { format!("CAST({col} AS VARCHAR)") } else { col.to_string() });
+            let numeric = FIELDS
+                .iter()
+                .any(|f| f.name == col && !matches!(f.kind, FieldKind::String));
+            return Ok(if numeric {
+                format!("CAST({col} AS VARCHAR)")
+            } else {
+                col.to_string()
+            });
         }
         if self.map.json {
-            let types = self.map.source_types.iter().map(|s| lit(s)).collect::<Vec<_>>().join(", ");
+            let types = self
+                .map
+                .source_types
+                .iter()
+                .map(|s| lit(s))
+                .collect::<Vec<_>>()
+                .join(", ");
             return Ok(format!(
                 "(CASE WHEN source_type IN ({types}) THEN json_get_string(parse_json(raw_data), {}) END)",
                 lit(name)
@@ -261,18 +295,27 @@ impl Ctx<'_> {
                 Ok(format!("({})", parts.join(" OR ")))
             }
             Yaml::Sequence(items) => {
-                let parts = items.iter().map(|v| self.keyword(v)).collect::<Result<Vec<_>>>()?;
+                let parts = items
+                    .iter()
+                    .map(|v| self.keyword(v))
+                    .collect::<Result<Vec<_>>>()?;
                 Ok(format!("({})", parts.join(" OR ")))
             }
             Yaml::String(_) | Yaml::Number(_) => self.keyword(body),
-            _ => Err(SigmaError::Parse(format!("selection {name} must be a map, a list of maps or a list of keywords"))),
+            _ => Err(SigmaError::Parse(format!(
+                "selection {name} must be a map, a list of maps or a list of keywords"
+            ))),
         }
     }
 
     /// Keywords search the original record.
     fn keyword(&self, v: &Yaml) -> Result<String> {
-        let s = scalar(v).ok_or_else(|| SigmaError::Parse("keywords must be strings or numbers".into()))?;
-        Ok(format!("lower(raw_data) LIKE {} ESCAPE '\\'", lit(&like_pattern(&s.to_lowercase(), Op::Contains))))
+        let s = scalar(v)
+            .ok_or_else(|| SigmaError::Parse("keywords must be strings or numbers".into()))?;
+        Ok(format!(
+            "lower(raw_data) LIKE {} ESCAPE '\\'",
+            lit(&like_pattern(&s.to_lowercase(), Op::Contains))
+        ))
     }
 
     fn field_map(&self, m: &serde_yaml_ng::Mapping) -> Result<String> {
@@ -281,7 +324,9 @@ impl Ctx<'_> {
         }
         let mut parts = Vec::new();
         for (k, v) in m {
-            let key = k.as_str().ok_or_else(|| SigmaError::Parse("field names must be strings".into()))?;
+            let key = k
+                .as_str()
+                .ok_or_else(|| SigmaError::Parse("field names must be strings".into()))?;
             parts.push(self.field_match(key, v)?);
         }
         Ok(format!("({})", parts.join(" AND ")))
@@ -303,10 +348,14 @@ impl Ctx<'_> {
                 "i" | "m" | "s" if re => re_flags.push_str(m),
                 "exists" => exists = true,
                 "cased" => {
-                    return Err(SigmaError::Unsupported("the cased modifier is not supported yet".into()));
+                    return Err(SigmaError::Unsupported(
+                        "the cased modifier is not supported yet".into(),
+                    ));
                 }
                 other => {
-                    return Err(SigmaError::Unsupported(format!("the {other} modifier is not supported")));
+                    return Err(SigmaError::Unsupported(format!(
+                        "the {other} modifier is not supported"
+                    )));
                 }
             }
         }
@@ -331,21 +380,37 @@ impl Ctx<'_> {
                 if v.is_null() {
                     return Ok(format!("{field} IS NULL"));
                 }
-                let s = scalar(v).ok_or_else(|| SigmaError::Parse(format!("{key}: values must be strings, numbers or null")))?;
+                let s = scalar(v).ok_or_else(|| {
+                    SigmaError::Parse(format!("{key}: values must be strings, numbers or null"))
+                })?;
                 if re {
-                    let flags = if re_flags.is_empty() { String::new() } else { format!("(?{re_flags})") };
-                    return Ok(format!("regexp_like({field}, {})", lit(&format!("{flags}{s}"))));
+                    let flags = if re_flags.is_empty() {
+                        String::new()
+                    } else {
+                        format!("(?{re_flags})")
+                    };
+                    return Ok(format!(
+                        "regexp_like({field}, {})",
+                        lit(&format!("{flags}{s}"))
+                    ));
                 }
                 let pattern = like_pattern(&s.to_lowercase(), op);
                 if op == Op::Equals && !has_wildcard(&s) {
-                    Ok(format!("lower({field}) = {}", lit(&unescape(&s).to_lowercase())))
+                    Ok(format!(
+                        "lower({field}) = {}",
+                        lit(&unescape(&s).to_lowercase())
+                    ))
                 } else {
                     Ok(format!("lower({field}) LIKE {} ESCAPE '\\'", lit(&pattern)))
                 }
             })
             .collect::<Result<Vec<_>>>()?;
         let join = if all { " AND " } else { " OR " };
-        Ok(if parts.len() == 1 { parts[0].clone() } else { format!("({})", parts.join(join)) })
+        Ok(if parts.len() == 1 {
+            parts[0].clone()
+        } else {
+            format!("({})", parts.join(join))
+        })
     }
 }
 
@@ -397,7 +462,11 @@ fn like_pattern(s: &str, op: Op) -> String {
         match c {
             '\\' if matches!(chars.peek(), Some('*' | '?' | '\\')) => {
                 let n = chars.next().expect("peeked");
-                if n == '\\' { out.push_str("\\\\") } else { out.push(n) }
+                if n == '\\' {
+                    out.push_str("\\\\")
+                } else {
+                    out.push(n)
+                }
             }
             '*' => out.push('%'),
             '?' => out.push('_'),
@@ -428,11 +497,23 @@ impl<'a> Condition<'a> {
                 "aggregations in the condition (| count() ...) are not supported; use a scheduled SQL alert".into(),
             ));
         }
-        let tokens = src.replace('(', " ( ").replace(')', " ) ").split_whitespace().map(str::to_string).collect();
-        let mut p = Condition { tokens, pos: 0, selections };
+        let tokens = src
+            .replace('(', " ( ")
+            .replace(')', " ) ")
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        let mut p = Condition {
+            tokens,
+            pos: 0,
+            selections,
+        };
         let e = p.or()?;
         if p.pos != p.tokens.len() {
-            return Err(SigmaError::Parse(format!("unexpected {:?} in condition", p.tokens[p.pos])));
+            return Err(SigmaError::Parse(format!(
+                "unexpected {:?} in condition",
+                p.tokens[p.pos]
+            )));
         }
         Ok(e)
     }
@@ -453,7 +534,11 @@ impl<'a> Condition<'a> {
             self.pos += 1;
             parts.push(self.and()?);
         }
-        Ok(if parts.len() == 1 { parts.remove(0) } else { format!("({})", parts.join(" OR ")) })
+        Ok(if parts.len() == 1 {
+            parts.remove(0)
+        } else {
+            format!("({})", parts.join(" OR "))
+        })
     }
 
     fn and(&mut self) -> Result<String> {
@@ -462,7 +547,11 @@ impl<'a> Condition<'a> {
             self.pos += 1;
             parts.push(self.not()?);
         }
-        Ok(if parts.len() == 1 { parts.remove(0) } else { format!("({})", parts.join(" AND ")) })
+        Ok(if parts.len() == 1 {
+            parts.remove(0)
+        } else {
+            format!("({})", parts.join(" AND "))
+        })
     }
 
     fn not(&mut self) -> Result<String> {
@@ -475,7 +564,9 @@ impl<'a> Condition<'a> {
     }
 
     fn atom(&mut self) -> Result<String> {
-        let t = self.next().ok_or_else(|| SigmaError::Parse("condition ends too early".into()))?;
+        let t = self
+            .next()
+            .ok_or_else(|| SigmaError::Parse("condition ends too early".into()))?;
         let lower = t.to_lowercase();
         if t == "(" {
             let e = self.or()?;
@@ -488,11 +579,19 @@ impl<'a> Condition<'a> {
             if self.next().map(|t| t.to_lowercase()).as_deref() != Some("of") {
                 return Err(SigmaError::Parse(format!("expected `of` after {t}")));
             }
-            let target = self.next().ok_or_else(|| SigmaError::Parse("expected a name after `of`".into()))?;
+            let target = self
+                .next()
+                .ok_or_else(|| SigmaError::Parse("expected a name after `of`".into()))?;
             let names: Vec<&String> = if target.eq_ignore_ascii_case("them") {
-                self.selections.keys().filter(|k| !k.starts_with('_')).collect()
+                self.selections
+                    .keys()
+                    .filter(|k| !k.starts_with('_'))
+                    .collect()
             } else {
-                self.selections.keys().filter(|k| glob(&target, k)).collect()
+                self.selections
+                    .keys()
+                    .filter(|k| glob(&target, k))
+                    .collect()
             };
             if names.is_empty() {
                 return Err(SigmaError::Parse(format!("no selection matches {target}")));
@@ -502,12 +601,13 @@ impl<'a> Condition<'a> {
             return Ok(format!("({})", parts.join(join)));
         }
         if lower.chars().all(|c| c.is_ascii_digit()) {
-            return Err(SigmaError::Unsupported(format!("`{t} of` is not supported; use 1 of or all of")));
+            return Err(SigmaError::Unsupported(format!(
+                "`{t} of` is not supported; use 1 of or all of"
+            )));
         }
-        self.selections
-            .get(&t)
-            .cloned()
-            .ok_or_else(|| SigmaError::Parse(format!("condition refers to {t}, which is not defined")))
+        self.selections.get(&t).cloned().ok_or_else(|| {
+            SigmaError::Parse(format!("condition refers to {t}, which is not defined"))
+        })
     }
 }
 
@@ -515,8 +615,127 @@ impl<'a> Condition<'a> {
 fn glob(pattern: &str, name: &str) -> bool {
     match pattern.split_once('*') {
         None => pattern == name,
-        Some((pre, post)) => name.len() >= pre.len() + post.len() && name.starts_with(pre) && name.ends_with(post),
+        Some((pre, post)) => {
+            name.len() >= pre.len() + post.len() && name.starts_with(pre) && name.ends_with(post)
+        }
     }
+}
+
+/// Rules shipped with the platform: (file name, YAML).
+pub static BUNDLED_RULES: &[(&str, &str)] = &[
+    (
+        "aws_access_key_created.yml",
+        include_str!("../../../content/sigma/cloud/aws_access_key_created.yml"),
+    ),
+    (
+        "aws_cloudtrail_logging_stopped.yml",
+        include_str!("../../../content/sigma/cloud/aws_cloudtrail_logging_stopped.yml"),
+    ),
+    (
+        "aws_console_login_without_mfa.yml",
+        include_str!("../../../content/sigma/cloud/aws_console_login_without_mfa.yml"),
+    ),
+    (
+        "aws_guardduty_disabled.yml",
+        include_str!("../../../content/sigma/cloud/aws_guardduty_disabled.yml"),
+    ),
+    (
+        "aws_iam_admin_policy_attached.yml",
+        include_str!("../../../content/sigma/cloud/aws_iam_admin_policy_attached.yml"),
+    ),
+    (
+        "aws_root_account_usage.yml",
+        include_str!("../../../content/sigma/cloud/aws_root_account_usage.yml"),
+    ),
+    (
+        "aws_s3_public_access.yml",
+        include_str!("../../../content/sigma/cloud/aws_s3_public_access.yml"),
+    ),
+    (
+        "aws_user_added_to_admin_group.yml",
+        include_str!("../../../content/sigma/cloud/aws_user_added_to_admin_group.yml"),
+    ),
+    (
+        "gcp_logging_sink_changed.yml",
+        include_str!("../../../content/sigma/cloud/gcp_logging_sink_changed.yml"),
+    ),
+    (
+        "gcp_owner_role_granted.yml",
+        include_str!("../../../content/sigma/cloud/gcp_owner_role_granted.yml"),
+    ),
+    (
+        "gcp_service_account_key_created.yml",
+        include_str!("../../../content/sigma/cloud/gcp_service_account_key_created.yml"),
+    ),
+    (
+        "m365_admin_role_assigned.yml",
+        include_str!("../../../content/sigma/cloud/m365_admin_role_assigned.yml"),
+    ),
+    (
+        "m365_inbox_rule_forwarding.yml",
+        include_str!("../../../content/sigma/cloud/m365_inbox_rule_forwarding.yml"),
+    ),
+    (
+        "m365_mailbox_smtp_forwarding.yml",
+        include_str!("../../../content/sigma/cloud/m365_mailbox_smtp_forwarding.yml"),
+    ),
+    (
+        "web_path_traversal.yml",
+        include_str!("../../../content/sigma/cloud/web_path_traversal.yml"),
+    ),
+    (
+        "web_scanner_user_agent.yml",
+        include_str!("../../../content/sigma/cloud/web_scanner_user_agent.yml"),
+    ),
+    (
+        "web_sensitive_file_probe.yml",
+        include_str!("../../../content/sigma/cloud/web_sensitive_file_probe.yml"),
+    ),
+];
+
+/// A rule file read from disk or bundled content.
+#[derive(Debug)]
+pub struct LoadedRule {
+    /// File name or path, for messages and as the rule's origin.
+    pub origin: String,
+    pub rule: SigmaRule,
+    pub translated: Translated,
+}
+
+/// Parses and translates rules; returns the good ones and an error per bad file.
+pub fn load(
+    files: impl IntoIterator<Item = (String, String)>,
+    mappings: &Mappings,
+) -> (Vec<LoadedRule>, Vec<(String, SigmaError)>) {
+    let mut ok = Vec::new();
+    let mut bad = Vec::new();
+    for (origin, yaml) in files {
+        match parse_rule(&yaml).and_then(|rule| translate(&rule, mappings).map(|t| (rule, t))) {
+            Ok((rule, translated)) => ok.push(LoadedRule {
+                origin,
+                rule,
+                translated,
+            }),
+            Err(e) => bad.push((origin, e)),
+        }
+    }
+    (ok, bad)
+}
+
+/// `*.yml` and `*.yaml` files in a folder (not recursive), sorted by name.
+pub fn read_dir(dir: &std::path::Path) -> std::io::Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if matches!(
+            path.extension().and_then(|e| e.to_str()),
+            Some("yml" | "yaml")
+        ) {
+            out.push((path.display().to_string(), std::fs::read_to_string(&path)?));
+        }
+    }
+    out.sort();
+    Ok(out)
 }
 
 /// Sigma level to alert severity name (`info`, `low`, `medium`, `high`, `critical`).

@@ -79,6 +79,21 @@ tick_secs = 10           # how often to look for due rules / 检查到期规则�
 settle_secs = 60         # $window_end lags now by this much / $window_end 比当前时间晚多少
 max_catch_up_hours = 24  # longest backlog a rule catches up on / 规则最多补跑多长时间
 
+# Sigma detections, run as alert rules. The bundled cloud pack is on by default;
+# rules stay in step with these files at every start and can only be switched
+# on or off through the API.
+# Sigma 检测规则，作为告警规则运行。默认启用内置云安全规则包；每次启动时规则与
+# 文件保持一致，通过 API 只能启用或停用。
+[detections]
+enabled = true
+bundled = true           # content/sigma/cloud
+# dirs = ["rules/sigma"] # more rule folders / 更多规则目录
+# mappings = "sigma-mappings.yml"  # replaces content/sigma/mappings.yml / 替换内置映射
+channels = []            # e.g. ["soc-webhook"] / 例如 ["soc-webhook"]
+interval_secs = 300
+throttle_secs = 0
+enable_new = true        # new rules start enabled / 新规则默认启用
+
 # Alert channels. Secrets come from environment variables, never this file.
 # 告警通道。密钥只从环境变量读取，不写在本文件中。
 [[notify]]

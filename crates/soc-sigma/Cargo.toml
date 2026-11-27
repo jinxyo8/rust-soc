@@ -15,6 +15,7 @@ serde_yaml_ng = "0.10"
 thiserror.workspace = true
 
 [dev-dependencies]
+chrono.workspace = true
 soc-ingest.workspace = true
 soc-query.workspace = true
 soc-store.workspace = true

@@ -87,7 +87,8 @@ pub const JSON_GET_STRING: SqlFunction = SqlFunction {
 };
 
 /// Every backend-specific function the query layer knows about.
-pub static BACKEND_FUNCTIONS: &[SqlFunction] = &[MATCHES_TERM, MATCHES, PARSE_JSON, JSON_GET_STRING];
+pub static BACKEND_FUNCTIONS: &[SqlFunction] =
+    &[MATCHES_TERM, MATCHES, PARSE_JSON, JSON_GET_STRING];
 
 /// Character classes that decide where a term may start and end. They follow
 /// GreptimeDB's `term_token::classify_char`.
@@ -420,8 +421,12 @@ impl ScalarUDFImpl for JsonGetStringUdf {
 /// `parse_json` and `json_get_string` for the local store.
 pub fn json_udfs() -> [ScalarUDF; 2] {
     [
-        ScalarUDF::new_from_impl(ParseJsonUdf { signature: Signature::string(1, Volatility::Immutable) }),
-        ScalarUDF::new_from_impl(JsonGetStringUdf { signature: Signature::string(2, Volatility::Immutable) }),
+        ScalarUDF::new_from_impl(ParseJsonUdf {
+            signature: Signature::string(1, Volatility::Immutable),
+        }),
+        ScalarUDF::new_from_impl(JsonGetStringUdf {
+            signature: Signature::string(2, Volatility::Immutable),
+        }),
     ]
 }
 

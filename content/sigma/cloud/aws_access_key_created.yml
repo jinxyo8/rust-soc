@@ -1,0 +1,19 @@
+title: AWS Access Key Created
+id: ec27fed1-d989-59a5-9b8d-9b797f0d4ee6
+status: experimental
+description: A new long-lived access key was created for an IAM user.
+author: rust-soc
+date: 2026-11-27
+tags:
+  - attack.persistence
+  - attack.t1098.001
+logsource:
+  product: aws
+  service: cloudtrail
+detection:
+  selection:
+    eventName: CreateAccessKey
+  condition: selection
+falsepositives:
+  - Planned key rotation
+level: low

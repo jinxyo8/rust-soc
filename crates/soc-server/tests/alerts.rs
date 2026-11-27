@@ -54,6 +54,9 @@ flush_interval_ms = 50
 [alerts]
 tick_secs = 1
 settle_secs = 0
+# Only the rule this test creates.
+[detections]
+enabled = false
 
 [[sources]]
 name = "app"

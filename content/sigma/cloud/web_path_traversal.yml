@@ -1,0 +1,23 @@
+title: Web Path Traversal Attempt
+id: 6563ccba-fee4-5205-b59f-44a9dfc5c993
+status: experimental
+description: A request URL tries to climb out of the web root.
+author: rust-soc
+date: 2026-11-27
+tags:
+  - attack.initial_access
+  - attack.t1190
+logsource:
+  category: webserver
+detection:
+  selection:
+    c-uri|contains:
+      - '../'
+      - '..%2f'
+      - '%2e%2e/'
+      - '%2e%2e%2f'
+      - '..\\'
+  condition: selection
+falsepositives:
+  - Rare, for applications with unusual URL formats
+level: medium

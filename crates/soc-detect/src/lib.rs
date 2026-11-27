@@ -84,6 +84,34 @@ pub struct RuleView {
     pub state: RuleState,
 }
 
+/// A rule defined outside the API (for example by a Sigma file).
+#[derive(Debug, Clone)]
+pub struct ManagedRule {
+    /// Stable id, e.g. the Sigma rule's id.
+    pub id: String,
+    /// Where it comes from; also the prefix `sync_managed` matches on.
+    pub origin: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub sql: String,
+    pub severity: soc_notify::Severity,
+    pub interval_secs: u64,
+    pub channels: Vec<String>,
+    pub throttle_secs: u64,
+    /// Whether a rule seen for the first time starts enabled.
+    pub enabled_when_new: bool,
+}
+
+/// What `sync_managed` did.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SyncReport {
+    pub added: usize,
+    pub updated: usize,
+    pub removed: usize,
+    /// (origin, reason) for rules that were skipped.
+    pub failed: Vec<(String, String)>,
+}
+
 /// Result of a dry run: what the rule would do now, without notifying.
 #[derive(Debug, Clone, Serialize)]
 pub struct TestResult {
@@ -235,6 +263,7 @@ impl AlertService {
             enabled: i.enabled,
             created: now,
             updated: now,
+            origin: None,
         };
         let r = rule.clone();
         self.rules.update(|v| v.push(r))?;
@@ -243,6 +272,7 @@ impl AlertService {
 
     /// Replaces a rule's settings. Its run state (and window position) is kept.
     pub async fn replace(&self, id: &str, i: RuleInput) -> Result<AlertRule> {
+        self.refuse_managed(id, "changed")?;
         let sql = self.validate(&i).await?;
         self.rules
             .update(|v| {
@@ -274,6 +304,7 @@ impl AlertService {
     }
 
     pub fn delete(&self, id: &str) -> Result<()> {
+        self.refuse_managed(id, "deleted")?;
         let removed = self.rules.update(|v| {
             let before = v.len();
             v.retain(|r| r.id != id);
@@ -284,6 +315,119 @@ impl AlertService {
         }
         self.states.update(|s| s.remove(id))?;
         Ok(())
+    }
+
+    fn refuse_managed(&self, id: &str, what: &str) -> Result<()> {
+        if let Some(origin) = self
+            .rules
+            .get()
+            .into_iter()
+            .find(|r| r.id == id)
+            .and_then(|r| r.origin)
+        {
+            return Err(DetectError::Invalid(format!(
+                "this rule comes from {origin} and cannot be {what} here; change its source, or disable the rule"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Makes the managed rules whose origin starts with `prefix` match `rules`:
+    /// adds new ones, updates changed ones (keeping whether each is enabled,
+    /// and its run state), and removes the ones no longer there. Rules that
+    /// fail the query checks or name an unknown channel are skipped and returned.
+    pub async fn sync_managed(&self, prefix: &str, rules: Vec<ManagedRule>) -> Result<SyncReport> {
+        let mut report = SyncReport::default();
+        let mut good = Vec::new();
+        let now = Utc::now();
+        for mut m in rules {
+            m.interval_secs = m.interval_secs.clamp(MIN_INTERVAL_SECS, MAX_INTERVAL_SECS);
+            m.throttle_secs = m.throttle_secs.min(MAX_THROTTLE_SECS);
+            if let Some(c) = m.channels.iter().find(|c| !self.channels.contains(c)) {
+                report.failed.push((
+                    m.origin.clone(),
+                    format!("no notification channel named `{c}`"),
+                ));
+                continue;
+            }
+            let sample = fill_window(
+                &m.sql,
+                now - chrono::Duration::seconds(m.interval_secs as i64),
+                now,
+            );
+            if let Err(e) = self.engine.check(&sample).await {
+                report.failed.push((m.origin.clone(), e.to_string()));
+                continue;
+            }
+            good.push(m);
+        }
+        let keep: std::collections::HashSet<String> = good.iter().map(|m| m.id.clone()).collect();
+        let removed_ids = self.rules.update(|v| {
+            let mut removed = Vec::new();
+            v.retain(|r| {
+                let managed_here = r.origin.as_deref().is_some_and(|o| o.starts_with(prefix));
+                if managed_here && !keep.contains(&r.id) {
+                    removed.push(r.id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            for m in &good {
+                match v.iter_mut().find(|r| r.id == m.id) {
+                    Some(r) => {
+                        let changed = r.sql != m.sql
+                            || r.name != m.name
+                            || r.severity != m.severity
+                            || r.description != m.description
+                            || r.interval_secs != m.interval_secs
+                            || r.channels != m.channels
+                            || r.throttle_secs != m.throttle_secs
+                            || r.origin.as_deref() != Some(&m.origin);
+                        if changed {
+                            r.name = m.name.clone();
+                            r.description = m.description.clone();
+                            r.sql = m.sql.clone();
+                            r.severity = m.severity;
+                            r.interval_secs = m.interval_secs;
+                            r.channels = m.channels.clone();
+                            r.throttle_secs = m.throttle_secs;
+                            r.origin = Some(m.origin.clone());
+                            r.updated = now;
+                            report.updated += 1;
+                        }
+                    }
+                    None => {
+                        v.push(AlertRule {
+                            id: m.id.clone(),
+                            name: m.name.clone(),
+                            description: m.description.clone(),
+                            sql: m.sql.clone(),
+                            interval_secs: m.interval_secs,
+                            threshold: 0,
+                            severity: m.severity,
+                            channels: m.channels.clone(),
+                            throttle_secs: m.throttle_secs,
+                            enabled: m.enabled_when_new,
+                            created: now,
+                            updated: now,
+                            origin: Some(m.origin.clone()),
+                        });
+                        report.added += 1;
+                    }
+                }
+            }
+            removed
+        })?;
+        report.removed = removed_ids.len();
+        if !removed_ids.is_empty() {
+            self.states.update(|s| {
+                for id in &removed_ids {
+                    s.remove(id);
+                }
+            })?;
+        }
+        Ok(report)
     }
 
     /// The window the next run of `rule` covers.
