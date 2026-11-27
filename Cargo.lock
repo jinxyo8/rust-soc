@@ -4351,6 +4351,7 @@ dependencies = [
  "serde_json",
  "soc-ai",
  "soc-auth",
+ "soc-cases",
  "soc-detect",
  "soc-ingest",
  "soc-notify",
@@ -4384,6 +4385,20 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "soc-cases"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "soc-detect",
+ "soc-notify",
+ "tempfile",
+ "thiserror",
  "uuid",
 ]
 
@@ -4530,6 +4545,7 @@ dependencies = [
  "soc-ai",
  "soc-api",
  "soc-auth",
+ "soc-cases",
  "soc-detect",
  "soc-ingest",
  "soc-notify",

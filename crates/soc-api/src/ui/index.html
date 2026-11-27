@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>rust-soc search</title>
+<title>rust-soc</title>
 <style>
   :root { --bg:#fafafa; --fg:#1d1d1f; --muted:#6b6b70; --line:#dcdce0; --accent:#2457c5; --err:#b3261e; --card:#fff; }
   @media (prefers-color-scheme: dark) { :root { --bg:#141416; --fg:#ececef; --muted:#9a9aa2; --line:#34343a; --accent:#7ea2ff; --err:#ff8a80; --card:#1c1c1f; } }
@@ -47,12 +47,35 @@
   ul { list-style:none; padding:0; margin:0; }
   li { padding:6px 0; border-bottom:1px solid var(--line); display:flex; justify-content:space-between; gap:6px; }
   li a { color:var(--accent); cursor:pointer; overflow:hidden; text-overflow:ellipsis; }
+  nav { display:flex; gap:4px; }
+  nav button { background:transparent; color:var(--muted); border-color:transparent; }
+  nav button.on { color:var(--accent); border-color:var(--line); background:var(--card); }
+  .badge { display:inline-block; min-width:18px; padding:0 5px; border-radius:9px; background:var(--err); color:#fff; font-size:11px; text-align:center; margin-left:4px; }
+  .sev { display:inline-block; padding:0 6px; border-radius:4px; font-size:12px; border:1px solid var(--line); }
+  .sev.critical, .sev.high { color:var(--err); border-color:var(--err); }
+  .sev.medium { color:var(--c2); border-color:var(--c2); }
+  tr.pick { cursor:pointer; }
+  tr.pick:hover, tr.sel { background:var(--bg); }
+  select { font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:5px 6px; }
+  .detail h3 { font-size:15px; margin:0 0 4px; }
+  .detail .row button { padding:4px 8px; }
+  .kv { display:grid; grid-template-columns:auto 1fr; gap:2px 10px; font-size:13px; margin:8px 0; }
+  .kv span:nth-child(odd) { color:var(--muted); }
+  .timeline { font-size:13px; }
+  .timeline li { display:block; }
+  pre.sql { white-space:pre-wrap; font-size:12px; background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:6px; max-height:140px; overflow:auto; }
+  .wide { grid-template-columns: 1fr 380px; }
+  .detail li > span { display:flex; gap:4px; align-items:flex-start; white-space:nowrap; }
 </style>
 </head>
 <body>
 <header>
   <h1>rust-soc</h1>
-  <span class="muted">Ask your logs / 向日志提问</span>
+  <nav id="nav" hidden>
+    <button data-view="app" class="on">Search / 搜索</button>
+    <button data-view="alertsview">Alerts / 告警<span id="newcount" class="badge" hidden></span></button>
+    <button data-view="casesview">Cases / 案件</button>
+  </nav>
   <span id="who" hidden><span id="whoname" class="muted"></span><button id="logout" class="secondary">Sign out / 退出</button></span>
 </header>
 
@@ -120,6 +143,33 @@ LIMIT 100</textarea>
     <ul id="saved"></ul>
   </aside>
 </main>
+
+<main id="alertsview" class="wide" hidden>
+  <section>
+    <div class="row">
+      <select id="fstatus"><option value="new">New / 新</option><option value="acknowledged">Acknowledged / 已确认</option><option value="closed">Closed / 已关闭</option><option value="">All / 全部</option></select>
+      <select id="fseverity"><option value="">Any severity / 任意级别</option><option>critical</option><option>high</option><option>medium</option><option>low</option><option>info</option></select>
+      <select id="fassignee"><option value="">Anyone / 任何人</option><option value="me">Mine / 我的</option><option value="none">Unassigned / 未分配</option></select>
+      <button id="arefresh" class="secondary">Refresh / 刷新</button>
+      <button id="newcase" class="secondary write" disabled>New case from selected / 用所选创建案件</button>
+    </div>
+    <div id="aerror" class="err"></div>
+    <div class="table-wrap"><table id="queue"></table></div>
+  </section>
+  <aside class="detail" id="alertdetail"><span class="muted">Pick an alert / 选择一条告警</span></aside>
+</main>
+
+<main id="casesview" class="wide" hidden>
+  <section>
+    <div class="row">
+      <select id="cstatus"><option value="">Not closed / 未关闭</option><option value="open">Open / 新建</option><option value="in_progress">In progress / 处理中</option><option value="closed">Closed / 已关闭</option></select>
+      <button id="crefresh" class="secondary">Refresh / 刷新</button>
+    </div>
+    <div id="cerror" class="err"></div>
+    <div class="table-wrap"><table id="caselist"></table></div>
+  </section>
+  <aside class="detail" id="casedetail"><span class="muted">Pick a case / 选择一个案件</span></aside>
+</main>
 <script>
 const $ = (id) => document.getElementById(id);
 const show = (id, on) => { $(id).hidden = !on; };
@@ -137,8 +187,11 @@ async function api(method, path, body) {
   return data;
 }
 
+let principal = null;
 function screen(name) {
-  for (const id of ["login", "enroll", "app"]) show(id, id === name);
+  for (const id of ["login", "enroll", "app", "alertsview", "casesview"]) show(id, id === name);
+  for (const b of document.querySelectorAll("nav button")) b.classList.toggle("on", b.dataset.view === name);
+  if (name !== "login" && name !== "enroll") show("nav", true); else show("nav", false);
 }
 
 function showLogin() {
@@ -187,10 +240,14 @@ async function start() {
   let me;
   try { me = await api("GET", "/auth/me"); } catch (_) { showLogin(); return; }
   if (!me.principal.mfa_ok) { enroll(); return; }
+  principal = me.principal;
   $("whoname").textContent = me.principal.username + " · " + me.principal.role;
   show("who", me.principal.user_id !== "open");
+  show("nav", true);
+  for (const b of document.querySelectorAll(".write")) b.hidden = principal.role === "viewer";
   screen("app");
   loadSaved();
+  loadSummary();
 }
 
 function showError(e) { $("error").textContent = e ? String(e.message || e) : ""; }
@@ -404,6 +461,213 @@ async function loadSaved() {
     }
     if (!items.length) ul.innerHTML = '<li class="muted">None yet / 暂无</li>';
   } catch (e) { ul.innerHTML = ""; }
+}
+
+// ---- Alerts and cases / 告警与案件 ----
+const DISPOSITIONS = [["true_positive", "True positive / 真实威胁"], ["benign", "Benign / 正常行为"], ["false_positive", "False positive / 误报"]];
+function h(name, attrs, parent, text) {
+  const e = document.createElement(name);
+  for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v);
+  if (text !== undefined) e.textContent = text;
+  if (parent) parent.appendChild(e);
+  return e;
+}
+const canWrite = () => principal && principal.role !== "viewer";
+const when = (t) => t ? new Date(t).toLocaleString() : "";
+
+for (const b of document.querySelectorAll("nav button")) {
+  b.onclick = () => { screen(b.dataset.view); if (b.dataset.view === "alertsview") loadQueue(); if (b.dataset.view === "casesview") loadCases(); };
+}
+
+function btn(text, onclick, cls) {
+  const b = document.createElement("button"); b.textContent = text; b.onclick = onclick; if (cls) b.className = cls; return b;
+}
+function sev(s) { return h("span", { class: "sev " + s }, null, s); }
+function kv(box, pairs) {
+  const d = h("div", { class: "kv" }, box);
+  for (const [k, v] of pairs) { h("span", {}, d, k); const c = h("span", {}, d); if (v instanceof Node) c.append(v); else c.textContent = v ?? ""; }
+}
+function table(t, heads, rows) {
+  t.replaceChildren();
+  const tr = h("tr", {}, t); for (const name of heads) h("th", {}, tr, name);
+  return rows;
+}
+
+async function loadSummary() {
+  try {
+    const s = await api("GET", "/alerts/summary");
+    $("newcount").textContent = s.new; show("newcount", s.new > 0);
+  } catch (_) {}
+}
+
+let picked = new Set(), current = null;
+async function loadQueue() {
+  $("aerror").textContent = "";
+  const q = new URLSearchParams({ limit: "200" });
+  if ($("fstatus").value) q.set("status", $("fstatus").value);
+  if ($("fseverity").value) q.set("severity", $("fseverity").value);
+  const a = $("fassignee").value;
+  if (a) q.set("assignee", a === "me" ? principal.username : a);
+  try {
+    const items = await api("GET", "/alerts/fired?" + q);
+    const t = $("queue");
+    table(t, ["", "Fired / 触发时间", "Severity / 级别", "Rule / 规则", "Rows / 行数", "Status / 状态", "Assignee / 负责人"]);
+    picked = new Set([...picked].filter((id) => items.some((i) => i.alert.id === id)));
+    for (const i of items) {
+      const tr = h("tr", { class: "pick" + (current === i.alert.id ? " sel" : "") }, t);
+      const cb = h("input", { type: "checkbox" }); cb.checked = picked.has(i.alert.id);
+      cb.onclick = (e) => { e.stopPropagation(); cb.checked ? picked.add(i.alert.id) : picked.delete(i.alert.id); $("newcase").disabled = !picked.size; };
+      h("td", {}, tr).append(cb);
+      h("td", {}, tr, when(i.alert.fired_at));
+      h("td", {}, tr).append(sev(i.alert.severity));
+      h("td", {}, tr, i.alert.rule_name);
+      h("td", {}, tr, String(i.alert.row_count) + (i.alert.truncated ? "+" : ""));
+      h("td", {}, tr, i.triage.status + (i.triage.disposition ? " · " + i.triage.disposition : "") + (i.triage.case_id ? " · case" : ""));
+      h("td", {}, tr, i.triage.assignee || "");
+      tr.onclick = () => showAlert(i.alert.id);
+    }
+    if (!items.length) { const tr = h("tr", {}, t); h("td", { colspan: "7", class: "muted" }, tr, "No alerts / 没有告警"); }
+    $("newcase").disabled = !picked.size;
+  } catch (e) { $("aerror").textContent = e.message; }
+  loadSummary();
+}
+for (const id of ["fstatus", "fseverity", "fassignee"]) $(id).onchange = loadQueue;
+$("arefresh").onclick = loadQueue;
+
+async function triage(id, body) {
+  try { await api("POST", "/alerts/fired/" + encodeURIComponent(id) + "/triage", body); await showAlert(id); loadQueue(); }
+  catch (e) { $("aerror").textContent = e.message; }
+}
+
+function windowSql(a) {
+  const q = (t) => "'" + new Date(t).toISOString() + "'";
+  return a.sql.split("$window_start").join(q(a.window_from)).split("$window_end").join(q(a.window_to));
+}
+
+async function showAlert(id) {
+  current = id;
+  const box = $("alertdetail");
+  let i;
+  try { i = await api("GET", "/alerts/fired/" + encodeURIComponent(id)); } catch (e) { box.textContent = e.message; return; }
+  const a = i.alert, t = i.triage;
+  box.replaceChildren();
+  h("h3", {}, box, a.rule_name);
+  if (a.description) h("div", { class: "muted" }, box, a.description);
+  kv(box, [["Severity / 级别", sev(a.severity)], ["Fired / 触发", when(a.fired_at)], ["Window / 时间窗", when(a.window_from) + " – " + when(a.window_to)],
+           ["Rows / 行数", String(a.row_count) + (a.truncated ? "+" : "")], ["Status / 状态", t.status + (t.disposition ? " · " + t.disposition : "")],
+           ["Assignee / 负责人", t.assignee || "—"], ["Case / 案件", t.case_id || "—"], ["Updated / 更新", t.updated_by ? t.updated_by + " · " + when(t.updated) : "—"]]);
+  if (canWrite()) {
+    const r = h("div", { class: "row" }, box);
+    if (t.assignee !== principal.username) r.append(btn("Assign to me / 分配给我", () => triage(id, { assignee: principal.username }), "secondary"));
+    if (t.status === "new") r.append(btn("Acknowledge / 确认", () => triage(id, { status: "acknowledged" }), "secondary"));
+    if (t.status === "closed") r.append(btn("Reopen / 重新打开", () => triage(id, { status: "acknowledged" }), "secondary"));
+    if (t.status !== "closed") {
+      const r2 = h("div", { class: "row" }, box);
+      h("span", { class: "muted" }, r2, "Close as / 关闭为:");
+      for (const [d, label] of DISPOSITIONS) r2.append(btn(label, () => triage(id, { status: "closed", disposition: d }), "secondary"));
+    }
+    if (t.case_id) r.append(btn("Open case / 打开案件", () => { screen("casesview"); loadCases(); showCase(t.case_id); }, "secondary"));
+  }
+  const open = btn("Open in search / 在搜索中打开", () => { $("sql").value = windowSql(a); screen("app"); }, "secondary");
+  h("div", { class: "row" }, box).append(open);
+  if (a.columns.length) {
+    const w = h("div", { class: "table-wrap" }, box); const tb = h("table", {}, w);
+    const hr = h("tr", {}, tb); for (const c of a.columns) h("th", {}, hr, c);
+    for (const row of a.rows) { const tr = h("tr", {}, tb); for (const v of row) h("td", {}, tr, v === null ? "" : typeof v === "object" ? JSON.stringify(v) : String(v)); }
+  }
+  h("strong", {}, box, "Notes / 备注");
+  const ul = h("ul", { class: "timeline" }, box);
+  for (const n of t.notes || []) { const li = h("li", {}, ul); h("div", { class: "muted" }, li, n.by + " · " + when(n.at)); h("div", {}, li, n.text); }
+  if (canWrite()) {
+    const ta = h("textarea", { placeholder: "Add a note / 添加备注" }, box); ta.style.minHeight = "60px";
+    h("div", { class: "row" }, box).append(btn("Add note / 添加", () => ta.value.trim() && triage(id, { note: ta.value })));
+  }
+  for (const tr of $("queue").querySelectorAll("tr.pick")) tr.classList.remove("sel");
+}
+
+$("newcase").onclick = async () => {
+  const title = prompt("Case title / 案件标题");
+  if (!title) return;
+  try {
+    const c = await api("POST", "/cases", { title, alert_ids: [...picked], assignee: principal.username });
+    picked.clear(); screen("casesview"); await loadCases(); showCase(c.id);
+  } catch (e) { $("aerror").textContent = e.message; }
+};
+
+async function loadCases() {
+  $("cerror").textContent = "";
+  const st = $("cstatus").value;
+  try {
+    let items = await api("GET", "/cases?limit=200" + (st ? "&status=" + st : ""));
+    if (!st) items = items.filter((c) => c.status !== "closed");
+    const t = $("caselist");
+    table(t, ["Updated / 更新", "Severity / 级别", "Title / 标题", "Status / 状态", "Assignee / 负责人", "Alerts / 告警"]);
+    for (const c of items) {
+      const tr = h("tr", { class: "pick" }, t);
+      h("td", {}, tr, when(c.updated)); h("td", {}, tr).append(sev(c.severity)); h("td", {}, tr, c.title);
+      h("td", {}, tr, c.status + (c.disposition ? " · " + c.disposition : "")); h("td", {}, tr, c.assignee || ""); h("td", {}, tr, String(c.alerts.length));
+      tr.onclick = () => showCase(c.id);
+    }
+    if (!items.length) { const tr = h("tr", {}, t); h("td", { colspan: "6", class: "muted" }, tr, "No cases / 没有案件"); }
+  } catch (e) { $("cerror").textContent = e.message; }
+}
+$("cstatus").onchange = loadCases;
+$("crefresh").onclick = loadCases;
+
+async function changeCase(id, path, method, body) {
+  try { await api(method, "/cases/" + encodeURIComponent(id) + path, body); await showCase(id); loadCases(); }
+  catch (e) { $("cerror").textContent = e.message; }
+}
+
+function eventText(e) {
+  switch (e.event) {
+    case "created": return "opened the case / 创建了案件";
+    case "comment": return e.text;
+    case "status": return "status / 状态: " + e.from + " → " + e.to;
+    case "assigned": return "assigned to / 分配给: " + (e.to || "nobody / 无人");
+    case "edited": return "edited / 修改了: " + e.fields.join(", ");
+    case "alerts_added": return "added alerts / 添加告警: " + e.ids.length;
+    case "alerts_removed": return "removed alerts / 移除告警: " + e.ids.length;
+    default: return e.event;
+  }
+}
+
+async function showCase(id) {
+  const box = $("casedetail");
+  let c;
+  try { c = await api("GET", "/cases/" + encodeURIComponent(id)); } catch (e) { box.textContent = e.message; return; }
+  box.replaceChildren();
+  h("h3", {}, box, c.title);
+  if (c.description) h("div", {}, box, c.description);
+  kv(box, [["Severity / 级别", sev(c.severity)], ["Status / 状态", c.status + (c.disposition ? " · " + c.disposition : "")],
+           ["Assignee / 负责人", c.assignee || "—"], ["Opened / 创建", c.created_by + " · " + when(c.created)]]);
+  if (canWrite()) {
+    const r = h("div", { class: "row" }, box);
+    if (c.assignee !== principal.username) r.append(btn("Assign to me / 分配给我", () => changeCase(id, "", "PATCH", { assignee: principal.username }), "secondary"));
+    if (c.status === "open") r.append(btn("Start / 开始处理", () => changeCase(id, "", "PATCH", { status: "in_progress" }), "secondary"));
+    if (c.status === "closed") r.append(btn("Reopen / 重新打开", () => changeCase(id, "", "PATCH", { status: "in_progress" }), "secondary"));
+    else {
+      const r2 = h("div", { class: "row" }, box);
+      h("span", { class: "muted" }, r2, "Close as / 关闭为:");
+      for (const [d, label] of DISPOSITIONS) r2.append(btn(label, () => changeCase(id, "", "PATCH", { status: "closed", disposition: d }), "secondary"));
+    }
+  }
+  h("strong", {}, box, "Alerts / 告警");
+  const ul = h("ul", {}, box);
+  for (const a of c.alerts) {
+    const li = h("li", {}, ul);
+    const link = h("a", {}, li, a.rule_name + " · " + when(a.fired_at)); link.onclick = () => { screen("alertsview"); $("fstatus").value = ""; loadQueue(); showAlert(a.id); };
+    const right = h("span", {}, li); right.append(sev(a.severity));
+    if (canWrite()) right.append(btn("×", () => changeCase(id, "/alerts", "POST", { remove: [a.id] }), "secondary"));
+  }
+  if (!c.alerts.length) h("li", { class: "muted" }, ul, "None / 无");
+  h("strong", {}, box, "Timeline / 时间线");
+  const tl = h("ul", { class: "timeline" }, box);
+  for (const e of c.timeline) { const li = h("li", {}, tl); h("div", { class: "muted" }, li, e.by + " · " + when(e.at)); h("div", {}, li, eventText(e)); }
+  if (canWrite()) {
+    const ta = h("textarea", { placeholder: "Comment / 评论" }, box); ta.style.minHeight = "60px";
+    h("div", { class: "row" }, box).append(btn("Comment / 发表", () => ta.value.trim() && changeCase(id, "/comments", "POST", { text: ta.value })));
+  }
 }
 start();
 </script>

@@ -1,0 +1,809 @@
+//! Alert triage and cases.
+//!
+//! Every fired alert (from `soc-detect`'s history) has a triage record: its
+//! status (`new`, `acknowledged`, `closed`), who it is assigned to, how it was
+//! closed (true positive, benign, false positive) and analysts' notes. A case
+//! groups related alerts for an investigation, with its own status, assignee
+//! and a timeline of everything that happened to it.
+//!
+//! Records are kept in one JSON file under the data directory (`cases.json`),
+//! written atomically, so triage and cases always change together. Who did
+//! what is recorded on every change.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Utc};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use soc_detect::{AlertHistory, HistoryEntry};
+use soc_notify::Severity;
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Debug, thiserror::Error)]
+pub enum CaseError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0} not found")]
+    NotFound(String),
+    #[error("{0}")]
+    Conflict(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+pub type Result<T> = std::result::Result<T, CaseError>;
+
+/// Where a fired alert is in triage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertStatus {
+    #[default]
+    New,
+    /// Someone is looking at it.
+    Acknowledged,
+    Closed,
+}
+
+/// How an alert or case was closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Disposition {
+    /// Real malicious or unwanted activity.
+    TruePositive,
+    /// Real activity that is expected or allowed.
+    Benign,
+    /// The rule matched something it should not have.
+    FalsePositive,
+}
+
+/// An analyst's note.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Note {
+    pub at: DateTime<Utc>,
+    pub by: String,
+    pub text: String,
+}
+
+/// Triage record of one fired alert.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Triage {
+    pub status: AlertStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<Disposition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<Note>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<String>,
+}
+
+/// A fired alert with its triage record.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct QueueItem {
+    #[serde(flatten)]
+    pub entry: HistoryEntry,
+    pub triage: Triage,
+}
+
+/// Changes to an alert's triage. Fields left out stay as they are.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TriageUpdate {
+    pub status: Option<AlertStatus>,
+    /// `null` unassigns.
+    #[serde(default, deserialize_with = "double_option")]
+    pub assignee: Option<Option<String>>,
+    /// Needed when closing.
+    pub disposition: Option<Disposition>,
+    pub note: Option<String>,
+}
+
+/// Filter for the alert queue. Empty fields match everything.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct QueueFilter {
+    pub status: Option<AlertStatus>,
+    pub severity: Option<Severity>,
+    /// A username, or `none` for unassigned alerts.
+    pub assignee: Option<String>,
+    pub rule_id: Option<String>,
+    pub case_id: Option<String>,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+fn default_limit() -> usize {
+    100
+}
+
+/// Where a case is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaseStatus {
+    #[default]
+    Open,
+    InProgress,
+    Closed,
+}
+
+/// What a case keeps of each alert, so it reads well after the alert history
+/// has rotated.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CaseAlert {
+    pub id: String,
+    pub rule_id: String,
+    pub rule_name: String,
+    pub severity: Severity,
+    pub fired_at: DateTime<Utc>,
+    pub row_count: usize,
+}
+
+/// One thing that happened to a case.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimelineEntry {
+    pub at: DateTime<Utc>,
+    pub by: String,
+    #[serde(flatten)]
+    pub event: CaseEvent,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum CaseEvent {
+    Created,
+    Comment { text: String },
+    Status { from: CaseStatus, to: CaseStatus },
+    Assigned { to: Option<String> },
+    Edited { fields: Vec<String> },
+    AlertsAdded { ids: Vec<String> },
+    AlertsRemoved { ids: Vec<String> },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Case {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    pub severity: Severity,
+    pub status: CaseStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<Disposition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
+    pub alerts: Vec<CaseAlert>,
+    pub created: DateTime<Utc>,
+    pub created_by: String,
+    pub updated: DateTime<Utc>,
+    pub timeline: Vec<TimelineEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewCase {
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    /// Default: the highest severity of its alerts, else medium.
+    pub severity: Option<Severity>,
+    pub assignee: Option<String>,
+    #[serde(default)]
+    pub alert_ids: Vec<String>,
+}
+
+/// Changes to a case. Fields left out stay as they are.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaseUpdate {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub severity: Option<Severity>,
+    pub status: Option<CaseStatus>,
+    /// Needed when closing; it is also given to the case's open alerts.
+    pub disposition: Option<Disposition>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub assignee: Option<Option<String>>,
+}
+
+/// Filter for the case list.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CaseFilter {
+    pub status: Option<CaseStatus>,
+    pub assignee: Option<String>,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+/// Counts for the queue's badges and the health page.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Summary {
+    pub new: usize,
+    pub acknowledged: usize,
+    pub closed: usize,
+    pub new_by_severity: BTreeMap<String, usize>,
+    pub open_cases: usize,
+}
+
+const MAX_TEXT: usize = 10_000;
+const MAX_TITLE: usize = 200;
+
+/// Everything this crate stores.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Db {
+    /// By alert id; alerts without a record are new.
+    #[serde(default)]
+    triage: BTreeMap<String, Triage>,
+    #[serde(default)]
+    cases: Vec<Case>,
+}
+
+/// Triage records and cases.
+#[derive(Clone)]
+pub struct CaseService {
+    history: AlertHistory,
+    db: JsonFile<Db>,
+    /// Usernames that may be assigned; `None` accepts any name.
+    users: Arc<dyn Fn() -> Option<Vec<String>> + Send + Sync>,
+}
+
+impl CaseService {
+    /// Opens `cases.json` in `dir`.
+    pub fn open(dir: impl AsRef<Path>, history: AlertHistory) -> Result<Self> {
+        Ok(Self {
+            history,
+            db: JsonFile::open(dir.as_ref().join("cases.json"))?,
+            users: Arc::new(|| None),
+        })
+    }
+
+    pub fn in_memory(history: AlertHistory) -> Self {
+        Self {
+            history,
+            db: JsonFile::in_memory(),
+            users: Arc::new(|| None),
+        }
+    }
+
+    /// Limits assignees to these usernames (read at each change).
+    pub fn with_users(
+        mut self,
+        users: impl Fn() -> Option<Vec<String>> + Send + Sync + 'static,
+    ) -> Self {
+        self.users = Arc::new(users);
+        self
+    }
+
+    fn check_assignee(&self, name: &str) -> Result<()> {
+        if name.trim().is_empty() {
+            return Err(CaseError::Invalid(
+                "assignee is empty; use null to unassign".into(),
+            ));
+        }
+        match (self.users)() {
+            Some(users) if !users.iter().any(|u| u == name) => {
+                Err(CaseError::Invalid(format!("no user named `{name}`")))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    // ---- Alerts ----
+
+    /// Fired alerts with their triage, newest first.
+    pub fn queue(&self, f: &QueueFilter) -> Result<Vec<QueueItem>> {
+        let triage = self.db.get().triage;
+        let limit = f.limit.clamp(1, 1000);
+        Ok(self
+            .history
+            .recent(usize::MAX, f.rule_id.as_deref())?
+            .into_iter()
+            .map(|entry| {
+                let t = triage.get(&entry.alert.id).cloned().unwrap_or_default();
+                QueueItem { entry, triage: t }
+            })
+            .filter(|i| f.status.is_none_or(|s| i.triage.status == s))
+            .filter(|i| f.severity.is_none_or(|s| i.entry.alert.severity == s))
+            .filter(|i| match f.assignee.as_deref() {
+                None => true,
+                Some("none") => i.triage.assignee.is_none(),
+                Some(a) => i.triage.assignee.as_deref() == Some(a),
+            })
+            .filter(|i| {
+                f.case_id
+                    .as_deref()
+                    .is_none_or(|c| i.triage.case_id.as_deref() == Some(c))
+            })
+            .take(limit)
+            .collect())
+    }
+
+    /// One fired alert with its triage.
+    pub fn alert(&self, id: &str) -> Result<QueueItem> {
+        let entry = self
+            .history
+            .find(id)?
+            .ok_or_else(|| CaseError::NotFound(format!("alert {id}")))?;
+        let triage = self.db.get().triage.get(id).cloned().unwrap_or_default();
+        Ok(QueueItem { entry, triage })
+    }
+
+    /// Changes an alert's status, assignee or disposition, or adds a note.
+    pub fn triage(&self, id: &str, u: TriageUpdate, by: &str) -> Result<QueueItem> {
+        let entry = self
+            .history
+            .find(id)?
+            .ok_or_else(|| CaseError::NotFound(format!("alert {id}")))?;
+        if let Some(Some(a)) = &u.assignee {
+            self.check_assignee(a)?;
+        }
+        let note = clean_text(u.note.as_deref(), "note")?;
+        if u.status.is_none() && u.assignee.is_none() && u.disposition.is_none() && note.is_none() {
+            return Err(CaseError::Invalid("nothing to change".into()));
+        }
+        let now = Utc::now();
+        let t = self.with_both(|all, _| {
+            let t = all.entry(id.to_string()).or_default();
+            let mut next = t.clone();
+            if let Some(s) = u.status {
+                next.status = s;
+            }
+            if let Some(a) = u.assignee {
+                // Taking an alert means looking at it.
+                if a.is_some() && next.status == AlertStatus::New && u.status.is_none() {
+                    next.status = AlertStatus::Acknowledged;
+                }
+                next.assignee = a;
+            }
+            if let Some(d) = u.disposition {
+                next.disposition = Some(d);
+            }
+            match next.status {
+                AlertStatus::Closed if next.disposition.is_none() => {
+                    return Err(CaseError::Invalid(
+                        "closing an alert needs a disposition: true_positive, benign or false_positive".into(),
+                    ));
+                }
+                AlertStatus::Closed => {}
+                // Reopened: the old verdict no longer holds.
+                _ if u.status.is_some() => next.disposition = None,
+                _ if u.disposition.is_some() => {
+                    return Err(CaseError::Invalid("a disposition is set when closing".into()));
+                }
+                _ => {}
+            }
+            if let Some(text) = note {
+                next.notes.push(Note { at: now, by: by.to_string(), text });
+            }
+            next.updated = Some(now);
+            next.updated_by = Some(by.to_string());
+            *t = next.clone();
+            Ok(next)
+        })?;
+        Ok(QueueItem { entry, triage: t })
+    }
+
+    /// Counts by status, new alerts by severity, and open cases.
+    pub fn summary(&self) -> Result<Summary> {
+        let triage = self.db.get().triage;
+        let mut s = Summary::default();
+        for e in self.history.recent(usize::MAX, None)? {
+            match triage
+                .get(&e.alert.id)
+                .map(|t| t.status)
+                .unwrap_or_default()
+            {
+                AlertStatus::New => {
+                    s.new += 1;
+                    *s.new_by_severity
+                        .entry(format!("{:?}", e.alert.severity).to_lowercase())
+                        .or_default() += 1;
+                }
+                AlertStatus::Acknowledged => s.acknowledged += 1,
+                AlertStatus::Closed => s.closed += 1,
+            }
+        }
+        s.open_cases = self
+            .db
+            .get()
+            .cases
+            .iter()
+            .filter(|c| c.status != CaseStatus::Closed)
+            .count();
+        Ok(s)
+    }
+
+    // ---- Cases ----
+
+    /// Cases, most recently updated first.
+    pub fn cases(&self, f: &CaseFilter) -> Vec<Case> {
+        let mut v: Vec<Case> = self
+            .db
+            .get()
+            .cases
+            .into_iter()
+            .filter(|c| f.status.is_none_or(|s| c.status == s))
+            .filter(|c| match f.assignee.as_deref() {
+                None => true,
+                Some("none") => c.assignee.is_none(),
+                Some(a) => c.assignee.as_deref() == Some(a),
+            })
+            .collect();
+        v.sort_by_key(|c| std::cmp::Reverse(c.updated));
+        v.truncate(f.limit.clamp(1, 1000));
+        v
+    }
+
+    pub fn case(&self, id: &str) -> Result<Case> {
+        self.db
+            .get()
+            .cases
+            .into_iter()
+            .find(|c| c.id == id)
+            .ok_or_else(|| CaseError::NotFound(format!("case {id}")))
+    }
+
+    /// Opens a case, optionally with alerts in it.
+    pub fn create_case(&self, n: NewCase, by: &str) -> Result<Case> {
+        let title = clean_title(&n.title)?;
+        let description = clean_text(Some(&n.description), "description")?.unwrap_or_default();
+        if let Some(a) = &n.assignee {
+            self.check_assignee(a)?;
+        }
+        let alerts = self.lookup_alerts(&n.alert_ids)?;
+        let now = Utc::now();
+        let severity = n
+            .severity
+            .or_else(|| alerts.iter().map(|e| e.alert.severity).max())
+            .unwrap_or_default();
+        let mut case = Case {
+            id: uuid::Uuid::now_v7().to_string(),
+            title,
+            description,
+            severity,
+            status: CaseStatus::Open,
+            disposition: None,
+            assignee: n.assignee.clone(),
+            alerts: Vec::new(),
+            created: now,
+            created_by: by.to_string(),
+            updated: now,
+            timeline: vec![TimelineEntry {
+                at: now,
+                by: by.to_string(),
+                event: CaseEvent::Created,
+            }],
+        };
+        if n.assignee.is_some() {
+            case.timeline.push(TimelineEntry {
+                at: now,
+                by: by.to_string(),
+                event: CaseEvent::Assigned { to: n.assignee },
+            });
+        }
+        self.with_both(|triage, cases| {
+            attach(&mut case, alerts, triage, now, by)?;
+            cases.push(case.clone());
+            Ok(case)
+        })
+    }
+
+    /// Edits a case. Closing needs a disposition, which its open alerts get too.
+    pub fn update_case(&self, id: &str, u: CaseUpdate, by: &str) -> Result<Case> {
+        if let Some(Some(a)) = &u.assignee {
+            self.check_assignee(a)?;
+        }
+        let title = u.title.as_deref().map(clean_title).transpose()?;
+        let description = match &u.description {
+            Some(d) => Some(clean_text(Some(d), "description")?.unwrap_or_default()),
+            None => None,
+        };
+        let now = Utc::now();
+        self.with_both(|triage, cases| {
+            let case = cases
+                .iter_mut()
+                .find(|c| c.id == id)
+                .ok_or_else(|| CaseError::NotFound(format!("case {id}")))?;
+            let mut next = case.clone();
+            let mut edited = Vec::new();
+            if let Some(t) = title.filter(|t| *t != next.title) {
+                next.title = t;
+                edited.push("title".to_string());
+            }
+            if let Some(d) = description.filter(|d| *d != next.description) {
+                next.description = d;
+                edited.push("description".to_string());
+            }
+            if let Some(s) = u.severity.filter(|s| *s != next.severity) {
+                next.severity = s;
+                edited.push("severity".to_string());
+            }
+            let push = |c: &mut Case, event| c.timeline.push(TimelineEntry { at: now, by: by.to_string(), event });
+            if !edited.is_empty() {
+                push(&mut next, CaseEvent::Edited { fields: edited });
+            }
+            if let Some(a) = u.assignee.filter(|a| *a != next.assignee) {
+                next.assignee = a.clone();
+                push(&mut next, CaseEvent::Assigned { to: a });
+            }
+            let status = u.status.unwrap_or(next.status);
+            if u.disposition.is_some() && status != CaseStatus::Closed {
+                return Err(CaseError::Invalid("a disposition is set when closing".into()));
+            }
+            if status != next.status {
+                if status == CaseStatus::Closed {
+                    let d = u.disposition.ok_or_else(|| {
+                        CaseError::Invalid(
+                            "closing a case needs a disposition: true_positive, benign or false_positive".into(),
+                        )
+                    })?;
+                    next.disposition = Some(d);
+                    for a in &next.alerts {
+                        let t = triage.entry(a.id.clone()).or_default();
+                        if t.status != AlertStatus::Closed {
+                            t.status = AlertStatus::Closed;
+                            t.disposition = Some(d);
+                            t.updated = Some(now);
+                            t.updated_by = Some(by.to_string());
+                        }
+                    }
+                } else {
+                    next.disposition = None;
+                }
+                let from = next.status;
+                push(&mut next, CaseEvent::Status { from, to: status });
+                next.status = status;
+            } else if let Some(d) = u.disposition.filter(|d| Some(*d) != next.disposition) {
+                // Already closed: correct the verdict.
+                next.disposition = Some(d);
+                push(&mut next, CaseEvent::Edited { fields: vec!["disposition".into()] });
+            }
+            if next.timeline.len() == case.timeline.len() {
+                return Err(CaseError::Invalid("nothing to change".into()));
+            }
+            next.updated = now;
+            *case = next.clone();
+            Ok(next)
+        })
+    }
+
+    pub fn comment(&self, id: &str, text: &str, by: &str) -> Result<Case> {
+        let text = clean_text(Some(text), "comment")?
+            .ok_or_else(|| CaseError::Invalid("comment is empty".into()))?;
+        let now = Utc::now();
+        self.with_both(|_, cases| {
+            let case = cases
+                .iter_mut()
+                .find(|c| c.id == id)
+                .ok_or_else(|| CaseError::NotFound(format!("case {id}")))?;
+            case.timeline.push(TimelineEntry {
+                at: now,
+                by: by.to_string(),
+                event: CaseEvent::Comment { text },
+            });
+            case.updated = now;
+            Ok(case.clone())
+        })
+    }
+
+    /// Adds and removes alerts. An alert can be in one case at a time.
+    pub fn change_alerts(
+        &self,
+        id: &str,
+        add: &[String],
+        remove: &[String],
+        by: &str,
+    ) -> Result<Case> {
+        if add.is_empty() && remove.is_empty() {
+            return Err(CaseError::Invalid("give alert ids to add or remove".into()));
+        }
+        let adding = self.lookup_alerts(add)?;
+        let now = Utc::now();
+        self.with_both(|triage, cases| {
+            let case = cases
+                .iter_mut()
+                .find(|c| c.id == id)
+                .ok_or_else(|| CaseError::NotFound(format!("case {id}")))?;
+            let mut next = case.clone();
+            let mut removed = Vec::new();
+            for r in remove {
+                if let Some(pos) = next.alerts.iter().position(|a| &a.id == r) {
+                    next.alerts.remove(pos);
+                    if let Some(t) = triage.get_mut(r) {
+                        t.case_id = None;
+                        t.updated = Some(now);
+                        t.updated_by = Some(by.to_string());
+                    }
+                    removed.push(r.clone());
+                } else {
+                    return Err(CaseError::Invalid(format!("alert {r} is not in this case")));
+                }
+            }
+            if !removed.is_empty() {
+                next.timeline.push(TimelineEntry {
+                    at: now,
+                    by: by.to_string(),
+                    event: CaseEvent::AlertsRemoved { ids: removed },
+                });
+            }
+            attach(&mut next, adding, triage, now, by)?;
+            next.updated = now;
+            *case = next.clone();
+            Ok(next)
+        })
+    }
+
+    fn lookup_alerts(&self, ids: &[String]) -> Result<Vec<HistoryEntry>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let all = self.history.recent(usize::MAX, None)?;
+        let mut out = Vec::new();
+        for id in ids {
+            if out.iter().any(|e: &HistoryEntry| &e.alert.id == id) {
+                continue;
+            }
+            let e = all
+                .iter()
+                .find(|e| &e.alert.id == id)
+                .ok_or_else(|| CaseError::NotFound(format!("alert {id}")))?;
+            out.push(e.clone());
+        }
+        Ok(out)
+    }
+
+    /// Changes triage and cases in one save; on an error nothing changes.
+    fn with_both<R>(
+        &self,
+        f: impl FnOnce(&mut BTreeMap<String, Triage>, &mut Vec<Case>) -> Result<R>,
+    ) -> Result<R> {
+        self.db.update(|db| f(&mut db.triage, &mut db.cases))?
+    }
+}
+
+/// Puts alerts into a case and marks them in triage.
+fn attach(
+    case: &mut Case,
+    alerts: Vec<HistoryEntry>,
+    triage: &mut BTreeMap<String, Triage>,
+    now: DateTime<Utc>,
+    by: &str,
+) -> Result<()> {
+    let mut added = Vec::new();
+    for e in alerts {
+        let a = &e.alert;
+        if case.alerts.iter().any(|x| x.id == a.id) {
+            continue;
+        }
+        let t = triage.entry(a.id.clone()).or_default();
+        if let Some(other) = t.case_id.as_ref().filter(|c| **c != case.id) {
+            return Err(CaseError::Conflict(format!(
+                "alert {} is already in case {other}; remove it there first",
+                a.id
+            )));
+        }
+        t.case_id = Some(case.id.clone());
+        if t.status == AlertStatus::New {
+            t.status = AlertStatus::Acknowledged;
+        }
+        t.updated = Some(now);
+        t.updated_by = Some(by.to_string());
+        case.alerts.push(CaseAlert {
+            id: a.id.clone(),
+            rule_id: a.rule_id.clone(),
+            rule_name: a.rule_name.clone(),
+            severity: a.severity,
+            fired_at: a.fired_at,
+            row_count: a.row_count,
+        });
+        added.push(a.id.clone());
+    }
+    if !added.is_empty() {
+        case.timeline.push(TimelineEntry {
+            at: now,
+            by: by.to_string(),
+            event: CaseEvent::AlertsAdded { ids: added },
+        });
+    }
+    Ok(())
+}
+
+fn clean_title(t: &str) -> Result<String> {
+    let t = t.trim();
+    if t.is_empty() {
+        return Err(CaseError::Invalid("title is empty".into()));
+    }
+    if t.chars().count() > MAX_TITLE {
+        return Err(CaseError::Invalid(format!(
+            "title is longer than {MAX_TITLE} characters"
+        )));
+    }
+    Ok(t.to_string())
+}
+
+fn clean_text(t: Option<&str>, what: &str) -> Result<Option<String>> {
+    let Some(t) = t.map(str::trim).filter(|t| !t.is_empty()) else {
+        return Ok(None);
+    };
+    if t.chars().count() > MAX_TEXT {
+        return Err(CaseError::Invalid(format!(
+            "{what} is longer than {MAX_TEXT} characters"
+        )));
+    }
+    Ok(Some(t.to_string()))
+}
+
+/// Tells a field set to `null` (`Some(None)`) from one left out (`None`).
+fn double_option<'de, D, T>(d: D) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
+}
+
+/// A JSON file holding a value, written atomically (temp file, then rename).
+#[derive(Clone)]
+struct JsonFile<T> {
+    path: Option<PathBuf>,
+    value: Arc<Mutex<T>>,
+}
+
+impl<T: Serialize + DeserializeOwned + Default + Clone> JsonFile<T> {
+    fn open(path: PathBuf) -> std::io::Result<Self> {
+        let value = match std::fs::read(&path) {
+            Ok(b) => serde_json::from_slice(&b).map_err(std::io::Error::other)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => T::default(),
+            Err(e) => return Err(e),
+        };
+        Ok(Self {
+            path: Some(path),
+            value: Arc::new(Mutex::new(value)),
+        })
+    }
+
+    fn in_memory() -> Self {
+        Self {
+            path: None,
+            value: Arc::default(),
+        }
+    }
+
+    fn get(&self) -> T {
+        self.value.lock().expect("json file lock").clone()
+    }
+
+    /// Changes the value and saves it; the change is kept only if `f`
+    /// succeeds and the write does.
+    fn update<R, E: From<std::io::Error>>(
+        &self,
+        f: impl FnOnce(&mut T) -> std::result::Result<R, E>,
+    ) -> std::io::Result<std::result::Result<R, E>> {
+        let mut g = self.value.lock().expect("json file lock");
+        let mut next = g.clone();
+        let r = match f(&mut next) {
+            Ok(r) => r,
+            Err(e) => return Ok(Err(e)),
+        };
+        if let Some(path) = &self.path {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let tmp = path.with_extension("tmp");
+            std::fs::write(
+                &tmp,
+                serde_json::to_vec_pretty(&next).map_err(std::io::Error::other)?,
+            )?;
+            std::fs::rename(&tmp, path)?;
+        }
+        *g = next;
+        Ok(Ok(r))
+    }
+}
