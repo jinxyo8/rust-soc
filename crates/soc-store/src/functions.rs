@@ -5,7 +5,8 @@
 //! from [`BACKEND_FUNCTIONS`] that it can run, so the checker can plan them
 //! and refuse the others with a clear error before anything runs.
 //!
-//! All of them are search predicates: string arguments, boolean result.
+//! Most are search predicates (string arguments, boolean result); the JSON
+//! functions read fields out of `raw_data` for detection rules.
 
 use std::sync::Arc;
 
@@ -21,10 +22,24 @@ use datafusion::logical_expr::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct SqlFunction {
     pub name: &'static str,
-    /// Number of string arguments.
+    /// Number of arguments.
     pub args: usize,
     /// One line on how to use it, for prompts and docs.
     pub usage: &'static str,
+    /// Argument and result types, for the query checker.
+    #[serde(skip)]
+    pub kind: FnKind,
+}
+
+/// Types of a backend function, as the query checker plans it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FnKind {
+    /// Text arguments, boolean result.
+    Predicate,
+    /// Text to a JSON value (GreptimeDB: binary JSONB).
+    ParseJson,
+    /// JSON value and a path to text.
+    JsonGetString,
 }
 
 /// GreptimeDB's whole-term match: `matches_term(text, term)`.
@@ -35,6 +50,7 @@ pub const MATCHES_TERM: SqlFunction = SqlFunction {
             as a whole term (not part of a longer word); it is case-sensitive, so use \
             matches_term(lower(message), 'word') with a lowercase word for any case; \
             it uses the full-text index on message and raw_data",
+    kind: FnKind::Predicate,
 };
 
 /// GreptimeDB's full-text query: `matches(text, query)`, with its own query
@@ -44,10 +60,34 @@ pub const MATCHES: SqlFunction = SqlFunction {
     args: 2,
     usage: "matches(message, 'error -timeout') runs a full-text query on message or raw_data \
             (terms, AND, OR, +required, -excluded, \"phrases\")",
+    kind: FnKind::Predicate,
+};
+
+/// GreptimeDB's JSON parser: `parse_json(text)`. Fails the query on text
+/// that is not JSON, so only call it on rows known to hold JSON (inside
+/// `CASE WHEN source_type IN (...) THEN ... END`).
+pub const PARSE_JSON: SqlFunction = SqlFunction {
+    name: "parse_json",
+    args: 1,
+    usage: "parse_json(raw_data) parses the original JSON record; it fails on text that is \
+            not JSON, so always guard it: CASE WHEN source_type IN ('aws:cloudtrail', \
+            'gcp:audit', 'm365:audit') THEN json_get_string(parse_json(raw_data), 'path') END",
+    kind: FnKind::ParseJson,
+};
+
+/// GreptimeDB's JSON field reader: `json_get_string(json, 'a.b[0].c')`.
+/// Strings, numbers and booleans come back as text; objects, arrays, nulls
+/// and missing paths as NULL.
+pub const JSON_GET_STRING: SqlFunction = SqlFunction {
+    name: "json_get_string",
+    args: 2,
+    usage: "json_get_string(parse_json(raw_data), 'userIdentity.type') reads a field of the \
+            original JSON record as text",
+    kind: FnKind::JsonGetString,
 };
 
 /// Every backend-specific function the query layer knows about.
-pub static BACKEND_FUNCTIONS: &[SqlFunction] = &[MATCHES_TERM, MATCHES];
+pub static BACKEND_FUNCTIONS: &[SqlFunction] = &[MATCHES_TERM, MATCHES, PARSE_JSON, JSON_GET_STRING];
 
 /// Character classes that decide where a term may start and end. They follow
 /// GreptimeDB's `term_token::classify_char`.
@@ -283,5 +323,123 @@ mod tests {
         for (text, term, want) in cases {
             assert_eq!(matches_term(text, term), want, "{text:?} ~ {term:?}");
         }
+    }
+}
+
+// ---- JSON functions for the local store ----
+
+/// Reads a dotted path with optional `[n]` indexes, the way GreptimeDB's
+/// `json_get_string` does: scalars as text, anything else as `None`.
+pub fn json_get_string(json: &str, path: &str) -> Option<String> {
+    let mut cur: serde_json::Value = serde_json::from_str(json).ok()?;
+    for part in path.split('.') {
+        let (key, rest) = match part.find('[') {
+            Some(i) => (&part[..i], &part[i..]),
+            None => (part, ""),
+        };
+        if !key.is_empty() {
+            cur = cur.get_mut(key)?.take();
+        }
+        for idx in rest.split('[').filter(|x| !x.is_empty()) {
+            let n: usize = idx.strip_suffix(']')?.parse().ok()?;
+            cur = cur.get_mut(n)?.take();
+        }
+    }
+    match cur {
+        serde_json::Value::String(s) => Some(s),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+/// `parse_json` for the local store: passes valid JSON text through and
+/// turns anything else into NULL (GreptimeDB fails instead; rules guard it).
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct ParseJsonUdf {
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for ParseJsonUdf {
+    fn name(&self) -> &str {
+        PARSE_JSON.name
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn return_type(&self, _: &[DataType]) -> DfResult<DataType> {
+        Ok(DataType::Utf8)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
+        let [text] = args.args.as_slice() else {
+            return exec_err!("parse_json takes one argument");
+        };
+        let arr = text.to_array(args.number_rows)?;
+        let out: StringArray = utf8_array(&arr)?
+            .iter()
+            .map(|t| t.filter(|t| serde_json::from_str::<serde_json::Value>(t).is_ok()))
+            .collect();
+        Ok(ColumnarValue::Array(Arc::new(out)))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct JsonGetStringUdf {
+    signature: Signature,
+}
+
+impl ScalarUDFImpl for JsonGetStringUdf {
+    fn name(&self) -> &str {
+        JSON_GET_STRING.name
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn return_type(&self, _: &[DataType]) -> DfResult<DataType> {
+        Ok(DataType::Utf8)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
+        let [json, path] = args.args.as_slice() else {
+            return exec_err!("json_get_string takes two arguments");
+        };
+        let n = args.number_rows;
+        let (json, path) = (json.to_array(n)?, path.to_array(n)?);
+        let (json, path) = (utf8_array(&json)?, utf8_array(&path)?);
+        let out: StringArray = json
+            .iter()
+            .zip(path.iter())
+            .map(|(j, p)| match (j, p) {
+                (Some(j), Some(p)) => json_get_string(j, p),
+                _ => None,
+            })
+            .collect();
+        Ok(ColumnarValue::Array(Arc::new(out)))
+    }
+}
+
+/// `parse_json` and `json_get_string` for the local store.
+pub fn json_udfs() -> [ScalarUDF; 2] {
+    [
+        ScalarUDF::new_from_impl(ParseJsonUdf { signature: Signature::string(1, Volatility::Immutable) }),
+        ScalarUDF::new_from_impl(JsonGetStringUdf { signature: Signature::string(2, Volatility::Immutable) }),
+    ]
+}
+
+#[cfg(test)]
+mod json_tests {
+    use super::json_get_string as get;
+
+    #[test]
+    fn matches_greptime_semantics() {
+        let j = r#"{"a":{"b":1},"t":true,"f":1.5,"n":null,"arr":[{"k":"v"},2],"s":"x","userIdentity":{"type":"Root"}}"#;
+        assert_eq!(get(j, "userIdentity.type").as_deref(), Some("Root"));
+        assert_eq!(get(j, "t").as_deref(), Some("true"));
+        assert_eq!(get(j, "f").as_deref(), Some("1.5"));
+        assert_eq!(get(j, "arr[0].k").as_deref(), Some("v"));
+        assert_eq!(get(j, "arr[1]").as_deref(), Some("2"));
+        for none in ["a", "n", "arr", "missing", "s.deeper", "arr[9]"] {
+            assert_eq!(get(j, none), None, "{none}");
+        }
+        assert_eq!(get("not json", "x"), None);
     }
 }

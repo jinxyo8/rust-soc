@@ -1,0 +1,22 @@
+[package]
+name = "soc-sigma"
+description = "Sigma rules: parse and translate to checked SQL over OCSF events"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+soc-schema.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng = "0.10"
+thiserror.workspace = true
+
+[dev-dependencies]
+soc-ingest.workspace = true
+soc-query.workspace = true
+soc-store.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

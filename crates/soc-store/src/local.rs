@@ -27,7 +27,9 @@ use datafusion::parquet::file::properties::WriterProperties;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use soc_schema::{EVENTS_TABLE, arrow_schema};
 
-use crate::functions::{MATCHES_TERM, SqlFunction, matches_term_udf};
+use crate::functions::{
+    JSON_GET_STRING, MATCHES_TERM, PARSE_JSON, SqlFunction, json_udfs, matches_term_udf,
+};
 use crate::{QueryResult, Result, Store, StoreError, batches_to_result};
 
 /// Parquet-on-disk store.
@@ -172,6 +174,9 @@ impl Store for LocalStore {
         ctx.register_table(EVENTS_TABLE, Arc::new(table))
             .map_err(|e| StoreError::Query(e.to_string()))?;
         ctx.register_udf(matches_term_udf());
+        for udf in json_udfs() {
+            ctx.register_udf(udf);
+        }
         let df = ctx
             .sql(sql)
             .await
@@ -189,7 +194,7 @@ impl Store for LocalStore {
     /// `matches_term` runs here with GreptimeDB's rules, without an index.
     /// GreptimeDB's `matches` query syntax is not implemented.
     fn functions(&self) -> &'static [SqlFunction] {
-        &[MATCHES_TERM]
+        &[MATCHES_TERM, PARSE_JSON, JSON_GET_STRING]
     }
 
     async fn health(&self) -> Result<()> {

@@ -1,0 +1,534 @@
+//! Sigma rules (<https://sigmahq.io>) translated to SQL over the OCSF events
+//! table, so they run through the same query checks and the alert scheduler
+//! as any other detection.
+//!
+//! - **Log sources.** A [`Mappings`] file ties a rule's `logsource`
+//!   (`product`, `service`, `category`) to event `source_type`s, and maps
+//!   Sigma field names to event columns.
+//! - **Fields.** A mapped field reads its column. Other fields of log types
+//!   that keep their original record as JSON (CloudTrail, GCP audit, M365)
+//!   are read from `raw_data` with `json_get_string(parse_json(raw_data), path)`,
+//!   inside `CASE WHEN source_type IN (...)` so text records are never parsed.
+//!   Rules can therefore use the vendor's own field names (`eventName`,
+//!   `userIdentity.type`, `protoPayload.methodName`, `Operation`).
+//! - **Matching.** As Sigma specifies: case-insensitive, `*` and `?`
+//!   wildcards, lists are OR (AND with `|all`), modifiers `contains`,
+//!   `startswith`, `endswith`, `re` (with `i`, `m`, `s` flags), `exists`,
+//!   `null` values, and keyword lists searched in `raw_data`.
+//! - **Conditions.** `and`, `or`, `not`, parentheses, `1 of x*`, `all of x*`,
+//!   `1 of them`, `all of them`.
+//!
+//! Anything else (`cidr`, `base64`, `windash`, comparisons, aggregation
+//! pipes, correlation rules) is refused with an error naming it, rather than
+//! translated into something that silently does not match.
+
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
+use serde_yaml_ng::Value as Yaml;
+use soc_schema::{FIELDS, FieldKind};
+
+#[derive(Debug, thiserror::Error, PartialEq)]
+pub enum SigmaError {
+    #[error("not a valid Sigma rule: {0}")]
+    Parse(String),
+    #[error("{0}")]
+    Unsupported(String),
+    #[error("{0}")]
+    Invalid(String),
+}
+
+pub type Result<T> = std::result::Result<T, SigmaError>;
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct LogSource {
+    #[serde(default)]
+    pub product: Option<String>,
+    #[serde(default)]
+    pub service: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+}
+
+/// A Sigma rule. Unknown keys are allowed, as Sigma permits custom fields.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SigmaRule {
+    pub title: String,
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub level: Option<String>,
+    pub logsource: LogSource,
+    pub detection: BTreeMap<String, Yaml>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub falsepositives: Vec<String>,
+    #[serde(default)]
+    pub references: Vec<String>,
+    #[serde(default)]
+    pub author: Option<String>,
+}
+
+pub fn parse_rule(yaml: &str) -> Result<SigmaRule> {
+    let v: Yaml = serde_yaml_ng::from_str(yaml).map_err(|e| SigmaError::Parse(e.to_string()))?;
+    if v.get("correlation").is_some() {
+        return Err(SigmaError::Unsupported("correlation rules are not supported yet".into()));
+    }
+    let r: SigmaRule = serde_yaml_ng::from_value(v).map_err(|e| SigmaError::Parse(e.to_string()))?;
+    if !r.detection.contains_key("condition") {
+        return Err(SigmaError::Parse("detection has no condition".into()));
+    }
+    Ok(r)
+}
+
+/// How one Sigma log source maps onto events.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceMap {
+    #[serde(default)]
+    pub product: Option<String>,
+    #[serde(default)]
+    pub service: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Event `source_type`s this log source covers.
+    pub source_types: Vec<String>,
+    /// These log types keep the original record as JSON in `raw_data`.
+    #[serde(default)]
+    pub json: bool,
+    /// Sigma field name → event column.
+    #[serde(default)]
+    pub fields: BTreeMap<String, String>,
+}
+
+impl SourceMap {
+    /// Every key the map sets must equal the rule's; the rule may set more
+    /// only if the map leaves them open.
+    fn matches(&self, ls: &LogSource) -> bool {
+        let eq = |m: &Option<String>, r: &Option<String>| match m {
+            Some(m) => r.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(m)),
+            None => true,
+        };
+        (self.product.is_some() || self.service.is_some() || self.category.is_some())
+            && eq(&self.product, &ls.product)
+            && eq(&self.service, &ls.service)
+            && eq(&self.category, &ls.category)
+    }
+
+    fn specificity(&self) -> usize {
+        [&self.product, &self.service, &self.category].iter().filter(|x| x.is_some()).count()
+    }
+}
+
+/// Log source mappings, as content (`content/sigma/mappings.yml`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct Mappings {
+    pub sources: Vec<SourceMap>,
+}
+
+impl Mappings {
+    pub fn from_yaml(yaml: &str) -> Result<Self> {
+        let m: Mappings = serde_yaml_ng::from_str(yaml).map_err(|e| SigmaError::Parse(format!("mappings: {e}")))?;
+        for s in &m.sources {
+            for col in s.fields.values() {
+                if !FIELDS.iter().any(|f| f.name == col) {
+                    return Err(SigmaError::Invalid(format!("mappings: {col} is not an events column")));
+                }
+            }
+        }
+        Ok(m)
+    }
+
+    /// The bundled mappings.
+    pub fn bundled() -> Self {
+        Self::from_yaml(include_str!("../../../content/sigma/mappings.yml")).expect("bundled mappings are valid")
+    }
+
+    /// The most specific map for a log source.
+    pub fn find(&self, ls: &LogSource) -> Result<&SourceMap> {
+        self.sources
+            .iter()
+            .filter(|s| s.matches(ls))
+            .max_by_key(|s| s.specificity())
+            .ok_or_else(|| {
+                SigmaError::Unsupported(format!(
+                    "no mapping for logsource product={} service={} category={}",
+                    ls.product.as_deref().unwrap_or("-"),
+                    ls.service.as_deref().unwrap_or("-"),
+                    ls.category.as_deref().unwrap_or("-")
+                ))
+            })
+    }
+}
+
+/// A rule turned into SQL.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Translated {
+    /// A boolean SQL expression over `events`, including the log source filter.
+    pub condition: String,
+    pub source_types: Vec<String>,
+}
+
+/// SQL string literal.
+fn lit(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// Translates a rule's detection into a SQL condition.
+pub fn translate(rule: &SigmaRule, mappings: &Mappings) -> Result<Translated> {
+    let map = mappings.find(&rule.logsource)?;
+    let cx = Ctx { map };
+    let mut selections = BTreeMap::new();
+    for (name, body) in &rule.detection {
+        if name == "condition" || name == "timeframe" {
+            continue;
+        }
+        selections.insert(name.clone(), cx.selection(name, body)?);
+    }
+    let cond = match rule.detection.get("condition") {
+        Some(Yaml::String(c)) => c.clone(),
+        Some(Yaml::Sequence(list)) => {
+            let parts: Vec<String> = list.iter().filter_map(|c| c.as_str().map(|c| format!("({c})"))).collect();
+            if parts.len() != list.len() {
+                return Err(SigmaError::Parse("condition list must hold strings".into()));
+            }
+            parts.join(" or ")
+        }
+        _ => return Err(SigmaError::Parse("condition must be a string".into())),
+    };
+    if rule.detection.contains_key("timeframe") {
+        return Err(SigmaError::Unsupported("timeframe needs a correlation rule, which is not supported yet".into()));
+    }
+    let expr = Condition::parse(&cond, &selections)?;
+    let source = format!(
+        "source_type IN ({})",
+        map.source_types.iter().map(|s| lit(s)).collect::<Vec<_>>().join(", ")
+    );
+    Ok(Translated { condition: format!("{source} AND ({expr})"), source_types: map.source_types.clone() })
+}
+
+struct Ctx<'a> {
+    map: &'a SourceMap,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Op {
+    Equals,
+    Contains,
+    StartsWith,
+    EndsWith,
+}
+
+impl Ctx<'_> {
+    /// SQL text expression for a Sigma field.
+    fn field(&self, name: &str) -> Result<String> {
+        let column = self
+            .map
+            .fields
+            .get(name)
+            .map(String::as_str)
+            .or_else(|| FIELDS.iter().find(|f| f.name == name).map(|f| f.name));
+        if let Some(col) = column {
+            let numeric = FIELDS.iter().any(|f| f.name == col && !matches!(f.kind, FieldKind::String));
+            return Ok(if numeric { format!("CAST({col} AS VARCHAR)") } else { col.to_string() });
+        }
+        if self.map.json {
+            let types = self.map.source_types.iter().map(|s| lit(s)).collect::<Vec<_>>().join(", ");
+            return Ok(format!(
+                "(CASE WHEN source_type IN ({types}) THEN json_get_string(parse_json(raw_data), {}) END)",
+                lit(name)
+            ));
+        }
+        Err(SigmaError::Unsupported(format!(
+            "field {name} is not mapped for log types {}",
+            self.map.source_types.join(", ")
+        )))
+    }
+
+    fn selection(&self, name: &str, body: &Yaml) -> Result<String> {
+        match body {
+            Yaml::Mapping(m) => self.field_map(m),
+            Yaml::Sequence(items) if items.iter().all(|i| i.is_mapping()) => {
+                let parts = items
+                    .iter()
+                    .map(|i| self.field_map(i.as_mapping().expect("checked")))
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(format!("({})", parts.join(" OR ")))
+            }
+            Yaml::Sequence(items) => {
+                let parts = items.iter().map(|v| self.keyword(v)).collect::<Result<Vec<_>>>()?;
+                Ok(format!("({})", parts.join(" OR ")))
+            }
+            Yaml::String(_) | Yaml::Number(_) => self.keyword(body),
+            _ => Err(SigmaError::Parse(format!("selection {name} must be a map, a list of maps or a list of keywords"))),
+        }
+    }
+
+    /// Keywords search the original record.
+    fn keyword(&self, v: &Yaml) -> Result<String> {
+        let s = scalar(v).ok_or_else(|| SigmaError::Parse("keywords must be strings or numbers".into()))?;
+        Ok(format!("lower(raw_data) LIKE {} ESCAPE '\\'", lit(&like_pattern(&s.to_lowercase(), Op::Contains))))
+    }
+
+    fn field_map(&self, m: &serde_yaml_ng::Mapping) -> Result<String> {
+        if m.is_empty() {
+            return Err(SigmaError::Parse("empty selection".into()));
+        }
+        let mut parts = Vec::new();
+        for (k, v) in m {
+            let key = k.as_str().ok_or_else(|| SigmaError::Parse("field names must be strings".into()))?;
+            parts.push(self.field_match(key, v)?);
+        }
+        Ok(format!("({})", parts.join(" AND ")))
+    }
+
+    fn field_match(&self, key: &str, v: &Yaml) -> Result<String> {
+        let mut it = key.split('|');
+        let name = it.next().unwrap_or_default();
+        let mut op = Op::Equals;
+        let (mut all, mut re, mut exists) = (false, false, false);
+        let mut re_flags = String::new();
+        for m in it {
+            match m {
+                "contains" => op = Op::Contains,
+                "startswith" => op = Op::StartsWith,
+                "endswith" => op = Op::EndsWith,
+                "all" => all = true,
+                "re" => re = true,
+                "i" | "m" | "s" if re => re_flags.push_str(m),
+                "exists" => exists = true,
+                "cased" => {
+                    return Err(SigmaError::Unsupported("the cased modifier is not supported yet".into()));
+                }
+                other => {
+                    return Err(SigmaError::Unsupported(format!("the {other} modifier is not supported")));
+                }
+            }
+        }
+        let field = self.field(name)?;
+        if exists {
+            return match v {
+                Yaml::Bool(true) => Ok(format!("{field} IS NOT NULL")),
+                Yaml::Bool(false) => Ok(format!("{field} IS NULL")),
+                _ => Err(SigmaError::Parse(format!("{key} needs true or false"))),
+            };
+        }
+        let values: Vec<&Yaml> = match v {
+            Yaml::Sequence(list) if list.is_empty() => {
+                return Err(SigmaError::Parse(format!("{key} has an empty list")));
+            }
+            Yaml::Sequence(list) => list.iter().collect(),
+            one => vec![one],
+        };
+        let parts = values
+            .iter()
+            .map(|v| {
+                if v.is_null() {
+                    return Ok(format!("{field} IS NULL"));
+                }
+                let s = scalar(v).ok_or_else(|| SigmaError::Parse(format!("{key}: values must be strings, numbers or null")))?;
+                if re {
+                    let flags = if re_flags.is_empty() { String::new() } else { format!("(?{re_flags})") };
+                    return Ok(format!("regexp_like({field}, {})", lit(&format!("{flags}{s}"))));
+                }
+                let pattern = like_pattern(&s.to_lowercase(), op);
+                if op == Op::Equals && !has_wildcard(&s) {
+                    Ok(format!("lower({field}) = {}", lit(&unescape(&s).to_lowercase())))
+                } else {
+                    Ok(format!("lower({field}) LIKE {} ESCAPE '\\'", lit(&pattern)))
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let join = if all { " AND " } else { " OR " };
+        Ok(if parts.len() == 1 { parts[0].clone() } else { format!("({})", parts.join(join)) })
+    }
+}
+
+fn scalar(v: &Yaml) -> Option<String> {
+    match v {
+        Yaml::String(s) => Some(s.clone()),
+        Yaml::Number(n) => Some(n.to_string()),
+        Yaml::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+/// True if the value has an unescaped `*` or `?`.
+fn has_wildcard(s: &str) -> bool {
+    let mut esc = false;
+    for c in s.chars() {
+        match (esc, c) {
+            (true, _) => esc = false,
+            (false, '\\') => esc = true,
+            (false, '*' | '?') => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Sigma escapes (`\*`, `\?`, `\\`) resolved to plain text.
+fn unescape(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && matches!(chars.peek(), Some('*' | '?' | '\\')) {
+            out.push(chars.next().expect("peeked"));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// A Sigma value as a SQL LIKE pattern with `\` as the escape character.
+fn like_pattern(s: &str, op: Op) -> String {
+    let mut out = String::new();
+    if matches!(op, Op::Contains | Op::EndsWith) {
+        out.push('%');
+    }
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if matches!(chars.peek(), Some('*' | '?' | '\\')) => {
+                let n = chars.next().expect("peeked");
+                if n == '\\' { out.push_str("\\\\") } else { out.push(n) }
+            }
+            '*' => out.push('%'),
+            '?' => out.push('_'),
+            '%' | '_' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            other => out.push(other),
+        }
+    }
+    if matches!(op, Op::Contains | Op::StartsWith) {
+        out.push('%');
+    }
+    out
+}
+
+/// The condition expression.
+struct Condition<'a> {
+    tokens: Vec<String>,
+    pos: usize,
+    selections: &'a BTreeMap<String, String>,
+}
+
+impl<'a> Condition<'a> {
+    fn parse(src: &str, selections: &'a BTreeMap<String, String>) -> Result<String> {
+        if src.contains('|') {
+            return Err(SigmaError::Unsupported(
+                "aggregations in the condition (| count() ...) are not supported; use a scheduled SQL alert".into(),
+            ));
+        }
+        let tokens = src.replace('(', " ( ").replace(')', " ) ").split_whitespace().map(str::to_string).collect();
+        let mut p = Condition { tokens, pos: 0, selections };
+        let e = p.or()?;
+        if p.pos != p.tokens.len() {
+            return Err(SigmaError::Parse(format!("unexpected {:?} in condition", p.tokens[p.pos])));
+        }
+        Ok(e)
+    }
+
+    fn peek(&self) -> Option<String> {
+        self.tokens.get(self.pos).map(|t| t.to_lowercase())
+    }
+
+    fn next(&mut self) -> Option<String> {
+        let t = self.tokens.get(self.pos).cloned();
+        self.pos += 1;
+        t
+    }
+
+    fn or(&mut self) -> Result<String> {
+        let mut parts = vec![self.and()?];
+        while self.peek().as_deref() == Some("or") {
+            self.pos += 1;
+            parts.push(self.and()?);
+        }
+        Ok(if parts.len() == 1 { parts.remove(0) } else { format!("({})", parts.join(" OR ")) })
+    }
+
+    fn and(&mut self) -> Result<String> {
+        let mut parts = vec![self.not()?];
+        while self.peek().as_deref() == Some("and") {
+            self.pos += 1;
+            parts.push(self.not()?);
+        }
+        Ok(if parts.len() == 1 { parts.remove(0) } else { format!("({})", parts.join(" AND ")) })
+    }
+
+    fn not(&mut self) -> Result<String> {
+        if self.peek().as_deref() == Some("not") {
+            self.pos += 1;
+            // NULL comparisons count as "no match", as Sigma means.
+            return Ok(format!("NOT COALESCE({}, FALSE)", self.not()?));
+        }
+        self.atom()
+    }
+
+    fn atom(&mut self) -> Result<String> {
+        let t = self.next().ok_or_else(|| SigmaError::Parse("condition ends too early".into()))?;
+        let lower = t.to_lowercase();
+        if t == "(" {
+            let e = self.or()?;
+            if self.next().as_deref() != Some(")") {
+                return Err(SigmaError::Parse("missing ) in condition".into()));
+            }
+            return Ok(e);
+        }
+        if lower == "1" || lower == "all" {
+            if self.next().map(|t| t.to_lowercase()).as_deref() != Some("of") {
+                return Err(SigmaError::Parse(format!("expected `of` after {t}")));
+            }
+            let target = self.next().ok_or_else(|| SigmaError::Parse("expected a name after `of`".into()))?;
+            let names: Vec<&String> = if target.eq_ignore_ascii_case("them") {
+                self.selections.keys().filter(|k| !k.starts_with('_')).collect()
+            } else {
+                self.selections.keys().filter(|k| glob(&target, k)).collect()
+            };
+            if names.is_empty() {
+                return Err(SigmaError::Parse(format!("no selection matches {target}")));
+            }
+            let parts: Vec<String> = names.iter().map(|n| self.selections[*n].clone()).collect();
+            let join = if lower == "all" { " AND " } else { " OR " };
+            return Ok(format!("({})", parts.join(join)));
+        }
+        if lower.chars().all(|c| c.is_ascii_digit()) {
+            return Err(SigmaError::Unsupported(format!("`{t} of` is not supported; use 1 of or all of")));
+        }
+        self.selections
+            .get(&t)
+            .cloned()
+            .ok_or_else(|| SigmaError::Parse(format!("condition refers to {t}, which is not defined")))
+    }
+}
+
+/// `selection*` style name matching.
+fn glob(pattern: &str, name: &str) -> bool {
+    match pattern.split_once('*') {
+        None => pattern == name,
+        Some((pre, post)) => name.len() >= pre.len() + post.len() && name.starts_with(pre) && name.ends_with(post),
+    }
+}
+
+/// Sigma level to alert severity name (`info`, `low`, `medium`, `high`, `critical`).
+pub fn severity(level: Option<&str>) -> &'static str {
+    match level.map(str::to_lowercase).as_deref() {
+        Some("informational") => "info",
+        Some("low") => "low",
+        Some("high") => "high",
+        Some("critical") => "critical",
+        _ => "medium",
+    }
+}
+
+#[cfg(test)]
+mod tests;
