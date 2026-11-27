@@ -1,6 +1,7 @@
 //! Built-in sources.
 
 pub mod http;
+pub mod m365;
 pub mod object_store;
 pub mod syslog;
 

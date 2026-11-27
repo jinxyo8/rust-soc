@@ -64,6 +64,7 @@ Send logs:
 - **Vector** (Linux, Docker, Kubernetes): see `deploy/vector.toml`; it posts JSON lines to `/api/v1/ingest/vector`.
 - **Any app:** `curl -X POST localhost:8080/api/v1/ingest/http_json --data-binary @events.jsonl`
 - **Cloud buckets** (CloudTrail, AWS WAF, GCP logs in Cloud Storage): an `object_store` source in the config, see `config/soc.example.toml`.
+- **Microsoft 365** (Entra ID sign-ins, Exchange, SharePoint, Teams): an `m365` source that reads the Office 365 Management Activity API. Register an Entra app with the `ActivityFeed.Read` application permission, grant admin consent, and put its client secret in `SOC_M365_CLIENT_SECRET`.
 
 Ask a question, or write SQL:
 
@@ -102,7 +103,7 @@ curl -H "Authorization: Bearer $SOC_API_TOKEN" -H 'content-type: application/jso
 | CloudTrail, AWS WAF, Cloud Armor, GCP audit parsers | Done |
 | Guarded SQL, AI ask mode with masking, saved searches, search page | Done |
 | SQS and Pub/Sub notifications for bucket sources | Next |
-| M365 audit connector | Next |
+| M365 audit connector (Entra ID sign-ins, Exchange, SharePoint, Teams) | Done |
 | Scheduled-query alerts (email, signed webhook) | Done |
 | Local accounts, MFA, encrypted secrets | Next |
 | VRL parsers, charts in the search page | Next |
@@ -173,6 +174,7 @@ cargo run -p soc-server -- --config config/soc.example.toml
 - **Vector**（Linux、Docker、Kubernetes）：见 `deploy/vector.toml`，以 JSON 行格式发送到 `/api/v1/ingest/vector`。
 - **任意应用：** `curl -X POST localhost:8080/api/v1/ingest/http_json --data-binary @events.jsonl`
 - **云存储桶**（CloudTrail、AWS WAF、导出到 Cloud Storage 的 GCP 日志）：在配置中添加 `object_store` 数据源，见 `config/soc.example.toml`。
+- **Microsoft 365**（Entra ID 登录、Exchange、SharePoint、Teams）：`m365` 数据源，读取 Office 365 Management Activity API。注册一个 Entra 应用，授予 `ActivityFeed.Read` 应用权限并经管理员同意，将客户端密钥放入环境变量 `SOC_M365_CLIENT_SECRET`。
 
 提问或直接写 SQL：见上方英文部分的 `curl` 示例。每条查询都必须在 `time` 字段上指定时间范围，只读，并限制返回行数和执行时间。
 
@@ -191,7 +193,7 @@ cargo run -p soc-server -- --config config/soc.example.toml
 | CloudTrail、AWS WAF、Cloud Armor、GCP 审计日志解析器 | 已完成 |
 | 受保护的 SQL、带脱敏的 AI 提问模式、保存搜索、搜索页面 | 已完成 |
 | 存储桶数据源的 SQS 与 Pub/Sub 通知 | 下一步 |
-| M365 审计日志连接器 | 下一步 |
+| M365 审计日志连接器（Entra ID 登录、Exchange、SharePoint、Teams） | 已完成 |
 | 定时查询告警（邮件、带签名的 Webhook） | 已完成 |
 | 本地账号、MFA、加密密钥存储 | 下一步 |
 | VRL 解析器、搜索页面图表 | 下一步 |

@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use crate::parsers::ParserRegistry;
 use crate::sources::http::HttpReceivers;
-use crate::sources::{http, object_store, syslog};
+use crate::sources::{http, m365, object_store, syslog};
 use crate::{IngestError, Result, Source};
 
 /// One `[[sources]]` entry. Fields other than `name` and `type` belong to
@@ -64,6 +64,7 @@ impl SourceRegistry {
         r.register("syslog", syslog::build);
         r.register("http", http::build);
         r.register("object_store", object_store::build);
+        r.register("m365", m365::build);
         r
     }
 

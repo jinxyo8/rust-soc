@@ -8,6 +8,7 @@
 mod aws;
 mod gcp;
 mod json;
+mod m365;
 pub mod syslog;
 
 use std::collections::HashMap;
@@ -20,6 +21,7 @@ use soc_schema::Event;
 pub use aws::{AwsWafParser, CloudTrailParser};
 pub use gcp::{GcpAuditParser, GcpCloudArmorParser};
 pub use json::JsonParser;
+pub use m365::M365AuditParser;
 pub use syslog::SyslogParser;
 
 /// Why a record could not be parsed.
@@ -60,6 +62,7 @@ impl ParserRegistry {
         r.register("aws_waf", AwsWafParser);
         r.register("gcp_audit", GcpAuditParser);
         r.register("gcp_cloud_armor", GcpCloudArmorParser);
+        r.register("m365", M365AuditParser);
         r
     }
 
@@ -155,6 +158,7 @@ mod tests {
             "aws_waf",
             "gcp_audit",
             "gcp_cloud_armor",
+            "m365",
         ] {
             assert!(r.get(n).is_some(), "{n}");
         }

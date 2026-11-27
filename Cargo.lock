@@ -3366,11 +3366,13 @@ name = "soc-ingest"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
  "bytes",
  "chrono",
  "flate2",
  "futures",
  "object_store",
+ "reqwest",
  "serde",
  "serde_json",
  "soc-schema",

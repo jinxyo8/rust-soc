@@ -54,6 +54,20 @@ type = "http"            # POST /api/v1/ingest/http_json
 # framing = "json_lines"
 # parser = "aws_waf"
 
+# Microsoft 365 audit logs (Entra ID sign-ins, Exchange, SharePoint, Teams)
+# Microsoft 365 审计日志（Entra ID 登录、Exchange、SharePoint、Teams）
+# Entra app with Office 365 Management APIs permission ActivityFeed.Read and admin consent.
+# 需要一个 Entra 应用，授予 Office 365 Management APIs 的 ActivityFeed.Read 权限并经管理员同意。
+# [[sources]]
+# name = "m365"
+# type = "m365"
+# tenant_id = "00000000-0000-0000-0000-000000000000"
+# client_id = "00000000-0000-0000-0000-000000000000"
+# client_secret_env = "SOC_M365_CLIENT_SECRET"
+# content_types = ["Audit.AzureActiveDirectory", "Audit.Exchange", "Audit.SharePoint", "Audit.General"]
+# poll_interval_secs = 300
+# lookback_hours = 24      # first run reads this far back (max 167) / 首次运行回溯时长（最多 167 小时）
+
 # Scheduled-query alerts. Rules are managed through /api/v1/alerts/rules.
 # 定时查询告警。告警规则通过 /api/v1/alerts/rules 管理。
 [alerts]

@@ -216,7 +216,7 @@ pub static FIELDS: &[FieldDef] = fields! {
     "status", String, true, "status", "Outcome: Success or Failure";
     "action", String, true, "action", "Allowed or Denied (WAF, firewall)";
     "source_name", String, false, "metadata.product.feature.name", "Configured source name";
-    "source_type", String, false, "metadata.log_name", "Log type, e.g. aws:cloudtrail, aws:waf, gcp:cloud_armor, gcp:audit, syslog, http";
+    "source_type", String, false, "metadata.log_name", "Log type, e.g. aws:cloudtrail, aws:waf, gcp:cloud_armor, gcp:audit, m365:audit, syslog, http";
     "product_name", String, true, "metadata.product.name", "Product that produced the log";
     "product_vendor_name", String, true, "metadata.product.vendor_name", "Vendor of the product";
     "message", String, true, "message", "Human-readable message";
@@ -229,7 +229,7 @@ pub static FIELDS: &[FieldDef] = fields! {
     "device_hostname", String, true, "device.hostname", "Host that produced the event";
     "api_operation", String, true, "api.operation", "Cloud API call, e.g. CreateAccessKey, ConsoleLogin";
     "api_service_name", String, true, "api.service.name", "Cloud service, e.g. iam.amazonaws.com";
-    "cloud_provider", String, true, "cloud.provider", "AWS, GCP or Azure";
+    "cloud_provider", String, true, "cloud.provider", "AWS, GCP, Azure or M365";
     "cloud_region", String, true, "cloud.region", "Cloud region";
     "cloud_account_uid", String, true, "cloud.account.uid", "Cloud account or project id";
     "http_request_method", String, true, "http_request.http_method", "HTTP method";
