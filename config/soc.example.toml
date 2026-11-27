@@ -49,6 +49,9 @@ type = "http"            # POST /api/v1/ingest/http_json
 # type = "object_store"
 # url = "s3://my-waf-logs/AWSLogs/"
 # notify = "poll"          # poll | sqs | pubsub
+# queue_url = "https://sqs.us-east-1.amazonaws.com/123456789012/waf-logs"   # notify = "sqs"
+# subscription = "projects/my-project/subscriptions/armor-logs"            # notify = "pubsub" (gs:// url)
+# sweep_interval_secs = 3600   # with a queue, still list the bucket this often / 使用队列时仍定期列举
 # poll_interval_secs = 60
 # compression = "gzip"
 # framing = "json_lines"

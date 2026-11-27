@@ -89,6 +89,7 @@ Send logs:
 - **Vector** (Linux, Docker, Kubernetes): see `deploy/vector.toml`; it posts JSON lines to `/api/v1/ingest/vector`.
 - **Any app:** `curl -X POST localhost:8080/api/v1/ingest/http_json --data-binary @events.jsonl`
 - **Cloud buckets** (CloudTrail, AWS WAF, GCP logs in Cloud Storage): an `object_store` source in the config, see `config/soc.example.toml`.
+  - **New files within seconds:** set `notify = "sqs"` with `queue_url` (S3 event notifications sent to SQS directly, through SNS, or through EventBridge), or `notify = "pubsub"` with `subscription = "projects/<p>/subscriptions/<s>"` (Cloud Storage notifications). Credentials are the bucket's own (environment, instance role, IRSA, service account). The AWS role needs `sqs:ReceiveMessage` and `sqs:DeleteMessage` on the queue; the GCP account needs Pub/Sub Subscriber on the subscription. A message is deleted only after its file's events are stored, and a full listing still runs every `sweep_interval_secs` (default 3600) to catch anything the queue missed.
 - **Microsoft 365** (Entra ID sign-ins, Exchange, SharePoint, Teams): an `m365` source that reads the Office 365 Management Activity API. Register an Entra app with the `ActivityFeed.Read` application permission, grant admin consent, and put its client secret in `SOC_M365_CLIENT_SECRET`.
 
 Ask a question, or write SQL:
@@ -127,7 +128,7 @@ curl -H "Authorization: Bearer $SOC_API_TOKEN" -H 'content-type: application/jso
 | Bucket source (S3, GCS) with polling and backfill | Done |
 | CloudTrail, AWS WAF, Cloud Armor, GCP audit parsers | Done |
 | Guarded SQL, AI ask mode with masking, saved searches, search page | Done |
-| SQS and Pub/Sub notifications for bucket sources | Next |
+| SQS and Pub/Sub notifications for bucket sources | Done |
 | M365 audit connector (Entra ID sign-ins, Exchange, SharePoint, Teams) | Done |
 | Scheduled-query alerts (email, signed webhook) | Done |
 | Local accounts, TOTP MFA, roles, audit by user | Done |
@@ -225,6 +226,7 @@ cargo run -p soc-server -- --config config/soc.example.toml
 - **Vector**（Linux、Docker、Kubernetes）：见 `deploy/vector.toml`，以 JSON 行格式发送到 `/api/v1/ingest/vector`。
 - **任意应用：** `curl -X POST localhost:8080/api/v1/ingest/http_json --data-binary @events.jsonl`
 - **云存储桶**（CloudTrail、AWS WAF、导出到 Cloud Storage 的 GCP 日志）：在配置中添加 `object_store` 数据源，见 `config/soc.example.toml`。
+  - **新文件秒级读取：** 设置 `notify = "sqs"` 和 `queue_url`（S3 事件通知直接发送到 SQS，或经由 SNS、EventBridge），或设置 `notify = "pubsub"` 和 `subscription = "projects/<p>/subscriptions/<s>"`（Cloud Storage 通知）。凭据与存储桶相同（环境变量、实例角色、IRSA、服务账号）。AWS 角色需要队列的 `sqs:ReceiveMessage` 和 `sqs:DeleteMessage` 权限；GCP 账号需要该订阅的 Pub/Sub Subscriber 角色。只有文件中的事件存储成功后才删除消息；同时仍每隔 `sweep_interval_secs`（默认 3600 秒）完整列举一次存储桶，以补上队列遗漏的文件。
 - **Microsoft 365**（Entra ID 登录、Exchange、SharePoint、Teams）：`m365` 数据源，读取 Office 365 Management Activity API。注册一个 Entra 应用，授予 `ActivityFeed.Read` 应用权限并经管理员同意，将客户端密钥放入环境变量 `SOC_M365_CLIENT_SECRET`。
 
 提问或直接写 SQL：见上方英文部分的 `curl` 示例。每条查询都必须在 `time` 字段上指定时间范围，只读，并限制返回行数和执行时间。
@@ -243,7 +245,7 @@ cargo run -p soc-server -- --config config/soc.example.toml
 | 存储桶数据源（S3、GCS），支持轮询和历史回填 | 已完成 |
 | CloudTrail、AWS WAF、Cloud Armor、GCP 审计日志解析器 | 已完成 |
 | 受保护的 SQL、带脱敏的 AI 提问模式、保存搜索、搜索页面 | 已完成 |
-| 存储桶数据源的 SQS 与 Pub/Sub 通知 | 下一步 |
+| 存储桶数据源的 SQS 与 Pub/Sub 通知 | 已完成 |
 | M365 审计日志连接器（Entra ID 登录、Exchange、SharePoint、Teams） | 已完成 |
 | 定时查询告警（邮件、带签名的 Webhook） | 已完成 |
 | 本地账号、TOTP 多因素登录、角色、按用户审计 | 已完成 |
