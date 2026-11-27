@@ -132,7 +132,8 @@ curl -H "Authorization: Bearer $SOC_API_TOKEN" -H 'content-type: application/jso
 | Scheduled-query alerts (email, signed webhook) | Done |
 | Local accounts, TOTP MFA, roles, audit by user | Done |
 | Encrypted secret store (master key, CLI and admin API) | Done |
-| VRL parsers, charts in the search page | Next |
+| Charts in the search page (time series, top values) | Done |
+| VRL parsers | Next |
 
 ### Roadmap
 
@@ -248,7 +249,8 @@ cargo run -p soc-server -- --config config/soc.example.toml
 | 定时查询告警（邮件、带签名的 Webhook） | 已完成 |
 | 本地账号、TOTP 多因素登录、角色、按用户审计 | 已完成 |
 | 加密密钥存储（主密钥、命令行与管理 API） | 已完成 |
-| VRL 解析器、搜索页面图表 | 下一步 |
+| 搜索页面图表（时间序列、Top 值） | 已完成 |
+| VRL 解析器 | 下一步 |
 
 ### 路线图
 

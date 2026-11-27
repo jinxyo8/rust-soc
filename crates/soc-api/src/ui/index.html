@@ -19,6 +19,16 @@
   .secret { font-family: ui-monospace, Menlo, Consolas, monospace; font-size:15px; letter-spacing:1px; word-break:normal; overflow-wrap:anywhere; background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:8px; }
   .codes { columns:2; font-family: ui-monospace, Menlo, Consolas, monospace; }
   [hidden] { display:none !important; }
+  :root { --c1:#2457c5; --c2:#d9822b; --c3:#2f9e6e; --c4:#b03a7a; --c5:#7a5cc5; --c6:#8a8a8f; --grid:#ececf0; }
+  @media (prefers-color-scheme: dark) { :root { --c1:#7ea2ff; --c2:#f0a35e; --c3:#5cc89a; --c4:#e57ab4; --c5:#a78bfa; --c6:#9a9aa2; --grid:#2a2a30; } }
+  .tabs { display:flex; gap:4px; margin-top:8px; }
+  .tabs button { background:transparent; color:var(--muted); border-color:var(--line); padding:3px 10px; }
+  .tabs button.on { background:var(--accent); color:#fff; border-color:var(--accent); }
+  #chart { margin-top:8px; border:1px solid var(--line); border-radius:6px; padding:8px; overflow:hidden; }
+  #chart svg { display:block; width:100%; height:auto; }
+  #chart text { fill:var(--muted); font-size:11px; }
+  .legend { display:flex; flex-wrap:wrap; gap:12px; font-size:12px; color:var(--muted); margin:0 0 4px 4px; }
+  .legend i { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:4px; vertical-align:-1px; }
   main { display:grid; grid-template-columns: 1fr 260px; gap:16px; padding:16px; }
   @media (max-width: 800px) { main { grid-template-columns: 1fr; } }
   section, aside { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:12px; min-width:0; }
@@ -98,7 +108,12 @@ LIMIT 100</textarea>
       <span id="status" class="muted"></span>
     </div>
     <div id="error" class="err"></div>
-    <div class="table-wrap"><table id="results"></table></div>
+    <div class="tabs" id="tabs" hidden>
+      <button id="tabchart" class="on">Chart / 图表</button>
+      <button id="tabtable">Table / 表格</button>
+    </div>
+    <div id="chart" hidden></div>
+    <div class="table-wrap" id="tablewrap"><table id="results"></table></div>
   </section>
   <aside>
     <strong>Saved searches / 已保存的搜索</strong>
@@ -191,7 +206,168 @@ function render(out) {
     for (const v of row) { const td = tr.insertCell(); td.textContent = v === null ? "" : (typeof v === "object" ? JSON.stringify(v) : v); td.title = td.textContent; }
   }
   $("status").textContent = `${out.rows.length} rows${out.truncated ? " (truncated / 已截断)" : ""} · ${out.elapsed_ms} ms`;
+  lastOut = out;
+  drawChart(out);
 }
+
+// ---- charts: plain SVG, no library, so the page works offline ----
+let lastOut = null;
+let view = "chart";
+const SVGNS = "http://www.w3.org/2000/svg";
+const PALETTE = ["--c1", "--c2", "--c3", "--c4", "--c5", "--c6"];
+const color = (i) => `var(${PALETTE[i % PALETTE.length]})`;
+const isNum = (v) => typeof v === "number" && isFinite(v);
+const ISO = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/;
+
+function columnKinds(out) {
+  return out.columns.map((c, i) => {
+    const vals = out.rows.map((r) => r[i]).filter((v) => v !== null && v !== "");
+    if (!vals.length) return "empty";
+    if (/timestamp|date/i.test(c.data_type) || vals.every((v) => typeof v === "string" && ISO.test(v))) return "time";
+    if (vals.every(isNum)) return "number";
+    return "text";
+  });
+}
+
+/// Picks a chart for the result's shape, or none.
+function chartSpec(out) {
+  if (out.rows.length < 1 || out.rows.length > 5000) return null;
+  const k = columnKinds(out);
+  const time = k.indexOf("time"), nums = k.map((x, i) => x === "number" ? i : -1).filter((i) => i >= 0);
+  const texts = k.map((x, i) => x === "text" ? i : -1).filter((i) => i >= 0);
+  if (time >= 0 && nums.length >= 1) {
+    // One category column and one number: a line per category.
+    if (texts.length === 1 && nums.length === 1) return { type: "line", time, value: nums[0], split: texts[0] };
+    if (texts.length === 0) return { type: "line", time, values: nums.slice(0, 6) };
+  }
+  if (time < 0 && texts.length >= 1 && nums.length === 1 && out.rows.length <= 500) return { type: "bar", label: texts[0], value: nums[0] };
+  return null;
+}
+
+function el(name, attrs, parent, text) {
+  const e = document.createElementNS(SVGNS, name);
+  for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v);
+  if (text !== undefined) e.textContent = text;
+  if (parent) parent.appendChild(e);
+  return e;
+}
+
+function niceTicks(max, count) {
+  if (max <= 0) return [0, 1];
+  const raw = max / count, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  const step = [1, 2, 5, 10].map((m) => m * mag).find((s) => s >= raw);
+  const ticks = [];
+  for (let v = 0; v <= max + step * 0.001; v += step) ticks.push(+v.toPrecision(12));
+  if (ticks[ticks.length - 1] < max) ticks.push(+(ticks[ticks.length - 1] + step).toPrecision(12));
+  return ticks;
+}
+
+const fmtNum = (v) => Math.abs(v) >= 1e6 ? (v / 1e6).toFixed(1) + "M" : Math.abs(v) >= 1e4 ? (v / 1e3).toFixed(0) + "k" : String(+v.toFixed(2));
+const pad = (n) => String(n).padStart(2, "0");
+function fmtTime(ms, span) {
+  const d = new Date(ms);
+  const day = `${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
+  return span > 2 * 86400e3 ? day : span > 3600e3 * 6 ? `${day} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}` : `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
+}
+
+function legend(box, names) {
+  if (names.length < 2) return;
+  const lg = document.createElement("div"); lg.className = "legend";
+  names.forEach((n, i) => { const s = document.createElement("span"); const sw = document.createElement("i"); sw.style.background = color(i); s.append(sw, n); lg.appendChild(s); });
+  box.appendChild(lg);
+}
+
+function lineChart(box, out, spec) {
+  // Build series: [{name, points:[[ms, value]]}]
+  let series;
+  if (spec.split !== undefined) {
+    const by = new Map();
+    for (const r of out.rows) {
+      const k = r[spec.split] ?? "(none)", t = Date.parse(r[spec.time]), v = r[spec.value];
+      if (!isFinite(t) || !isNum(v)) continue;
+      if (!by.has(k)) by.set(k, []);
+      by.get(k).push([t, v]);
+    }
+    const ranked = [...by.entries()].map(([name, points]) => ({ name: String(name), points, total: points.reduce((a, p) => a + p[1], 0) })).sort((a, b) => b.total - a.total);
+    series = ranked.slice(0, 5);
+    if (ranked.length > 5) {
+      const other = new Map();
+      for (const s of ranked.slice(5)) for (const [t, v] of s.points) other.set(t, (other.get(t) || 0) + v);
+      series.push({ name: `other (${ranked.length - 5}) / 其他`, points: [...other.entries()] });
+    }
+  } else {
+    series = spec.values.map((i) => ({ name: out.columns[i].name, points: out.rows.map((r) => [Date.parse(r[spec.time]), r[i]]).filter(([t, v]) => isFinite(t) && isNum(v)) }));
+  }
+  series.forEach((s) => s.points.sort((a, b) => a[0] - b[0]));
+  const all = series.flatMap((s) => s.points);
+  if (!all.length) return false;
+  legend(box, series.map((s) => s.name));
+  const W = Math.max(box.clientWidth - 16, 320), H = 260, m = { l: 48, r: 12, t: 10, b: 28 };
+  const t0 = Math.min(...all.map((p) => p[0])), t1 = Math.max(...all.map((p) => p[0]));
+  const ticks = niceTicks(Math.max(...all.map((p) => p[1]), 0), 4), yMax = ticks[ticks.length - 1] || 1;
+  const x = (t) => m.l + (t1 === t0 ? (W - m.l - m.r) / 2 : (t - t0) / (t1 - t0) * (W - m.l - m.r));
+  const y = (v) => H - m.b - v / yMax * (H - m.t - m.b);
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": `Line chart of ${series.map((s) => s.name).join(", ")} over time` });
+  for (const v of ticks) {
+    el("line", { x1: m.l, x2: W - m.r, y1: y(v), y2: y(v), stroke: "var(--grid)" }, svg);
+    el("text", { x: m.l - 6, y: y(v) + 4, "text-anchor": "end" }, svg, fmtNum(v));
+  }
+  const n = Math.min(6, Math.max(2, Math.floor((W - m.l - m.r) / 110)));
+  for (let i = 0; i <= n && t1 > t0; i++) {
+    const t = t0 + (t1 - t0) * i / n;
+    el("text", { x: x(t), y: H - 8, "text-anchor": i === 0 ? "start" : i === n ? "end" : "middle" }, svg, fmtTime(t, t1 - t0));
+  }
+  series.forEach((s, i) => {
+    el("polyline", { points: s.points.map(([t, v]) => `${x(t)},${y(v)}`).join(" "), fill: "none", stroke: color(i), "stroke-width": 2, "stroke-linejoin": "round" }, svg);
+    if (s.points.length <= 200) for (const [t, v] of s.points) {
+      const c = el("circle", { cx: x(t), cy: y(v), r: 3, fill: color(i) }, svg);
+      el("title", {}, c, `${new Date(t).toISOString().replace(".000Z", "Z")}\n${s.name}: ${v}`);
+    }
+  });
+  box.appendChild(svg);
+  const note = document.createElement("div"); note.className = "muted"; note.textContent = "Times in UTC / 时间为 UTC"; box.appendChild(note);
+  return true;
+}
+
+function barChart(box, out, spec) {
+  const rows = out.rows.filter((r) => isNum(r[spec.value])).map((r) => [String(r[spec.label] ?? "(none)"), r[spec.value]]).sort((a, b) => b[1] - a[1]).slice(0, 20);
+  if (!rows.length) return false;
+  const longest = Math.max(...rows.map(([l]) => Math.min(l.length, 28)));
+  const W = Math.max(box.clientWidth - 16, 320), bar = 20, gap = 6, m = { l: Math.min(W * 0.4, longest * 7 + 16), r: 56, t: 4, b: 4 };
+  const H = m.t + m.b + rows.length * (bar + gap);
+  const max = Math.max(...rows.map((r) => r[1]), 0) || 1;
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": `Bar chart of ${out.columns[spec.value].name} by ${out.columns[spec.label].name}` });
+  rows.forEach(([label, v], i) => {
+    const yy = m.t + i * (bar + gap), w = Math.max(1, v / max * (W - m.l - m.r));
+    const short = label.length > 28 ? label.slice(0, 27) + "…" : label;
+    el("text", { x: m.l - 8, y: yy + bar / 2 + 4, "text-anchor": "end" }, svg, short);
+    const r = el("rect", { x: m.l, y: yy, width: w, height: bar, rx: 3, fill: color(0) }, svg);
+    el("title", {}, r, `${label}: ${v}`);
+    el("text", { x: m.l + w + 6, y: yy + bar / 2 + 4 }, svg, fmtNum(v));
+  });
+  box.appendChild(svg);
+  if (out.rows.length > rows.length) { const note = document.createElement("div"); note.className = "muted"; note.textContent = `Top ${rows.length} of ${out.rows.length} / 显示前 ${rows.length} 项`; box.appendChild(note); }
+  return true;
+}
+
+function drawChart(out) {
+  const box = $("chart"); box.replaceChildren();
+  const spec = chartSpec(out);
+  let drawn = false;
+  if (spec) { show("chart", true); drawn = spec.type === "line" ? lineChart(box, out, spec) : barChart(box, out, spec); }
+  show("tabs", drawn);
+  setView(drawn ? view : "table", drawn);
+}
+
+function setView(v, chartAvailable) {
+  if (chartAvailable) view = v;
+  const chart = chartAvailable && v === "chart";
+  show("chart", chart); show("tablewrap", !chart);
+  $("tabchart").classList.toggle("on", chart); $("tabtable").classList.toggle("on", !chart);
+}
+$("tabchart").onclick = () => setView("chart", true);
+$("tabtable").onclick = () => setView("table", true);
+window.addEventListener("resize", () => { if (lastOut && !$("chart").hidden) drawChart(lastOut); });
 
 $("ask").onclick = async () => {
   showError(); $("status").textContent = "Asking… / 生成中…";
