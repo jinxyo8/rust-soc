@@ -1,0 +1,271 @@
+//! Local backend: Parquet files queried with DataFusion.
+//!
+//! Each written batch becomes one Parquet file under
+//! `<root>/events/dt=<YYYY-MM-DD>/`, split by event date, so retention can drop
+//! whole days. Queries scan the directory through a DataFusion listing table.
+//! Small files are not compacted yet; that is fine for development and small
+//! installs, and GreptimeDB is the backend for real volumes.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::{DateTime, NaiveDate, Utc};
+use datafusion::arrow::array::BooleanArray;
+use datafusion::arrow::array::{Array, RecordBatch, TimestampMillisecondArray};
+use datafusion::arrow::compute::filter_record_batch;
+use datafusion::datasource::file_format::parquet::ParquetFormat;
+use datafusion::datasource::listing::{
+    ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+};
+use datafusion::parquet::arrow::ArrowWriter;
+use datafusion::parquet::basic::{Compression, ZstdLevel};
+use datafusion::parquet::file::properties::WriterProperties;
+use datafusion::prelude::{SessionConfig, SessionContext};
+use soc_schema::{EVENTS_TABLE, arrow_schema};
+
+use crate::{QueryResult, Result, Store, StoreError, batches_to_result};
+
+/// Parquet-on-disk store.
+pub struct LocalStore {
+    root: PathBuf,
+}
+
+impl LocalStore {
+    pub fn new(root: impl AsRef<Path>) -> Self {
+        Self {
+            root: root.as_ref().to_path_buf(),
+        }
+    }
+
+    fn events_dir(&self) -> PathBuf {
+        self.root.join(EVENTS_TABLE)
+    }
+
+    /// Deletes day folders older than `days`. Returns how many were removed.
+    pub fn apply_retention(&self, days: u32, now: DateTime<Utc>) -> Result<usize> {
+        let cutoff = now.date_naive() - chrono::Duration::days(days as i64);
+        let mut removed = 0;
+        let dir = self.events_dir();
+        if !dir.exists() {
+            return Ok(0);
+        }
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some(day) = name
+                .to_str()
+                .and_then(|s| s.strip_prefix("dt="))
+                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+                && day < cutoff
+            {
+                std::fs::remove_dir_all(entry.path())?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    fn write_file(path: &Path, batch: &RecordBatch) -> Result<()> {
+        let tmp = path.with_extension("parquet.tmp");
+        let file = std::fs::File::create(&tmp)?;
+        let props = WriterProperties::builder()
+            .set_compression(Compression::ZSTD(ZstdLevel::default()))
+            .build();
+        let mut w = ArrowWriter::try_new(file, batch.schema(), Some(props))
+            .map_err(|e| StoreError::Write(e.to_string()))?;
+        w.write(batch)
+            .map_err(|e| StoreError::Write(e.to_string()))?;
+        let file = w
+            .into_inner()
+            .map_err(|e| StoreError::Write(e.to_string()))?;
+        file.sync_all()?;
+        // Rename last so a query never sees a half-written file.
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+}
+
+/// Splits a batch into one batch per event date (`time` column, UTC).
+fn split_by_day(batch: &RecordBatch) -> Result<Vec<(NaiveDate, RecordBatch)>> {
+    let idx = batch
+        .schema()
+        .index_of("time")
+        .map_err(|e| StoreError::Write(e.to_string()))?;
+    let times = batch
+        .column(idx)
+        .as_any()
+        .downcast_ref::<TimestampMillisecondArray>()
+        .ok_or_else(|| StoreError::Write("time column is not a millisecond timestamp".into()))?;
+    let days: Vec<NaiveDate> = (0..times.len())
+        .map(|i| {
+            DateTime::<Utc>::from_timestamp_millis(times.value(i))
+                .unwrap_or_default()
+                .date_naive()
+        })
+        .collect();
+    let mut unique = days.clone();
+    unique.sort();
+    unique.dedup();
+    if unique.len() == 1 {
+        return Ok(vec![(unique[0], batch.clone())]);
+    }
+    unique
+        .into_iter()
+        .map(|d| {
+            let mask = BooleanArray::from(days.iter().map(|x| *x == d).collect::<Vec<_>>());
+            filter_record_batch(batch, &mask)
+                .map(|b| (d, b))
+                .map_err(|e| StoreError::Write(e.to_string()))
+        })
+        .collect()
+}
+
+#[async_trait]
+impl Store for LocalStore {
+    fn name(&self) -> &'static str {
+        "local"
+    }
+
+    async fn init(&self) -> Result<()> {
+        tokio::fs::create_dir_all(self.events_dir()).await?;
+        Ok(())
+    }
+
+    async fn write(&self, batch: RecordBatch) -> Result<()> {
+        if batch.num_rows() == 0 {
+            return Ok(());
+        }
+        let parts = split_by_day(&batch)?;
+        let root = self.events_dir();
+        tokio::task::spawn_blocking(move || {
+            for (day, part) in parts {
+                let dir = root.join(format!("dt={}", day.format("%Y-%m-%d")));
+                std::fs::create_dir_all(&dir)?;
+                let path = dir.join(format!("{}.parquet", uuid::Uuid::now_v7()));
+                LocalStore::write_file(&path, &part)?;
+            }
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .map_err(|e| StoreError::Write(e.to_string()))?
+    }
+
+    async fn query(&self, sql: &str, max_rows: usize) -> Result<QueryResult> {
+        let ctx =
+            SessionContext::new_with_config(SessionConfig::new().with_information_schema(false));
+        let dir = self.events_dir();
+        tokio::fs::create_dir_all(&dir).await?;
+        let url = ListingTableUrl::parse(format!("{}/", dir.display()))
+            .map_err(|e| StoreError::Query(e.to_string()))?;
+        // Day folders are named `dt=...` so the listing descends into them.
+        let opts =
+            ListingOptions::new(Arc::new(ParquetFormat::default())).with_file_extension(".parquet");
+        let config = ListingTableConfig::new(url)
+            .with_listing_options(opts)
+            .with_schema(arrow_schema());
+        let table = ListingTable::try_new(config).map_err(|e| StoreError::Query(e.to_string()))?;
+        ctx.register_table(EVENTS_TABLE, Arc::new(table))
+            .map_err(|e| StoreError::Query(e.to_string()))?;
+        let df = ctx
+            .sql(sql)
+            .await
+            .map_err(|e| StoreError::Query(e.to_string()))?;
+        let df = df
+            .limit(0, Some(max_rows + 1))
+            .map_err(|e| StoreError::Query(e.to_string()))?;
+        let batches = df
+            .collect()
+            .await
+            .map_err(|e| StoreError::Query(e.to_string()))?;
+        batches_to_result(&batches, max_rows)
+    }
+
+    async fn health(&self) -> Result<()> {
+        if self.root.exists() {
+            Ok(())
+        } else {
+            Err(StoreError::Unavailable(format!(
+                "{} does not exist",
+                self.root.display()
+            )))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+    use soc_schema::{Event, ocsf, to_record_batch};
+
+    fn ev(day: u32, op: &str, user: &str) -> Event {
+        let t = Utc.with_ymd_and_hms(2026, 11, day, 10, 0, 0).unwrap();
+        let mut e = Event::new(t, "ct", "aws:cloudtrail")
+            .with_class(ocsf::class::API_ACTIVITY, ocsf::activity::api_operation(op));
+        e.api_operation = Some(op.into());
+        e.actor_user_name = Some(user.into());
+        e
+    }
+
+    #[tokio::test]
+    async fn write_then_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::new(dir.path());
+        store.init().await.unwrap();
+        let batch = to_record_batch(&[
+            ev(24, "CreateAccessKey", "alice"),
+            ev(25, "CreateAccessKey", "bob"),
+            ev(25, "CreateAccessKey", "alice"),
+            ev(25, "ListBuckets", "carol"),
+        ])
+        .unwrap();
+        store.write(batch).await.unwrap();
+        // Split into two day folders.
+        assert_eq!(std::fs::read_dir(store.events_dir()).unwrap().count(), 2);
+
+        let r = store
+            .query(
+                "SELECT actor_user_name, count(*) AS n FROM events \
+                 WHERE api_operation = 'CreateAccessKey' \
+                 AND time >= TIMESTAMP '2026-11-20T00:00:00Z' \
+                 GROUP BY 1 ORDER BY n DESC, 1",
+                100,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.rows.len(), 2);
+        assert_eq!(r.rows[0][0], serde_json::json!("alice"));
+        assert_eq!(r.rows[0][1], serde_json::json!(2));
+    }
+
+    #[tokio::test]
+    async fn empty_store_query_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::new(dir.path());
+        store.init().await.unwrap();
+        let r = store
+            .query("SELECT count(*) FROM events", 10)
+            .await
+            .unwrap();
+        assert_eq!(r.rows, vec![vec![serde_json::json!(0)]]);
+    }
+
+    #[tokio::test]
+    async fn retention_drops_old_days() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::new(dir.path());
+        store.init().await.unwrap();
+        store
+            .write(to_record_batch(&[ev(1, "A", "a"), ev(25, "B", "b")]).unwrap())
+            .await
+            .unwrap();
+        let now = Utc.with_ymd_and_hms(2026, 11, 26, 0, 0, 0).unwrap();
+        assert_eq!(store.apply_retention(7, now).unwrap(), 1);
+        let r = store
+            .query("SELECT count(*) FROM events", 10)
+            .await
+            .unwrap();
+        assert_eq!(r.rows[0][0], serde_json::json!(1));
+    }
+}
