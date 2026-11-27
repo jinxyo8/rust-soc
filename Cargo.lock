@@ -3360,6 +3360,7 @@ dependencies = [
  "chrono",
  "datafusion",
  "futures",
+ "icu_properties",
  "reqwest",
  "serde",
  "serde_json",

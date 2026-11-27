@@ -5,6 +5,9 @@
 //! whole days. Queries scan the directory through a DataFusion listing table.
 //! Small files are not compacted yet; that is fine for development and small
 //! installs, and GreptimeDB is the backend for real volumes.
+//!
+//! Of GreptimeDB's full-text functions, `matches_term` is implemented here
+//! (a scan, there is no index); `matches` is not.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -24,6 +27,7 @@ use datafusion::parquet::file::properties::WriterProperties;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use soc_schema::{EVENTS_TABLE, arrow_schema};
 
+use crate::functions::{MATCHES_TERM, SqlFunction, matches_term_udf};
 use crate::{QueryResult, Result, Store, StoreError, batches_to_result};
 
 /// Parquet-on-disk store.
@@ -167,6 +171,7 @@ impl Store for LocalStore {
         let table = ListingTable::try_new(config).map_err(|e| StoreError::Query(e.to_string()))?;
         ctx.register_table(EVENTS_TABLE, Arc::new(table))
             .map_err(|e| StoreError::Query(e.to_string()))?;
+        ctx.register_udf(matches_term_udf());
         let df = ctx
             .sql(sql)
             .await
@@ -179,6 +184,12 @@ impl Store for LocalStore {
             .await
             .map_err(|e| StoreError::Query(e.to_string()))?;
         batches_to_result(&batches, max_rows)
+    }
+
+    /// `matches_term` runs here with GreptimeDB's rules, without an index.
+    /// GreptimeDB's `matches` query syntax is not implemented.
+    fn functions(&self) -> &'static [SqlFunction] {
+        &[MATCHES_TERM]
     }
 
     async fn health(&self) -> Result<()> {
@@ -237,6 +248,48 @@ mod tests {
         assert_eq!(r.rows.len(), 2);
         assert_eq!(r.rows[0][0], serde_json::json!("alice"));
         assert_eq!(r.rows[0][1], serde_json::json!(2));
+    }
+
+    #[tokio::test]
+    async fn runs_matches_term() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::new(dir.path());
+        store.init().await.unwrap();
+        let mut events = vec![ev(25, "A", "a"), ev(25, "B", "b"), ev(25, "C", "c")];
+        events[0].message = Some("Failed password for root".into());
+        events[1].message = Some("unfailed".into());
+        let t = "time >= TIMESTAMP '2026-11-20T00:00:00Z'";
+        store
+            .write(to_record_batch(&events).unwrap())
+            .await
+            .unwrap();
+        for (cond, want) in [
+            ("matches_term(message, 'Failed')", 1),
+            ("matches_term(message, 'failed')", 0),
+            ("matches_term(lower(message), 'failed')", 1),
+            ("matches_term(message, 'password for')", 1),
+            ("matches_term(message, actor_user_name)", 0),
+        ] {
+            let r = store
+                .query(
+                    &format!("SELECT count(*) FROM events WHERE {t} AND {cond}"),
+                    10,
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.rows[0][0], serde_json::json!(want), "{cond}");
+        }
+        // NULL text gives NULL, not false.
+        let r = store
+            .query(
+                &format!(
+                    "SELECT count(*) FROM events WHERE {t} AND matches_term(message, 'x') IS NULL"
+                ),
+                10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.rows[0][0], serde_json::json!(1));
     }
 
     #[tokio::test]

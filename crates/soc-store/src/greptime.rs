@@ -17,6 +17,7 @@ use datafusion::arrow::datatypes::{
 use serde::Deserialize;
 use soc_schema::{EVENTS_TABLE, FIELDS, FieldKind};
 
+use crate::functions::{MATCHES, MATCHES_TERM, SqlFunction};
 use crate::{ColumnInfo, QueryResult, Result, Store, StoreError};
 
 /// Rows per INSERT statement.
@@ -271,6 +272,10 @@ impl Store for GreptimeStore {
             rows,
             truncated,
         })
+    }
+
+    fn functions(&self) -> &'static [SqlFunction] {
+        &[MATCHES_TERM, MATCHES]
     }
 
     async fn health(&self) -> Result<()> {

@@ -44,6 +44,7 @@ toml = "1"
 futures = "0.3"
 tokio-util = "0.7"
 regex = "1"
+icu_properties = "2"
 
 # DataFusion makes every test binary large; full debug info filled the CI
 # runner's disk. Keep line tables for our crates and none for dependencies.
