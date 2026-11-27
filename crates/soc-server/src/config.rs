@@ -24,6 +24,148 @@ pub struct Config {
     pub ai: Option<AiConfig>,
     #[serde(default)]
     pub sources: Vec<SourceConfig>,
+    #[serde(default)]
+    pub alerts: AlertsConfig,
+    /// Alert channels (`[[notify]]`); rules refer to them by name.
+    #[serde(default)]
+    pub notify: Vec<soc_notify::ChannelConfig>,
+    #[serde(default)]
+    pub auth: AuthConfig,
+    #[serde(default)]
+    pub secrets: SecretsConfig,
+}
+
+/// The master key that encrypts the secret store and TOTP secrets.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretsConfig {
+    /// Environment variable holding the key (64 hex characters or base64). Wins when set.
+    #[serde(default = "default_key_env")]
+    pub key_env: String,
+    /// Key file used otherwise. Default: `master.key` in the data directory.
+    #[serde(default)]
+    pub key_file: Option<PathBuf>,
+    /// Create the key file on first start when neither exists.
+    #[serde(default = "yes")]
+    pub create_key_file: bool,
+}
+
+impl Default for SecretsConfig {
+    fn default() -> Self {
+        Self {
+            key_env: default_key_env(),
+            key_file: None,
+            create_key_file: true,
+        }
+    }
+}
+
+fn default_key_env() -> String {
+    "SOC_MASTER_KEY".into()
+}
+
+/// Local accounts. Users are managed with `soc-server create-admin` and the API.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthConfig {
+    /// Users must set up multi-factor sign-in before using anything else.
+    #[serde(default = "yes")]
+    pub require_mfa: bool,
+    #[serde(default = "default_idle")]
+    pub session_idle_hours: u64,
+    #[serde(default = "default_session_max")]
+    pub session_max_hours: u64,
+    #[serde(default = "default_attempts")]
+    pub max_failed_attempts: u32,
+    #[serde(default = "default_lockout")]
+    pub lockout_minutes: u64,
+    #[serde(default = "default_pw_len")]
+    pub min_password_len: usize,
+    /// Mark the session cookie Secure; turn on when served over HTTPS.
+    #[serde(default)]
+    pub cookie_secure: bool,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            require_mfa: true,
+            session_idle_hours: default_idle(),
+            session_max_hours: default_session_max(),
+            max_failed_attempts: default_attempts(),
+            lockout_minutes: default_lockout(),
+            min_password_len: default_pw_len(),
+            cookie_secure: false,
+        }
+    }
+}
+
+impl AuthConfig {
+    pub fn options(&self) -> soc_auth::AuthOptions {
+        soc_auth::AuthOptions {
+            require_mfa: self.require_mfa,
+            session_idle: chrono::Duration::hours(self.session_idle_hours.max(1) as i64),
+            session_max: chrono::Duration::hours(self.session_max_hours.max(1) as i64),
+            max_failed_attempts: self.max_failed_attempts.max(1),
+            lockout: chrono::Duration::minutes(self.lockout_minutes as i64),
+            min_password_len: self.min_password_len.max(8),
+            ..Default::default()
+        }
+    }
+}
+
+fn default_idle() -> u64 {
+    8
+}
+fn default_session_max() -> u64 {
+    24
+}
+fn default_attempts() -> u32 {
+    5
+}
+fn default_lockout() -> u64 {
+    15
+}
+fn default_pw_len() -> usize {
+    12
+}
+
+/// The alert scheduler. Rules themselves are managed through the API.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertsConfig {
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// How often the scheduler looks for due rules.
+    #[serde(default = "default_tick")]
+    pub tick_secs: u64,
+    /// `$window_end` lags now by this much, so stored data has settled.
+    #[serde(default = "default_settle")]
+    pub settle_secs: u64,
+    /// A rule that fell further behind than this resumes from now minus this.
+    #[serde(default = "default_catch_up")]
+    pub max_catch_up_hours: u64,
+}
+
+impl Default for AlertsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            tick_secs: default_tick(),
+            settle_secs: default_settle(),
+            max_catch_up_hours: default_catch_up(),
+        }
+    }
+}
+
+fn default_tick() -> u64 {
+    10
+}
+fn default_settle() -> u64 {
+    60
+}
+fn default_catch_up() -> u64 {
+    24
 }
 
 fn default_data_dir() -> PathBuf {
@@ -202,6 +344,9 @@ mod tests {
         assert_eq!(c.store.backend, Backend::Local);
         assert!(c.ai.is_some());
         assert!(c.sources.iter().any(|s| s.kind == "syslog"));
+        assert!(c.alerts.enabled);
+        assert!(c.auth.require_mfa);
+        assert!(!c.notify.is_empty());
     }
 
     #[test]

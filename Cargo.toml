@@ -18,6 +18,10 @@ soc-store = { path = "crates/soc-store" }
 soc-query = { path = "crates/soc-query" }
 soc-ai = { path = "crates/soc-ai" }
 soc-api = { path = "crates/soc-api" }
+soc-notify = { path = "crates/soc-notify" }
+soc-detect = { path = "crates/soc-detect" }
+soc-auth = { path = "crates/soc-auth" }
+soc-secrets = { path = "crates/soc-secrets" }
 
 anyhow = "1"
 async-trait = "0.1"
@@ -45,6 +49,15 @@ futures = "0.3"
 tokio-util = "0.7"
 regex = "1"
 icu_properties = "2"
+lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls", "aws-lc-rs", "rustls-native-certs", "smtp-transport", "builder", "hostname"] }
+hmac = "0.13"
+sha2 = "0.11"
+hex = "0.4"
+argon2 = "0.6"
+sha1 = "0.11"
+getrandom = "0.4"
+chacha20poly1305 = "0.11"
+base64 = "0.23"
 
 # DataFusion makes every test binary large; full debug info filled the CI
 # runner's disk. Keep line tables for our crates and none for dependencies.
@@ -53,3 +66,11 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# Password hashing is deliberately slow; unoptimized it takes seconds per
+# hash and makes tests crawl. Same strength, compiled with optimizations.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

@@ -28,6 +28,10 @@ An open-source security operations platform written in Rust: a SIEM first, growi
 | `soc-store` | `Store` trait; GreptimeDB backend and a local Parquet backend |
 | `soc-query` | `QueryFrontend` trait; guarded, read-only SQL on DataFusion |
 | `soc-ai` | `LlmProvider` trait; AI ask mode (question to SQL) with field masking |
+| `soc-detect` | Scheduled-query alert rules, scheduler and alert history |
+| `soc-notify` | `Notifier` trait; webhook (HMAC-signed) and email channels |
+| `soc-auth` | Local accounts: Argon2id passwords, TOTP MFA, recovery codes, sessions, roles |
+| `soc-secrets` | `Secrets` trait; master key and encrypted secret store (XChaCha20-Poly1305) |
 | `soc-api` | REST API under `/api/v1` |
 | `soc-server` | The server binary |
 
@@ -43,11 +47,34 @@ An open-source security operations platform written in Rust: a SIEM first, growi
 With Docker (GreptimeDB plus rust-soc):
 
 ```sh
-export SOC_API_TOKEN=$(openssl rand -hex 16)
+export SOC_API_TOKEN=$(openssl rand -hex 16)   # service token for scripts and integrations
 export SOC_AI_API_KEY=sk-...        # optional: DeepSeek or another OpenAI-compatible API
+docker compose run --rm soc create-admin admin # first admin; type a password (12+ characters)
 docker compose up -d
-open http://localhost:8080          # search page; paste the API token at the top
+open http://localhost:8080          # sign in, then set up multi-factor sign-in
 ```
+
+### Accounts and sign-in
+
+- **First admin:** `soc-server create-admin <name>` (or `docker compose run --rm soc create-admin <name>`) with the server stopped. The password comes from `SOC_ADMIN_PASSWORD` or standard input, never the command line.
+- **Multi-factor sign-in** is required by default: at first sign-in, add the shown key to an authenticator app (Microsoft Authenticator, Google Authenticator, 1Password…) and enter its code. Ten one-time recovery codes are shown once.
+- **Roles:** `viewer` searches and reads alerts; `analyst` also uses AI ask, saves searches and manages alert rules; `admin` also manages users (`/api/v1/users`).
+- **Protection:** Argon2id password hashes, lockout after 5 failed attempts for 15 minutes, sessions end after 8 idle hours or 24 hours, HttpOnly SameSite=Strict session cookie, and every action is in the audit log with the user who did it. Set `cookie_secure = true` under `[auth]` when serving over HTTPS.
+- **Scripts:** `SOC_API_TOKEN` still works as `Authorization: Bearer <token>` with the admin role. Before any user exists and with no token set, the API stays open, so create the admin before exposing the server.
+
+### Secrets
+
+Passwords and keys (M365 client secret, SMTP password, webhook keys, AI key, GreptimeDB password, the API token) live in an encrypted store, not in config files. Config refers to them by name (`client_secret_env`, `password_env`, `secret_env`, `api_key_env`, `token_env`); a stored secret wins over an environment variable of the same name, so existing setups keep working.
+
+```sh
+soc-server secret set SOC_M365_CLIENT_SECRET   # value from stdin or SOC_SECRET_VALUE
+soc-server secret list                          # names only
+soc-server secret delete SOC_M365_CLIENT_SECRET
+```
+
+Run these with the server stopped, or use the admin API (`GET /api/v1/secrets`, `PUT/DELETE /api/v1/secrets/{name}`), which never returns values. Restart after a change; the M365 source picks up its secret at the next sign-in.
+
+The **master key** encrypts the store and users' TOTP secrets. It comes from `SOC_MASTER_KEY` (64 hex characters or base64, e.g. `openssl rand -hex 32`) or else from `master.key`, which is created in the data directory on first start. Keep the key apart from the data and back it up: without it, stored secrets and MFA cannot be read. A wrong key stops startup with a clear error.
 
 From source, with the local Parquet store:
 
@@ -62,6 +89,7 @@ Send logs:
 - **Vector** (Linux, Docker, Kubernetes): see `deploy/vector.toml`; it posts JSON lines to `/api/v1/ingest/vector`.
 - **Any app:** `curl -X POST localhost:8080/api/v1/ingest/http_json --data-binary @events.jsonl`
 - **Cloud buckets** (CloudTrail, AWS WAF, GCP logs in Cloud Storage): an `object_store` source in the config, see `config/soc.example.toml`.
+- **Microsoft 365** (Entra ID sign-ins, Exchange, SharePoint, Teams): an `m365` source that reads the Office 365 Management Activity API. Register an Entra app with the `ActivityFeed.Read` application permission, grant admin consent, and put its client secret in `SOC_M365_CLIENT_SECRET`.
 
 Ask a question, or write SQL:
 
@@ -77,6 +105,20 @@ Every query needs a time range on `time`, is read-only, and is capped in rows an
 
 For keyword search in `message` and `raw_data`, use `matches_term(message, 'failed')`. It matches whole words and phrases and is case-sensitive; write `matches_term(lower(message), 'failed')` to match any case. On GreptimeDB it uses the full-text index; the local store runs it as a scan. GreptimeDB's `matches(message, 'error OR timeout')` query syntax works on GreptimeDB only; the local store refuses it when the query is checked.
 
+### Alerts
+
+Configure channels under `[[notify]]` in the config (webhook or email; secrets come from environment variables), then create a rule:
+
+```sh
+curl -H "Authorization: Bearer $SOC_API_TOKEN" -H 'content-type: application/json' localhost:8080/api/v1/alerts/rules -d '{
+  "name": "Root logins",
+  "sql": "SELECT actor_user_name, src_endpoint_ip FROM events WHERE time > now() - INTERVAL '"'"'1 day'"'"' AND received_time >= $window_start AND received_time < $window_end AND actor_user_name = '"'"'root'"'"'",
+  "interval_secs": 300, "severity": "high", "channels": ["soc-webhook"]
+}'
+```
+
+`$window_start` and `$window_end` make each run look at newly arrived events exactly once, including logs that arrive late. `POST /api/v1/alerts/rules/{id}/test` runs a rule without notifying; `GET /api/v1/alerts/history` lists fired alerts. Webhooks carry `X-Soc-Signature: sha256=HMAC(secret, "{timestamp}.{body}")` when `secret_env` is set.
+
 ### Phase 1 status
 
 | Item | Status |
@@ -88,9 +130,10 @@ For keyword search in `message` and `raw_data`, use `matches_term(message, 'fail
 | CloudTrail, AWS WAF, Cloud Armor, GCP audit parsers | Done |
 | Guarded SQL, AI ask mode with masking, saved searches, search page | Done |
 | SQS and Pub/Sub notifications for bucket sources | Next |
-| M365 audit connector | Next |
-| Scheduled-query alerts (email, webhook) | Next |
-| Local accounts, MFA, encrypted secrets | Next |
+| M365 audit connector (Entra ID sign-ins, Exchange, SharePoint, Teams) | Done |
+| Scheduled-query alerts (email, signed webhook) | Done |
+| Local accounts, TOTP MFA, roles, audit by user | Done |
+| Encrypted secret store (master key, CLI and admin API) | Done |
 | VRL parsers, charts in the search page | Next |
 
 ### Roadmap
@@ -130,6 +173,10 @@ Server crates: AGPL-3.0. `soc-schema` (the SDK contract): Apache-2.0. Add-ons fo
 | `soc-store` | `Store` trait；GreptimeDB 后端和本地 Parquet 后端 |
 | `soc-query` | `QueryFrontend` trait；基于 DataFusion 的受保护只读 SQL |
 | `soc-ai` | `LlmProvider` trait；AI 提问模式（问题转 SQL），带字段脱敏 |
+| `soc-detect` | 定时查询告警规则、调度器与告警历史 |
+| `soc-notify` | `Notifier` trait；Webhook（HMAC 签名）与邮件通道 |
+| `soc-auth` | 本地账号：Argon2id 密码、TOTP 多因素登录、恢复码、会话、角色 |
+| `soc-secrets` | `Secrets` trait；主密钥与加密密钥存储（XChaCha20-Poly1305） |
 | `soc-api` | `/api/v1` 下的 REST API |
 | `soc-server` | 服务端可执行程序 |
 
@@ -138,11 +185,34 @@ Server crates: AGPL-3.0. `soc-schema` (the SDK contract): Apache-2.0. Add-ons fo
 使用 Docker（GreptimeDB 加 rust-soc）：
 
 ```sh
-export SOC_API_TOKEN=$(openssl rand -hex 16)
+export SOC_API_TOKEN=$(openssl rand -hex 16)   # 供脚本和集成使用的服务令牌
 export SOC_AI_API_KEY=sk-...        # 可选：DeepSeek 或其他兼容 OpenAI 的 API
+docker compose run --rm soc create-admin admin # 创建第一个管理员；输入密码（至少 12 个字符）
 docker compose up -d
-open http://localhost:8080          # 搜索页面；在顶部填入 API 令牌
+open http://localhost:8080          # 登录后设置多因素登录
 ```
+
+### 账号与登录
+
+- **第一个管理员：** 在服务停止时运行 `soc-server create-admin <用户名>`（或 `docker compose run --rm soc create-admin <用户名>`）。密码从 `SOC_ADMIN_PASSWORD` 环境变量或标准输入读取，不会出现在命令行中。
+- **多因素登录** 默认必须开启：首次登录时，把页面显示的密钥添加到验证器应用（Microsoft Authenticator、Google Authenticator、1Password 等）并输入验证码。系统会一次性显示 10 个恢复码。
+- **角色：** `viewer` 可搜索、查看告警；`analyst` 还可使用 AI 提问、保存搜索、管理告警规则；`admin` 还可管理用户（`/api/v1/users`）。
+- **防护：** Argon2id 密码哈希；连续 5 次失败后锁定 15 分钟；会话空闲 8 小时或总计 24 小时后失效；会话 Cookie 为 HttpOnly、SameSite=Strict；审计日志记录每个操作及其执行用户。通过 HTTPS 提供服务时，在 `[auth]` 中设置 `cookie_secure = true`。
+- **脚本：** `SOC_API_TOKEN` 仍可作为 `Authorization: Bearer <令牌>` 使用，具有管理员角色。在没有任何用户且未设置令牌时 API 保持开放，因此请在对外提供服务前先创建管理员。
+
+### 密钥
+
+密码和密钥（M365 客户端密钥、SMTP 密码、Webhook 密钥、AI 密钥、GreptimeDB 密码、API 令牌）保存在加密存储中，而不是配置文件里。配置通过名称引用它们（`client_secret_env`、`password_env`、`secret_env`、`api_key_env`、`token_env`）；存储中的密钥优先于同名环境变量，因此现有配置仍可使用。
+
+```sh
+soc-server secret set SOC_M365_CLIENT_SECRET   # 值从标准输入或 SOC_SECRET_VALUE 读取
+soc-server secret list                          # 只列出名称
+soc-server secret delete SOC_M365_CLIENT_SECRET
+```
+
+请在服务停止时运行以上命令，或使用管理 API（`GET /api/v1/secrets`、`PUT/DELETE /api/v1/secrets/{name}`），API 从不返回密钥的值。修改后需重启服务；M365 数据源在下次登录时读取新密钥。
+
+**主密钥** 用于加密密钥存储和用户的 TOTP 密钥。它来自 `SOC_MASTER_KEY`（64 位十六进制或 base64，例如 `openssl rand -hex 32`），否则来自首次启动时在数据目录中创建的 `master.key`。请将主密钥与数据分开保存并备份：没有它，已存储的密钥和多因素登录都无法读取。密钥错误时服务会拒绝启动并给出明确提示。
 
 从源码运行（使用本地 Parquet 存储）：
 
@@ -157,10 +227,15 @@ cargo run -p soc-server -- --config config/soc.example.toml
 - **Vector**（Linux、Docker、Kubernetes）：见 `deploy/vector.toml`，以 JSON 行格式发送到 `/api/v1/ingest/vector`。
 - **任意应用：** `curl -X POST localhost:8080/api/v1/ingest/http_json --data-binary @events.jsonl`
 - **云存储桶**（CloudTrail、AWS WAF、导出到 Cloud Storage 的 GCP 日志）：在配置中添加 `object_store` 数据源，见 `config/soc.example.toml`。
+- **Microsoft 365**（Entra ID 登录、Exchange、SharePoint、Teams）：`m365` 数据源，读取 Office 365 Management Activity API。注册一个 Entra 应用，授予 `ActivityFeed.Read` 应用权限并经管理员同意，将客户端密钥放入环境变量 `SOC_M365_CLIENT_SECRET`。
 
 提问或直接写 SQL：见上方英文部分的 `curl` 示例。每条查询都必须在 `time` 字段上指定时间范围，只读，并限制返回行数和执行时间。
 
 在 `message` 和 `raw_data` 中按关键词搜索，请使用 `matches_term(message, 'failed')`。它匹配完整的词或短语，区分大小写；如需忽略大小写，写成 `matches_term(lower(message), 'failed')`。在 GreptimeDB 上它使用全文索引；本地存储则逐行扫描。GreptimeDB 的 `matches(message, 'error OR timeout')` 查询语法只能在 GreptimeDB 上使用；本地存储会在检查查询时拒绝它。
+
+### 告警
+
+在配置文件的 `[[notify]]` 中设置告警通道（Webhook 或邮件；密钥从环境变量读取），然后通过 `POST /api/v1/alerts/rules` 创建规则（示例见英文部分）。规则 SQL 中的 `$window_start` 和 `$window_end` 让每次运行只检查新到达的事件，且每个事件只检查一次，延迟到达的日志也不会遗漏。`POST /api/v1/alerts/rules/{id}/test` 试运行规则但不发送通知；`GET /api/v1/alerts/history` 查看已触发的告警。设置 `secret_env` 后，Webhook 请求带有 `X-Soc-Signature` 签名头。
 
 ### 第一阶段进度
 
@@ -173,9 +248,10 @@ cargo run -p soc-server -- --config config/soc.example.toml
 | CloudTrail、AWS WAF、Cloud Armor、GCP 审计日志解析器 | 已完成 |
 | 受保护的 SQL、带脱敏的 AI 提问模式、保存搜索、搜索页面 | 已完成 |
 | 存储桶数据源的 SQS 与 Pub/Sub 通知 | 下一步 |
-| M365 审计日志连接器 | 下一步 |
-| 定时查询告警（邮件、Webhook） | 下一步 |
-| 本地账号、MFA、加密密钥存储 | 下一步 |
+| M365 审计日志连接器（Entra ID 登录、Exchange、SharePoint、Teams） | 已完成 |
+| 定时查询告警（邮件、带签名的 Webhook） | 已完成 |
+| 本地账号、TOTP 多因素登录、角色、按用户审计 | 已完成 |
+| 加密密钥存储（主密钥、命令行与管理 API） | 已完成 |
 | VRL 解析器、搜索页面图表 | 下一步 |
 
 ### 路线图

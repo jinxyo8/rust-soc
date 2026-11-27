@@ -172,20 +172,9 @@ impl CheckpointsInner {
     }
 }
 
-/// Where credentials come from.
-pub trait Secrets: Send + Sync {
-    fn get(&self, name: &str) -> Option<String>;
-}
-
-/// Reads secrets from environment variables. The encrypted secret store
-/// lands with local accounts; it implements this same trait.
-pub struct EnvSecrets;
-
-impl Secrets for EnvSecrets {
-    fn get(&self, name: &str) -> Option<String> {
-        std::env::var(name).ok()
-    }
-}
+/// Where credentials come from: the encrypted secret store in the server,
+/// environment variables in tests.
+pub use soc_secrets::{EnvSecrets, Secrets};
 
 /// Records input that failed to parse, one JSON line per item.
 #[derive(Clone)]

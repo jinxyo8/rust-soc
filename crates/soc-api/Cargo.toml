@@ -9,6 +9,9 @@ repository.workspace = true
 
 [dependencies]
 soc-ai.workspace = true
+soc-auth.workspace = true
+soc-secrets.workspace = true
+soc-detect.workspace = true
 soc-ingest.workspace = true
 soc-query.workspace = true
 soc-schema.workspace = true
@@ -23,6 +26,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+soc-notify.workspace = true
 async-trait.workspace = true
 soc-wal.workspace = true
 tempfile.workspace = true

@@ -11,25 +11,36 @@
 //! | GET/POST | `/api/v1/saved-searches` | List or save a search (SQL only) |
 //! | DELETE | `/api/v1/saved-searches/{id}` | Delete a saved search |
 //! | POST | `/api/v1/ingest/{source}` | Push events to an HTTP source |
+//! | * | `/api/v1/alerts/...` | Scheduled-query alert rules and history; see [`alerts`] |
 //!
-//! When an API token is configured, every `/api/v1` route except `health`
-//! and `ingest` (which uses per-source tokens) needs
-//! `Authorization: Bearer <token>`. Local accounts with MFA replace this.
+//! | * | `/api/v1/auth/...`, `/api/v1/users/...` | Sign-in, MFA, sessions, users; see [`auth`] |
+//! | * | `/api/v1/secrets/...` | Encrypted secrets, admin only, values never returned; see [`secrets`] |
+//!
+//! Every route except `health`, `ingest` (per-source tokens) and sign-in needs
+//! a session (cookie or bearer) or the API token. Roles:
+//!
+//! - **viewer**: search, catalog, saved searches, alert rules and history (read);
+//! - **analyst**: also AI ask, save or delete searches, create and change alert rules;
+//! - **admin**: also manage users and secrets.
 
+pub mod alerts;
 pub mod audit;
+pub mod auth;
 pub mod saved;
+pub mod secrets;
 
 use std::sync::Arc;
 
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::middleware::{self, Next};
+use axum::middleware;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use soc_ai::{AiError, AskMode};
+use soc_auth::{AuthService, Principal, Role};
 use soc_ingest::sources::http::HttpReceivers;
 use soc_query::{QueryEngine, QueryError};
 
@@ -46,9 +57,16 @@ pub struct AppState {
     pub ask: Option<Arc<AskMode>>,
     pub http_sources: HttpReceivers,
     pub saved: SavedSearches,
+    pub alerts: soc_detect::AlertService,
     pub audit: AuditLog,
     pub health: HealthFn,
+    /// Service credential with the admin role (`SOC_API_TOKEN`).
     pub api_token: Option<String>,
+    pub auth: AuthService,
+    /// Mark the session cookie `Secure` (serve over HTTPS).
+    pub cookie_secure: bool,
+    /// Encrypted secret store (admin API; values are never returned).
+    pub secrets: soc_secrets::SecretStore,
 }
 
 /// API errors as `{ "error": "..." }` with a fitting status.
@@ -75,17 +93,40 @@ type ApiResult<T> = Result<Json<T>, ApiError>;
 
 /// Builds the router.
 pub fn router(state: AppState) -> Router {
-    let protected = Router::new()
+    let role = |min: Role| {
+        middleware::from_fn(move |p: Extension<Principal>, req, next| {
+            auth::require(min, p, req, next)
+        })
+    };
+    let viewer = Router::new()
         .route("/catalog", get(catalog))
         .route("/query", post(run_query))
         .route("/query/check", post(check_query))
+        .route("/saved-searches", get(list_saved))
+        .merge(alerts::read_routes())
+        .route_layer(role(Role::Viewer));
+    let analyst = Router::new()
         .route("/ask", post(ask))
-        .route("/saved-searches", get(list_saved).post(create_saved))
+        .route("/saved-searches", post(create_saved))
         .route("/saved-searches/{id}", delete(delete_saved))
-        .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
+        .merge(alerts::write_routes())
+        .route_layer(role(Role::Analyst));
+    let admin = auth::admin_routes()
+        .merge(secrets::routes())
+        .route_layer(role(Role::Admin));
+    // Role layers run inside authentication, which sets the principal.
+    let protected = auth::self_routes()
+        .merge(viewer)
+        .merge(analyst)
+        .merge(admin)
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::authenticate,
+        ));
     let open = Router::new()
         .route("/health", get(health))
-        .route("/ingest/{source}", post(ingest));
+        .route("/ingest/{source}", post(ingest))
+        .merge(auth::public_routes());
     Router::new()
         .route("/", get(index))
         .nest("/api/v1", protected.merge(open))
@@ -106,22 +147,6 @@ fn ct_eq(a: &str, b: &str) -> bool {
             .zip(b.bytes())
             .fold(0u8, |acc, (x, y)| acc | (x ^ y))
             == 0
-}
-
-async fn require_token(
-    State(s): State<AppState>,
-    req: Request,
-    next: Next,
-) -> Result<Response, ApiError> {
-    if let Some(token) = &s.api_token
-        && !bearer(req.headers()).is_some_and(|b| ct_eq(b, token))
-    {
-        return Err(ApiError(
-            StatusCode::UNAUTHORIZED,
-            "missing or wrong API token".into(),
-        ));
-    }
-    Ok(next.run(req).await)
 }
 
 async fn index() -> impl IntoResponse {
@@ -146,10 +171,17 @@ struct SqlBody {
     sql: String,
 }
 
-async fn run_query(State(s): State<AppState>, Json(b): Json<SqlBody>) -> ApiResult<Value> {
+async fn run_query(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Json(b): Json<SqlBody>,
+) -> ApiResult<Value> {
     let out = s.engine.run(&b.sql).await;
-    s.audit
-        .record("query", None, json!({ "sql": b.sql, "ok": out.is_ok() }));
+    s.audit.record(
+        "query",
+        Some(&p.username),
+        json!({ "sql": b.sql, "ok": out.is_ok() }),
+    );
     Ok(Json(serde_json::to_value(out?).expect("output serializes")))
 }
 
@@ -163,14 +195,18 @@ struct AskBody {
     question: String,
 }
 
-async fn ask(State(s): State<AppState>, Json(b): Json<AskBody>) -> ApiResult<Value> {
+async fn ask(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Json(b): Json<AskBody>,
+) -> ApiResult<Value> {
     let Some(ask) = &s.ask else {
         return Err(ApiError(
             StatusCode::NOT_IMPLEMENTED,
             "no AI model is configured; use the SQL editor".into(),
         ));
     };
-    match ask.ask(&b.question, &s.engine, None).await {
+    match ask.ask(&b.question, &s.engine, Some(&p.username)).await {
         Ok(r) => Ok(Json(serde_json::to_value(r).expect("result serializes"))),
         Err(AiError::Provider(e)) => Err(ApiError(
             StatusCode::BAD_GATEWAY,
@@ -194,6 +230,7 @@ struct SaveBody {
 
 async fn create_saved(
     State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
     Json(b): Json<SaveBody>,
 ) -> Result<(StatusCode, Json<SavedSearch>), ApiError> {
     if b.name.trim().is_empty() {
@@ -207,7 +244,7 @@ async fn create_saved(
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     s.audit.record(
         "saved_search.create",
-        None,
+        Some(&p.username),
         json!({ "id": saved.id, "name": saved.name }),
     );
     Ok((StatusCode::CREATED, Json(saved)))
@@ -215,12 +252,16 @@ async fn create_saved(
 
 async fn delete_saved(
     State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     match s.saved.remove(&id) {
         Ok(true) => {
-            s.audit
-                .record("saved_search.delete", None, json!({ "id": id }));
+            s.audit.record(
+                "saved_search.delete",
+                Some(&p.username),
+                json!({ "id": id }),
+            );
             Ok(StatusCode::NO_CONTENT)
         }
         Ok(false) => Err(ApiError(

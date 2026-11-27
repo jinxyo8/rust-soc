@@ -53,3 +53,62 @@ type = "http"            # POST /api/v1/ingest/http_json
 # compression = "gzip"
 # framing = "json_lines"
 # parser = "aws_waf"
+
+# Microsoft 365 audit logs (Entra ID sign-ins, Exchange, SharePoint, Teams)
+# Microsoft 365 审计日志（Entra ID 登录、Exchange、SharePoint、Teams）
+# Entra app with Office 365 Management APIs permission ActivityFeed.Read and admin consent.
+# 需要一个 Entra 应用，授予 Office 365 Management APIs 的 ActivityFeed.Read 权限并经管理员同意。
+# [[sources]]
+# name = "m365"
+# type = "m365"
+# tenant_id = "00000000-0000-0000-0000-000000000000"
+# client_id = "00000000-0000-0000-0000-000000000000"
+# client_secret_env = "SOC_M365_CLIENT_SECRET"
+# content_types = ["Audit.AzureActiveDirectory", "Audit.Exchange", "Audit.SharePoint", "Audit.General"]
+# poll_interval_secs = 300
+# lookback_hours = 24      # first run reads this far back (max 167) / 首次运行回溯时长（最多 167 小时）
+
+# Scheduled-query alerts. Rules are managed through /api/v1/alerts/rules.
+# 定时查询告警。告警规则通过 /api/v1/alerts/rules 管理。
+[alerts]
+enabled = true
+tick_secs = 10           # how often to look for due rules / 检查到期规则的间隔
+settle_secs = 60         # $window_end lags now by this much / $window_end 比当前时间晚多少
+max_catch_up_hours = 24  # longest backlog a rule catches up on / 规则最多补跑多长时间
+
+# Alert channels. Secrets come from environment variables, never this file.
+# 告警通道。密钥只从环境变量读取，不写在本文件中。
+[[notify]]
+name = "soc-webhook"
+type = "webhook"
+url = "http://127.0.0.1:9000/alerts"   # or url_env = "SOC_WEBHOOK_URL" when the URL holds a token
+# secret_env = "SOC_WEBHOOK_SECRET"    # signs requests: X-Soc-Signature / 请求签名
+
+# [[notify]]
+# name = "soc-email"
+# type = "email"
+# smtp_host = "smtp.example.com"
+# smtp_port = 587
+# tls = "starttls"                     # starttls | tls | none
+# username = "alerts@example.com"
+# password_env = "SOC_SMTP_PASSWORD"
+# from = "rust-soc <alerts@example.com>"
+# to = ["secops@example.com"]
+
+# Local accounts. Create the first admin with `soc-server create-admin <name>`.
+# 本地账号。用 `soc-server create-admin <用户名>` 创建第一个管理员。
+[auth]
+require_mfa = true        # users set up TOTP before anything else / 用户须先设置 TOTP
+session_idle_hours = 8
+session_max_hours = 24
+max_failed_attempts = 5   # then locked for lockout_minutes / 之后锁定 lockout_minutes 分钟
+lockout_minutes = 15
+min_password_len = 12
+cookie_secure = false     # set true when served over HTTPS / 通过 HTTPS 提供服务时设为 true
+
+# Master key for the encrypted secret store and TOTP secrets.
+# 加密密钥存储与 TOTP 密钥使用的主密钥。
+[secrets]
+key_env = "SOC_MASTER_KEY"   # wins when set: 64 hex chars or base64 / 设置后优先使用：64 位十六进制或 base64
+# key_file = "/etc/soc/master.key"   # default: master.key in data_dir / 默认：data_dir 中的 master.key
+create_key_file = true       # create the key file on first start / 首次启动时创建密钥文件
