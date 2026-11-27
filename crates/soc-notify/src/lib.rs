@@ -249,9 +249,10 @@ pub fn render_text(a: &Alert) -> String {
         a.fired_at.format("%Y-%m-%d %H:%M:%S UTC")
     ));
     s.push_str(&format!(
-        "Results: {}{} rows, events from {} to {}\n",
+        "Results: {}{} row{}, events from {} to {}\n",
         a.row_count,
         if a.truncated { "+" } else { "" },
+        if a.row_count == 1 { "" } else { "s" },
         a.window_from.format("%Y-%m-%d %H:%M UTC"),
         a.window_to.format("%Y-%m-%d %H:%M UTC"),
     ));

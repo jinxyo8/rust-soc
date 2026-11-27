@@ -28,6 +28,8 @@ An open-source security operations platform written in Rust: a SIEM first, growi
 | `soc-store` | `Store` trait; GreptimeDB backend and a local Parquet backend |
 | `soc-query` | `QueryFrontend` trait; guarded, read-only SQL on DataFusion |
 | `soc-ai` | `LlmProvider` trait; AI ask mode (question to SQL) with field masking |
+| `soc-detect` | Scheduled-query alert rules, scheduler and alert history |
+| `soc-notify` | `Notifier` trait; webhook (HMAC-signed) and email channels |
 | `soc-api` | REST API under `/api/v1` |
 | `soc-server` | The server binary |
 
@@ -75,6 +77,20 @@ curl -H "Authorization: Bearer $SOC_API_TOKEN" -H 'content-type: application/jso
 
 Every query needs a time range on `time`, is read-only, and is capped in rows and run time.
 
+### Alerts
+
+Configure channels under `[[notify]]` in the config (webhook or email; secrets come from environment variables), then create a rule:
+
+```sh
+curl -H "Authorization: Bearer $SOC_API_TOKEN" -H 'content-type: application/json' localhost:8080/api/v1/alerts/rules -d '{
+  "name": "Root logins",
+  "sql": "SELECT actor_user_name, src_endpoint_ip FROM events WHERE time > now() - INTERVAL '"'"'1 day'"'"' AND received_time >= $window_start AND received_time < $window_end AND actor_user_name = '"'"'root'"'"'",
+  "interval_secs": 300, "severity": "high", "channels": ["soc-webhook"]
+}'
+```
+
+`$window_start` and `$window_end` make each run look at newly arrived events exactly once, including logs that arrive late. `POST /api/v1/alerts/rules/{id}/test` runs a rule without notifying; `GET /api/v1/alerts/history` lists fired alerts. Webhooks carry `X-Soc-Signature: sha256=HMAC(secret, "{timestamp}.{body}")` when `secret_env` is set.
+
 ### Phase 1 status
 
 | Item | Status |
@@ -87,7 +103,7 @@ Every query needs a time range on `time`, is read-only, and is capped in rows an
 | Guarded SQL, AI ask mode with masking, saved searches, search page | Done |
 | SQS and Pub/Sub notifications for bucket sources | Next |
 | M365 audit connector | Next |
-| Scheduled-query alerts (email, webhook) | Next |
+| Scheduled-query alerts (email, signed webhook) | Done |
 | Local accounts, MFA, encrypted secrets | Next |
 | VRL parsers, charts in the search page | Next |
 
@@ -128,6 +144,8 @@ Server crates: AGPL-3.0. `soc-schema` (the SDK contract): Apache-2.0. Add-ons fo
 | `soc-store` | `Store` trait；GreptimeDB 后端和本地 Parquet 后端 |
 | `soc-query` | `QueryFrontend` trait；基于 DataFusion 的受保护只读 SQL |
 | `soc-ai` | `LlmProvider` trait；AI 提问模式（问题转 SQL），带字段脱敏 |
+| `soc-detect` | 定时查询告警规则、调度器与告警历史 |
+| `soc-notify` | `Notifier` trait；Webhook（HMAC 签名）与邮件通道 |
 | `soc-api` | `/api/v1` 下的 REST API |
 | `soc-server` | 服务端可执行程序 |
 
@@ -158,6 +176,10 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 提问或直接写 SQL：见上方英文部分的 `curl` 示例。每条查询都必须在 `time` 字段上指定时间范围，只读，并限制返回行数和执行时间。
 
+### 告警
+
+在配置文件的 `[[notify]]` 中设置告警通道（Webhook 或邮件；密钥从环境变量读取），然后通过 `POST /api/v1/alerts/rules` 创建规则（示例见英文部分）。规则 SQL 中的 `$window_start` 和 `$window_end` 让每次运行只检查新到达的事件，且每个事件只检查一次，延迟到达的日志也不会遗漏。`POST /api/v1/alerts/rules/{id}/test` 试运行规则但不发送通知；`GET /api/v1/alerts/history` 查看已触发的告警。设置 `secret_env` 后，Webhook 请求带有 `X-Soc-Signature` 签名头。
+
 ### 第一阶段进度
 
 | 项目 | 状态 |
@@ -170,7 +192,7 @@ cargo run -p soc-server -- --config config/soc.example.toml
 | 受保护的 SQL、带脱敏的 AI 提问模式、保存搜索、搜索页面 | 已完成 |
 | 存储桶数据源的 SQS 与 Pub/Sub 通知 | 下一步 |
 | M365 审计日志连接器 | 下一步 |
-| 定时查询告警（邮件、Webhook） | 下一步 |
+| 定时查询告警（邮件、带签名的 Webhook） | 已完成 |
 | 本地账号、MFA、加密密钥存储 | 下一步 |
 | VRL 解析器、搜索页面图表 | 下一步 |
 
