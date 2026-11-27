@@ -69,6 +69,23 @@ fn build_store(cfg: &Config, secrets: &dyn Secrets) -> anyhow::Result<Arc<dyn St
     })
 }
 
+/// Source types and parsers: the built-ins plus the VRL parsers in config.
+pub fn build_registry(cfg: &Config) -> anyhow::Result<SourceRegistry> {
+    let mut registry = SourceRegistry::with_builtins();
+    for p in &cfg.parsers {
+        let source = match (&p.file, &p.source) {
+            (Some(f), None) => std::fs::read_to_string(f)
+                .with_context(|| format!("parser {}: reading {}", p.name, f.display()))?,
+            (None, Some(s)) => s.clone(),
+            _ => anyhow::bail!("parser {}: set exactly one of `file` or `source`", p.name),
+        };
+        let parser =
+            soc_ingest::parsers::VrlParser::compile(&p.name, &source, p.source_type.as_deref())?;
+        registry.parsers_mut().register(&p.name, parser);
+    }
+    Ok(registry)
+}
+
 /// Loads the master key and opens the encrypted secret store (`secrets.json`).
 pub fn open_secrets(cfg: &Config) -> anyhow::Result<SecretStore> {
     let source = soc_secrets::KeySource {
@@ -100,6 +117,8 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
 
     // Secrets first: everything below may need one.
     let secrets = Arc::new(open_secrets(&cfg)?);
+    // Parsers next, so a VRL program that does not compile stops startup early.
+    let registry = build_registry(&cfg)?;
 
     // Storage.
     let store = build_store(&cfg, secrets.as_ref())?;
@@ -155,7 +174,6 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
     }
 
     // Sources.
-    let registry = SourceRegistry::with_builtins();
     let checkpoints = Checkpoints::open(cfg.data_dir.join("checkpoints.json"))?;
     let dead_letter = DeadLetter::new(cfg.data_dir.join("dead_letter"));
     let sink = EventSink::new(wal.clone());

@@ -33,6 +33,24 @@ pub struct Config {
     pub auth: AuthConfig,
     #[serde(default)]
     pub secrets: SecretsConfig,
+    /// VRL parsers (`[[parsers]]`); sources use them by name.
+    #[serde(default)]
+    pub parsers: Vec<ParserConfig>,
+}
+
+/// A parser written in VRL. Give either `file` (relative to the working
+/// directory) or `source`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParserConfig {
+    pub name: String,
+    #[serde(default)]
+    pub file: Option<PathBuf>,
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Stored in `source_type`; default `vrl:<name>`.
+    #[serde(default)]
+    pub source_type: Option<String>,
 }
 
 /// The master key that encrypts the secret store and TOTP secrets.

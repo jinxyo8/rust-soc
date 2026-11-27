@@ -103,6 +103,27 @@ curl -H "Authorization: Bearer $SOC_API_TOKEN" -H 'content-type: application/jso
 
 Every query needs a time range on `time`, is read-only, and is capped in rows and run time.
 
+### Parsers
+
+Built-in parsers: `json`, `syslog`, `cloudtrail`, `aws_waf`, `gcp_audit`, `gcp_cloud_armor`, `m365`, and `nginx_access` (nginx "combined" access logs, written in VRL: `content/parsers/nginx_access.vrl`).
+
+New log formats are VRL programs ([Vector Remap Language](https://vrl.dev)), added in config without code:
+
+```toml
+[[parsers]]
+name = "my_app"
+file = "parsers/my_app.vrl"      # or: source = '''...'''
+source_type = "myapp:auth"        # optional; default vrl:<name>
+```
+
+The program gets each record as `.` (the JSON object, or `{"message": "<line>"}` for text) and sets fields named like the events table's columns: `.time`, `.class_uid`, `.activity_id`, `.severity_id`, `.actor_user_name`, `.src_endpoint_ip`, `.http_response_code`, and so on. Other fields are kept in `unmapped`. `abort` drops a record; setting `.` to an array makes several events. Sources use the parser by name (`parser = "my_app"`). A program that does not compile stops startup with VRL's error message. Network, environment, system and crypto functions are left out, so a parser cannot make requests or read secrets.
+
+Try a parser on sample lines before using it:
+
+```sh
+soc-server parser test my_app samples.log --config soc.toml
+```
+
 ### Alerts
 
 Configure channels under `[[notify]]` in the config (webhook or email; secrets come from environment variables), then create a rule:
@@ -228,6 +249,14 @@ cargo run -p soc-server -- --config config/soc.example.toml
 - **Microsoft 365**（Entra ID 登录、Exchange、SharePoint、Teams）：`m365` 数据源，读取 Office 365 Management Activity API。注册一个 Entra 应用，授予 `ActivityFeed.Read` 应用权限并经管理员同意，将客户端密钥放入环境变量 `SOC_M365_CLIENT_SECRET`。
 
 提问或直接写 SQL：见上方英文部分的 `curl` 示例。每条查询都必须在 `time` 字段上指定时间范围，只读，并限制返回行数和执行时间。
+
+### 解析器
+
+内置解析器：`json`、`syslog`、`cloudtrail`、`aws_waf`、`gcp_audit`、`gcp_cloud_armor`、`m365`，以及 `nginx_access`（nginx "combined" 格式访问日志，用 VRL 编写：`content/parsers/nginx_access.vrl`）。
+
+新的日志格式用 VRL 程序（[Vector Remap Language](https://vrl.dev)）编写，在配置中添加，无需改代码（配置示例见英文部分）。程序把每条记录作为 `.` 接收（JSON 对象，或文本行的 `{"message": "<行>"}`），并设置与事件表列同名的字段：`.time`、`.class_uid`、`.activity_id`、`.severity_id`、`.actor_user_name`、`.src_endpoint_ip`、`.http_response_code` 等；其他字段保存在 `unmapped` 中。`abort` 丢弃该记录；把 `.` 设为数组会生成多个事件。数据源通过名称使用解析器（`parser = "my_app"`）。程序无法编译时，服务会拒绝启动并显示 VRL 的错误信息。网络、环境变量、系统和加密函数均未编译进来，因此解析器无法发起请求或读取密钥。
+
+使用前可先用样例行测试解析器：`soc-server parser test my_app samples.log --config soc.toml`。
 
 ### 告警
 
