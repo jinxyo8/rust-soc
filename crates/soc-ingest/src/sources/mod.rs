@@ -1,5 +1,6 @@
 //! Built-in sources.
 
+pub mod bucket_events;
 pub mod http;
 pub mod m365;
 pub mod object_store;

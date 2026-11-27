@@ -3498,6 +3498,7 @@ dependencies = [
  "chrono",
  "flate2",
  "futures",
+ "http",
  "object_store",
  "reqwest",
  "serde",
