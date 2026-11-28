@@ -375,3 +375,85 @@ async fn long_lines_are_cut_and_their_rest_skipped_and_excludes_apply() {
     drain(&mut a).await;
     assert_eq!(sent(&s), ["web:xxxxxxxxxxxxxxxx", "web:next"]);
 }
+
+/// Review of #22, follow-up 2: a failed send while the rest of a cut line
+/// is being skipped must not send that rest as a line later.
+#[tokio::test]
+async fn a_failed_send_keeps_skipping_the_rest_of_a_cut_line() {
+    let s = Server::default();
+    let url = start(s.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&url, dir.path(), true);
+    cfg.max_line_bytes = 8;
+    cfg.max_bytes = 1024;
+    let mut a = Agent::new(cfg).unwrap();
+    let log = dir.path().join("access.log");
+    append(&log, &"A".repeat(2000));
+    a.poll_once().await.unwrap(); // sends the first 8 bytes, then skips
+    s.down.store(true, Ordering::SeqCst);
+    append(&log, "\nnext\n");
+    assert!(a.poll_once().await.is_err());
+    s.down.store(false, Ordering::SeqCst);
+    drain(&mut a).await;
+    assert_eq!(sent(&s), ["web:AAAAAAAA", "web:next"]);
+}
+
+/// Review of #22, follow-up 1: a deleted file's position is not kept, and
+/// a kept position does not apply to another file that got the same inode.
+#[tokio::test]
+async fn deleted_files_are_forgotten_and_reused_inodes_start_fresh() {
+    let s = Server::default();
+    let url = start(s.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = Agent::new(config(&url, dir.path(), true)).unwrap();
+    let log = dir.path().join("access.log");
+    append(&log, "x1\n");
+    drain(&mut a).await;
+    let meta = std::fs::metadata(&log).unwrap();
+    let id = (meta.dev(), meta.ino());
+    std::fs::remove_file(&log).unwrap();
+    drain(&mut a).await;
+    assert!(
+        !a.saved.contains_key(&id),
+        "a deleted file's position is dropped"
+    );
+
+    // A saved position from another file (another creation time) that now
+    // has this inode is ignored: the new file is read from the start.
+    append(&log, "new1\nnew2\n");
+    let meta = std::fs::metadata(&log).unwrap();
+    if meta.created().is_ok() {
+        a.saved.insert(
+            (meta.dev(), meta.ino()),
+            Position {
+                path: log.clone(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+                offset: 3,
+                created: Some((1, 0)),
+            },
+        );
+    }
+    drain(&mut a).await;
+    let web: Vec<String> = sent(&s)
+        .into_iter()
+        .filter(|l| l.starts_with("web:"))
+        .collect();
+    assert_eq!(web, ["web:x1", "web:new1", "web:new2"]);
+}
+
+#[test]
+fn loopback_means_a_loopback_address() {
+    let cfg = |server: &str| {
+        Config::from_toml(&format!(
+            "server = \"{server}\"\n[[inputs]]\nsource = \"a\"\npaths = [\"/x\"]"
+        ))
+    };
+    assert!(
+        cfg("http://127.example.com").is_err(),
+        "a name starting with 127. is not loopback"
+    );
+    assert!(cfg("http://127.0.0.2:9000").is_ok());
+    assert!(cfg("http://LOCALHOST").is_ok());
+    assert!(cfg("http://[::1]:8080/x").is_ok());
+}

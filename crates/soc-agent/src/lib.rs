@@ -145,8 +145,11 @@ impl Config {
                 .rsplit_once(':')
                 .filter(|(h, port)| !h.is_empty() && port.chars().all(|c| c.is_ascii_digit()))
                 .map_or(host, |(h, _)| h);
-            let local =
-                matches!(host, "localhost" | "127.0.0.1" | "[::1]") || host.starts_with("127.");
+            let bare = host.trim_start_matches('[').trim_end_matches(']');
+            let local = host.eq_ignore_ascii_case("localhost")
+                || bare
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
             anyhow::ensure!(
                 local || c.allow_insecure_http,
                 "server uses http://, so source tokens would travel in clear text; use https://, or set allow_insecure_http = true on a network you trust"
@@ -166,6 +169,19 @@ struct Position {
     dev: u64,
     ino: u64,
     offset: u64,
+    /// When the file was created, where the file system says: an inode
+    /// reused by a new file has a different one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created: Option<(u64, u32)>,
+}
+
+/// A file's creation time, where available.
+fn created(m: &std::fs::Metadata) -> Option<(u64, u32)> {
+    m.created()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -190,6 +206,8 @@ struct Tracked {
     mark: Vec<u8>,
     /// The rest of an over-long line is being skipped up to its newline.
     skipping: bool,
+    /// `skipping` as it was at `committed`, to go back to after a failure.
+    committed_skipping: bool,
     /// When this file was first followed, in polls; breaks ties so a
     /// rotated file's last lines go before the new file's.
     since: u64,
@@ -220,7 +238,8 @@ struct Batch {
     lines: Vec<String>,
     bytes: usize,
     /// Offsets to commit when the batch is stored.
-    upto: Vec<(FileId, u64)>,
+    /// (file, offset, skipping there): committed when the batch is stored.
+    upto: Vec<(FileId, u64, bool)>,
 }
 
 /// Counters for logs and tests.
@@ -388,7 +407,16 @@ impl Agent {
                     };
                     // A known file resumes where it was; a new one starts at
                     // the end on first start (unless asked), else at 0.
-                    let offset = match self.saved.remove(&id) {
+                    // A saved position for a different file that got the same
+                    // inode (created at another time) does not apply.
+                    let saved =
+                        self.saved
+                            .remove(&id)
+                            .filter(|p| match (p.created, created(&meta)) {
+                                (Some(was), Some(now)) => was == now,
+                                _ => true,
+                            });
+                    let offset = match saved {
                         Some(p) if p.offset <= meta.len() => p.offset,
                         Some(_) => 0,
                         None if self.first_start && !input.from_beginning => meta.len(),
@@ -407,6 +435,7 @@ impl Agent {
                             input: idx,
                             mark: Vec::new(),
                             skipping: false,
+                            committed_skipping: false,
                             since: self.opened,
                         },
                     );
@@ -467,6 +496,7 @@ impl Agent {
                 t.read = 0;
                 t.mark.clear();
                 t.skipping = false;
+                t.committed_skipping = false;
             }
             if len == t.read {
                 continue;
@@ -540,7 +570,7 @@ impl Agent {
                 }
                 t.mark.extend_from_slice(&buf[consumed - keep..consumed]);
                 t.read += consumed as u64;
-                b.upto.push((id, t.read));
+                b.upto.push((id, t.read, t.skipping));
             }
         }
         batches.retain(|_, b| !b.upto.is_empty());
@@ -559,9 +589,10 @@ impl Agent {
         for (input, batch) in batches {
             // Only skipped bytes (the rest of a long line): nothing to send.
             if batch.lines.is_empty() {
-                for (id, upto) in &batch.upto {
+                for (id, upto, skipping) in &batch.upto {
                     if let Some(t) = self.files.get_mut(id) {
                         t.committed = *upto;
+                        t.committed_skipping = *skipping;
                     }
                 }
                 continue;
@@ -578,9 +609,10 @@ impl Agent {
             };
             match result {
                 Ok(()) => {
-                    for (id, upto) in &batch.upto {
+                    for (id, upto, skipping) in &batch.upto {
                         if let Some(t) = self.files.get_mut(id) {
                             t.committed = *upto;
+                            t.committed_skipping = *skipping;
                         }
                     }
                     if self.paused.remove(&input).is_some() {
@@ -610,11 +642,13 @@ impl Agent {
                             "the server refused this source; check its name and token. Other sources go on");
                     }
                     // Read again from the last stored position next time.
-                    for (id, _) in &batch.upto {
+                    for (id, _, _) in &batch.upto {
                         if let Some(t) = self.files.get_mut(id) {
                             t.read = t.committed;
                             t.mark.clear();
-                            t.skipping = false;
+                            // Back to the skip state at that position, so the
+                            // rest of a cut line is not sent as a line.
+                            t.skipping = t.committed_skipping;
                         }
                     }
                 }
@@ -632,6 +666,12 @@ impl Agent {
             .collect();
         for id in done {
             if let Some(t) = self.files.remove(&id) {
+                let meta = t.file.metadata().ok();
+                // A deleted file cannot come back; forget it, or a new file
+                // that gets its inode would start at its old position.
+                if meta.as_ref().is_none_or(|m| m.nlink() == 0) {
+                    continue;
+                }
                 self.saved.insert(
                     id,
                     Position {
@@ -639,6 +679,7 @@ impl Agent {
                         dev: id.0,
                         ino: id.1,
                         offset: t.committed,
+                        created: meta.as_ref().and_then(created),
                     },
                 );
             }
@@ -660,6 +701,7 @@ impl Agent {
                     dev: *dev,
                     ino: *ino,
                     offset: t.committed,
+                    created: t.file.metadata().ok().as_ref().and_then(created),
                 })
                 .collect(),
         };
