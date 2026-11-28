@@ -2,6 +2,9 @@
 # A tag with a hyphen (v0.2.0-rc.1) is a pre-release: it is marked so on
 # GitHub and does not move the image's `latest` tag.
 # Actions are pinned to commit SHAs (the comment gives the tag).
+# Every tag, pre-releases included, needs its own `## [x.y.z]` section in
+# CHANGELOG.md: it becomes the release notes.
+# 每个标签（包括预发布）都需要在 CHANGELOG.md 中有自己的 `## [x.y.z]` 部分，作为发布说明。
 # 推送版本标签时构建发布包和容器镜像。带连字符的标签（如 v0.2.0-rc.1）是预发布版本：
 # 在 GitHub 上标记为预发布，并且不会更新镜像的 `latest` 标签。各 action 固定到提交 SHA（注释中是对应标签）。
 name: Release
@@ -66,7 +69,7 @@ jobs:
         run: |
           v="${GITHUB_REF_NAME#v}"
           awk -v v="$v" '$0 ~ "^## \\[" v "\\]" {p=1; next} /^## \[/ {p=0} p' CHANGELOG.md > notes.md
-          test -s notes.md
+          test -s notes.md || { echo "CHANGELOG.md has no section '## [$v]'"; exit 1; }
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
