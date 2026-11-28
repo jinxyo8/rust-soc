@@ -31,6 +31,7 @@ An open-source security operations platform written in Rust: a SIEM first, growi
 | `soc-detect` | Scheduled-query alert rules, scheduler and alert history |
 | `soc-sigma` | Sigma rules translated to checked SQL; logsource mappings and the bundled content pack |
 | `soc-cases` | Alert triage (status, assignee, disposition, notes) and cases with a timeline |
+| `soc-pipes` | Piped, Splunk-style search language compiled to checked SQL |
 | `soc-notify` | `Notifier` trait; webhook (HMAC-signed) and email channels |
 | `soc-auth` | Local accounts: Argon2id passwords, TOTP MFA, recovery codes, sessions, roles |
 | `soc-secrets` | `Secrets` trait; master key and encrypted secret store (XChaCha20-Poly1305) |
@@ -180,6 +181,22 @@ The **Dashboards** page shows panels of checked SQL over a chosen time range (la
 
 To make your own, write a query on the search page and choose **Add to dashboard**: give a dashboard name (an existing one or a new one) and a panel title. Panel SQL can use `$from` and `$to` (the chosen range) and `$bucket` (an interval for about 60 steps, as in `date_bin($bucket, time)`); the server fills them in and checks the query like any other. Dashboards are stored in `dashboards.json` in the data directory. API: `/api/v1/dashboards` (list, create, `PUT`, `DELETE`) and `POST /api/v1/dashboards/{id}/panels/{n}/run` with `{ "from", "to" }`.
 
+### Piped search
+
+Besides SQL, the search page has a **Pipe** mode for searches in the style of Splunk's SPL:
+
+```
+sourcetype=aws:cloudtrail user=root earliest=-7d | stats count dc(src) as ips by api_operation | sort -count | head 10
+sourcetype=nginx:access status>=400 | top limit=5 src
+"failed password" earliest=-1h | timechart span=5m count by host
+```
+
+Before the first `|`: `field=value` (case-insensitive; `*` wildcards; `field=*` means the field is present), `!=`, `<`, `>`, `<=`, `>=`, bare words and "quoted phrases" (full-text on the message), `AND`, `OR`, `NOT`, parentheses, and the time range with `earliest=-24h` / `latest=-1h` (`s`, `m`, `h`, `d`, `w`, `now` or an ISO timestamp; default the last 24 hours). Field names are the event columns, plus short names: `sourcetype`, `source`, `user`, `src`/`src_ip`, `dest`/`dest_ip`, `src_port`, `dest_port`, `host`, `status`, `uri`/`url`, `method`, `user_agent`, `_time`, `_raw`.
+
+Commands: `where <SQL expression>`, `eval name = <SQL expression>, ...`, `stats count, count(f), dc(f), sum/avg/min/max(f) [as name] ... [by f, ...]`, `timechart [span=1h] <aggs> [by f]`, `top [limit=N] f`, `rare`, `sort [N] -f, +g`, `head [N]`, `fields [-] f, ...`, `table f, ...`, `rename f as g, ...`, `dedup [N] f, ...`. In `where` and `eval`, use event column names (`actor_user_name`, not `user`, which SQL reads as a keyword).
+
+A pipe compiles to one SQL statement that is checked like any other query (read-only, time range, row and time limits); **Compiled SQL** shows it, and **Edit as SQL** continues in SQL mode. Saving or adding to a dashboard stores the compiled SQL. API: `POST /api/v1/query/pipe` and `/api/v1/query/pipe/check` with `{ "pipe": "..." }`.
+
 ### Phase 1 status
 
 | Item | Status |
@@ -206,6 +223,13 @@ To make your own, write a query on the search page and choose **Add to dashboard
 | Cloud content pack (AWS, GCP, M365, web), tested on sample logs | Done |
 | Alert triage and cases (queue, verdicts, notes, case timeline) | Done |
 | Dashboards (built-in SOC overview, panels from search) | Done |
+
+### Phase 3 status
+
+| Item | Status |
+|---|---|
+| Piped, Splunk-style search language (compiled to checked SQL) | Done |
+| AI investigation agent | Next |
 
 ### Roadmap
 
@@ -247,6 +271,7 @@ Server crates: AGPL-3.0. `soc-schema` (the SDK contract): Apache-2.0. Add-ons fo
 | `soc-detect` | 定时查询告警规则、调度器与告警历史 |
 | `soc-sigma` | 将 Sigma 规则转换为经检查的 SQL；日志源映射与内置规则包 |
 | `soc-cases` | 告警分诊（状态、负责人、处置结论、备注）与带时间线的案件 |
+| `soc-pipes` | Splunk 风格的管道搜索语言，编译为经检查的 SQL |
 | `soc-notify` | `Notifier` trait；Webhook（HMAC 签名）与邮件通道 |
 | `soc-auth` | 本地账号：Argon2id 密码、TOTP 多因素登录、恢复码、会话、角色 |
 | `soc-secrets` | `Secrets` trait；主密钥与加密密钥存储（XChaCha20-Poly1305） |
@@ -345,6 +370,16 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 自定义仪表盘：在搜索页面编写查询后点击**添加到仪表盘**，输入仪表盘名称（已有或新建）和面板标题。面板 SQL 可以使用 `$from` 和 `$to`（所选时间范围）以及 `$bucket`（约 60 个时间段的间隔，如 `date_bin($bucket, time)`）；服务端会填入这些值，并像其他查询一样进行检查。仪表盘保存在数据目录下的 `dashboards.json` 中。API 见英文部分。
 
+### 管道搜索
+
+除 SQL 外，搜索页面还提供 **Pipe（管道）** 模式，语法类似 Splunk 的 SPL（示例见英文部分）。
+
+第一个 `|` 之前：`field=value`（不区分大小写；支持 `*` 通配符；`field=*` 表示该字段存在）、`!=`、`<`、`>`、`<=`、`>=`、单词和 "带引号的短语"（对消息做全文搜索）、`AND`、`OR`、`NOT`、括号，以及用 `earliest=-24h` / `latest=-1h` 指定的时间范围（`s`、`m`、`h`、`d`、`w`、`now` 或 ISO 时间戳；默认最近 24 小时）。字段名为事件列名，另有简称：`sourcetype`、`source`、`user`、`src`/`src_ip`、`dest`/`dest_ip`、`src_port`、`dest_port`、`host`、`status`、`uri`/`url`、`method`、`user_agent`、`_time`、`_raw`。
+
+命令：`where <SQL 表达式>`、`eval 名称 = <SQL 表达式>, ...`、`stats count, count(f), dc(f), sum/avg/min/max(f) [as 名称] ... [by f, ...]`、`timechart [span=1h] <聚合> [by f]`、`top [limit=N] f`、`rare`、`sort [N] -f, +g`、`head [N]`、`fields [-] f, ...`、`table f, ...`、`rename f as g, ...`、`dedup [N] f, ...`。在 `where` 和 `eval` 中请使用事件列名（如 `actor_user_name`，不要用 `user`，SQL 会将其识别为关键字）。
+
+管道会编译成一条 SQL 语句，并像其他查询一样经过检查（只读、时间范围、行数和时间限制）；**编译后的 SQL** 可查看该语句，**作为 SQL 编辑** 可切换到 SQL 模式继续编辑。保存搜索或添加到仪表盘时保存的是编译后的 SQL。API：`POST /api/v1/query/pipe` 和 `/api/v1/query/pipe/check`，请求体为 `{ "pipe": "..." }`。
+
 ### 第一阶段进度
 
 | 项目 | 状态 |
@@ -371,6 +406,13 @@ cargo run -p soc-server -- --config config/soc.example.toml
 | 云安全规则包（AWS、GCP、M365、Web），已用样例日志测试 | 已完成 |
 | 告警分诊与案件（队列、处置结论、备注、案件时间线） | 已完成 |
 | 仪表盘（内置安全运营概览，从搜索页添加面板） | 已完成 |
+
+### 第三阶段进度
+
+| 项目 | 状态 |
+|---|---|
+| Splunk 风格的管道搜索语言（编译为经检查的 SQL） | 已完成 |
+| AI 调查代理 | 下一步 |
 
 ### 路线图
 

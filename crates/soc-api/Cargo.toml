@@ -13,6 +13,7 @@ soc-auth.workspace = true
 soc-secrets.workspace = true
 soc-detect.workspace = true
 soc-cases.workspace = true
+soc-pipes.workspace = true
 soc-ingest.workspace = true
 soc-query.workspace = true
 soc-schema.workspace = true

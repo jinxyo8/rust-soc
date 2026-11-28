@@ -1,0 +1,22 @@
+[package]
+name = "soc-pipes"
+description = "Piped, Splunk-style search language compiled to checked SQL"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+soc-query.workspace = true
+soc-schema.workspace = true
+async-trait.workspace = true
+sqlparser = { workspace = true, features = ["visitor"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
+soc-store.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
