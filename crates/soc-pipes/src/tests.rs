@@ -317,3 +317,18 @@ async fn pipes_run_on_greptime() {
         .await
         .unwrap();
 }
+
+#[test]
+fn review_follow_ups() {
+    // Huge relative times are refused, not overflowed.
+    assert!(fails("earliest=-99999999999999999w").contains("not a time"));
+    assert!(fails("earliest=-1d latest=-99999999999999999w").contains("not a time"));
+    // Qualified names get the same clear message as plain ones.
+    assert!(fails("* | where s1.x = 1").contains("unknown field `s1.x`"));
+    // Numbers must look like numbers.
+    for v in ["inf", "NaN", "1e5x", "-", "."] {
+        assert!(fails(&format!("status={v}")).contains("is a number"), "{v}");
+    }
+    assert!(sql("status=-1").contains("\"http_response_code\" = -1"));
+    assert!(sql("status>=4.5").contains(">= 4.5"));
+}
