@@ -228,7 +228,14 @@ pub struct Responder {
     /// Programs `run` steps may start, by name.
     actions: Arc<BTreeMap<String, ExternalAction>>,
     secrets: SecretLookup,
+    /// How long `approve` waits for the steps before it returns the run as
+    /// running.
+    approve_wait: Duration,
 }
+
+/// `approve` waits this long for the steps by default: less than a reverse
+/// proxy's usual read timeout (60 s).
+pub const DEFAULT_APPROVE_WAIT: Duration = Duration::from_secs(20);
 
 type RunHook = Arc<dyn Fn(&Run) + Send + Sync>;
 
@@ -296,7 +303,15 @@ impl Responder {
             pending_ttl: chrono::Duration::days(DEFAULT_PENDING_DAYS),
             actions: Arc::default(),
             secrets: Arc::new(|_| None),
+            approve_wait: DEFAULT_APPROVE_WAIT,
         })
+    }
+
+    /// How long `approve` waits for the steps before returning the run as
+    /// running.
+    pub fn with_approve_wait(mut self, wait: Duration) -> Self {
+        self.approve_wait = wait;
+        self
     }
 
     /// The programs `run` steps may start, and where their secrets come
@@ -592,7 +607,9 @@ impl Responder {
     }
 
     /// Approves a pending run and runs its steps in order, stopping at the
-    /// first failure. Cases are opened and commented on as `by`.
+    /// first failure. Cases are opened and commented on as `by`. Returns the
+    /// finished run, or the run as `Running` when the steps take longer than
+    /// the approve wait (they still finish and are recorded).
     pub async fn approve(&self, id: &str, by: &str) -> Result<Run> {
         // Pending to running under the lock, so a run is never run twice.
         let run = self.db.update(|db| {
@@ -613,12 +630,18 @@ impl Responder {
         })??;
         (self.approved)(&run);
         // The steps run in their own task, so they finish and are recorded
-        // even if the caller (an HTTP request) goes away part-way.
+        // even if the caller (an HTTP request) goes away part-way. A run that
+        // takes longer than `approve_wait` is returned as running; it
+        // finishes in the background and the caller looks it up later.
         let me = self.clone();
         let by = by.to_string();
-        tokio::spawn(async move { me.finish(run, &by).await })
-            .await
-            .map_err(|e| RespondError::Internal(format!("the response task stopped: {e}")))?
+        let running = run.clone();
+        let task = tokio::spawn(async move { me.finish(run, &by).await });
+        match tokio::time::timeout(self.approve_wait, task).await {
+            Ok(joined) => joined
+                .map_err(|e| RespondError::Internal(format!("the response task stopped: {e}")))?,
+            Err(_) => Ok(running),
+        }
     }
 
     async fn finish(&self, run: Run, by: &str) -> Result<Run> {

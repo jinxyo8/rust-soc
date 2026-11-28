@@ -6,7 +6,7 @@
 //! | GET | `/responses?status=&alert_id=&limit=` | Runs, newest first |
 //! | GET | `/responses/{id}` | One run |
 //! | POST | `/responses` | Propose `{ "alert_id", "playbook" }`; it waits for approval |
-//! | POST | `/responses/{id}/approve` | Approve and run it |
+//! | POST | `/responses/{id}/approve` | Approve and run it (the finished run, or `running` after 20 s) |
 //! | POST | `/responses/{id}/reject` | Reject it `{ "reason"? }` |
 //!
 //! Viewers read; analysts propose, approve and reject.

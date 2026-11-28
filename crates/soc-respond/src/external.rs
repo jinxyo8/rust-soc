@@ -13,8 +13,9 @@
 //! - succeeds when it exits with 0. Its output is the step's detail: a JSON
 //!   object's `detail` (and `"ok": false` fails the step), else the text.
 //!   On failure, the end of stderr is shown;
-//! - is stopped, with every process it started, when it runs longer than
-//!   `timeout_secs`.
+//! - ends the step when it exits; its process group is then killed, and
+//!   killed too when it runs longer than `timeout_secs` (best effort: a
+//!   process that leaves the group, e.g. with `setsid`, keeps running).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -150,49 +151,73 @@ impl ExternalAction {
         let mut stdin = child.stdin.take().expect("piped stdin");
         let mut stdout = child.stdout.take().expect("piped stdout");
         let mut stderr = child.stderr.take().expect("piped stderr");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
         let work = async {
-            // A program that does not read its input is fine.
-            let write = async {
-                let _ = stdin.write_all(&body).await;
-                drop(stdin);
-            };
-            let (mut out, mut err) = (Vec::new(), Vec::new());
-            let read_out = async {
-                let _ = (&mut stdout)
-                    .take(MAX_OUTPUT as u64)
-                    .read_to_end(&mut out)
-                    .await;
-                // Keep the pipe drained so the program does not block.
-                let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
-            };
-            let read_err = async {
-                let _ = (&mut stderr)
-                    .take(MAX_OUTPUT as u64)
-                    .read_to_end(&mut err)
-                    .await;
-                let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
-            };
-            tokio::join!(write, read_out, read_err);
-            let status = child.wait().await;
-            (status, out, err)
-        };
-        let (status, out, err) =
-            match tokio::time::timeout(Duration::from_secs(self.timeout_secs), work).await {
-                Ok(r) => r,
-                Err(_) => {
-                    kill_group(pid);
-                    return Err(format!(
-                        "stopped after {} s (timeout_secs)",
-                        self.timeout_secs
-                    ));
+            // Output is read while the program runs. Its exit, not the end of
+            // its output, ends the step: a background process it left behind
+            // may hold the pipes open.
+            let mut reads = Box::pin(async {
+                tokio::join!(
+                    read_capped(&mut stdout, &mut out),
+                    read_capped(&mut stderr, &mut err)
+                )
+            });
+            let mut exited = Box::pin(async {
+                // A program that does not read its input is fine.
+                let write = async {
+                    let _ = stdin.write_all(&body).await;
+                    drop(stdin);
+                };
+                tokio::join!(write, child.wait()).1
+            });
+            let mut reads_done = false;
+            let status = loop {
+                tokio::select! {
+                    s = &mut exited => break s,
+                    _ = &mut reads, if !reads_done => reads_done = true,
                 }
             };
-        // Whatever it started and left behind goes with it.
-        kill_group(pid);
+            // Whatever it started and left behind goes with it, which also
+            // closes the pipes those processes held.
+            kill_group(pid);
+            if !reads_done {
+                let _ = tokio::time::timeout(OUTPUT_GRACE, &mut reads).await;
+            }
+            status
+        };
+        let status = match tokio::time::timeout(Duration::from_secs(self.timeout_secs), work).await
+        {
+            Ok(s) => s,
+            Err(_) => {
+                kill_group(pid);
+                return Err(format!(
+                    "stopped after {} s (timeout_secs)",
+                    self.timeout_secs
+                ));
+            }
+        };
         let status = status.map_err(|e| format!("waiting for the program: {e}"))?;
         let out = String::from_utf8_lossy(&out);
         let err = String::from_utf8_lossy(&err);
         Ok(outcome(status.success(), status.code(), &out, &err))
+    }
+}
+
+/// How long output is still read after the program exits.
+const OUTPUT_GRACE: Duration = Duration::from_secs(1);
+
+/// Reads up to [`MAX_OUTPUT`] bytes into `buf`, then drains the rest so the
+/// writer does not block, until the end of the stream.
+async fn read_capped(r: &mut (impl tokio::io::AsyncRead + Unpin), buf: &mut Vec<u8>) {
+    let mut chunk = [0u8; 8192];
+    loop {
+        match r.read(&mut chunk).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                let room = MAX_OUTPUT.saturating_sub(buf.len());
+                buf.extend_from_slice(&chunk[..n.min(room)]);
+            }
+        }
     }
 }
 

@@ -630,6 +630,10 @@ async function drawResponses(box, alertId) {
   if (!runs.length && !(canWrite() && playbookList.length)) return;
   h("strong", {}, box, "Responses / 响应");
   const ul = h("ul", { class: "timeline" }, box);
+  // A run with a slow step comes back as running: look again until it ends.
+  if (runs.some((r) => r.status === "running")) {
+    setTimeout(() => { if (current === alertId) showAlert(alertId); }, 3000);
+  }
   for (const r of runs) {
     const li = h("li", {}, ul);
     h("div", { class: "muted" }, li, r.playbook + " · " + (RUN_STATUS[r.status] || r.status) + " · " + (r.proposed_by === "auto" ? "proposed automatically / 自动提议" : "proposed by / 提议人 " + r.proposed_by) + (r.decided_by ? " · " + r.decided_by : ""));
