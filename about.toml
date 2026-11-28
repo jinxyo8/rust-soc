@@ -20,6 +20,10 @@ accepted = [
     "OpenSSL",
 ]
 ignore-dev-dependencies = true
-ignore-build-dependencies = true
+# Build dependencies stay in: luau0-src (via mlua-sys) compiles the Luau and
+# Lua sources into soc-server, so its notice ships too.
+# 保留构建依赖：luau0-src（经 mlua-sys 引入）会把 Luau 和 Lua 源代码编译进 soc-server，
+# 因此它的声明也要随程序发布。
+ignore-build-dependencies = false
 private = { ignore = true }
 workarounds = ["ring"]
