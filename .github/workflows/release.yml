@@ -1,5 +1,9 @@
 # Builds release archives and a container image when a version tag is pushed.
-# 推送版本标签时构建发布包和容器镜像。
+# A tag with a hyphen (v0.2.0-rc.1) is a pre-release: it is marked so on
+# GitHub and does not move the image's `latest` tag.
+# Actions are pinned to commit SHAs (the comment gives the tag).
+# 推送版本标签时构建发布包和容器镜像。带连字符的标签（如 v0.2.0-rc.1）是预发布版本：
+# 在 GitHub 上标记为预发布，并且不会更新镜像的 `latest` 标签。各 action 固定到提交 SHA（注释中是对应标签）。
 name: Release
 on:
   push:
@@ -17,8 +21,14 @@ jobs:
           - { os: macos-latest, target: aarch64-apple-darwin, bins: "soc-agent" }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-about
+      - name: Third-party license notices
+        shell: bash
+        run: cargo about generate --locked --target ${{ matrix.target }} about.hbs -o THIRD-PARTY-LICENSES.md
       - name: Build
         shell: bash
         run: |
@@ -30,11 +40,11 @@ jobs:
           name="rust-soc-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir -p "dist/$name/config" "dist/$name/deploy"
           for b in ${{ matrix.bins }}; do cp "target/release/$b" "dist/$name/"; done
-          cp LICENSE README.md CHANGELOG.md SECURITY.md "dist/$name/"
+          cp LICENSE THIRD-PARTY-LICENSES.md README.md CHANGELOG.md SECURITY.md "dist/$name/"
           cp config/*.example.toml "dist/$name/config/"
           cp deploy/* "dist/$name/deploy/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.target }}
           path: dist/*.tar.gz
@@ -45,8 +55,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
@@ -60,7 +70,11 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --title "rust-soc $GITHUB_REF_NAME" --notes-file notes.md --verify-tag
+        run: |
+          pre=""
+          case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* --title "rust-soc $GITHUB_REF_NAME" \
+            --notes-file notes.md --verify-tag $pre
 
   image:
     needs: build
@@ -69,19 +83,30 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/login-action@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-about
+      - name: Third-party license notices
+        run: cargo about generate --locked --target x86_64-unknown-linux-gnu about.hbs -o THIRD-PARTY-LICENSES.md
+      - name: Image tags
+        id: tags
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          tags="$image:$GITHUB_REF_NAME"
+          case "$GITHUB_REF_NAME" in *-*) ;; *) tags="$tags,$image:latest" ;; esac
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           push: true
-          tags: |
-            ghcr.io/${{ github.repository }}:${{ github.ref_name }}
-            ghcr.io/${{ github.repository }}:latest
+          tags: ${{ steps.tags.outputs.tags }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.licenses=AGPL-3.0-only
