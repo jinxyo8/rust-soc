@@ -37,6 +37,10 @@ pub struct AlertHistory {
 }
 
 impl AlertHistory {
+    /// Opens the history at `path`. Share this value (it is cheap to clone)
+    /// between every writer and reader, and do not open the same path twice:
+    /// [`AlertHistory::read_since`] notices rotations through a counter held
+    /// by this value, so a second, separate opener would miss them.
     pub fn open(path: impl Into<PathBuf>) -> Self {
         Self {
             path: Some(path.into()),
