@@ -11,14 +11,13 @@
 //! system or crypto functions, so a parser cannot reach out of the process
 //! or read secrets.
 
-use chrono::{DateTime, Utc};
-use serde_json::{Map, Value};
-use soc_schema::{Event, FIELDS};
+use serde_json::Value;
+use soc_schema::Event;
 use vrl::compiler::state::RuntimeState;
 use vrl::compiler::{Context, ExpressionError, Program, TargetValue, TimeZone};
 use vrl::value::{Secrets, Value as VrlValue};
 
-use super::{ParseError, Parser};
+use super::{ParseError, Parser, fields_to_event};
 
 pub struct VrlParser {
     name: String,
@@ -91,63 +90,6 @@ impl VrlParser {
             .map(Some)
             .map_err(|e| ParseError::new(format!("VRL output: {e}")))
     }
-
-    /// Builds an event from one output object.
-    fn to_event(
-        &self,
-        source_name: &str,
-        record: &str,
-        out: Map<String, Value>,
-    ) -> Result<Event, ParseError> {
-        let time = match out.get("time") {
-            Some(Value::String(s)) => DateTime::parse_from_rfc3339(s)
-                .map(|d| d.with_timezone(&Utc))
-                .map_err(|_| ParseError::new(format!("time {s:?} is not an RFC 3339 timestamp")))?,
-            Some(other) => {
-                return Err(ParseError::new(format!(
-                    "time must be a timestamp, got {other}"
-                )));
-            }
-            None => Utc::now(),
-        };
-        let base = Event::new(time, source_name, self.source_type);
-        let mut obj = match serde_json::to_value(&base).expect("event serializes") {
-            Value::Object(o) => o,
-            _ => unreachable!("an event serializes to an object"),
-        };
-        let mut extra = Map::new();
-        // Kept by the platform, not set by parsers.
-        const RESERVED: &[&str] = &[
-            "uid",
-            "received_time",
-            "source_name",
-            "source_type",
-            "category_uid",
-            "type_uid",
-        ];
-        for (k, v) in out {
-            if k == "time" || v.is_null() {
-                continue;
-            }
-            if RESERVED.contains(&k.as_str()) {
-                extra.insert(k, v);
-            } else if FIELDS.iter().any(|f| f.name == k) && k != "unmapped" {
-                obj.insert(k, v);
-            } else {
-                extra.insert(k, v);
-            }
-        }
-        if obj.get("raw_data").is_none_or(Value::is_null) {
-            obj.insert("raw_data".into(), Value::String(record.to_string()));
-        }
-        if !extra.is_empty() {
-            obj.insert("unmapped".into(), Value::Object(extra));
-        }
-        let e: Event = serde_json::from_value(Value::Object(obj))
-            .map_err(|e| ParseError::new(format!("a field has the wrong type: {e}")))?;
-        let (class, activity) = (e.class_uid, e.activity_id);
-        Ok(e.with_class(class, activity))
-    }
 }
 
 impl Parser for VrlParser {
@@ -164,7 +106,7 @@ impl Parser for VrlParser {
         outputs
             .into_iter()
             .map(|o| match o {
-                Value::Object(m) => self.to_event(source_name, record, m),
+                Value::Object(m) => fields_to_event(source_name, self.source_type, record, m),
                 other => Err(ParseError::new(format!(
                     "VRL must produce an object, got {other}"
                 ))),

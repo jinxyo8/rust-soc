@@ -15,6 +15,7 @@ soc-secrets.workspace = true
 soc-detect.workspace = true
 soc-cases.workspace = true
 soc-respond.workspace = true
+soc-script.workspace = true
 soc-investigate.workspace = true
 soc-notify.workspace = true
 soc-sigma.workspace = true

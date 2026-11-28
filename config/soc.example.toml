@@ -148,6 +148,30 @@ create_key_file = true       # create the key file on first start / 首次启动
 # file = "parsers/my_app.vrl"
 # source_type = "myapp:auth"
 
+# Add-on scripts in sandboxed Lua (Luau): `parse(record, data)` for a parser,
+# `transform(event)` to change or drop events after any parser. See
+# content/scripts/ and ADR 0015.
+# 在 Lua（Luau）沙箱中运行的附加脚本：`parse(record, data)` 用作解析器，
+# `transform(event)` 在任意解析器之后修改或丢弃事件。见 content/scripts/ 和 ADR 0015。
+# [[scripts]]
+# name = "tag_admins"
+# file = "content/scripts/tag_admins.lua"
+# time_ms = 100        # per call / 每次调用
+# memory_mb = 32       # per Lua state / 每个 Lua 状态
+#
+# [[parsers]]          # a parser plus transforms / 解析器加转换
+# name = "cloudtrail_tagged"
+# base = "cloudtrail"
+# transforms = ["tag_admins"]
+#
+# [[scripts]]
+# name = "kv_auth"
+# file = "content/scripts/kv_auth.lua"
+#
+# [[parsers]]          # a parser written in Lua / 用 Lua 编写的解析器
+# name = "kv_auth"
+# script = "kv_auth"
+
 # Response playbooks. A run is proposed when `when` matches a fired alert (or
 # by an analyst) and does nothing until an analyst approves it.
 # 响应剧本。告警符合 `when` 时（或由分析员）提议运行，经分析员批准后才执行。

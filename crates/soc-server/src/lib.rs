@@ -4,6 +4,7 @@
 pub mod config;
 pub mod detections;
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -70,19 +71,89 @@ fn build_store(cfg: &Config, secrets: &dyn Secrets) -> anyhow::Result<Arc<dyn St
     })
 }
 
-/// Source types and parsers: the built-ins plus the VRL parsers in config.
+/// Source types and parsers: the built-ins plus the parsers and scripts in
+/// config.
 pub fn build_registry(cfg: &Config) -> anyhow::Result<SourceRegistry> {
+    use soc_ingest::parsers::{Parser, Transform, TransformedParser, VrlParser};
+    use soc_script::{Limits, LuaParser, LuaTransform, Script};
+
+    let read =
+        |what: &str, name: &str, file: &Option<std::path::PathBuf>, src: &Option<String>| match (
+            file, src,
+        ) {
+            (Some(f), None) => std::fs::read_to_string(f)
+                .with_context(|| format!("{what} {name}: reading {}", f.display())),
+            (None, Some(s)) => Ok(s.clone()),
+            _ => anyhow::bail!("{what} {name}: set exactly one of `file` or `source`"),
+        };
+    let mut scripts: HashMap<&str, Arc<Script>> = HashMap::new();
+    for s in &cfg.scripts {
+        let source = read("script", &s.name, &s.file, &s.source)?;
+        let limits = Limits {
+            memory_bytes: s.memory_mb.max(1) << 20,
+            time: Duration::from_millis(s.time_ms.max(1)),
+        };
+        if scripts
+            .insert(&s.name, Script::load(&s.name, &source, limits)?)
+            .is_some()
+        {
+            anyhow::bail!("script {}: the name is used twice", s.name);
+        }
+    }
+    let script = |p: &str, name: &str| {
+        scripts
+            .get(name)
+            .cloned()
+            .with_context(|| format!("parser {p}: no [[scripts]] entry named `{name}`"))
+    };
+
     let mut registry = SourceRegistry::with_builtins();
     for p in &cfg.parsers {
-        let source = match (&p.file, &p.source) {
-            (Some(f), None) => std::fs::read_to_string(f)
-                .with_context(|| format!("parser {}: reading {}", p.name, f.display()))?,
-            (None, Some(s)) => s.clone(),
-            _ => anyhow::bail!("parser {}: set exactly one of `file` or `source`", p.name),
+        let base: Arc<dyn Parser> = match (&p.file, &p.source, &p.script, &p.base) {
+            (Some(_), None, None, None) | (None, Some(_), None, None) => {
+                let source = read("parser", &p.name, &p.file, &p.source)?;
+                Arc::new(VrlParser::compile(
+                    &p.name,
+                    &source,
+                    p.source_type.as_deref(),
+                )?)
+            }
+            (None, None, Some(s), None) => Arc::new(LuaParser::new(
+                script(&p.name, s)?,
+                p.source_type.as_deref(),
+            )?),
+            (None, None, None, Some(b)) => {
+                if p.source_type.is_some() {
+                    anyhow::bail!(
+                        "parser {}: `source_type` comes from the base parser",
+                        p.name
+                    );
+                }
+                registry.parsers().get(b).with_context(|| {
+                    format!(
+                        "parser {}: no parser named `{b}` (built in or listed earlier)",
+                        p.name
+                    )
+                })?
+            }
+            _ => anyhow::bail!(
+                "parser {}: set exactly one of `file`, `source` (VRL), `script` (Lua) or `base`",
+                p.name
+            ),
         };
-        let parser =
-            soc_ingest::parsers::VrlParser::compile(&p.name, &source, p.source_type.as_deref())?;
-        registry.parsers_mut().register(&p.name, parser);
+        let parser: Arc<dyn Parser> = if p.transforms.is_empty() {
+            base
+        } else {
+            let transforms = p
+                .transforms
+                .iter()
+                .map(|t| -> anyhow::Result<Arc<dyn Transform>> {
+                    Ok(Arc::new(LuaTransform::new(script(&p.name, t)?)?))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            Arc::new(TransformedParser::new(base, transforms))
+        };
+        registry.parsers_mut().register_arc(&p.name, parser);
     }
     Ok(registry)
 }
