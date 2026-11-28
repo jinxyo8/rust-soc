@@ -249,3 +249,60 @@ fn briefs_carry_the_alert() {
     let c = case_brief("Root use", "desc", &[a.clone(), a], &["comment".into()]);
     assert!(c.contains("Alert 2 of 2") && c.contains("Analyst comment: comment"));
 }
+
+#[tokio::test]
+async fn observations_stay_within_budget_without_bulky_columns() {
+    let (engine, _dir) = engine().await;
+    let model = Scripted::new(&[
+        "{\"action\": \"query\", \"reason\": \"everything\", \"pipe\": \"*\"}",
+        "{\"action\": \"query\", \"reason\": \"raw\", \"pipe\": \"* | table raw_data\"}",
+        "{\"action\": \"finish\", \"summary\": \"ok\", \"verdict\": \"unknown\", \"confidence\": \"low\"}",
+    ]);
+    let opts = Options {
+        max_observation: 1_000,
+        ..Default::default()
+    };
+    let inv = Investigator::new(model.clone(), Arc::new(NoAudit), opts)
+        .investigate("x", "brief", &engine, None)
+        .await;
+    assert!(inv.finished);
+    let seen = model.seen.lock().unwrap();
+    // The observation after step 1 is the last message of the second prompt.
+    let first = &seen[1].messages.last().unwrap().content;
+    assert!(first.len() < 1_400, "{} chars: {first}", first.len());
+    assert!(first.contains("more rows not shown"), "{first}");
+    assert!(first.contains("raw_data and unmapped are left out"));
+    assert!(
+        !first.split('\n').next().unwrap().contains("raw_data,"),
+        "not in the column list"
+    );
+    // Asked for alone, raw_data is shown.
+    let second = &seen[2].messages.last().unwrap().content;
+    assert!(
+        second.contains("Columns: raw_data") && !second.contains("left out"),
+        "{second}"
+    );
+}
+
+#[test]
+fn runs_are_limited_in_total_and_per_user() {
+    let model = Scripted::new(&[]);
+    let opts = Options {
+        max_concurrent: 2,
+        per_user_per_hour: 3,
+        ..Default::default()
+    };
+    let agent = Investigator::new(model, Arc::new(NoAudit), opts);
+    let a = agent.admit("ann").unwrap();
+    let b = agent.admit("bo").unwrap();
+    assert_eq!(agent.admit("cy").err(), Some(Busy::Full));
+    drop(a);
+    let c = agent.admit("ann").unwrap();
+    drop(c);
+    drop(b);
+    // ann has started two; a third is allowed, a fourth is not.
+    let d = agent.admit("ann").unwrap();
+    drop(d);
+    assert_eq!(agent.admit("ann").err(), Some(Busy::UserLimit { limit: 3 }));
+    assert!(agent.admit("bo").is_ok(), "other users are not affected");
+}

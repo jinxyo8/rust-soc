@@ -202,7 +202,7 @@ A pipe compiles to one SQL statement that is checked like any other query (read-
 
 With `[ai]` configured, alerts and cases have an **Investigate with AI** button (analysts and admins). The agent works like an analyst at the search page: it runs a read-only query (a pipe or SQL), reads up to 20 rows of the answer, decides what to look at next, and after at most `investigate_steps` queries (default 6) writes a report: what happened, a suggested verdict with confidence, findings and next steps, and every query it ran. The report is added as a note on the alert, or a comment on the case.
 
-It only reads and reports: queries go through the same checks as the search page, and the agent never changes a status, an assignee or a verdict — the analyst decides. With `mask_fields` on and an external provider, IPs, emails and account ids are replaced by placeholders that stay the same for the whole conversation; placeholders in the model's queries are put back before they run, and the report shows the real values. Each investigation is in the AI audit log. Set `investigate = false` under `[ai]` to turn the agent off. API: `POST /api/v1/alerts/fired/{id}/investigate`, `POST /api/v1/cases/{id}/investigate`.
+It only reads and reports: queries go through the same checks as the search page, and the agent never changes a status, an assignee or a verdict — the analyst decides. With `mask_fields` on and an external provider, IPs, emails and account ids are replaced by placeholders that stay the same for the whole conversation; placeholders in the model's queries are put back before they run, and the report shows the real values. Masking covers IPs, emails and 12-digit account ids only: user names, host names, URLs and message text are sent as they are, so use a provider you trust with them, or a model on your own network (`external = false`). Each result sent to the model is capped (20 rows, 12 000 characters, without `raw_data` and `unmapped` unless asked for alone), and at most `investigate_concurrent` investigations run at once (default 2), `investigate_per_user_hour` per user (default 20); over the limit the API answers 429. Each investigation is in the AI audit log. Set `investigate = false` under `[ai]` to turn the agent off. API: `POST /api/v1/alerts/fired/{id}/investigate`, `POST /api/v1/cases/{id}/investigate`.
 
 ### Phase 1 status
 
@@ -393,7 +393,7 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 配置 `[ai]` 后，告警和案件会出现 **AI 调查** 按钮（分析员和管理员可用）。代理像分析员使用搜索页面一样工作：运行一条只读查询（管道或 SQL），读取最多 20 行结果，决定下一步查看什么；最多运行 `investigate_steps` 条查询（默认 6 条）后撰写报告：发生了什么、带置信度的建议结论、发现、下一步建议，以及它运行过的每条查询。报告会作为备注添加到告警上，或作为评论添加到案件中。
 
-代理只读取和报告：查询经过与搜索页面相同的检查，代理从不修改状态、负责人或处置结论——由分析员决定。开启 `mask_fields` 且使用外部模型时，IP、邮箱和账号 ID 会被替换为在整个对话中保持一致的占位符；模型查询中的占位符会在运行前还原，报告显示真实值。每次调查都记录在 AI 审计日志中。在 `[ai]` 中设置 `investigate = false` 可关闭代理。API 见英文部分。
+代理只读取和报告：查询经过与搜索页面相同的检查，代理从不修改状态、负责人或处置结论——由分析员决定。开启 `mask_fields` 且使用外部模型时，IP、邮箱和账号 ID 会被替换为在整个对话中保持一致的占位符；模型查询中的占位符会在运行前还原，报告显示真实值。脱敏只覆盖 IP、邮箱和 12 位账号 ID：用户名、主机名、URL 和消息文本会原样发送，因此请使用你信任的模型提供方，或使用部署在自己网络中的模型（`external = false`）。每次发送给模型的结果都有上限（20 行、12 000 个字符，且不含 `raw_data` 和 `unmapped`，除非单独查询它们）；同时最多运行 `investigate_concurrent` 个调查（默认 2 个），每个用户每小时最多 `investigate_per_user_hour` 个（默认 20 个），超出时 API 返回 429。每次调查都记录在 AI 审计日志中。在 `[ai]` 中设置 `investigate = false` 可关闭代理。API 见英文部分。
 
 ### 第一阶段进度
 

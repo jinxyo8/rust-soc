@@ -243,6 +243,8 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
                     soc_investigate::Options {
                         max_steps: ai.investigate_steps.clamp(1, 20),
                         mask_fields: ai.mask_fields,
+                        max_concurrent: ai.investigate_concurrent.max(1),
+                        per_user_per_hour: ai.investigate_per_user_hour.max(1),
                         ..Default::default()
                     },
                 ))

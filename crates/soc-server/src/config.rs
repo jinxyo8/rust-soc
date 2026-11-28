@@ -393,6 +393,19 @@ pub struct AiConfig {
     /// Queries one investigation may run.
     #[serde(default = "default_investigate_steps")]
     pub investigate_steps: usize,
+    /// Investigations running at once, across all users.
+    #[serde(default = "default_investigate_concurrent")]
+    pub investigate_concurrent: usize,
+    /// Investigations one user may start per hour.
+    #[serde(default = "default_investigate_per_user_hour")]
+    pub investigate_per_user_hour: usize,
+}
+
+fn default_investigate_concurrent() -> usize {
+    2
+}
+fn default_investigate_per_user_hour() -> usize {
+    20
 }
 
 fn default_investigate_steps() -> usize {
