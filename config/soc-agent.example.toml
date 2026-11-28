@@ -1,0 +1,33 @@
+# soc-agent: follows log files and sends new lines to rust-soc HTTP sources.
+# soc-agent：跟踪日志文件，并把新增的行发送到 rust-soc 的 HTTP 数据源。
+#
+# On the server, each input needs an HTTP source with the parser for its lines:
+# 在服务器上，每个 input 都需要一个带有相应解析器的 HTTP 数据源：
+#   [[sources]]
+#   name = "web"
+#   type = "http"
+#   parser = "nginx_access"
+#   token_secret = "SOC_WEB_TOKEN"
+
+server = "https://soc.example.com"
+state_file = "/var/lib/soc-agent/state.json"   # positions in each file / 各文件的读取位置
+poll_interval_ms = 1000
+max_lines = 1000           # per request / 每次请求的行数上限
+max_bytes = 1048576        # per request; the server takes up to 2 MB / 每次请求；服务器最多接受 2 MB
+max_line_bytes = 65536     # longer lines are cut / 更长的行会被截断
+# allow_insecure_http = false  # http:// only to this host unless set / 除本机外默认只允许 https://
+
+[[inputs]]
+source = "web"                                   # the server's HTTP source / 服务器上的 HTTP 数据源
+paths = ["/var/log/nginx/access.log*"]           # patterns allowed / 支持通配符
+# Rotated files that still match (access.log.1) keep their position; compressed
+# files (.gz, .bz2, .xz, .zst, .zip, .lz4) are always skipped. Leave out more:
+# 仍匹配的轮转文件（access.log.1）保留读取位置；压缩文件始终跳过。可额外排除：
+exclude = ["*.old"]
+token_env = "SOC_WEB_TOKEN"                      # token from this environment variable / 从该环境变量读取令牌
+from_beginning = false                           # first start: only new lines / 首次启动只发送新行
+
+[[inputs]]
+source = "auth"
+paths = ["/var/log/auth.log"]
+token_env = "SOC_AUTH_TOKEN"

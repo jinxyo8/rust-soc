@@ -34,6 +34,7 @@ An open-source security operations platform written in Rust: a SIEM first, growi
 | `soc-pipes` | Piped, Splunk-style search language compiled to checked SQL |
 | `soc-investigate` | AI investigation agent: read-only queries step by step, then a report |
 | `soc-respond` | Response playbooks: proposed on alerts, run only after an analyst approves |
+| `soc-agent` | Collection agent: follows log files on a host and sends them to HTTP sources |
 | `soc-notify` | `Notifier` trait; webhook (HMAC-signed) and email channels |
 | `soc-auth` | Local accounts: Argon2id passwords, TOTP MFA, recovery codes, sessions, roles |
 | `soc-secrets` | `Secrets` trait; master key and encrypted secret store (XChaCha20-Poly1305) |
@@ -229,6 +230,17 @@ The **Discover** page works like Kibana's: a query bar, a time range, filter pil
 
 The query bar takes a KQL-style language: `field:value` (case-insensitive, `*` wildcards), `field:*` (present), `field:(a or b)`, `status >= 400` (and `<`, `>`, `<=`), bare words and "quoted phrases" (full text on the message), `and`, `or`, `not` in any case, and parentheses. Short names such as `sourcetype`, `user`, `src` and `status` work as in pipes; values with a colon are quoted (`src:"fe80::1"`). The query and the pills compile to a SQL condition and every statement goes through the same checks as the search page. API: `POST /api/v1/discover/search` and `/api/v1/discover/values`.
 
+### Collection agent
+
+`soc-agent` is a small separate binary for the hosts whose logs you want (Linux and macOS). It follows files like `tail -F`, sends new lines in batches to the server's HTTP sources, and remembers how far it got in each file. Each `[[inputs]]` goes to one HTTP source, whose parser (`nginx_access`, `syslog`, `json`, a VRL parser, ...) reads the lines; see `config/soc-agent.example.toml`.
+
+```sh
+SOC_WEB_TOKEN=... soc-agent check --config soc-agent.toml   # test address, source names and tokens
+SOC_WEB_TOKEN=... soc-agent --config soc-agent.toml
+```
+
+Delivery is at least once: the server answers only after the events are in its write-ahead log, and the agent saves its position only after that answer, so a stopped server or network loses nothing (the agent retries with backoff up to a minute). A file renamed by log rotation to a name that still matches (`access.log.1`) keeps its position, so nothing is sent twice; files that no longer match are read to the end before they are let go; compressed files and `exclude` patterns are skipped; files truncated in place are read again from the start; new files matching a pattern are picked up. If the server refuses one source (wrong token, unknown name), only that source pauses, with growing waits, and the others go on. The server address must be `https://` unless it is on the same host or `allow_insecure_http = true`. On its first start the agent sends only new lines unless `from_beginning = true`. Build it with `cargo build --release -p soc-agent`; `deploy/soc-agent.service` is a systemd unit that runs it as an unprivileged user.
+
 ### Phase 1 status
 
 | Item | Status |
@@ -263,7 +275,7 @@ The query bar takes a KQL-style language: `field:value` (case-insensitive, `*` w
 | Piped, Splunk-style search language (compiled to checked SQL) | Done |
 | AI investigation agent (read-only queries, masked, report as note or comment) | Done |
 | Basic SOAR: playbooks proposed on alerts, run after analyst approval | Done |
-| Own collection agent | Next |
+| Own collection agent (file tailing, rotation, at-least-once delivery) | Done |
 
 ### Phase 4 status
 
@@ -315,6 +327,7 @@ Server crates: AGPL-3.0. `soc-schema` (the SDK contract): Apache-2.0. Add-ons fo
 | `soc-pipes` | Splunk 风格的管道搜索语言，编译为经检查的 SQL |
 | `soc-investigate` | AI 调查代理：逐步运行只读查询，然后给出报告 |
 | `soc-respond` | 响应剧本：针对告警提议，经分析员批准后才执行 |
+| `soc-agent` | 采集代理：在主机上跟踪日志文件并发送到 HTTP 数据源 |
 | `soc-notify` | `Notifier` trait；Webhook（HMAC 签名）与邮件通道 |
 | `soc-auth` | 本地账号：Argon2id 密码、TOTP 多因素登录、恢复码、会话、角色 |
 | `soc-secrets` | `Secrets` trait；主密钥与加密密钥存储（XChaCha20-Poly1305） |
@@ -441,6 +454,12 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 查询栏使用类似 KQL 的语法：`field:value`（不区分大小写，支持 `*` 通配符）、`field:*`（字段存在）、`field:(a or b)`、`status >= 400`（以及 `<`、`>`、`<=`）、单词和 "带引号的短语"（对消息做全文搜索）、不区分大小写的 `and`、`or`、`not`，以及括号。`sourcetype`、`user`、`src`、`status` 等简称与管道搜索相同；含冒号的值需加引号（`src:"fe80::1"`）。查询和筛选标签会编译为 SQL 条件，每条语句都经过与搜索页面相同的检查。API 见英文部分。
 
+### 采集代理
+
+`soc-agent` 是一个独立的小型程序，部署在需要采集日志的主机上（Linux 和 macOS）。它像 `tail -F` 一样跟踪文件，把新增的行分批发送到服务器的 HTTP 数据源，并记住每个文件读到的位置。每个 `[[inputs]]` 对应一个 HTTP 数据源，由该数据源的解析器（`nginx_access`、`syslog`、`json`、VRL 解析器等）解析这些行；示例见 `config/soc-agent.example.toml`。用 `soc-agent check` 可以测试地址、数据源名称和令牌。
+
+投递语义为至少一次：服务器在事件写入预写日志后才应答，代理收到应答后才保存位置，因此服务器或网络中断都不会丢数据（代理会重试，退避间隔最长一分钟）。日志轮转后改名但仍匹配通配符的文件（如 `access.log.1`）会保留读取位置，因此不会重复发送；不再匹配的文件会读完再释放；压缩文件和 `exclude` 中的文件会被跳过；原地截断的文件会从头重新读取；匹配通配符的新文件会被自动发现。如果服务器拒绝某个数据源（令牌错误、名称不存在），只暂停该数据源（等待时间逐步增加），其他数据源照常工作。服务器地址必须使用 `https://`，除非在本机或设置了 `allow_insecure_http = true`。首次启动时只发送新行，除非设置 `from_beginning = true`。用 `cargo build --release -p soc-agent` 构建；`deploy/soc-agent.service` 是一个以非特权用户运行它的 systemd 单元。
+
 ### 第一阶段进度
 
 | 项目 | 状态 |
@@ -475,7 +494,7 @@ cargo run -p soc-server -- --config config/soc.example.toml
 | Splunk 风格的管道搜索语言（编译为经检查的 SQL） | 已完成 |
 | AI 调查代理（只读查询、脱敏、报告写入备注或评论） | 已完成 |
 | 基础 SOAR：针对告警提议剧本，经分析员批准后执行 | 已完成 |
-| 自研采集代理 | 下一步 |
+| 自研采集代理（文件跟踪、日志轮转、至少一次投递） | 已完成 |
 
 ### 第四阶段进度
 
