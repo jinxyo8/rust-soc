@@ -323,12 +323,18 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
             cfg.api.token_env
         );
     }
+    let cases = soc_cases::CaseService::open(&cfg.data_dir, alerts.history().clone())
+        .context("opening cases")?
+        .with_users(soc_api::cases::assignees(auth.clone()));
     let state = AppState {
         engine,
         ask,
         http_sources: registry.http_receivers(),
         saved: SavedSearches::open(cfg.data_dir.join("saved_searches.json"))?,
         alerts,
+        cases,
+        dashboards: soc_api::dashboards::Dashboards::open(cfg.data_dir.join("dashboards.json"))
+            .context("opening dashboards")?,
         audit,
         health,
         api_token,

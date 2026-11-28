@@ -1,0 +1,43 @@
+{
+  "id": "overview",
+  "name": "SOC overview / 安全运营概览",
+  "description": "What arrived and from where, over the chosen time range. / 所选时间范围内收到了哪些事件、来自哪里。",
+  "panels": [
+    {
+      "title": "Events / 事件数",
+      "viz": "stat",
+      "sql": "SELECT count(*) AS events FROM events WHERE time >= $from AND time < $to"
+    },
+    {
+      "title": "Events by log type / 按日志类型的事件数",
+      "width": 2,
+      "sql": "SELECT date_bin($bucket, time) AS bucket_time, source_type, count(*) AS events FROM events WHERE time >= $from AND time < $to GROUP BY 1, 2 ORDER BY 1"
+    },
+    {
+      "title": "Top source IPs / 来源 IP 排行",
+      "sql": "SELECT src_endpoint_ip, count(*) AS events FROM events WHERE time >= $from AND time < $to AND src_endpoint_ip IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 10"
+    },
+    {
+      "title": "Top users / 用户排行",
+      "sql": "SELECT actor_user_name, count(*) AS events FROM events WHERE time >= $from AND time < $to AND actor_user_name IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 10"
+    },
+    {
+      "title": "Top cloud API calls / 云 API 调用排行",
+      "sql": "SELECT api_operation, count(*) AS events FROM events WHERE time >= $from AND time < $to AND api_operation IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 10"
+    },
+    {
+      "title": "HTTP errors by status / 按状态码的 HTTP 错误",
+      "sql": "SELECT CAST(http_response_code AS VARCHAR) AS status, count(*) AS events FROM events WHERE time >= $from AND time < $to AND http_response_code >= 400 GROUP BY 1 ORDER BY 2 DESC LIMIT 10"
+    },
+    {
+      "title": "Events by severity / 按级别的事件数",
+      "sql": "SELECT CAST(severity_id AS VARCHAR) AS severity_id, count(*) AS events FROM events WHERE time >= $from AND time < $to GROUP BY 1 ORDER BY 1"
+    },
+    {
+      "title": "Latest high-severity events / 最新高级别事件",
+      "width": 3,
+      "viz": "table",
+      "sql": "SELECT time, source_type, severity_id, actor_user_name, src_endpoint_ip, api_operation, message FROM events WHERE time >= $from AND time < $to AND severity_id >= 4 ORDER BY time DESC LIMIT 50"
+    }
+  ]
+}

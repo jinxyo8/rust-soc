@@ -30,6 +30,7 @@ An open-source security operations platform written in Rust: a SIEM first, growi
 | `soc-ai` | `LlmProvider` trait; AI ask mode (question to SQL) with field masking |
 | `soc-detect` | Scheduled-query alert rules, scheduler and alert history |
 | `soc-sigma` | Sigma rules translated to checked SQL; logsource mappings and the bundled content pack |
+| `soc-cases` | Alert triage (status, assignee, disposition, notes) and cases with a timeline |
 | `soc-notify` | `Notifier` trait; webhook (HMAC-signed) and email channels |
 | `soc-auth` | Local accounts: Argon2id passwords, TOTP MFA, recovery codes, sessions, roles |
 | `soc-secrets` | `Secrets` trait; master key and encrypted secret store (XChaCha20-Poly1305) |
@@ -165,6 +166,20 @@ soc-server sigma test rules/sigma/my_rule.yml --config soc.toml
 
 `content/sigma/samples/` holds sample logs with the number of hits each bundled rule must have on them; CI runs every rule over them on the local store and on GreptimeDB.
 
+### Triage and cases
+
+The **Alerts** page lists fired alerts, newest first, filtered by status, severity and assignee; the tab shows how many are new. Pick an alert to see its sample rows, assign it, acknowledge it, add notes, open its query in search, or close it as a **true positive**, **benign** or **false positive** (closing needs one of these). Reopening clears the verdict.
+
+Select related alerts and choose **New case from selected** to start a case. A case has a title, severity (by default the highest of its alerts), status (`open`, `in_progress`, `closed`), assignee, its alerts and a timeline of every change and comment, each with who made it and when. An alert is in at most one case. Closing a case needs a disposition, which its alerts that are still open get as well.
+
+Viewers can read everything; analysts and admins make changes. Assignees must be existing, enabled accounts. Every change is in the audit log. API: `GET /api/v1/alerts/fired`, `POST /api/v1/alerts/fired/{id}/triage`, `GET /api/v1/alerts/summary`, and `/api/v1/cases` (list, open, `PATCH`, `/comments`, `/alerts`); see `crates/soc-api/src/cases.rs`.
+
+### Dashboards
+
+The **Dashboards** page shows panels of checked SQL over a chosen time range (last hour to last 7 days), with a strip of new alerts and open cases on top. Panels draw a line chart, bar chart, single number or table depending on the result's shape (or as set). rust-soc ships a read-only **SOC overview**: event count, events by log type over time, top source IPs, users and cloud API calls, HTTP errors, events by severity, and the latest high-severity events.
+
+To make your own, write a query on the search page and choose **Add to dashboard**: give a dashboard name (an existing one or a new one) and a panel title. Panel SQL can use `$from` and `$to` (the chosen range) and `$bucket` (an interval for about 60 steps, as in `date_bin($bucket, time)`); the server fills them in and checks the query like any other. Dashboards are stored in `dashboards.json` in the data directory. API: `/api/v1/dashboards` (list, create, `PUT`, `DELETE`) and `POST /api/v1/dashboards/{id}/panels/{n}/run` with `{ "from", "to" }`.
+
 ### Phase 1 status
 
 | Item | Status |
@@ -189,7 +204,8 @@ soc-server sigma test rules/sigma/my_rule.yml --config soc.toml
 |---|---|
 | Sigma engine (rules to checked SQL, managed alert rules) | Done |
 | Cloud content pack (AWS, GCP, M365, web), tested on sample logs | Done |
-| Alert triage, cases, dashboards | Next |
+| Alert triage and cases (queue, verdicts, notes, case timeline) | Done |
+| Dashboards (built-in SOC overview, panels from search) | Done |
 
 ### Roadmap
 
@@ -230,6 +246,7 @@ Server crates: AGPL-3.0. `soc-schema` (the SDK contract): Apache-2.0. Add-ons fo
 | `soc-ai` | `LlmProvider` trait；AI 提问模式（问题转 SQL），带字段脱敏 |
 | `soc-detect` | 定时查询告警规则、调度器与告警历史 |
 | `soc-sigma` | 将 Sigma 规则转换为经检查的 SQL；日志源映射与内置规则包 |
+| `soc-cases` | 告警分诊（状态、负责人、处置结论、备注）与带时间线的案件 |
 | `soc-notify` | `Notifier` trait；Webhook（HMAC 签名）与邮件通道 |
 | `soc-auth` | 本地账号：Argon2id 密码、TOTP 多因素登录、恢复码、会话、角色 |
 | `soc-secrets` | `Secrets` trait；主密钥与加密密钥存储（XChaCha20-Poly1305） |
@@ -314,6 +331,20 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 `content/sigma/samples/` 中有样例日志，以及每条内置规则在样例上应命中的次数；CI 会在本地存储和 GreptimeDB 上用全部规则检查这些样例。
 
+### 分诊与案件
+
+**告警**页面按时间倒序列出已触发的告警，可按状态、级别和负责人筛选；标签上显示新告警数量。选中一条告警可查看样例数据行，分配、确认、添加备注、在搜索中打开其查询，或将其关闭为**真实威胁**、**正常行为**或**误报**（关闭时必须选择其一）。重新打开会清除处置结论。
+
+选择相关告警后点击**用所选创建案件**即可创建案件。案件包含标题、级别（默认取其告警中的最高级别）、状态（`open`、`in_progress`、`closed`）、负责人、所含告警，以及记录每次修改和评论的时间线（含操作人和时间）。一条告警最多属于一个案件。关闭案件时必须给出处置结论，案件中仍未关闭的告警也会以该结论关闭。
+
+查看者可以阅读全部内容；分析员和管理员可以修改。负责人必须是已存在且已启用的账号。所有修改都记录在审计日志中。API 见英文部分及 `crates/soc-api/src/cases.rs`。
+
+### 仪表盘
+
+**仪表盘**页面在所选时间范围内（最近 1 小时到最近 7 天）显示由经检查的 SQL 组成的面板，顶部显示新告警和未关闭案件的概况。面板根据结果的形状（或按设置）显示为折线图、柱状图、单个数值或表格。rust-soc 内置只读的**安全运营概览**：事件总数、按日志类型的事件趋势、来源 IP / 用户 / 云 API 调用排行、HTTP 错误、按级别的事件数，以及最新的高级别事件。
+
+自定义仪表盘：在搜索页面编写查询后点击**添加到仪表盘**，输入仪表盘名称（已有或新建）和面板标题。面板 SQL 可以使用 `$from` 和 `$to`（所选时间范围）以及 `$bucket`（约 60 个时间段的间隔，如 `date_bin($bucket, time)`）；服务端会填入这些值，并像其他查询一样进行检查。仪表盘保存在数据目录下的 `dashboards.json` 中。API 见英文部分。
+
 ### 第一阶段进度
 
 | 项目 | 状态 |
@@ -338,7 +369,8 @@ cargo run -p soc-server -- --config config/soc.example.toml
 |---|---|
 | Sigma 引擎（规则转换为经检查的 SQL，作为受管告警规则运行） | 已完成 |
 | 云安全规则包（AWS、GCP、M365、Web），已用样例日志测试 | 已完成 |
-| 告警分诊、案件、仪表盘 | 下一步 |
+| 告警分诊与案件（队列、处置结论、备注、案件时间线） | 已完成 |
+| 仪表盘（内置安全运营概览，从搜索页添加面板） | 已完成 |
 
 ### 路线图
 

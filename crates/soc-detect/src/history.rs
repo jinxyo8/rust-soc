@@ -62,6 +62,14 @@ impl AlertHistory {
         f.write_all(&line)
     }
 
+    /// The alert with this id, if it is still in the history file.
+    pub fn find(&self, alert_id: &str) -> std::io::Result<Option<HistoryEntry>> {
+        Ok(self
+            .recent(usize::MAX, None)?
+            .into_iter()
+            .find(|e| e.alert.id == alert_id))
+    }
+
     /// Newest first, optionally for one rule.
     pub fn recent(
         &self,

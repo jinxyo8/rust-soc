@@ -47,13 +47,15 @@ struct Fixture {
     _dir: tempfile::TempDir,
     wal: soc_wal::Wal,
     auth: soc_auth::AuthService,
+    history: soc_detect::AlertHistory,
+    store: Arc<LocalStore>,
 }
 
 async fn fixture(token: Option<&str>) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(LocalStore::new(dir.path().join("store")));
     store.init().await.unwrap();
-    let engine = QueryEngine::new(store, Default::default());
+    let engine = QueryEngine::new(store.clone(), Default::default());
     let mut channels = soc_notify::Channels::default();
     channels.insert(Arc::new(NullChannel));
     let alerts = soc_detect::AlertService::in_memory(engine.clone(), channels, Default::default());
@@ -75,6 +77,9 @@ async fn fixture(token: Option<&str>) -> Fixture {
         tokio::task::yield_now().await;
     }
     let auth = soc_auth::AuthService::in_memory(Default::default());
+    let history = alerts.history().clone();
+    let cases = soc_cases::CaseService::in_memory(history.clone())
+        .with_users(cases::assignees(auth.clone()));
     let state = AppState {
         engine,
         ask: Some(Arc::new(AskMode::new(
@@ -85,6 +90,8 @@ async fn fixture(token: Option<&str>) -> Fixture {
         http_sources: receivers,
         saved: SavedSearches::in_memory(),
         alerts,
+        cases,
+        dashboards: dashboards::Dashboards::in_memory(),
         audit: AuditLog::disabled(),
         health: Arc::new(|| json!({"status": "ok"})),
         api_token: token.map(str::to_string),
@@ -99,6 +106,8 @@ async fn fixture(token: Option<&str>) -> Fixture {
         _dir: dir,
         wal,
         auth,
+        history,
+        store,
     }
 }
 
@@ -241,7 +250,8 @@ async fn serves_search_page() {
     let resp = f.app.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let html = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
-    assert!(std::str::from_utf8(&html).unwrap().contains("向日志提问"));
+    let html = std::str::from_utf8(&html).unwrap();
+    assert!(html.contains("Ask / 提问") && html.contains("Cases / 案件"));
 }
 
 #[tokio::test]
@@ -815,4 +825,327 @@ async fn admins_manage_secrets_and_values_never_come_back() {
     )
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
+}
+
+fn fired(id: &str, severity: soc_notify::Severity) -> soc_detect::HistoryEntry {
+    let now = chrono::Utc::now();
+    soc_detect::HistoryEntry {
+        alert: soc_notify::Alert {
+            id: id.into(),
+            rule_id: "r1".into(),
+            rule_name: "Root logins".into(),
+            severity,
+            description: None,
+            fired_at: now,
+            window_from: now,
+            window_to: now,
+            row_count: 1,
+            truncated: false,
+            columns: vec!["actor_user_name".into()],
+            rows: vec![vec![json!("root")]],
+            sql: "SELECT 1".into(),
+        },
+        deliveries: vec![],
+    }
+}
+
+#[tokio::test]
+async fn triage_alerts_and_work_a_case() {
+    let f = fixture(None).await;
+    f.history
+        .append(&fired("a1", soc_notify::Severity::High))
+        .unwrap();
+    f.history
+        .append(&fired("a2", soc_notify::Severity::Low))
+        .unwrap();
+    f.auth
+        .create_user("ann", None, soc_auth::Role::Analyst, PW)
+        .unwrap();
+    f.auth
+        .create_user("vic", None, soc_auth::Role::Viewer, PW)
+        .unwrap();
+    let ann = signed_in(&f, "ann").await;
+    let vic = signed_in(&f, "vic").await;
+    let (ann, vic) = (Some(ann.as_str()), Some(vic.as_str()));
+
+    let (s, v) = call(
+        &f.app,
+        Method::GET,
+        "/api/v1/alerts/fired?status=new",
+        None,
+        vic,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v.as_array().unwrap().len(), 2);
+    assert_eq!(v[0]["alert"]["id"], "a2", "newest first");
+    assert_eq!(v[0]["triage"]["status"], "new");
+
+    // Viewers read but do not change.
+    let (s, _) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/alerts/fired/a1/triage",
+        Some(json!({"assignee": "ann"})),
+        vic,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, v) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/alerts/fired/a1/triage",
+        Some(json!({"assignee": "ann"})),
+        ann,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["triage"]["status"], "acknowledged");
+    assert_eq!(v["triage"]["updated_by"], "ann");
+    let (s, v) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/alerts/fired/a1/triage",
+        Some(json!({"assignee": "nobody"})),
+        ann,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let (s, _) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/alerts/fired/a1/triage",
+        Some(json!({"status": "closed"})),
+        ann,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "closing needs a disposition");
+    let (s, _) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/alerts/fired/zz/triage",
+        Some(json!({"note": "x"})),
+        ann,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // A case with both alerts, a comment, then closed as a true positive.
+    let (s, c) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/cases",
+        Some(json!({"title": "Root use", "alert_ids": ["a1", "a2"]})),
+        ann,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{c}");
+    assert_eq!(c["severity"], "high");
+    assert_eq!(c["created_by"], "ann");
+    let id = c["id"].as_str().unwrap();
+    let (s, _) = call(
+        &f.app,
+        Method::POST,
+        &format!("/api/v1/cases/{id}/comments"),
+        Some(json!({"text": "Checked with the owner"})),
+        ann,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, other) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/cases",
+        Some(json!({"title": "Other"})),
+        ann,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (s, _) = call(
+        &f.app,
+        Method::POST,
+        &format!("/api/v1/cases/{}/alerts", other["id"].as_str().unwrap()),
+        Some(json!({"add": ["a1"]})),
+        ann,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, c) = call(
+        &f.app,
+        Method::PATCH,
+        &format!("/api/v1/cases/{id}"),
+        Some(json!({"status": "closed", "disposition": "true_positive", "assignee": "ann"})),
+        ann,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{c}");
+    assert_eq!(c["status"], "closed");
+    let events: Vec<&str> = c["timeline"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        events,
+        ["created", "alerts_added", "comment", "assigned", "status"]
+    );
+
+    let (_, v) = call(
+        &f.app,
+        Method::GET,
+        &format!("/api/v1/alerts/fired?case_id={id}"),
+        None,
+        vic,
+    )
+    .await;
+    assert!(
+        v.as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["triage"]["disposition"] == "true_positive"),
+        "{v}"
+    );
+    let (_, sum) = call(&f.app, Method::GET, "/api/v1/alerts/summary", None, vic).await;
+    assert_eq!(sum["closed"], 2, "{sum}");
+    assert_eq!(sum["open_cases"], 1);
+    let (_, list) = call(&f.app, Method::GET, "/api/v1/cases?status=open", None, vic).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn dashboards_run_panels_and_builtins_are_read_only() {
+    let f = fixture(None).await;
+    let now = chrono::Utc::now();
+    let mut events = Vec::new();
+    for i in 0..5 {
+        let mut e = soc_schema::Event::new(
+            now - chrono::Duration::minutes(i),
+            "t",
+            if i % 2 == 0 {
+                "aws:cloudtrail"
+            } else {
+                "nginx:access"
+            },
+        );
+        e.src_endpoint_ip = Some(format!("203.0.113.{}", i % 2));
+        e.actor_user_name = Some("alice".into());
+        e.api_operation = (i % 2 == 0).then(|| "ConsoleLogin".to_string());
+        e.http_response_code = (i % 2 == 1).then_some(404);
+        e.severity_id = if i == 0 { 5 } else { 1 };
+        events.push(e);
+    }
+    f.store
+        .write(soc_schema::to_record_batch(&events).unwrap())
+        .await
+        .unwrap();
+
+    let (s, list) = call(&f.app, Method::GET, "/api/v1/dashboards", None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    let overview = &list[0];
+    assert_eq!(overview["builtin"], true);
+    let range = json!({"from": (now - chrono::Duration::hours(1)).to_rfc3339(), "to": (now + chrono::Duration::minutes(1)).to_rfc3339()});
+    for (n, p) in overview["panels"].as_array().unwrap().iter().enumerate() {
+        let (s, out) = call(
+            &f.app,
+            Method::POST,
+            &format!("/api/v1/dashboards/overview/panels/{n}/run"),
+            Some(range.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{}: {out}", p["title"]);
+        assert!(
+            !out["rows"].as_array().unwrap().is_empty(),
+            "{} returned no rows",
+            p["title"]
+        );
+    }
+    let (_, out) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/dashboards/overview/panels/0/run",
+        Some(range.clone()),
+        None,
+    )
+    .await;
+    assert_eq!(out["rows"][0][0], json!(5));
+    let (s, _) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/dashboards/overview/panels/99/run",
+        Some(range.clone()),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = call(
+        &f.app,
+        Method::PUT,
+        "/api/v1/dashboards/overview",
+        Some(json!({"name": "x"})),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = call(
+        &f.app,
+        Method::DELETE,
+        "/api/v1/dashboards/overview",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // Panels are checked when saved.
+    let bad = json!({"name": "Mine", "panels": [{"title": "All", "sql": "SELECT * FROM events"}]});
+    let (s, v) = call(&f.app, Method::POST, "/api/v1/dashboards", Some(bad), None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(
+        v["error"].as_str().unwrap().contains("panel 1 (All)"),
+        "{v}"
+    );
+    let good = json!({"name": " Mine ", "panels": [{"title": "404s", "width": 2, "sql": "SELECT count(*) FROM events WHERE time >= $from AND time < $to AND http_response_code = 404"}]});
+    let (s, d) = call(&f.app, Method::POST, "/api/v1/dashboards", Some(good), None).await;
+    assert_eq!(s, StatusCode::CREATED, "{d}");
+    assert_eq!(d["name"], "Mine");
+    let id = d["id"].as_str().unwrap();
+    let (_, out) = call(
+        &f.app,
+        Method::POST,
+        &format!("/api/v1/dashboards/{id}/panels/0/run"),
+        Some(range.clone()),
+        None,
+    )
+    .await;
+    assert_eq!(out["rows"][0][0], json!(2), "{out}");
+    let (s, d) = call(
+        &f.app,
+        Method::PUT,
+        &format!("/api/v1/dashboards/{id}"),
+        Some(json!({"name": "Renamed", "panels": []})),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(d["name"], "Renamed");
+    let (s, _) = call(
+        &f.app,
+        Method::DELETE,
+        &format!("/api/v1/dashboards/{id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _) = call(
+        &f.app,
+        Method::GET,
+        &format!("/api/v1/dashboards/{id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
 }
