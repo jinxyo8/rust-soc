@@ -19,7 +19,7 @@ use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use soc_cases::{CaseService, NewCase};
-use soc_detect::{AlertHistory, HistoryEntry};
+use soc_detect::{AlertHistory, HistoryEntry, HistoryPos};
 use soc_notify::{Alert, Channels, RetryPolicy, Severity};
 use tokio_util::sync::CancellationToken;
 
@@ -200,6 +200,9 @@ pub struct Responder {
     /// Rule id to origin, for `origin_prefix`.
     origins: OriginLookup,
     db: JsonFile<Db>,
+    /// How far scans have read the alert history; `None` until the first
+    /// scan, which reads it all once.
+    read_pos: Arc<Mutex<Option<HistoryPos>>>,
     retry: RetryPolicy,
     /// Called once when an approved run has finished, for the audit log.
     finished: FinishedHook,
@@ -266,6 +269,7 @@ impl Responder {
             history,
             origins: Arc::new(|_| None),
             db,
+            read_pos: Arc::default(),
             retry: RetryPolicy::default(),
             finished: Arc::new(|_| {}),
             pending_ttl: chrono::Duration::days(DEFAULT_PENDING_DAYS),
@@ -400,7 +404,17 @@ impl Responder {
     /// whose `when` matches. On the first call it only notes where it is, so
     /// old alerts get no proposals. Returns the new proposals.
     pub fn scan(&self) -> Result<Vec<Run>> {
-        let entries = self.history.recent(usize::MAX, None)?;
+        // Only alerts appended since the last scan (all of them the first
+        // time), oldest first. The cursor below still decides what is new,
+        // so nothing is matched twice even after a restart.
+        let start = *self.read_pos.lock().expect("read position lock");
+        let (entries, next) = self.history.read_since(start)?;
+        let entries = self.scan_entries(entries)?;
+        *self.read_pos.lock().expect("read position lock") = Some(next);
+        Ok(entries)
+    }
+
+    fn scan_entries(&self, entries: Vec<HistoryEntry>) -> Result<Vec<Run>> {
         let cursor = self.db.get().cursor;
         let newest = entries.iter().map(|e| e.alert.fired_at).max();
         let Some(at) = cursor.at else {
@@ -432,7 +446,7 @@ impl Responder {
             return Ok(Vec::new());
         }
         let mut proposed = Vec::new();
-        for e in fresh.iter().rev() {
+        for e in fresh.iter() {
             let origin = (self.origins)(&e.alert.rule_id);
             for p in self
                 .playbooks

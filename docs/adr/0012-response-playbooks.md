@@ -23,7 +23,7 @@ A playbook can carry a `when` filter: rule ids, a rule origin prefix such as `si
 
 **Proposals expire.** A run nobody decides on within 7 days is marked `expired`, with that reason, so a noisy rule cannot pile up pending runs without limit.
 
-**Matching each alert once.** The responder reads the alert history, which `soc-detect` writes, and keeps a position: the newest `fired_at` it has seen, plus the ids at that instant. Each alert is matched once, across restarts. On first start, alerts already in the history get no proposals. If the history is empty, there is nothing to skip, so every alert that appears afterwards is matched, including one stamped just before the first scan. The history file is read on a blocking thread, off the async runtime. This keeps `soc-detect` free of response logic.
+**Matching each alert once.** The responder reads the alert history, which `soc-detect` writes, and keeps a position: the newest `fired_at` it has seen, plus the ids at that instant. Each alert is matched once, across restarts. On first start, alerts already in the history get no proposals. If the history is empty, there is nothing to skip, so every alert that appears afterwards is matched, including one stamped just before the first scan. The history file is read on a blocking thread, off the async runtime, and only from where the last scan stopped: `AlertHistory::read_since` returns the complete lines after a position and finishes the old file first when the history rotated in between. After a restart the first scan reads the file once; the saved cursor keeps alerts from being matched twice. This keeps `soc-detect` free of response logic.
 
 **Validated at start.** Playbook names must be unique. Each playbook needs at least one step, and every `notify` must name an existing channel. Steps with unknown actions are rejected when the config is read, so a typo cannot become an action nobody meant.
 
@@ -52,7 +52,7 @@ A playbook can carry a `when` filter: rule ids, a rule origin prefix such as `si
 
 **提议会过期。** 7 天内无人处理的运行会被标记为 `expired` 并注明原因，因此噪声较大的规则不会无限累积待批准的运行。
 
-**每条告警只匹配一次。** 响应器读取由 `soc-detect` 写入的告警历史，并记录一个位置：已看到的最新 `fired_at`，以及该时刻的告警 ID。每条告警只匹配一次，重启后也是如此。首次启动时，历史中已有的告警不会产生提议；如果历史为空，就没有需要跳过的内容，之后出现的每条告警都会被匹配，包括时间戳略早于首次扫描的告警。告警历史文件在阻塞线程中读取，不占用异步运行时。这样 `soc-detect` 中不需要任何响应逻辑。
+**每条告警只匹配一次。** 响应器读取由 `soc-detect` 写入的告警历史，并记录一个位置：已看到的最新 `fired_at`，以及该时刻的告警 ID。每条告警只匹配一次，重启后也是如此。首次启动时，历史中已有的告警不会产生提议；如果历史为空，就没有需要跳过的内容，之后出现的每条告警都会被匹配，包括时间戳略早于首次扫描的告警。告警历史文件在阻塞线程中读取，不占用异步运行时，并且只从上次扫描停止的位置读起：`AlertHistory::read_since` 返回某个位置之后的完整行，若期间发生过轮转，会先读完旧文件。重启后首次扫描会完整读取一次文件，已保存的游标保证告警不会被重复匹配。这样 `soc-detect` 中不需要任何响应逻辑。
 
 **启动时校验。** 剧本名称必须唯一；每个剧本至少有一个步骤，每个 `notify` 都必须指向已存在的通道。读取配置时会拒绝未知动作的步骤，因此拼写错误不会变成没人想要的动作。
 
