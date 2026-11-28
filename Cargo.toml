@@ -27,6 +27,7 @@ soc-cases = { path = "crates/soc-cases" }
 soc-pipes = { path = "crates/soc-pipes" }
 soc-investigate = { path = "crates/soc-investigate" }
 soc-respond = { path = "crates/soc-respond" }
+soc-script = { path = "crates/soc-script" }
 
 anyhow = "1"
 async-trait = "0.1"

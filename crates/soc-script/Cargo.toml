@@ -1,0 +1,16 @@
+[package]
+name = "soc-script"
+description = "Add-on scripts in sandboxed Luau: parsers and event transforms"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+soc-schema.workspace = true
+soc-ingest.workspace = true
+mlua = { version = "0.12", features = ["luau", "serde", "send"] }
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

@@ -36,16 +36,25 @@ pub struct Config {
     pub auth: AuthConfig,
     #[serde(default)]
     pub secrets: SecretsConfig,
-    /// VRL parsers (`[[parsers]]`); sources use them by name.
+    /// Parsers (`[[parsers]]`): VRL, Lua, or another parser plus
+    /// transforms. Sources use them by name.
     #[serde(default)]
     pub parsers: Vec<ParserConfig>,
+    /// Add-on scripts in sandboxed Luau (`[[scripts]]`), used by parsers.
+    #[serde(default)]
+    pub scripts: Vec<ScriptConfig>,
     /// Response playbooks (`[[playbooks]]`); every run waits for an analyst.
     #[serde(default)]
     pub playbooks: Vec<soc_respond::Playbook>,
 }
 
-/// A parser written in VRL. Give either `file` (relative to the working
-/// directory) or `source`.
+/// A parser, registered under `name`. Give exactly one of:
+/// - `file` (relative to the working directory) or `source`: a VRL program;
+/// - `script`: a `[[scripts]]` entry that defines `parse`;
+/// - `base`: another parser (built in, or listed earlier).
+///
+/// `transforms` (scripts that define `transform`) then run on each event,
+/// in order.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ParserConfig {
@@ -54,9 +63,43 @@ pub struct ParserConfig {
     pub file: Option<PathBuf>,
     #[serde(default)]
     pub source: Option<String>,
-    /// Stored in `source_type`; default `vrl:<name>`.
+    #[serde(default)]
+    pub script: Option<String>,
+    #[serde(default)]
+    pub base: Option<String>,
+    #[serde(default)]
+    pub transforms: Vec<String>,
+    /// Stored in `source_type`; default `vrl:<name>` or `lua:<script>`. Not
+    /// used with `base`, which keeps the base parser's.
     #[serde(default)]
     pub source_type: Option<String>,
+}
+
+/// A Lua (Luau) script, run in a sandbox with no file, network or
+/// environment access. Give `file` (relative to the working directory) or
+/// `source`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptConfig {
+    pub name: String,
+    #[serde(default)]
+    pub file: Option<PathBuf>,
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Time for one call, in milliseconds.
+    #[serde(default = "default_script_time_ms")]
+    pub time_ms: u64,
+    /// Memory for each of the script's Lua states, in MB.
+    #[serde(default = "default_script_memory_mb")]
+    pub memory_mb: usize,
+}
+
+fn default_script_time_ms() -> u64 {
+    100
+}
+
+fn default_script_memory_mb() -> usize {
+    32
 }
 
 /// The master key that encrypts the secret store and TOTP secrets.

@@ -46,6 +46,170 @@ pub trait Parser: Send + Sync {
     fn parse(&self, source_name: &str, record: &str) -> Result<Vec<Event>, ParseError>;
 }
 
+/// Changes or drops events after a parser made them (add-on scripts).
+pub trait Transform: Send + Sync {
+    fn name(&self) -> &str;
+
+    /// `None` drops the event.
+    fn transform(&self, event: Event) -> Result<Option<Event>, ParseError>;
+}
+
+/// A parser followed by transforms, registered under its own name. Sources
+/// use it like any parser, so they need no change for add-ons.
+pub struct TransformedParser {
+    base: Arc<dyn Parser>,
+    transforms: Vec<Arc<dyn Transform>>,
+}
+
+impl TransformedParser {
+    pub fn new(base: Arc<dyn Parser>, transforms: Vec<Arc<dyn Transform>>) -> Self {
+        Self { base, transforms }
+    }
+}
+
+impl Parser for TransformedParser {
+    fn source_type(&self) -> &'static str {
+        self.base.source_type()
+    }
+
+    fn parse(&self, source_name: &str, record: &str) -> Result<Vec<Event>, ParseError> {
+        let mut out = Vec::new();
+        'events: for mut e in self.base.parse(source_name, record)? {
+            for t in &self.transforms {
+                match t
+                    .transform(e)
+                    .map_err(|err| ParseError::new(format!("transform {}: {}", t.name(), err.0)))?
+                {
+                    Some(next) => e = next,
+                    None => continue 'events,
+                }
+            }
+            out.push(e);
+        }
+        Ok(out)
+    }
+}
+
+/// Fields the platform sets; a parser or transform cannot change them.
+pub const RESERVED_FIELDS: &[&str] = &[
+    "uid",
+    "received_time",
+    "source_name",
+    "source_type",
+    "category_uid",
+    "type_uid",
+];
+
+/// Builds an event from an object of fields named like the events table's
+/// columns, as a script produces it. Unknown and reserved fields go to
+/// `unmapped`; `time` must be RFC 3339 (default: now); `raw_data` defaults
+/// to the record.
+pub fn fields_to_event(
+    source_name: &str,
+    source_type: &str,
+    record: &str,
+    out: serde_json::Map<String, Value>,
+) -> Result<Event, ParseError> {
+    let time = match out.get("time") {
+        Some(v) => parse_time_field(v)?,
+        None => Utc::now(),
+    };
+    let base = Event::new(time, source_name, source_type);
+    let mut obj = match serde_json::to_value(&base).expect("event serializes") {
+        Value::Object(o) => o,
+        _ => unreachable!("an event serializes to an object"),
+    };
+    let mut extra = serde_json::Map::new();
+    for (k, v) in out {
+        if k == "time" || v.is_null() {
+            continue;
+        }
+        if RESERVED_FIELDS.contains(&k.as_str()) {
+            extra.insert(k, v);
+        } else if soc_schema::FIELDS.iter().any(|f| f.name == k) && k != "unmapped" {
+            obj.insert(k, v);
+        } else {
+            extra.insert(k, v);
+        }
+    }
+    if obj.get("raw_data").is_none_or(Value::is_null) {
+        obj.insert("raw_data".into(), Value::String(record.to_string()));
+    }
+    if !extra.is_empty() {
+        obj.insert("unmapped".into(), Value::Object(extra));
+    }
+    finish_event(obj)
+}
+
+/// Applies a transform's output to the event it was given. The output is
+/// the whole event as fields: reserved fields keep their values, a field
+/// left out or set to nil is cleared, unknown fields go to `unmapped`
+/// (merged with an `unmapped` object the output sets).
+pub fn apply_fields(
+    original: &Event,
+    out: serde_json::Map<String, Value>,
+) -> Result<Event, ParseError> {
+    let orig = match serde_json::to_value(original).expect("event serializes") {
+        Value::Object(o) => o,
+        _ => unreachable!("an event serializes to an object"),
+    };
+    let mut obj = serde_json::Map::new();
+    for k in RESERVED_FIELDS {
+        if let Some(v) = orig.get(*k) {
+            obj.insert((*k).to_string(), v.clone());
+        }
+    }
+    let mut unmapped = serde_json::Map::new();
+    for (k, v) in out {
+        if v.is_null() || RESERVED_FIELDS.contains(&k.as_str()) {
+            continue;
+        }
+        if k == "unmapped" {
+            match v {
+                Value::Object(m) => unmapped.extend(m),
+                other => {
+                    return Err(ParseError::new(format!(
+                        "unmapped must be a table, got {other}"
+                    )));
+                }
+            }
+        } else if k == "time" {
+            let t = parse_time_field(&v)?;
+            obj.insert(k, serde_json::to_value(t).expect("time serializes"));
+        } else if soc_schema::FIELDS.iter().any(|f| f.name == k) {
+            obj.insert(k, v);
+        } else {
+            unmapped.insert(k, v);
+        }
+    }
+    if !obj.contains_key("time") {
+        obj.insert("time".into(), orig["time"].clone());
+    }
+    if !unmapped.is_empty() {
+        obj.insert("unmapped".into(), Value::Object(unmapped));
+    }
+    finish_event(obj)
+}
+
+fn parse_time_field(v: &Value) -> Result<DateTime<Utc>, ParseError> {
+    match v {
+        Value::String(s) => DateTime::parse_from_rfc3339(s)
+            .map(|d| d.with_timezone(&Utc))
+            .map_err(|_| ParseError::new(format!("time {s:?} is not an RFC 3339 timestamp"))),
+        other => Err(ParseError::new(format!(
+            "time must be a timestamp, got {other}"
+        ))),
+    }
+}
+
+/// Deserializes and derives the class fields (`category_uid`, `type_uid`).
+fn finish_event(obj: serde_json::Map<String, Value>) -> Result<Event, ParseError> {
+    let e: Event = serde_json::from_value(Value::Object(obj))
+        .map_err(|e| ParseError::new(format!("a field has the wrong type: {e}")))?;
+    let (class, activity) = (e.class_uid, e.activity_id);
+    Ok(e.with_class(class, activity))
+}
+
 /// VRL parsers shipped with the platform: (name, source_type, program).
 pub const BUNDLED_VRL: &[(&str, &str, &str)] = &[(
     "nginx_access",
@@ -84,6 +248,10 @@ impl ParserRegistry {
 
     pub fn register(&mut self, name: &str, parser: impl Parser + 'static) {
         self.parsers.insert(name.to_string(), Arc::new(parser));
+    }
+
+    pub fn register_arc(&mut self, name: &str, parser: Arc<dyn Parser>) {
+        self.parsers.insert(name.to_string(), parser);
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn Parser>> {

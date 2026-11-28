@@ -35,6 +35,7 @@ An open-source security operations platform written in Rust: a SIEM first, growi
 | `soc-investigate` | AI investigation agent: read-only queries step by step, then a report |
 | `soc-respond` | Response playbooks: proposed on alerts, run only after an analyst approves |
 | `soc-agent` | Collection agent: follows log files on a host and sends them to HTTP sources |
+| `soc-script` | Add-on scripts in sandboxed Luau: parsers and event transforms |
 | `soc-notify` | `Notifier` trait; webhook (HMAC-signed) and email channels |
 | `soc-auth` | Local accounts: Argon2id passwords, TOTP MFA, recovery codes, sessions, roles |
 | `soc-secrets` | `Secrets` trait; master key and encrypted secret store (XChaCha20-Poly1305) |
@@ -243,6 +244,29 @@ Delivery is at least once: the server answers only after the events are in its w
 
 The positions of files that were let go are kept for seven days, across restarts, in case a file comes back. To tell a returning file from a new file that reuses a deleted file's inode, the agent compares creation times. On file systems that do not report one (some NFS mounts, older kernels), only the file's length is checked, so a new file that gets the old inode and is at least as long could start at the old position. On such hosts, make the patterns match rotated names until the files are deleted (`access.log*`), so the agent sees the deletion and forgets the position; files deleted while the agent is stopped can still leave one behind.
 
+### Add-ons: Lua scripts
+
+Lua scripts parse log formats nothing else reads, and enrich, tag or drop events after any parser. They run inside the server in Luau's sandbox: no files, network, environment or module loading, with a time limit per call and a memory limit. A script defines `parse(record, data)`, `transform(event)`, or both; `content/scripts/` has an example of each.
+
+```toml
+[[scripts]]
+name = "tag_admins"
+file = "content/scripts/tag_admins.lua"
+# time_ms = 100      # per call
+# memory_mb = 32     # per Lua state
+
+[[parsers]]                     # cloudtrail, then the script, under a new name
+name = "cloudtrail_tagged"
+base = "cloudtrail"
+transforms = ["tag_admins"]
+
+[[parsers]]                     # a parser written in Lua
+name = "kv_auth"
+script = "kv_auth"              # a [[scripts]] entry that defines parse()
+```
+
+Sources then use `parser = "cloudtrail_tagged"`. Try a parser on sample lines with `soc-server parser test cloudtrail_tagged samples.json --config soc.toml`. A record a script fails on (an error, too slow, too much memory) goes to the dead-letter queue. Running programs in other languages (Python first) as response steps is next. See ADR 0015.
+
 ### Phase 1 status
 
 | Item | Status |
@@ -284,7 +308,8 @@ The positions of files that were let go are kept for seven days, across restarts
 | Item | Status |
 |---|---|
 | Filter mode: Discover page with KQL-style queries, filter pills, field values | Done |
-| Add-ons, public release | Next |
+| Add-ons: Lua scripts (parsers, transforms) in a sandbox | Done |
+| Add-ons: external programs (Python) as response steps; public release | Next |
 
 ### Roadmap
 
@@ -330,6 +355,7 @@ Server crates: AGPL-3.0. `soc-schema` (the SDK contract): Apache-2.0. Add-ons fo
 | `soc-investigate` | AI 调查代理：逐步运行只读查询，然后给出报告 |
 | `soc-respond` | 响应剧本：针对告警提议，经分析员批准后才执行 |
 | `soc-agent` | 采集代理：在主机上跟踪日志文件并发送到 HTTP 数据源 |
+| `soc-script` | 在 Luau 沙箱中运行的附加脚本：解析器和事件转换 |
 | `soc-notify` | `Notifier` trait；Webhook（HMAC 签名）与邮件通道 |
 | `soc-auth` | 本地账号：Argon2id 密码、TOTP 多因素登录、恢复码、会话、角色 |
 | `soc-secrets` | `Secrets` trait；主密钥与加密密钥存储（XChaCha20-Poly1305） |
@@ -464,6 +490,29 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 已释放文件的位置会保留七天（重启后仍保留），以防文件再次出现。为了区分重新出现的文件和复用了已删除文件 inode 的新文件，代理会比较文件的创建时间。在不提供创建时间的文件系统上（部分 NFS 挂载、较旧的内核），只能比较文件长度，因此得到旧 inode 且长度不小于旧位置的新文件可能会从旧位置开始读取。在这类主机上，模式应在文件被删除之前一直匹配其轮转后的名称（如 `access.log*`），这样代理能看到删除并清除位置；代理停止期间被删除的文件仍可能留下位置记录。
 
+### 附加组件：Lua 脚本
+
+Lua 脚本可以解析其他解析器读不了的日志格式，也可以在任意解析器之后丰富、标记或丢弃事件。脚本在服务端内的 Luau 沙箱中运行：不能访问文件、网络、环境变量，也不能加载模块，每次调用有时间限制，并有内存限制。脚本定义 `parse(record, data)`、`transform(event)` 或两者都定义；`content/scripts/` 中各有一个示例。
+
+```toml
+[[scripts]]
+name = "tag_admins"
+file = "content/scripts/tag_admins.lua"
+# time_ms = 100      # 每次调用
+# memory_mb = 32     # 每个 Lua 状态
+
+[[parsers]]                     # 先用 cloudtrail 解析，再执行脚本，注册为新名称
+name = "cloudtrail_tagged"
+base = "cloudtrail"
+transforms = ["tag_admins"]
+
+[[parsers]]                     # 用 Lua 编写的解析器
+name = "kv_auth"
+script = "kv_auth"              # 定义了 parse() 的 [[scripts]] 条目
+```
+
+数据源随后使用 `parser = "cloudtrail_tagged"`。可以用样例行测试解析器：`soc-server parser test cloudtrail_tagged samples.json --config soc.toml`。脚本处理失败的记录（出错、超时或内存超限）会进入死信队列。下一步是把其他语言（首先是 Python）编写的程序作为响应步骤运行。详见 ADR 0015。
+
 ### 第一阶段进度
 
 | 项目 | 状态 |
@@ -505,7 +554,8 @@ cargo run -p soc-server -- --config config/soc.example.toml
 | 项目 | 状态 |
 |---|---|
 | 筛选模式：浏览页面，支持类 KQL 查询、筛选标签、字段取值 | 已完成 |
-| 附加组件、公开发布 | 下一步 |
+| 附加组件：沙箱中的 Lua 脚本（解析器、转换） | 已完成 |
+| 附加组件：外部程序（Python）作为响应步骤；公开发布 | 下一步 |
 
 ### 路线图
 
