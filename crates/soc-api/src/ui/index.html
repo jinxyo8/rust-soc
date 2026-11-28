@@ -618,7 +618,7 @@ async function loadSummary() {
   } catch (_) {}
 }
 
-let picked = new Set(), current = null;
+let picked = new Set(), current = null, runPoll = null;
 // ---- Responses / 响应 ----
 const RUN_STATUS = { pending: "awaiting approval / 待批准", running: "running / 运行中", done: "done / 完成", failed: "failed / 失败", rejected: "rejected / 已拒绝", expired: "expired / 已过期" };
 
@@ -631,8 +631,10 @@ async function drawResponses(box, alertId) {
   h("strong", {}, box, "Responses / 响应");
   const ul = h("ul", { class: "timeline" }, box);
   // A run with a slow step comes back as running: look again until it ends.
+  // One timer at a time, however often the alert is redrawn.
+  clearTimeout(runPoll);
   if (runs.some((r) => r.status === "running")) {
-    setTimeout(() => { if (current === alertId) showAlert(alertId); }, 3000);
+    runPoll = setTimeout(() => { if (current === alertId) showAlert(alertId); }, 3000);
   }
   for (const r of runs) {
     const li = h("li", {}, ul);

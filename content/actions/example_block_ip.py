@@ -38,11 +38,11 @@ what it would block. Replace `block()` with your firewall's API.
 
 Source addresses in logs can be forged (UDP syslog, X-Forwarded-For), and
 the plan an analyst approves shows the column, not the addresses. So it never
-blocks private, loopback, link-local, multicast, reserved or unspecified
-addresses, nor any address in the `allow` param (comma-separated addresses or
+blocks private, loopback, link-local, multicast, reserved, unspecified or other
+addresses that are not globally routable (such as 100.64.0.0/10), nor any address in the `allow` param (comma-separated addresses or
 networks, e.g. "198.51.100.0/24, 203.0.113.10"): list the SOC's own hosts there.
 日志中的源地址可能被伪造（UDP syslog、X-Forwarded-For），而分析员批准的执行计划只显示列名，
-不显示地址。因此本示例从不封禁私有、回环、链路本地、组播、保留或未指定地址，也不封禁 `allow`
+不显示地址。因此本示例从不封禁私有、回环、链路本地、组播、保留、未指定地址以及其他非全局可路由地址（如 100.64.0.0/10），也不封禁 `allow`
 参数中的地址（逗号分隔的地址或网段，例如 "198.51.100.0/24, 203.0.113.10"）：请把 SOC 自己的主机列在这里。
 """
 
@@ -66,6 +66,11 @@ def never_block(ip, allow):
     for kind in ("loopback", "link_local", "multicast", "unspecified", "reserved", "private"):
         if getattr(ip, "is_" + kind):
             return kind.replace("_", "-")
+    # Any other special-purpose range, e.g. 100.64.0.0/10 (carrier NAT,
+    # Tailscale), is not globally routable either.
+    # 其他特殊用途地址段（例如 100.64.0.0/10：运营商 NAT、Tailscale）同样不是全局可路由地址。
+    if not ip.is_global:
+        return "not global"
     return None
 
 
