@@ -135,6 +135,11 @@
       <button id="ask">Ask / 提问</button>
     </div>
     <div class="muted">The AI writes SQL. Review or edit it, then run it. / AI 生成 SQL，请检查或修改后再执行。</div>
+    <div class="tabs" id="modetabs">
+      <button id="modesql" class="on">SQL</button>
+      <button id="modepipe">Pipe / 管道</button>
+      <span class="muted" id="modehelp" style="margin-left:8px"></span>
+    </div>
     <textarea id="sql" spellcheck="false">SELECT time, source_type, actor_user_name, api_operation, src_endpoint_ip, message
 FROM events
 WHERE time > now() - INTERVAL '1 hour'
@@ -147,6 +152,7 @@ LIMIT 100</textarea>
       <span id="status" class="muted"></span>
     </div>
     <div id="error" class="err"></div>
+    <details id="compiled" hidden><summary class="muted">Compiled SQL / 编译后的 SQL</summary><pre class="sql" id="compiledsql"></pre><button id="editsql" class="secondary">Edit as SQL / 作为 SQL 编辑</button></details>
     <div class="tabs" id="tabs" hidden>
       <button id="tabchart" class="on">Chart / 图表</button>
       <button id="tabtable">Table / 表格</button>
@@ -461,14 +467,39 @@ window.addEventListener("resize", () => { if (lastOut && !$("chart").hidden) dra
 
 $("ask").onclick = async () => {
   showError(); $("status").textContent = "Asking… / 生成中…";
-  try { const r = await api("POST", "/ask", { question: $("question").value }); $("sql").value = r.sql; $("status").textContent = "SQL ready, review and run / SQL 已生成"; }
+  try { const r = await api("POST", "/ask", { question: $("question").value }); setMode("sql"); $("sql").value = r.sql; $("status").textContent = "SQL ready, review and run / SQL 已生成"; }
   catch (e) { showError(e); $("status").textContent = ""; }
 };
 $("question").addEventListener("keydown", (e) => { if (e.key === "Enter") $("ask").click(); });
 
+// SQL or pipe mode; each keeps its own text.
+let mode = "sql";
+const texts = { sql: "", pipe: "sourcetype=aws:cloudtrail earliest=-24h | stats count by api_operation | sort -count | head 10" };
+function setMode(m) {
+  if (m === mode) return;
+  texts[mode] = $("sql").value; mode = m; $("sql").value = texts[m];
+  $("modesql").classList.toggle("on", m === "sql"); $("modepipe").classList.toggle("on", m === "pipe");
+  $("modehelp").textContent = m === "pipe" ? "search | where | eval | stats | timechart | top | rare | sort | head | fields | table | rename | dedup" : "";
+  show("compiled", false);
+}
+$("modesql").onclick = () => setMode("sql");
+$("modepipe").onclick = () => setMode("pipe");
+$("editsql").onclick = () => { const q = $("compiledsql").textContent; setMode("sql"); $("sql").value = q; };
+$("sql").addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); $("run").click(); } });
+
+/// The SQL for what is in the editor: as written, or compiled from the pipe.
+async function currentSql() {
+  if (mode === "sql") return $("sql").value;
+  return (await api("POST", "/query/pipe/check", { pipe: $("sql").value })).sql;
+}
+
 $("run").onclick = async () => {
   showError(); $("status").textContent = "Running… / 执行中…";
-  try { render(await api("POST", "/query", { sql: $("sql").value })); }
+  try {
+    const out = mode === "pipe" ? await api("POST", "/query/pipe", { pipe: $("sql").value }) : await api("POST", "/query", { sql: $("sql").value });
+    if (mode === "pipe") { $("compiledsql").textContent = out.query.sql; show("compiled", true); }
+    render(out);
+  }
   catch (e) { showError(e); $("status").textContent = ""; }
 };
 
@@ -476,7 +507,7 @@ $("save").onclick = async () => {
   const name = prompt("Name / 名称");
   if (!name) return;
   showError();
-  try { await api("POST", "/saved-searches", { name, sql: $("sql").value }); loadSaved(); }
+  try { await api("POST", "/saved-searches", { name, sql: await currentSql() }); loadSaved(); }
   catch (e) { showError(e); }
 };
 
@@ -487,7 +518,7 @@ async function loadSaved() {
     ul.replaceChildren();
     for (const s of items) {
       const li = document.createElement("li");
-      const a = document.createElement("a"); a.textContent = s.name; a.title = s.sql; a.onclick = () => { $("sql").value = s.sql; };
+      const a = document.createElement("a"); a.textContent = s.name; a.title = s.sql; a.onclick = () => { setMode("sql"); $("sql").value = s.sql; };
       const del = document.createElement("button"); del.className = "secondary"; del.textContent = "×";
       del.onclick = async () => { await api("DELETE", "/saved-searches/" + s.id).catch(showError); loadSaved(); };
       li.append(a, del); ul.appendChild(li);
@@ -807,7 +838,7 @@ $("todash").onclick = async () => {
     if (!name) return;
     const title = (prompt("Panel title / 面板标题") || "").trim();
     if (!title) return;
-    const panel = { title, sql: $("sql").value };
+    const panel = { title, sql: await currentSql() };
     const d = mine.find((x) => x.name === name);
     const saved = d ? await saveDashboard(d, [...d.panels, panel]) : await api("POST", "/dashboards", { name, panels: [panel] });
     $("status").textContent = "Added to " + saved.name + " / 已添加";

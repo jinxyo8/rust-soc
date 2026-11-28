@@ -7,6 +7,8 @@
 //! | GET | `/api/v1/catalog` | Tables, fields and backend functions |
 //! | POST | `/api/v1/query` | Check and run SQL `{ "sql": ... }` |
 //! | POST | `/api/v1/query/check` | Check SQL without running it |
+//! | POST | `/api/v1/query/pipe` | Compile a piped search `{ "pipe": ... }` to SQL, check and run it |
+//! | POST | `/api/v1/query/pipe/check` | Compile and check a piped search without running it |
 //! | POST | `/api/v1/ask` | Question to SQL `{ "question": ... }`; does not run it |
 //! | GET/POST | `/api/v1/saved-searches` | List or save a search (SQL only) |
 //! | DELETE | `/api/v1/saved-searches/{id}` | Delete a saved search |
@@ -110,6 +112,8 @@ pub fn router(state: AppState) -> Router {
         .route("/catalog", get(catalog))
         .route("/query", post(run_query))
         .route("/query/check", post(check_query))
+        .route("/query/pipe", post(run_pipe))
+        .route("/query/pipe/check", post(check_pipe))
         .route("/saved-searches", get(list_saved))
         .merge(alerts::read_routes())
         .merge(cases::read_routes())
@@ -174,6 +178,7 @@ async fn catalog(State(s): State<AppState>) -> Json<Value> {
         "schema_version": soc_schema::SCHEMA_VERSION,
         "tables": [{ "name": soc_schema::EVENTS_TABLE, "fields": s.engine.catalog().fields() }],
         "functions": s.engine.catalog().functions(),
+        "pipe_commands": soc_pipes::COMMANDS.iter().map(|(usage, what)| json!({ "usage": usage, "description": what })).collect::<Vec<_>>(),
         "ai_enabled": s.ask.is_some(),
     }))
 }
@@ -199,6 +204,39 @@ async fn run_query(
 
 async fn check_query(State(s): State<AppState>, Json(b): Json<SqlBody>) -> ApiResult<Value> {
     let q = s.engine.check(&b.sql).await?;
+    Ok(Json(serde_json::to_value(q).expect("query serializes")))
+}
+
+#[derive(Deserialize)]
+struct PipeBody {
+    pipe: String,
+}
+
+fn pipe_frontend() -> soc_pipes::PipeFrontend {
+    soc_pipes::PipeFrontend {
+        options: Default::default(),
+    }
+}
+
+/// The output carries the compiled SQL in `query.sql`, so it can be saved or
+/// edited as SQL.
+async fn run_pipe(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Json(b): Json<PipeBody>,
+) -> ApiResult<Value> {
+    let out = s.engine.run_frontend(&pipe_frontend(), &b.pipe).await;
+    s.audit.record(
+        "query",
+        Some(&p.username),
+        json!({ "pipe": b.pipe, "sql": out.as_ref().ok().map(|o| o.query.sql.clone()), "ok": out.is_ok() }),
+    );
+    Ok(Json(serde_json::to_value(out?).expect("output serializes")))
+}
+
+async fn check_pipe(State(s): State<AppState>, Json(b): Json<PipeBody>) -> ApiResult<Value> {
+    use soc_query::QueryFrontend;
+    let q = pipe_frontend().to_sql(&b.pipe, &s.engine).await?;
     Ok(Json(serde_json::to_value(q).expect("query serializes")))
 }
 

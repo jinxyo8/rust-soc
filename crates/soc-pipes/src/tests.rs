@@ -1,0 +1,319 @@
+use std::sync::Arc;
+
+use chrono::{Duration, Utc};
+use serde_json::Value;
+use soc_query::QueryEngine;
+use soc_schema::Event;
+use soc_store::Store;
+
+use super::*;
+
+fn sql(p: &str) -> String {
+    compile(p, &Options::default()).unwrap_or_else(|e| panic!("{p}: {e}"))
+}
+
+fn fails(p: &str) -> String {
+    compile(p, &Options::default()).expect_err(p).0
+}
+
+#[test]
+fn search_terms_compile_to_predicates() {
+    let s = sql("sourcetype=aws:cloudtrail user=Root* NOT src=10.0.0.1 status>=400 earliest=-7d");
+    assert!(
+        s.contains("\"time\" >= now() - INTERVAL '604800 seconds'"),
+        "{s}"
+    );
+    assert!(
+        s.contains("lower(\"source_type\") = 'aws:cloudtrail'"),
+        "{s}"
+    );
+    assert!(
+        s.contains("lower(\"actor_user_name\") LIKE 'root%' ESCAPE '\\'"),
+        "{s}"
+    );
+    assert!(
+        s.contains("NOT COALESCE(lower(\"src_endpoint_ip\") = '10.0.0.1', FALSE)"),
+        "{s}"
+    );
+    assert!(s.contains("\"http_response_code\" >= 400"), "{s}");
+    let s = sql("(user=a OR user=b) \"failed password\" latest=-1h");
+    assert!(
+        s.contains("(lower(\"actor_user_name\") = 'a' OR lower(\"actor_user_name\") = 'b')"),
+        "{s}"
+    );
+    assert!(
+        s.contains("lower(\"message\") LIKE '%failed password%'"),
+        "{s}"
+    );
+    assert!(
+        s.contains("\"time\" < now() - INTERVAL '3600 seconds'"),
+        "{s}"
+    );
+    let ft = compile(
+        "error",
+        &Options {
+            full_text: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        ft.contains("matches_term(lower(\"message\"), 'error')"),
+        "{ft}"
+    );
+    // Quotes in values cannot break out of the literal.
+    let s = sql("user=\"o'brien\"");
+    assert!(s.contains("= 'o''brien'"), "{s}");
+    assert!(sql("user=*").contains("\"actor_user_name\" IS NOT NULL"));
+    assert!(!sql("*").contains("LIKE"), "* alone is no filter");
+}
+
+#[test]
+fn errors_are_clear() {
+    assert!(fails("bogus=1").contains("unknown field `bogus`"));
+    assert!(fails("status=abc").contains("is a number"));
+    assert!(fails("earliest=yesterday").contains("not a time"));
+    assert!(fails("* | frobnicate").contains("unknown command `frobnicate`"));
+    assert!(fails("* | stats sum").contains("needs a field"));
+    assert!(fails("* | stats count by nope").contains("unknown field `nope`"));
+    assert!(fails("* | where nope > 1").contains("unknown field `nope`"));
+    assert!(fails("* | where 1 = (SELECT 1)").contains("subqueries"));
+    assert!(fails("* | where a = 1; DROP TABLE events").contains("unexpected"));
+    assert!(fails("* | eval 1x = 2").contains("not a valid name"));
+    assert!(fails("* | stats count | timechart count").contains("needs the `time` field"));
+    assert!(fails("user=\"open").contains("quote"));
+    assert!(fails("(user=a").contains("parentheses"));
+    assert!(fails("* | | head").contains("empty command"));
+}
+
+#[test]
+fn pipes_nest_selects_and_keep_order() {
+    let s = sql("* | where http_response_code >= 400 | fields time, src | head 5");
+    assert!(
+        s.starts_with("SELECT \"time\", \"src_endpoint_ip\" FROM (SELECT"),
+        "{s}"
+    );
+    assert!(s.ends_with("ORDER BY \"time\" DESC LIMIT 5"), "{s}");
+    let s = sql(
+        "* | stats count dc(user) as users by src | sort -count | rename src_endpoint_ip as ip",
+    );
+    assert!(
+        s.contains("count(DISTINCT \"actor_user_name\") AS \"users\""),
+        "{s}"
+    );
+    assert!(s.ends_with("ORDER BY \"count\" DESC"), "{s}");
+    assert!(s.contains("\"src_endpoint_ip\" AS \"ip\""), "{s}");
+    let s = sql("earliest=-1h | timechart count by sourcetype");
+    assert!(
+        s.contains("date_bin(INTERVAL '1 minutes', \"time\")"),
+        "{s}"
+    );
+    let s = sql("* | timechart span=15m count");
+    assert!(s.contains("INTERVAL '15 minutes'"), "{s}");
+    // `||` is concatenation, not a pipe.
+    let s = sql("* | eval who = actor_user_name || '@' || src_endpoint_ip | table who");
+    assert!(
+        s.contains("\"actor_user_name\" || '@' || \"src_endpoint_ip\" AS \"who\""),
+        "{s}"
+    );
+}
+
+fn events() -> Vec<Event> {
+    let now = Utc::now();
+    let mut out = Vec::new();
+    let rows = [
+        (
+            "aws:cloudtrail",
+            "root",
+            "203.0.113.9",
+            None,
+            "ConsoleLogin by root",
+        ),
+        (
+            "aws:cloudtrail",
+            "alice",
+            "203.0.113.9",
+            None,
+            "CreateAccessKey by alice",
+        ),
+        (
+            "aws:cloudtrail",
+            "alice",
+            "198.51.100.4",
+            None,
+            "ListBuckets by alice",
+        ),
+        (
+            "nginx:access",
+            "",
+            "198.51.100.7",
+            Some(404),
+            "GET /.env 404",
+        ),
+        (
+            "nginx:access",
+            "",
+            "198.51.100.7",
+            Some(404),
+            "GET /.git/config 404",
+        ),
+        ("nginx:access", "", "192.0.2.1", Some(200), "GET / 200"),
+        (
+            "syslog",
+            "bob",
+            "192.0.2.50",
+            None,
+            "Failed password for bob from 192.0.2.50",
+        ),
+    ];
+    for (i, (st, user, ip, code, msg)) in rows.into_iter().enumerate() {
+        let mut e = Event::new(now - Duration::minutes(i as i64 * 5), "t", st);
+        e.actor_user_name = (!user.is_empty()).then(|| user.to_string());
+        e.src_endpoint_ip = Some(ip.to_string());
+        e.http_response_code = code;
+        e.message = Some(msg.to_string());
+        out.push(e);
+    }
+    // One old event, outside the default 24 hours.
+    let mut old = Event::new(now - Duration::days(3), "t", "syslog");
+    old.actor_user_name = Some("root".into());
+    old.message = Some("old".into());
+    out.push(old);
+    out
+}
+
+/// Each pipe with its expected rows (as JSON).
+fn cases() -> Vec<(&'static str, Value)> {
+    use serde_json::json;
+    vec![
+        (
+            "user=root | fields user | rename actor_user_name as who",
+            json!([["root"]]),
+        ),
+        ("user=root earliest=-7d | stats count", json!([[2]])),
+        (
+            "sourcetype=nginx* status>=400 | stats count by src",
+            json!([["198.51.100.7", 2]]),
+        ),
+        ("\"failed password\" | table user", json!([["bob"]])),
+        (
+            "* | top limit=2 sourcetype",
+            json!([["aws:cloudtrail", 3, 42.86], ["nginx:access", 3, 42.86]]),
+        ),
+        ("* | rare limit=1 sourcetype", json!([["syslog", 1, 14.29]])),
+        (
+            "sourcetype=aws:cloudtrail | stats dc(src) as ips, count by user | sort -count",
+            json!([["alice", 2, 2], ["root", 1, 1]]),
+        ),
+        (
+            "* | where http_response_code = 404 OR actor_user_name = 'bob' | stats count",
+            json!([[3]]),
+        ),
+        (
+            "* | eval long = length(message) > 15 | where long | stats count",
+            json!([[5]]),
+        ),
+        (
+            "sourcetype=nginx:access | dedup src | sort src | table src",
+            json!([["192.0.2.1"], ["198.51.100.7"]]),
+        ),
+        (
+            "* | sort 2 -time | table message",
+            json!([["ConsoleLogin by root"], ["CreateAccessKey by alice"]]),
+        ),
+        (
+            "* | head 1 | table message",
+            json!([["ConsoleLogin by root"]]),
+        ),
+        (
+            "user=alice NOT ListBuckets | table message",
+            json!([["CreateAccessKey by alice"]]),
+        ),
+        (
+            "* | timechart span=1d count | stats sum(count) as total",
+            json!([[7]]),
+        ),
+    ]
+}
+
+async fn assert_cases(engine: &QueryEngine) {
+    let full_text = engine.catalog().has_function("matches_term");
+    let front = PipeFrontend {
+        options: Options::default(),
+    };
+    let mut wrong = Vec::new();
+    for (pipe, want) in cases() {
+        match engine.run_frontend(&front, pipe).await {
+            Ok(out) => {
+                let got = serde_json::to_value(&out.result.rows).unwrap();
+                if got != want {
+                    wrong.push(format!(
+                        "{pipe}\n  got  {got}\n  want {want}\n  sql  {}",
+                        out.query.sql
+                    ));
+                }
+            }
+            Err(e) => wrong.push(format!(
+                "{pipe}: {e}\n  sql {:?}",
+                compile(
+                    pipe,
+                    &Options {
+                        full_text,
+                        ..Default::default()
+                    }
+                )
+            )),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test]
+async fn pipes_run_on_the_local_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(soc_store::local::LocalStore::new(dir.path().join("store")));
+    store.init().await.unwrap();
+    store
+        .write(soc_schema::to_record_batch(&events()).unwrap())
+        .await
+        .unwrap();
+    assert_cases(&QueryEngine::new(store, Default::default())).await;
+}
+
+/// The same against a real GreptimeDB when `SOC_GREPTIME_URL` is set.
+#[tokio::test]
+async fn pipes_run_on_greptime() {
+    use soc_store::greptime::{GreptimeConfig, GreptimeStore};
+    let Ok(url) = std::env::var("SOC_GREPTIME_URL") else {
+        eprintln!("SOC_GREPTIME_URL not set; skipping");
+        return;
+    };
+    let db = format!("soc_pipes_{}", std::process::id());
+    let admin = GreptimeStore::new(GreptimeConfig {
+        url: url.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    admin
+        .query(&format!("CREATE DATABASE IF NOT EXISTS {db}"), 1)
+        .await
+        .unwrap();
+    let store = Arc::new(
+        GreptimeStore::new(GreptimeConfig {
+            url,
+            database: db.clone(),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    store.init().await.unwrap();
+    store
+        .write(soc_schema::to_record_batch(&events()).unwrap())
+        .await
+        .unwrap();
+    assert_cases(&QueryEngine::new(store, Default::default())).await;
+    admin
+        .query(&format!("DROP DATABASE {db}"), 1)
+        .await
+        .unwrap();
+}

@@ -1149,3 +1149,75 @@ async fn dashboards_run_panels_and_builtins_are_read_only() {
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn piped_searches_compile_check_and_run() {
+    let f = fixture(None).await;
+    let now = chrono::Utc::now();
+    let mut events = Vec::new();
+    for (i, user) in ["root", "alice", "alice"].iter().enumerate() {
+        let mut e = soc_schema::Event::new(
+            now - chrono::Duration::minutes(i as i64),
+            "t",
+            "aws:cloudtrail",
+        );
+        e.actor_user_name = Some(user.to_string());
+        events.push(e);
+    }
+    f.store
+        .write(soc_schema::to_record_batch(&events).unwrap())
+        .await
+        .unwrap();
+    let (s, out) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/query/pipe",
+        Some(json!({"pipe": "sourcetype=aws:cloudtrail | stats count by user | sort -count"})),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    assert_eq!(out["rows"], json!([["alice", 2], ["root", 1]]));
+    assert!(
+        out["query"]["sql"].as_str().unwrap().starts_with("SELECT"),
+        "{out}"
+    );
+    let (s, q) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/query/pipe/check",
+        Some(json!({"pipe": "user=root | head 1"})),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(q["sql"].as_str().unwrap().contains("LIMIT 1"));
+    let (s, e) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/query/pipe",
+        Some(json!({"pipe": "* | nonsense"})),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(
+        e["error"].as_str().unwrap().contains("unknown command"),
+        "{e}"
+    );
+    let (s, e) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/query/pipe",
+        Some(json!({"pipe": "earliest=-400d"})),
+        None,
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::BAD_REQUEST,
+        "the range limit still applies: {e}"
+    );
+    let (_, c) = call(&f.app, Method::GET, "/api/v1/catalog", None, None).await;
+    assert!(c["pipe_commands"].as_array().unwrap().len() >= 10);
+}

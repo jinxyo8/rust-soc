@@ -4355,6 +4355,7 @@ dependencies = [
  "soc-detect",
  "soc-ingest",
  "soc-notify",
+ "soc-pipes",
  "soc-query",
  "soc-schema",
  "soc-secrets",
@@ -4483,6 +4484,22 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+]
+
+[[package]]
+name = "soc-pipes"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "serde_json",
+ "soc-query",
+ "soc-schema",
+ "soc-store",
+ "sqlparser",
+ "tempfile",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]
