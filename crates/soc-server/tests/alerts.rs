@@ -231,5 +231,48 @@ steps = [{{ action = "open_case", title = "Root: {{rule_name}}" }}]
     assert_eq!(t["would_fire"], false, "{t}");
     assert_eq!(seen.lock().unwrap().len(), 1);
 
+    // Approving runs the steps, and the audit log gets both records: the
+    // approval with its plan, then the outcome with each step's result.
+    let run_id = runs[0]["id"].as_str().unwrap();
+    let r = http
+        .post(format!("{base}/api/v1/responses/{run_id}/approve"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let run: Value = r.json().await.unwrap();
+    assert_eq!(run["status"], "done", "{run}");
+    let cases: Value = http
+        .get(format!("{base}/api/v1/cases"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cases[0]["title"], "Root: Root login failures", "{cases}");
+    let audit: Vec<Value> = std::fs::read_to_string(dir.path().join("audit.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let entry = |action: &str| {
+        let found: Vec<&Value> = audit.iter().filter(|e| e["action"] == action).collect();
+        assert_eq!(found.len(), 1, "one {action} record: {audit:?}");
+        found[0].clone()
+    };
+    let approved = entry("response.approve");
+    let finished = entry("response.finished");
+    for e in [&approved, &finished] {
+        assert_eq!(e["detail"]["id"], run_id);
+        assert_eq!(e["detail"]["playbook"], "root-case");
+        assert_eq!(e["user"], run["decided_by"]);
+    }
+    assert_eq!(approved["detail"]["plan"], run["plan"]);
+    assert_eq!(finished["detail"]["status"], "done");
+    assert_eq!(finished["detail"]["results"], run["results"]);
+    let pos = |action: &str| audit.iter().position(|e| e["action"] == action).unwrap();
+    assert!(pos("response.approve") < pos("response.finished"));
+
     server.stop().await;
 }
