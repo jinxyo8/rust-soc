@@ -352,6 +352,11 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         Some(&cfg.data_dir),
     )
     .context("checking [[playbooks]]")?
+    .with_actions(cfg.actions.clone(), {
+        let secrets = secrets.clone();
+        move |name| soc_secrets::Secrets::get(secrets.as_ref(), name)
+    })
+    .context("checking [[actions]]")?
     .with_origins({
         let alerts = alerts.clone();
         move |rule_id| alerts.get(rule_id).ok().and_then(|v| v.rule.origin)

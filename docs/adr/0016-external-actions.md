@@ -1,0 +1,39 @@
+# ADR 0016: External programs as response steps / 外部程序作为响应步骤
+
+Status: accepted, 2026-11-28
+
+## English
+
+**What.** A playbook step `{ action = "run", name = "...", params = { ... } }` starts an external program, written in Python or any other language, that an admin listed in `[[actions]]`. This is how responses reach outside systems: firewalls, identity providers, EDR, ticketing. It is the third add-on path in ADR 0015, next to Rust crates and Lua scripts.
+
+**Why a separate process.** Integrations use vendor SDKs, make network calls and are often written by the people who run the SOC, usually in Python. Python cannot be sandboxed inside the server, and an SDK's dependencies do not belong in it. A separate process has its own runtime and its own failures, and the server can stop it. It also keeps the server's address space and secrets out of reach.
+
+**Only what an admin listed, only after approval.** Programs are listed in the server config with an exact `command` (program and arguments, no shell). Playbooks name them, and the server refuses to start if a `run` step names an unknown action. A `run` step goes through the same approval as every other step (ADR 0012). The plan an analyst approves shows the command and the filled-in params, and the approval and outcome go to the audit log.
+
+**The contract.**
+- **stdin:** one JSON object with `run_id`, `playbook`, `approved_by`, `params` (step params with `{rule_name}` and the other placeholders filled) and `alert` (the fired alert, with its columns and rows).
+- **Environment:** empty except `PATH`, `SOC_RUN_ID`, `SOC_PLAYBOOK`, the action's `env`, and the `secrets` it names. Secrets are read from the secret store, or the environment, at run time. One that is not set is left out and logged, so a dry run works without it. Nothing else from the server's environment is passed: not the master key, not API keys.
+- **Result:** exit code 0 is success. Stdout becomes the step's detail: a JSON object's `detail` field (with `"ok": false` to report a failure), or the text itself. On failure, the end of stderr is shown. Details are capped at 2,000 characters, and at most 64 KB of each stream is read.
+- **Time:** `timeout_secs` (default 30, at most 600). The program runs in its own process group. On timeout, and after it exits, the whole group is killed, so a program cannot leave work running behind it.
+
+A failed step stops the run, like any other step. Steps run while the approval request waits, so long tasks should hand off to their own system and return.
+
+**Not included.** Retrying a failed program, running steps in parallel, and passing data from one step to the next. A program's result is text for the analyst; it is not parsed into events.
+
+## 中文
+
+**内容。** 剧本步骤 `{ action = "run", name = "...", params = { ... } }` 会启动一个外部程序。程序可用 Python 或任何其他语言编写，由管理员在 `[[actions]]` 中列出。响应通过这种方式作用于外部系统：防火墙、身份提供商、EDR、工单系统。这是 ADR 0015 中的第三种附加组件方式，另外两种是 Rust crate 和 Lua 脚本。
+
+**为什么用独立进程。** 集成程序会使用厂商 SDK、发起网络请求，而且通常由 SOC 运维人员自己编写，多半用 Python。Python 无法在服务端进程内做沙箱，SDK 的依赖也不应放进服务端。独立进程有自己的运行时，出错也只影响自己，服务端可以随时停止它。服务端的内存和密钥也不会暴露给它。
+
+**只运行管理员列出的程序，只在批准后运行。** 程序在服务端配置中列出，`command` 是确切的程序和参数，不经过 shell。剧本按名称引用它们；如果 `run` 步骤引用了未知的动作，服务端拒绝启动。`run` 步骤与其他步骤一样需要批准（ADR 0012）。分析员批准的执行计划会显示命令和填充后的参数，批准和结果都会写入审计日志。
+
+**约定。**
+- **stdin：** 一个 JSON 对象，包含 `run_id`、`playbook`、`approved_by`、`params`（步骤参数，`{rule_name}` 等占位符已填充）和 `alert`（触发的告警，含列和行）。
+- **环境变量：** 除 `PATH`、`SOC_RUN_ID`、`SOC_PLAYBOOK`、该动作的 `env` 及其列出的 `secrets` 外为空。密钥在运行时从密钥存储或环境变量中读取；未设置的密钥会被跳过并记录日志，因此不需要密钥的演练也能运行。服务端环境中的其他内容都不会传入：既不传主密钥，也不传 API 密钥。
+- **结果：** 退出码 0 表示成功。stdout 成为该步骤的详情：JSON 对象的 `detail` 字段（`"ok": false` 表示失败），或文本本身。失败时显示 stderr 的末尾部分。详情最多 2000 个字符，每个输出流最多读取 64 KB。
+- **时间：** `timeout_secs`（默认 30，最多 600）。程序在自己的进程组中运行。超时时以及程序退出后，整个进程组都会被终止，因此程序不能在后台留下仍在运行的任务。
+
+步骤失败会停止整个运行，与其他步骤相同。步骤执行期间批准请求会一直等待，因此耗时较长的任务应交给它们自己的系统处理，然后立即返回。
+
+**不包含。** 失败后重试程序、并行执行步骤，以及在步骤之间传递数据。程序的结果是给分析员看的文本，不会被解析成事件。

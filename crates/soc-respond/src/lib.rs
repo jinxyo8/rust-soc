@@ -7,8 +7,9 @@
 //! an analyst approves the run. Then the steps run in order and each result is
 //! kept with the run, along with who proposed, approved or rejected it.
 //!
-//! There are no actions on outside systems here (disabling users, blocking
-//! IPs); those come later, behind the same approval.
+//! Steps that act on outside systems (disabling users, blocking IPs) run
+//! external programs an admin listed in `[[actions]]` (see [`external`]),
+//! behind the same approval.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -23,8 +24,11 @@ use soc_detect::{AlertHistory, HistoryEntry, HistoryPos};
 use soc_notify::{Alert, Channels, RetryPolicy, Severity};
 use tokio_util::sync::CancellationToken;
 
+pub mod external;
 #[cfg(test)]
 mod tests;
+
+pub use external::{ExternalAction, SecretLookup};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RespondError {
@@ -75,6 +79,13 @@ pub enum Step {
     },
     /// Comment on the alert's case.
     CaseComment { text: String },
+    /// Run an external program from `[[actions]]`. `params` values may use
+    /// the placeholders too; the program gets them on stdin.
+    Run {
+        name: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        params: BTreeMap<String, String>,
+    },
 }
 
 impl Step {
@@ -83,6 +94,7 @@ impl Step {
             Step::Notify { channel } => format!("notify {channel}"),
             Step::OpenCase { .. } => "open a case".into(),
             Step::CaseComment { .. } => "comment on the case".into(),
+            Step::Run { name, .. } => format!("run {name}"),
         }
     }
 }
@@ -213,6 +225,9 @@ pub struct Responder {
     finished: RunHook,
     /// Pending runs older than this expire.
     pending_ttl: chrono::Duration,
+    /// Programs `run` steps may start, by name.
+    actions: Arc<BTreeMap<String, ExternalAction>>,
+    secrets: SecretLookup,
 }
 
 type RunHook = Arc<dyn Fn(&Run) + Send + Sync>;
@@ -279,7 +294,48 @@ impl Responder {
             approved: Arc::new(|_| {}),
             finished: Arc::new(|_| {}),
             pending_ttl: chrono::Duration::days(DEFAULT_PENDING_DAYS),
+            actions: Arc::default(),
+            secrets: Arc::new(|_| None),
         })
+    }
+
+    /// The programs `run` steps may start, and where their secrets come
+    /// from. Checks each action and that every `run` step names one.
+    pub fn with_actions(
+        mut self,
+        actions: Vec<ExternalAction>,
+        secrets: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let mut by_name = BTreeMap::new();
+        for a in actions {
+            a.check().map_err(RespondError::Invalid)?;
+            let name = a.name.clone();
+            if by_name.insert(name.clone(), a).is_some() {
+                return Err(RespondError::Invalid(format!(
+                    "action names must be unique: `{name}`"
+                )));
+            }
+        }
+        self.actions = Arc::new(by_name);
+        self.secrets = Arc::new(secrets);
+        self.check_run_steps()?;
+        Ok(self)
+    }
+
+    fn check_run_steps(&self) -> Result<()> {
+        for p in self.playbooks.iter() {
+            for s in &p.steps {
+                if let Step::Run { name, .. } = s
+                    && !self.actions.contains_key(name)
+                {
+                    return Err(RespondError::Invalid(format!(
+                        "playbook `{}`: no action named `{name}` in [[actions]]",
+                        p.name
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// How to find a rule's origin (for `origin_prefix`).
@@ -352,10 +408,25 @@ impl Responder {
             .count()
     }
 
-    fn plan(p: &Playbook, a: &Alert) -> Vec<String> {
+    fn plan(&self, p: &Playbook, a: &Alert) -> Vec<String> {
         p.steps
             .iter()
             .map(|s| match s {
+                Step::Run { name, params } => {
+                    let cmd = self
+                        .actions
+                        .get(name)
+                        .map(|x| format!(" ({})", x.shown()))
+                        .unwrap_or_default();
+                    let params = fill_params(params, a);
+                    if params.is_empty() {
+                        format!("run {name}{cmd}")
+                    } else {
+                        let ps: Vec<String> =
+                            params.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                        format!("run {name}{cmd} with {}", ps.join(", "))
+                    }
+                }
                 Step::Notify { .. } => s.describe(),
                 Step::OpenCase { title } => format!(
                     "open a case: {}",
@@ -366,7 +437,7 @@ impl Responder {
             .collect()
     }
 
-    fn new_run(p: &Playbook, a: &Alert, by: &str) -> Run {
+    fn new_run(&self, p: &Playbook, a: &Alert, by: &str) -> Run {
         Run {
             id: uuid::Uuid::now_v7().to_string(),
             playbook: p.name.clone(),
@@ -376,7 +447,7 @@ impl Responder {
             status: RunStatus::Pending,
             proposed_by: by.to_string(),
             proposed: Utc::now(),
-            plan: Self::plan(p, a),
+            plan: self.plan(p, a),
             decided_by: None,
             decided: None,
             reason: None,
@@ -392,7 +463,7 @@ impl Responder {
             .find(|p| p.name == playbook)
             .ok_or_else(|| RespondError::NotFound(format!("playbook {playbook}")))?;
         let entry = self.find_alert(alert_id)?;
-        let run = Self::new_run(p, &entry.alert, by);
+        let run = self.new_run(p, &entry.alert, by);
         self.db.update(|db| {
             if db.runs.iter().any(|r| {
                 r.alert_id == alert_id && r.playbook == playbook && r.status == RunStatus::Pending
@@ -466,7 +537,7 @@ impl Responder {
                 .iter()
                 .filter(|p| p.matches(origin.as_deref(), &e.alert))
             {
-                proposed.push(Self::new_run(p, &e.alert, "auto"));
+                proposed.push(self.new_run(p, &e.alert, "auto"));
             }
         }
         let new_at = fresh
@@ -559,7 +630,7 @@ impl Responder {
             )],
             Some(p) => match self.find_alert(&run.alert_id) {
                 Err(e) => vec![result("alert", false, e.to_string())],
-                Ok(entry) => self.execute(p, &entry.alert, by).await,
+                Ok(entry) => self.execute(&run.id, p, &entry.alert, by).await,
             },
         };
         let done = completed(run, results);
@@ -619,7 +690,7 @@ impl Responder {
         Ok(())
     }
 
-    async fn execute(&self, p: &Playbook, a: &Alert, by: &str) -> Vec<StepResult> {
+    async fn execute(&self, run_id: &str, p: &Playbook, a: &Alert, by: &str) -> Vec<StepResult> {
         let mut out = Vec::new();
         for step in &p.steps {
             let (ok, detail) = match step {
@@ -659,6 +730,19 @@ impl Responder {
                             Ok(c) => (true, format!("opened case {}", c.id)),
                             Err(e) => (false, e.to_string()),
                         }
+                    }
+                },
+                Step::Run { name, params } => match self.actions.get(name) {
+                    None => (false, format!("no action named `{name}` in [[actions]]")),
+                    Some(action) => {
+                        let input = external::RunInput {
+                            run_id,
+                            playbook: &p.name,
+                            approved_by: by,
+                            params: fill_params(params, a),
+                            alert: a,
+                        };
+                        action.run(&input, &self.secrets).await
                     }
                 },
                 Step::CaseComment { text } => {
@@ -741,6 +825,14 @@ fn prune(runs: &mut Vec<Run>) {
 }
 
 /// Fills `{rule_name}`, `{severity}`, `{alert_id}`, `{row_count}`, `{fired_at}`.
+/// A step's params with the placeholders filled.
+fn fill_params(params: &BTreeMap<String, String>, a: &Alert) -> BTreeMap<String, String> {
+    params
+        .iter()
+        .map(|(k, v)| (k.clone(), fill(v, a)))
+        .collect()
+}
+
 pub fn fill(template: &str, a: &Alert) -> String {
     let vars: BTreeMap<&str, String> = BTreeMap::from([
         ("{rule_name}", a.rule_name.clone()),

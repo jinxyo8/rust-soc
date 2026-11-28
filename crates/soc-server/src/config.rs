@@ -42,6 +42,9 @@ pub struct Config {
     /// Response playbooks (`[[playbooks]]`); every run waits for an analyst.
     #[serde(default)]
     pub playbooks: Vec<soc_respond::Playbook>,
+    /// External programs playbook `run` steps may start (`[[actions]]`).
+    #[serde(default)]
+    pub actions: Vec<soc_respond::ExternalAction>,
 }
 
 /// A parser written in VRL. Give either `file` (relative to the working

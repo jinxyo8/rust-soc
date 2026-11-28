@@ -160,3 +160,19 @@ create_key_file = true       # create the key file on first start / 首次启动
 #   { action = "case_comment", text = "{row_count} events matched; confirm with the account owner." },
 #   { action = "notify", channel = "soc-webhook" },
 # ]
+
+# External programs playbook `run` steps may start, after approval. The
+# program gets the alert as JSON on stdin and only PATH, its `env` and its
+# `secrets` in its environment. See content/actions/ and ADR 0016.
+# 剧本 `run` 步骤（批准后）可启动的外部程序。程序通过 stdin 接收 JSON 格式的告警，
+# 环境变量只有 PATH、它的 `env` 和 `secrets`。见 content/actions/ 和 ADR 0016。
+# [[actions]]
+# name = "block_ip"
+# command = ["python3", "content/actions/example_block_ip.py"]
+# timeout_secs = 30
+# secrets = ["FIREWALL_TOKEN"]
+#
+# [[playbooks]]
+# name = "block-scanner"
+# when = { rule_name_contains = "scanner", min_severity = "high" }
+# steps = [{ action = "run", name = "block_ip", params = { column = "src_endpoint_ip" } }]
