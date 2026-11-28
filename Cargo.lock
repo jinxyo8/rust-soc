@@ -4376,6 +4376,7 @@ dependencies = [
  "soc-notify",
  "soc-pipes",
  "soc-query",
+ "soc-respond",
  "soc-schema",
  "soc-secrets",
  "soc-store",
@@ -4559,6 +4560,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "soc-respond"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "serde",
+ "serde_json",
+ "soc-cases",
+ "soc-detect",
+ "soc-notify",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "soc-schema"
 version = "0.1.0"
 dependencies = [
@@ -4607,6 +4627,7 @@ dependencies = [
  "soc-notify",
  "soc-pipeline",
  "soc-query",
+ "soc-respond",
  "soc-secrets",
  "soc-sigma",
  "soc-store",

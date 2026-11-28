@@ -343,6 +343,25 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
     let cases = soc_cases::CaseService::open(&cfg.data_dir, alerts.history().clone())
         .context("opening cases")?
         .with_users(soc_api::cases::assignees(auth.clone()));
+    // Response playbooks: proposed on matching alerts, run after approval.
+    let responder = soc_respond::Responder::new(
+        cfg.playbooks.clone(),
+        alerts.channels().clone(),
+        cases.clone(),
+        alerts.history().clone(),
+        Some(&cfg.data_dir),
+    )
+    .context("checking [[playbooks]]")?
+    .with_origins({
+        let alerts = alerts.clone();
+        move |rule_id| alerts.get(rule_id).ok().and_then(|v| v.rule.origin)
+    });
+    if cfg.alerts.enabled && !cfg.playbooks.is_empty() {
+        tasks.spawn(responder.clone().watch(
+            Duration::from_secs(cfg.alerts.tick_secs.max(1)),
+            shutdown.clone(),
+        ));
+    }
     let state = AppState {
         engine,
         ask,
@@ -351,6 +370,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         saved: SavedSearches::open(cfg.data_dir.join("saved_searches.json"))?,
         alerts,
         cases,
+        responder,
         dashboards: soc_api::dashboards::Dashboards::open(cfg.data_dir.join("dashboards.json"))
             .context("opening dashboards")?,
         audit,

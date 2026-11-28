@@ -16,6 +16,7 @@
 //! | * | `/api/v1/alerts/...` | Scheduled-query alert rules and history; see [`alerts`] |
 //! | * | `/api/v1/alerts/fired/...`, `/api/v1/cases/...` | Alert triage and cases; see [`cases`] |
 //! | * | `/api/v1/dashboards/...` | Dashboards of checked SQL panels; see [`dashboards`] |
+//! | * | `/api/v1/playbooks`, `/api/v1/responses/...` | Response playbooks and their runs; see [`responses`] |
 //!
 //! | * | `/api/v1/auth/...`, `/api/v1/users/...` | Sign-in, MFA, sessions, users; see [`auth`] |
 //! | * | `/api/v1/secrets/...` | Encrypted secrets, admin only, values never returned; see [`secrets`] |
@@ -33,6 +34,7 @@ pub mod audit;
 pub mod auth;
 pub mod cases;
 pub mod dashboards;
+pub mod responses;
 pub mod saved;
 pub mod secrets;
 
@@ -69,6 +71,8 @@ pub struct AppState {
     pub alerts: soc_detect::AlertService,
     /// Triage of fired alerts and cases.
     pub cases: soc_cases::CaseService,
+    /// Response playbooks; runs wait for an analyst's approval.
+    pub responder: soc_respond::Responder,
     pub dashboards: dashboards::Dashboards,
     pub audit: AuditLog,
     pub health: HealthFn,
@@ -120,6 +124,7 @@ pub fn router(state: AppState) -> Router {
         .merge(alerts::read_routes())
         .merge(cases::read_routes())
         .merge(dashboards::read_routes())
+        .merge(responses::read_routes())
         .route_layer(role(Role::Viewer));
     let analyst = Router::new()
         .route("/ask", post(ask))
@@ -128,6 +133,7 @@ pub fn router(state: AppState) -> Router {
         .merge(alerts::write_routes())
         .merge(cases::write_routes())
         .merge(dashboards::write_routes())
+        .merge(responses::write_routes())
         .route_layer(role(Role::Analyst));
     let admin = auth::admin_routes()
         .merge(secrets::routes())
