@@ -41,3 +41,5 @@ jobs:
         run: |
           cargo about generate --locked --target x86_64-unknown-linux-gnu about.hbs -o notices.md
           grep -q "luau0-src" notices.md
+          # The notice text itself, not only the crate name.
+          grep -q "Roblox Corporation" notices.md
