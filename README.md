@@ -33,6 +33,7 @@ An open-source security operations platform written in Rust: a SIEM first, growi
 | `soc-cases` | Alert triage (status, assignee, disposition, notes) and cases with a timeline |
 | `soc-pipes` | Piped, Splunk-style search language compiled to checked SQL |
 | `soc-investigate` | AI investigation agent: read-only queries step by step, then a report |
+| `soc-agent` | Collection agent: follows log files on a host and sends them to HTTP sources |
 | `soc-notify` | `Notifier` trait; webhook (HMAC-signed) and email channels |
 | `soc-auth` | Local accounts: Argon2id passwords, TOTP MFA, recovery codes, sessions, roles |
 | `soc-secrets` | `Secrets` trait; master key and encrypted secret store (XChaCha20-Poly1305) |
@@ -204,6 +205,17 @@ With `[ai]` configured, alerts and cases have an **Investigate with AI** button 
 
 It only reads and reports: queries go through the same checks as the search page, and the agent never changes a status, an assignee or a verdict — the analyst decides. With `mask_fields` on and an external provider, IPs, emails and account ids are replaced by placeholders that stay the same for the whole conversation; placeholders in the model's queries are put back before they run, and the report shows the real values. Masking covers IPs, emails and 12-digit account ids only: user names, host names, URLs and message text are sent as they are, so use a provider you trust with them, or a model on your own network (`external = false`). Each result sent to the model is capped (20 rows, 12 000 characters, without `raw_data` and `unmapped` unless asked for alone), and at most `investigate_concurrent` investigations run at once (default 2), `investigate_per_user_hour` per user (default 20); over the limit the API answers 429. Each investigation is in the AI audit log. Set `investigate = false` under `[ai]` to turn the agent off. API: `POST /api/v1/alerts/fired/{id}/investigate`, `POST /api/v1/cases/{id}/investigate`.
 
+### Collection agent
+
+`soc-agent` is a small separate binary for the hosts whose logs you want (Linux and macOS). It follows files like `tail -F`, sends new lines in batches to the server's HTTP sources, and remembers how far it got in each file. Each `[[inputs]]` goes to one HTTP source, whose parser (`nginx_access`, `syslog`, `json`, a VRL parser, ...) reads the lines; see `config/soc-agent.example.toml`.
+
+```sh
+SOC_WEB_TOKEN=... soc-agent check --config soc-agent.toml   # test address, source names and tokens
+SOC_WEB_TOKEN=... soc-agent --config soc-agent.toml
+```
+
+Delivery is at least once: the server answers only after the events are in its write-ahead log, and the agent saves its position only after that answer, so a stopped server or network loses nothing (the agent retries with backoff up to a minute). Rotated files are read to the end before they are let go, files truncated in place are read again from the start, and new files matching a pattern are picked up. On its first start the agent sends only new lines unless `from_beginning = true`. Build it with `cargo build --release -p soc-agent`; `deploy/soc-agent.service` is a systemd unit that runs it as an unprivileged user.
+
 ### Phase 1 status
 
 | Item | Status |
@@ -237,6 +249,7 @@ It only reads and reports: queries go through the same checks as the search page
 |---|---|
 | Piped, Splunk-style search language (compiled to checked SQL) | Done |
 | AI investigation agent (read-only queries, masked, report as note or comment) | Done |
+| Own collection agent (file tailing, rotation, at-least-once delivery) | Done |
 | Basic SOAR | Next |
 
 ### Roadmap
@@ -281,6 +294,7 @@ Server crates: AGPL-3.0. `soc-schema` (the SDK contract): Apache-2.0. Add-ons fo
 | `soc-cases` | 告警分诊（状态、负责人、处置结论、备注）与带时间线的案件 |
 | `soc-pipes` | Splunk 风格的管道搜索语言，编译为经检查的 SQL |
 | `soc-investigate` | AI 调查代理：逐步运行只读查询，然后给出报告 |
+| `soc-agent` | 采集代理：在主机上跟踪日志文件并发送到 HTTP 数据源 |
 | `soc-notify` | `Notifier` trait；Webhook（HMAC 签名）与邮件通道 |
 | `soc-auth` | 本地账号：Argon2id 密码、TOTP 多因素登录、恢复码、会话、角色 |
 | `soc-secrets` | `Secrets` trait；主密钥与加密密钥存储（XChaCha20-Poly1305） |
@@ -395,6 +409,12 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 代理只读取和报告：查询经过与搜索页面相同的检查，代理从不修改状态、负责人或处置结论——由分析员决定。开启 `mask_fields` 且使用外部模型时，IP、邮箱和账号 ID 会被替换为在整个对话中保持一致的占位符；模型查询中的占位符会在运行前还原，报告显示真实值。脱敏只覆盖 IP、邮箱和 12 位账号 ID：用户名、主机名、URL 和消息文本会原样发送，因此请使用你信任的模型提供方，或使用部署在自己网络中的模型（`external = false`）。每次发送给模型的结果都有上限（20 行、12 000 个字符，且不含 `raw_data` 和 `unmapped`，除非单独查询它们）；同时最多运行 `investigate_concurrent` 个调查（默认 2 个），每个用户每小时最多 `investigate_per_user_hour` 个（默认 20 个），超出时 API 返回 429。每次调查都记录在 AI 审计日志中。在 `[ai]` 中设置 `investigate = false` 可关闭代理。API 见英文部分。
 
+### 采集代理
+
+`soc-agent` 是一个独立的小型程序，部署在需要采集日志的主机上（Linux 和 macOS）。它像 `tail -F` 一样跟踪文件，把新增的行分批发送到服务器的 HTTP 数据源，并记住每个文件读到的位置。每个 `[[inputs]]` 对应一个 HTTP 数据源，由该数据源的解析器（`nginx_access`、`syslog`、`json`、VRL 解析器等）解析这些行；示例见 `config/soc-agent.example.toml`。用 `soc-agent check` 可以测试地址、数据源名称和令牌。
+
+投递语义为至少一次：服务器在事件写入预写日志后才应答，代理收到应答后才保存位置，因此服务器或网络中断都不会丢数据（代理会重试，退避间隔最长一分钟）。轮转后的旧文件会读完再释放，原地截断的文件会从头重新读取，匹配通配符的新文件会被自动发现。首次启动时只发送新行，除非设置 `from_beginning = true`。用 `cargo build --release -p soc-agent` 构建；`deploy/soc-agent.service` 是一个以非特权用户运行它的 systemd 单元。
+
 ### 第一阶段进度
 
 | 项目 | 状态 |
@@ -428,6 +448,7 @@ cargo run -p soc-server -- --config config/soc.example.toml
 |---|---|
 | Splunk 风格的管道搜索语言（编译为经检查的 SQL） | 已完成 |
 | AI 调查代理（只读查询、脱敏、报告写入备注或评论） | 已完成 |
+| 自研采集代理（文件跟踪、日志轮转、至少一次投递） | 已完成 |
 | 基础 SOAR | 下一步 |
 
 ### 路线图

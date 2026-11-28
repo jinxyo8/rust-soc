@@ -1,0 +1,24 @@
+# systemd unit for soc-agent. Put tokens in /etc/soc-agent/env, e.g.
+# SOC_WEB_TOKEN=...  (mode 0600, owned by root).
+# soc-agent 的 systemd 单元。令牌放在 /etc/soc-agent/env 中（权限 0600，属主 root）。
+[Unit]
+Description=rust-soc collection agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/soc-agent --config /etc/soc-agent/soc-agent.toml
+EnvironmentFile=/etc/soc-agent/env
+StateDirectory=soc-agent
+# Read logs, write only the state directory. / 只读日志，只写状态目录。
+User=soc-agent
+SupplementaryGroups=adm
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

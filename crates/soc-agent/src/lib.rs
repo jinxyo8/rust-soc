@@ -1,0 +1,540 @@
+//! Collection agent.
+//!
+//! `soc-agent` runs on the hosts whose logs you want. It follows files
+//! (`/var/log/auth.log`, `/var/log/nginx/access.log*`, ...) like `tail -F`,
+//! sends new lines in batches to an HTTP source on the rust-soc server
+//! (`POST /api/v1/ingest/{source}` with the source's token), and remembers
+//! how far it got in each file.
+//!
+//! Delivery is at least once: the server answers only after the events are in
+//! its write-ahead log, and the agent moves its saved position forward only
+//! after that answer. If the agent stops between the two, those lines are sent
+//! again. Rotated files are read to the end before they are let go, truncated
+//! files are read again from the start, and new files matching a pattern are
+//! picked up on the next poll.
+//!
+//! Unix only: files are told apart by device and inode.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+
+#[cfg(test)]
+mod tests;
+
+/// Agent configuration (TOML).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// Server base URL, e.g. `https://soc.example.com`.
+    pub server: String,
+    /// Where positions are kept.
+    #[serde(default = "default_state")]
+    pub state_file: PathBuf,
+    #[serde(default = "default_poll_ms")]
+    pub poll_interval_ms: u64,
+    /// Lines per request at most.
+    #[serde(default = "default_max_lines")]
+    pub max_lines: usize,
+    /// Bytes per request at most (the server takes up to 2 MB).
+    #[serde(default = "default_max_bytes")]
+    pub max_bytes: usize,
+    /// Longer lines are cut to this many bytes.
+    #[serde(default = "default_max_line")]
+    pub max_line_bytes: usize,
+    #[serde(default = "default_timeout")]
+    pub timeout_secs: u64,
+    pub inputs: Vec<Input>,
+}
+
+fn default_state() -> PathBuf {
+    "soc-agent.state.json".into()
+}
+fn default_poll_ms() -> u64 {
+    1000
+}
+fn default_max_lines() -> usize {
+    1000
+}
+fn default_max_bytes() -> usize {
+    1024 * 1024
+}
+fn default_max_line() -> usize {
+    64 * 1024
+}
+fn default_timeout() -> u64 {
+    30
+}
+
+/// Files that go to one HTTP source on the server.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Input {
+    /// The HTTP source's name on the server; its parser reads the lines.
+    pub source: String,
+    /// File paths; `*`, `?` and `[...]` patterns allowed.
+    pub paths: Vec<String>,
+    /// Environment variable holding the source's token.
+    #[serde(default)]
+    pub token_env: Option<String>,
+    /// Read files found at first start from the beginning instead of the end.
+    #[serde(default)]
+    pub from_beginning: bool,
+}
+
+impl Config {
+    pub fn from_toml(text: &str) -> anyhow::Result<Self> {
+        let c: Config = toml::from_str(text)?;
+        anyhow::ensure!(!c.inputs.is_empty(), "add at least one [[inputs]]");
+        for i in &c.inputs {
+            anyhow::ensure!(!i.paths.is_empty(), "input `{}` has no paths", i.source);
+            anyhow::ensure!(
+                i.source
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+                "source `{}` must be letters, digits, - or _",
+                i.source
+            );
+        }
+        anyhow::ensure!(
+            c.server.starts_with("http://") || c.server.starts_with("https://"),
+            "server must start with http:// or https://"
+        );
+        Ok(c)
+    }
+}
+
+/// A file is its device and inode; a path can point to another file later.
+type FileId = (u64, u64);
+
+/// Saved position in one file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Position {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    offset: u64,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct State {
+    #[serde(default)]
+    files: Vec<Position>,
+}
+
+/// A file being followed.
+struct Tracked {
+    file: File,
+    path: PathBuf,
+    /// Up to here, lines were sent and stored.
+    committed: u64,
+    /// Up to here, lines are in the batch being sent.
+    read: u64,
+    /// No longer at its path (rotated or deleted): drop once read to the end.
+    detached: bool,
+    input: usize,
+    /// The bytes just before `read`. If they change, the file was truncated
+    /// and written again, even when it grew past the old position.
+    mark: Vec<u8>,
+}
+
+/// Bytes kept to recognise the text before the read position.
+const MARK: usize = 64;
+
+impl Tracked {
+    /// True when the bytes before `read` are still what was read there.
+    fn mark_matches(&mut self) -> bool {
+        if self.mark.is_empty() || self.read < self.mark.len() as u64 {
+            return true;
+        }
+        let mut now = vec![0u8; self.mark.len()];
+        let ok = self
+            .file
+            .seek(SeekFrom::Start(self.read - self.mark.len() as u64))
+            .is_ok()
+            && self.file.read_exact(&mut now).is_ok();
+        !ok || now == self.mark
+    }
+}
+
+/// What one poll found to send for one input.
+#[derive(Debug, Default)]
+struct Batch {
+    lines: Vec<String>,
+    bytes: usize,
+    /// Offsets to commit when the batch is stored.
+    upto: Vec<(FileId, u64)>,
+}
+
+/// Counters for logs and tests.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Stats {
+    pub lines_sent: u64,
+    pub batches_sent: u64,
+    pub send_errors: u64,
+}
+
+pub struct Agent {
+    cfg: Config,
+    http: reqwest::Client,
+    tokens: Vec<Option<String>>,
+    files: HashMap<FileId, Tracked>,
+    /// Positions from the state file, for files not opened yet.
+    saved: HashMap<FileId, Position>,
+    first_start: bool,
+    pub stats: Stats,
+}
+
+impl Agent {
+    pub fn new(cfg: Config) -> anyhow::Result<Self> {
+        let tokens = cfg
+            .inputs
+            .iter()
+            .map(|i| {
+                i.token_env
+                    .as_ref()
+                    .and_then(|v| std::env::var(v).ok())
+                    .filter(|t| !t.is_empty())
+            })
+            .collect();
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(cfg.timeout_secs.max(1)))
+            .user_agent(concat!("soc-agent/", env!("CARGO_PKG_VERSION")))
+            .build()?;
+        let (saved, first_start) = match std::fs::read(&cfg.state_file) {
+            Ok(b) => {
+                let s: State = serde_json::from_slice(&b)?;
+                (
+                    s.files.into_iter().map(|p| ((p.dev, p.ino), p)).collect(),
+                    false,
+                )
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (HashMap::new(), true),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(Self {
+            cfg,
+            http,
+            tokens,
+            files: HashMap::new(),
+            saved,
+            first_start,
+            stats: Stats::default(),
+        })
+    }
+
+    fn url(&self, input: usize) -> String {
+        format!(
+            "{}/api/v1/ingest/{}",
+            self.cfg.server.trim_end_matches('/'),
+            self.cfg.inputs[input].source
+        )
+    }
+
+    /// Sends an empty batch to each input's source: checks the address,
+    /// the source name and the token without sending data.
+    pub async fn check(&self) -> Vec<(String, Result<(), String>)> {
+        let mut out = Vec::new();
+        for (i, input) in self.cfg.inputs.iter().enumerate() {
+            out.push((input.source.clone(), self.send(i, "").await));
+        }
+        out
+    }
+
+    async fn send(&self, input: usize, body: &str) -> Result<(), String> {
+        let mut req = self.http.post(self.url(input)).body(body.to_string());
+        if let Some(t) = &self.tokens[input] {
+            req = req.bearer_auth(t);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("cannot reach the server: {e}"))?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let text = resp.text().await.unwrap_or_default();
+        Err(format!(
+            "server answered {status}: {}",
+            text.chars().take(300).collect::<String>()
+        ))
+    }
+
+    /// Finds files for every input, opens new ones and marks rotated ones.
+    fn discover(&mut self) {
+        let mut at_path: HashMap<PathBuf, FileId> = HashMap::new();
+        for (idx, input) in self.cfg.inputs.iter().enumerate() {
+            for pattern in &input.paths {
+                let paths: Vec<PathBuf> = match glob::glob(pattern) {
+                    Ok(g) => g.filter_map(|p| p.ok()).collect(),
+                    Err(e) => {
+                        tracing::warn!(pattern, error = %e, "bad path pattern");
+                        continue;
+                    }
+                };
+                for path in paths {
+                    let Ok(meta) = std::fs::metadata(&path) else {
+                        continue;
+                    };
+                    if !meta.is_file() {
+                        continue;
+                    }
+                    let id = (meta.dev(), meta.ino());
+                    at_path.insert(path.clone(), id);
+                    if self.files.contains_key(&id) {
+                        continue;
+                    }
+                    let Ok(file) = File::open(&path) else {
+                        continue;
+                    };
+                    // A known file resumes where it was; a new one starts at
+                    // the end on first start (unless asked), else at 0.
+                    let offset = match self.saved.remove(&id) {
+                        Some(p) if p.offset <= meta.len() => p.offset,
+                        Some(_) => 0,
+                        None if self.first_start && !input.from_beginning => meta.len(),
+                        None => 0,
+                    };
+                    tracing::info!(path = %path.display(), offset, "following file");
+                    self.files.insert(
+                        id,
+                        Tracked {
+                            file,
+                            path,
+                            committed: offset,
+                            read: offset,
+                            detached: false,
+                            input: idx,
+                            mark: Vec::new(),
+                        },
+                    );
+                }
+            }
+        }
+        for (id, t) in self.files.iter_mut() {
+            let here = at_path.get(&t.path) == Some(id);
+            if !here && !t.detached {
+                tracing::info!(path = %t.path.display(), "file rotated or removed; reading it to the end");
+                t.detached = true;
+            }
+        }
+        self.first_start = false;
+    }
+
+    /// Reads new complete lines from each input's files, up to the batch
+    /// limits. Positions do not move until the batch is stored.
+    fn collect(&mut self) -> BTreeMap<usize, Batch> {
+        let mut batches: BTreeMap<usize, Batch> = BTreeMap::new();
+        let max_line = self.cfg.max_line_bytes.max(1);
+        let (max_lines, max_bytes) = (self.cfg.max_lines.max(1), self.cfg.max_bytes.max(1024));
+        let mut ids: Vec<FileId> = self.files.keys().copied().collect();
+        // Rotated files first, so lines go out in order.
+        ids.sort_by_key(|id| (!self.files[id].detached, self.files[id].path.clone()));
+        for id in ids {
+            let t = self.files.get_mut(&id).expect("tracked");
+            let b = batches.entry(t.input).or_default();
+            if b.lines.len() >= max_lines || b.bytes >= max_bytes {
+                continue;
+            }
+            let len = match t.file.metadata() {
+                Ok(m) => m.len(),
+                Err(_) => continue,
+            };
+            if len < t.read || !t.mark_matches() {
+                // Truncated in place (copytruncate): start again.
+                tracing::info!(path = %t.path.display(), "file was truncated; reading from the start");
+                t.committed = 0;
+                t.read = 0;
+                t.mark.clear();
+            }
+            if len == t.read {
+                continue;
+            }
+            let room = (max_bytes - b.bytes).min((len - t.read) as usize);
+            let mut buf = vec![0u8; room];
+            if t.file.seek(SeekFrom::Start(t.read)).is_err() {
+                continue;
+            }
+            let n = match t.file.read(&mut buf) {
+                Ok(n) => n,
+                Err(_) => continue,
+            };
+            buf.truncate(n);
+            let mut consumed = 0usize;
+            while let Some(nl) = buf[consumed..].iter().position(|c| *c == b'\n') {
+                if b.lines.len() >= max_lines {
+                    break;
+                }
+                let raw = &buf[consumed..consumed + nl];
+                consumed += nl + 1;
+                let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+                let mut line =
+                    String::from_utf8_lossy(&raw[..raw.len().min(max_line)]).into_owned();
+                if line.trim().is_empty() {
+                    continue;
+                }
+                line.retain(|c| c != '\n');
+                b.bytes += line.len() + 1;
+                b.lines.push(line);
+            }
+            // A line longer than the whole read buffer: send its start.
+            if consumed == 0 && n == room && room >= max_line {
+                let line = String::from_utf8_lossy(&buf[..max_line.min(n)]).into_owned();
+                b.bytes += line.len() + 1;
+                b.lines.push(line);
+                consumed = n;
+            }
+            // A rotated file is not written to any more: its last line may
+            // have no newline.
+            if t.detached && consumed < n && t.read + n as u64 == len && b.lines.len() < max_lines {
+                let rest = &buf[consumed..n];
+                let line = String::from_utf8_lossy(&rest[..rest.len().min(max_line)]).into_owned();
+                if !line.trim().is_empty() {
+                    b.bytes += line.len() + 1;
+                    b.lines.push(line);
+                }
+                consumed = n;
+            }
+            if consumed > 0 {
+                let keep = consumed.min(MARK);
+                if keep < MARK {
+                    // Keep what was there before too, up to MARK bytes.
+                    let old = std::mem::take(&mut t.mark);
+                    let from = old.len().saturating_sub(MARK - keep);
+                    t.mark = old[from..].to_vec();
+                } else {
+                    t.mark.clear();
+                }
+                t.mark.extend_from_slice(&buf[consumed - keep..consumed]);
+                t.read += consumed as u64;
+                b.upto.push((id, t.read));
+            }
+        }
+        batches.retain(|_, b| !b.upto.is_empty());
+        batches
+    }
+
+    /// One poll: discover, read, send, commit. Returns lines stored.
+    pub async fn poll_once(&mut self) -> anyhow::Result<usize> {
+        self.discover();
+        let batches = self.collect();
+        let mut stored = 0;
+        let mut failed = false;
+        for (input, batch) in batches {
+            let mut body = batch.lines.join("\n");
+            body.push('\n');
+            let result = if failed {
+                Err("an earlier batch failed".into())
+            } else {
+                self.send(input, &body).await
+            };
+            match result {
+                Ok(()) => {
+                    for (id, upto) in &batch.upto {
+                        if let Some(t) = self.files.get_mut(id) {
+                            t.committed = *upto;
+                        }
+                    }
+                    stored += batch.lines.len();
+                    self.stats.lines_sent += batch.lines.len() as u64;
+                    self.stats.batches_sent += 1;
+                }
+                Err(e) => {
+                    if !failed {
+                        tracing::warn!(source = %self.cfg.inputs[input].source, error = %e, "sending failed; will retry");
+                        self.stats.send_errors += 1;
+                    }
+                    failed = true;
+                    // Read again from the last stored position next time.
+                    for (id, _) in &batch.upto {
+                        if let Some(t) = self.files.get_mut(id) {
+                            t.read = t.committed;
+                            t.mark.clear();
+                        }
+                    }
+                }
+            }
+        }
+        // Let go of rotated files that are done.
+        self.files.retain(|_, t| {
+            let len = t.file.metadata().map(|m| m.len()).unwrap_or(0);
+            !(t.detached && t.committed >= len)
+        });
+        self.save()?;
+        if failed {
+            anyhow::bail!("sending failed");
+        }
+        Ok(stored)
+    }
+
+    fn save(&self) -> std::io::Result<()> {
+        let state = State {
+            files: self
+                .files
+                .iter()
+                .map(|((dev, ino), t)| Position {
+                    path: t.path.clone(),
+                    dev: *dev,
+                    ino: *ino,
+                    offset: t.committed,
+                })
+                .collect(),
+        };
+        let path = &self.cfg.state_file;
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("tmp");
+        std::fs::write(
+            &tmp,
+            serde_json::to_vec_pretty(&state).map_err(std::io::Error::other)?,
+        )?;
+        std::fs::rename(&tmp, path)
+    }
+
+    /// Polls until `shutdown`, backing off (up to a minute) while the server
+    /// cannot take data.
+    pub async fn run(mut self, shutdown: CancellationToken) {
+        let poll = Duration::from_millis(self.cfg.poll_interval_ms.max(50));
+        let mut backoff = poll;
+        loop {
+            let wait = match self.poll_once().await {
+                Ok(n) => {
+                    backoff = poll;
+                    // More may be waiting when a batch was full.
+                    if n >= self.cfg.max_lines {
+                        Duration::ZERO
+                    } else {
+                        poll
+                    }
+                }
+                Err(_) => {
+                    backoff = (backoff * 2).min(Duration::from_secs(60));
+                    backoff
+                }
+            };
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = tokio::time::sleep(wait) => {}
+            }
+        }
+    }
+
+    /// Files followed now, for status output.
+    pub fn following(&self) -> Vec<(PathBuf, u64)> {
+        let mut v: Vec<(PathBuf, u64)> = self
+            .files
+            .values()
+            .map(|t| (t.path.clone(), t.committed))
+            .collect();
+        v.sort();
+        v
+    }
+}
