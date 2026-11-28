@@ -15,7 +15,7 @@ Status: accepted, 2026-11-28
 - **Truncation in place (copytruncate):** caught when the file gets shorter, or when the 64 bytes before the read position no longer match what was read. The second check catches a file that was truncated and then grew past the old position between two polls. The file is then read from the start.
 - **First start:** files already there are read from their end, unless `from_beginning` is set. Files that appear later are read from the start.
 
-**Rotation that keeps the name pattern.** Patterns like `access.log*` also match the rotated names (`access.log.1`, `.2.gz`). A followed file that is renamed to a name that still matches stays followed at its position, and is never re-read from the start. Only a file that matches no pattern any more is read to its end and let go; its position is remembered in case it comes back. Compressed files (`.gz`, `.bz2`, `.xz`, `.zst`, `.zip`, `.lz4`) are never followed, and `exclude` patterns leave out more. Lines go out oldest first: by last write, then by when the file was first followed.
+**Rotation that keeps the name pattern.** Patterns like `access.log*` also match the rotated names (`access.log.1`, `.2.gz`). A followed file that is renamed to a name that still matches stays followed at its position, and is never re-read from the start. Only a file that matches no pattern any more is read to its end and let go; its position is remembered in case it comes back, unless the file was deleted. Saved positions carry the file's creation time where the file system has one, so a new file that reuses a freed inode is not mistaken for the old one and is read from the start. Compressed files (`.gz`, `.bz2`, `.xz`, `.zst`, `.zip`, `.lz4`) are never followed, and `exclude` patterns leave out more. Lines go out oldest first: by last write, then by when the file was first followed.
 
 **One refused source does not stop the others.** Connection errors, 5xx and 429 mean the server cannot take data: the poll stops and the agent backs off. Any other 4xx (a wrong token, an unknown source) is about one input: that input pauses on its own, waiting 30 seconds and up to 10 minutes, with an error in the log, while the others continue.
 
@@ -38,7 +38,7 @@ Status: accepted, 2026-11-28
 - **原地截断（copytruncate）：** 当文件变短，或读取位置之前的 64 个字节与已读内容不一致时，即判定为截断。第二种检查可以发现两次轮询之间被截断、随后又增长到超过原位置的文件。此时从头重新读取。
 - **首次启动：** 已存在的文件从末尾开始读，除非设置了 `from_beginning`；之后出现的新文件从头读取。
 
-**保持名称模式的轮转。** `access.log*` 这样的模式也会匹配轮转后的名称（`access.log.1`、`.2.gz`）。正在跟踪的文件改名后若仍匹配，会继续在原位置跟踪，绝不会从头重读。只有不再匹配任何模式的文件才会读到末尾并释放，其位置会被记住，以防它再次出现。压缩文件（`.gz`、`.bz2`、`.xz`、`.zst`、`.zip`、`.lz4`）从不跟踪，`exclude` 模式可以排除更多文件。各行按从旧到新的顺序发出：先按最后写入时间，再按首次跟踪的时间。
+**保持名称模式的轮转。** `access.log*` 这样的模式也会匹配轮转后的名称（`access.log.1`、`.2.gz`）。正在跟踪的文件改名后若仍匹配，会继续在原位置跟踪，绝不会从头重读。只有不再匹配任何模式的文件才会读到末尾并释放，其位置会被记住，以防它再次出现；已删除的文件则不记录。保存的位置同时记录文件的创建时间（文件系统支持时），因此复用了已释放 inode 的新文件不会被误认为旧文件，而是从头读取。压缩文件（`.gz`、`.bz2`、`.xz`、`.zst`、`.zip`、`.lz4`）从不跟踪，`exclude` 模式可以排除更多文件。各行按从旧到新的顺序发出：先按最后写入时间，再按首次跟踪的时间。
 
 **一个数据源被拒绝不会影响其他数据源。** 连接错误、5xx 和 429 表示服务器暂时无法接收数据：本次轮询停止，代理退避重试。其他 4xx（令牌错误、数据源不存在）只与某个 input 有关：该 input 单独暂停，等待时间从 30 秒逐步增加到最多 10 分钟，并在日志中记录错误，其他 input 照常工作。
 
