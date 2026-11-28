@@ -1,0 +1,76 @@
+# How Sigma log sources map onto rust-soc events.
+# Sigma 日志源与 rust-soc 事件的对应关系。
+#
+# A rule's logsource picks the most specific entry whose keys all match.
+# `fields` maps Sigma field names to event columns. With `json: true` the
+# original record is JSON, so any other field is read from it by path
+# (for example userIdentity.type), using the vendor's own field names.
+sources:
+  - product: aws
+    service: cloudtrail
+    source_types: [aws:cloudtrail]
+    json: true
+    fields:
+      eventName: api_operation
+      eventSource: api_service_name
+      sourceIPAddress: src_endpoint_ip
+      awsRegion: cloud_region
+      recipientAccountId: cloud_account_uid
+      userAgent: http_request_user_agent
+
+  - product: aws
+    service: waf
+    source_types: [aws:waf]
+    json: true
+    fields:
+      action: action
+      httpRequest.clientIp: src_endpoint_ip
+      httpRequest.uri: http_request_url
+      httpRequest.httpMethod: http_request_method
+
+  - product: gcp
+    service: gcp.audit
+    source_types: [gcp:audit]
+    json: true
+    fields:
+      protoPayload.methodName: api_operation
+      protoPayload.serviceName: api_service_name
+      protoPayload.authenticationInfo.principalEmail: actor_user_name
+      protoPayload.requestMetadata.callerIp: src_endpoint_ip
+
+  - product: gcp
+    service: cloud_armor
+    source_types: [gcp:cloud_armor]
+    json: true
+    fields:
+      httpRequest.remoteIp: src_endpoint_ip
+      httpRequest.requestUrl: http_request_url
+      httpRequest.status: http_response_code
+
+  - product: m365
+    service: audit
+    source_types: [m365:audit]
+    json: true
+    fields:
+      Operation: api_operation
+      Workload: api_service_name
+      UserId: actor_user_name
+      ClientIP: src_endpoint_ip
+
+  # Web server access logs (Sigma's webserver taxonomy).
+  - category: webserver
+    source_types: [nginx:access]
+    fields:
+      c-uri: http_request_url
+      cs-uri-query: http_request_url
+      cs-uri-stem: http_request_url
+      c-useragent: http_request_user_agent
+      cs-method: http_request_method
+      sc-status: http_response_code
+      c-ip: src_endpoint_ip
+
+  - product: linux
+    service: auth
+    source_types: [syslog]
+    fields:
+      user: actor_user_name

@@ -1,0 +1,6 @@
+203.0.113.7 - - [26/Nov/2026:10:15:32 +0000] "GET /index.php?id=1 HTTP/1.1" 200 512 "-" "sqlmap/1.8.2#stable"
+203.0.113.7 - - [26/Nov/2026:10:15:33 +0000] "GET /.env HTTP/1.1" 404 0 "-" "Mozilla/5.0"
+203.0.113.7 - - [26/Nov/2026:10:15:34 +0000] "GET /static/../../etc/passwd HTTP/1.1" 400 0 "-" "curl/8.5"
+203.0.113.7 - - [26/Nov/2026:10:15:35 +0000] "GET /download?f=..%2F..%2Fetc%2Fshadow HTTP/1.1" 400 0 "-" "curl/8.5"
+198.51.100.4 - - [26/Nov/2026:10:16:00 +0000] "GET /index.html HTTP/1.1" 200 1024 "-" "Mozilla/5.0"
+198.51.100.4 - - [26/Nov/2026:10:16:01 +0000] "GET /docs/environment.html HTTP/1.1" 200 1024 "-" "Mozilla/5.0"

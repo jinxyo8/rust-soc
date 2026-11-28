@@ -4536,6 +4536,7 @@ dependencies = [
  "soc-pipeline",
  "soc-query",
  "soc-secrets",
+ "soc-sigma",
  "soc-store",
  "soc-wal",
  "tempfile",
@@ -4544,6 +4545,24 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "soc-sigma"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "soc-ingest",
+ "soc-query",
+ "soc-schema",
+ "soc-store",
+ "tempfile",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

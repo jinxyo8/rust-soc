@@ -29,6 +29,7 @@ An open-source security operations platform written in Rust: a SIEM first, growi
 | `soc-query` | `QueryFrontend` trait; guarded, read-only SQL on DataFusion |
 | `soc-ai` | `LlmProvider` trait; AI ask mode (question to SQL) with field masking |
 | `soc-detect` | Scheduled-query alert rules, scheduler and alert history |
+| `soc-sigma` | Sigma rules translated to checked SQL; logsource mappings and the bundled content pack |
 | `soc-notify` | `Notifier` trait; webhook (HMAC-signed) and email channels |
 | `soc-auth` | Local accounts: Argon2id passwords, TOTP MFA, recovery codes, sessions, roles |
 | `soc-secrets` | `Secrets` trait; master key and encrypted secret store (XChaCha20-Poly1305) |
@@ -141,6 +142,29 @@ curl -H "Authorization: Bearer $SOC_API_TOKEN" -H 'content-type: application/jso
 
 `$window_start` and `$window_end` make each run look at newly arrived events exactly once, including logs that arrive late. `POST /api/v1/alerts/rules/{id}/test` runs a rule without notifying; `GET /api/v1/alerts/history` lists fired alerts. Webhooks carry `X-Soc-Signature: sha256=HMAC(secret, "{timestamp}.{body}")` when `secret_env` is set.
 
+### Detections (Sigma)
+
+[Sigma](https://sigmahq.io) rules run as alert rules. rust-soc ships a cloud content pack (`content/sigma/cloud`, 17 rules for AWS CloudTrail, GCP audit, Microsoft 365 and web access logs, tagged with MITRE ATT&CK); it is on by default. Add your own folders under `[detections]`:
+
+```toml
+[detections]
+dirs = ["rules/sigma"]
+channels = ["soc-webhook"]
+interval_secs = 300
+```
+
+At every start the rules are brought in step with the files: new ones are added, changed ones updated and removed ones deleted. They show in `GET /api/v1/alerts/rules` with an `origin` such as `sigma:bundled/aws_root_account_usage.yml`, and can be switched on or off but not edited or deleted through the API; change the file instead. The health page lists files that could not be used and why.
+
+`content/sigma/mappings.yml` says how a Sigma `logsource` maps onto events: which `source_type`s it covers and which Sigma fields are event columns. For JSON logs (CloudTrail, GCP, M365, WAF) any other field is read from the original record by path, e.g. `userIdentity.type`, so vendor field names work as they are. Supported: field lists and wildcards, `contains`, `startswith`, `endswith`, `all`, `re` (with `i`, `m`, `s`), `exists`, null values, keywords, and conditions with `and`, `or`, `not`, `1 of` and `all of`. Matching is case-insensitive, as in Sigma. Rules using anything else (`cidr`, `base64`, `cased`, aggregations, correlations) are refused with a message naming the feature.
+
+See the SQL a rule turns into, or why it cannot be used:
+
+```sh
+soc-server sigma test rules/sigma/my_rule.yml --config soc.toml
+```
+
+`content/sigma/samples/` holds sample logs with the number of hits each bundled rule must have on them; CI runs every rule over them on the local store and on GreptimeDB.
+
 ### Phase 1 status
 
 | Item | Status |
@@ -158,6 +182,14 @@ curl -H "Authorization: Bearer $SOC_API_TOKEN" -H 'content-type: application/jso
 | Encrypted secret store (master key, CLI and admin API) | Done |
 | Charts in the search page (time series, top values) | Done |
 | VRL parsers (config content, bundled nginx parser) | Done |
+
+### Phase 2 status
+
+| Item | Status |
+|---|---|
+| Sigma engine (rules to checked SQL, managed alert rules) | Done |
+| Cloud content pack (AWS, GCP, M365, web), tested on sample logs | Done |
+| Alert triage, cases, dashboards | Next |
 
 ### Roadmap
 
@@ -197,6 +229,7 @@ Server crates: AGPL-3.0. `soc-schema` (the SDK contract): Apache-2.0. Add-ons fo
 | `soc-query` | `QueryFrontend` trait；基于 DataFusion 的受保护只读 SQL |
 | `soc-ai` | `LlmProvider` trait；AI 提问模式（问题转 SQL），带字段脱敏 |
 | `soc-detect` | 定时查询告警规则、调度器与告警历史 |
+| `soc-sigma` | 将 Sigma 规则转换为经检查的 SQL；日志源映射与内置规则包 |
 | `soc-notify` | `Notifier` trait；Webhook（HMAC 签名）与邮件通道 |
 | `soc-auth` | 本地账号：Argon2id 密码、TOTP 多因素登录、恢复码、会话、角色 |
 | `soc-secrets` | `Secrets` trait；主密钥与加密密钥存储（XChaCha20-Poly1305） |
@@ -269,6 +302,18 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 在配置文件的 `[[notify]]` 中设置告警通道（Webhook 或邮件；密钥从环境变量读取），然后通过 `POST /api/v1/alerts/rules` 创建规则（示例见英文部分）。规则 SQL 中的 `$window_start` 和 `$window_end` 让每次运行只检查新到达的事件，且每个事件只检查一次，延迟到达的日志也不会遗漏。`POST /api/v1/alerts/rules/{id}/test` 试运行规则但不发送通知；`GET /api/v1/alerts/history` 查看已触发的告警。设置 `secret_env` 后，Webhook 请求带有 `X-Soc-Signature` 签名头。
 
+### 检测规则（Sigma）
+
+[Sigma](https://sigmahq.io) 规则作为告警规则运行。rust-soc 内置一个云安全规则包（`content/sigma/cloud`，17 条规则，覆盖 AWS CloudTrail、GCP 审计日志、Microsoft 365 和 Web 访问日志，并标注 MITRE ATT&CK），默认启用。可在 `[detections]` 中添加自己的规则目录（配置示例见英文部分）。
+
+每次启动时，规则与文件保持一致：新增的添加、修改的更新、删除的移除。它们出现在 `GET /api/v1/alerts/rules` 中，带有 `origin`（如 `sigma:bundled/aws_root_account_usage.yml`）；通过 API 只能启用或停用，不能修改或删除，需要改动时请修改文件。健康检查页面会列出无法使用的文件及原因。
+
+`content/sigma/mappings.yml` 定义 Sigma `logsource` 与事件的对应关系：覆盖哪些 `source_type`，以及哪些 Sigma 字段对应事件列。对于 JSON 日志（CloudTrail、GCP、M365、WAF），其他字段按路径从原始记录读取（如 `userIdentity.type`），因此可以直接使用厂商的字段名。支持：字段值列表与通配符、`contains`、`startswith`、`endswith`、`all`、`re`（支持 `i`、`m`、`s`）、`exists`、空值、关键字，以及使用 `and`、`or`、`not`、`1 of`、`all of` 的条件。与 Sigma 一致，匹配不区分大小写。使用其他功能（`cidr`、`base64`、`cased`、聚合、关联规则）的规则会被拒绝，并在提示中指出具体功能。
+
+查看规则转换后的 SQL 或无法使用的原因：`soc-server sigma test rules/sigma/my_rule.yml --config soc.toml`。
+
+`content/sigma/samples/` 中有样例日志，以及每条内置规则在样例上应命中的次数；CI 会在本地存储和 GreptimeDB 上用全部规则检查这些样例。
+
 ### 第一阶段进度
 
 | 项目 | 状态 |
@@ -286,6 +331,14 @@ cargo run -p soc-server -- --config config/soc.example.toml
 | 加密密钥存储（主密钥、命令行与管理 API） | 已完成 |
 | 搜索页面图表（时间序列、Top 值） | 已完成 |
 | VRL 解析器（配置中的内容，内置 nginx 解析器） | 已完成 |
+
+### 第二阶段进度
+
+| 项目 | 状态 |
+|---|---|
+| Sigma 引擎（规则转换为经检查的 SQL，作为受管告警规则运行） | 已完成 |
+| 云安全规则包（AWS、GCP、M365、Web），已用样例日志测试 | 已完成 |
+| 告警分诊、案件、仪表盘 | 下一步 |
 
 ### 路线图
 

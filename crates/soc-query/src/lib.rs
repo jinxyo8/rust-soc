@@ -36,7 +36,7 @@ use datafusion::logical_expr::{
 use datafusion::prelude::SessionContext;
 use serde::{Deserialize, Serialize};
 use soc_schema::{EVENTS_TABLE, FIELDS, FieldDef, arrow_schema};
-use soc_store::functions::BACKEND_FUNCTIONS;
+use soc_store::functions::{BACKEND_FUNCTIONS, FnKind};
 use soc_store::{QueryResult, SqlFunction, Store};
 use sqlparser::ast::Statement;
 use sqlparser::dialect::GenericDialect;
@@ -144,13 +144,21 @@ impl Catalog {
 struct PlanOnly {
     name: &'static str,
     signature: Signature,
+    kind: FnKind,
 }
 
 impl PlanOnly {
     fn udf(f: &SqlFunction) -> ScalarUDF {
         ScalarUDF::new_from_impl(Self {
             name: f.name,
-            signature: Signature::string(f.args, Volatility::Immutable),
+            signature: match f.kind {
+                FnKind::JsonGetString => Signature::exact(
+                    vec![DataType::Binary, DataType::Utf8],
+                    Volatility::Immutable,
+                ),
+                _ => Signature::string(f.args, Volatility::Immutable),
+            },
+            kind: f.kind,
         })
     }
 }
@@ -165,7 +173,11 @@ impl ScalarUDFImpl for PlanOnly {
     }
 
     fn return_type(&self, _: &[DataType]) -> datafusion::common::Result<DataType> {
-        Ok(DataType::Boolean)
+        Ok(match self.kind {
+            FnKind::Predicate => DataType::Boolean,
+            FnKind::ParseJson => DataType::Binary,
+            FnKind::JsonGetString => DataType::Utf8,
+        })
     }
 
     fn invoke_with_args(&self, _: ScalarFunctionArgs) -> datafusion::common::Result<ColumnarValue> {

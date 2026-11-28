@@ -31,6 +31,11 @@ pub struct AlertRule {
     pub enabled: bool,
     pub created: DateTime<Utc>,
     pub updated: DateTime<Utc>,
+    /// Where a managed rule comes from (e.g. a Sigma file). Managed rules are
+    /// changed by changing their source; through the API they can only be
+    /// switched on or off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 /// Fields a client sends to create or replace a rule.

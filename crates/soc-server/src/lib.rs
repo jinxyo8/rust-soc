@@ -2,6 +2,7 @@
 //! config section; add-ons register extra sources, parsers or stores here.
 
 pub mod config;
+pub mod detections;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -261,6 +262,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         },
     )
     .context("opening alert rules")?;
+    let detections = sync_detections(&cfg, &alerts).await;
     if cfg.alerts.enabled {
         tasks.spawn(alerts.clone().run(shutdown.clone()));
     } else {
@@ -307,6 +309,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
                 "dead_letter": dl.count(),
                 "sources": sources,
                 "alerts": alerts.health(),
+                "detections": detections,
             })
         })
     };
@@ -355,4 +358,56 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         shutdown,
         tasks,
     })
+}
+
+/// Brings the Sigma detections in step with the rule files. Problems are
+/// logged and reported on the health page; they never stop the server.
+async fn sync_detections(cfg: &Config, alerts: &soc_detect::AlertService) -> serde_json::Value {
+    if !cfg.detections.enabled {
+        // Turned off: remove the rules earlier starts added.
+        match alerts
+            .sync_managed(detections::ORIGIN_PREFIX, Vec::new())
+            .await
+        {
+            Ok(r) if r.removed > 0 => {
+                tracing::info!(removed = r.removed, "Sigma detections turned off")
+            }
+            Ok(_) => {}
+            Err(e) => tracing::error!(error = %e, "removing Sigma detections"),
+        }
+        return json!({ "enabled": false });
+    }
+    let (rules, mut failed) = match detections::load(&cfg.detections) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::error!(error = %format!("{e:#}"), "loading Sigma detections");
+            return json!({ "enabled": true, "error": format!("{e:#}") });
+        }
+    };
+    let loaded = rules.len();
+    match alerts.sync_managed(detections::ORIGIN_PREFIX, rules).await {
+        Ok(report) => {
+            failed.extend(report.failed.iter().cloned());
+            for (origin, err) in &failed {
+                tracing::warn!(rule = %origin, error = %err, "Sigma rule skipped");
+            }
+            tracing::info!(
+                rules = loaded - report.failed.len(),
+                added = report.added,
+                updated = report.updated,
+                removed = report.removed,
+                skipped = failed.len(),
+                "Sigma detections synced"
+            );
+            json!({
+                "enabled": true,
+                "rules": loaded - report.failed.len(),
+                "failed": failed.iter().map(|(o, e)| json!({ "origin": o, "error": e })).collect::<Vec<_>>(),
+            })
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "syncing Sigma detections");
+            json!({ "enabled": true, "error": e.to_string() })
+        }
+    }
 }

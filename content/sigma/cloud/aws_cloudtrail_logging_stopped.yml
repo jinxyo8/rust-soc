@@ -1,0 +1,24 @@
+title: AWS CloudTrail Logging Stopped or Deleted
+id: dae45209-df53-5d93-841c-b7804c9c5c4e
+status: experimental
+description: CloudTrail logging was stopped, a trail was deleted, or what it records was changed.
+author: rust-soc
+date: 2026-11-27
+tags:
+  - attack.defense_evasion
+  - attack.t1562.008
+logsource:
+  product: aws
+  service: cloudtrail
+detection:
+  selection:
+    eventSource: cloudtrail.amazonaws.com
+    eventName:
+      - StopLogging
+      - DeleteTrail
+      - UpdateTrail
+      - PutEventSelectors
+  condition: selection
+falsepositives:
+  - Planned changes to trail configuration
+level: high

@@ -1,0 +1,29 @@
+title: AWS S3 Bucket Opened to the Public
+id: c1991a23-c8e3-59af-a1fe-fd457da7684c
+status: experimental
+description: Public access blocks were removed, or a bucket ACL or policy granted access to everyone.
+author: rust-soc
+date: 2026-11-27
+tags:
+  - attack.exfiltration
+  - attack.t1530
+logsource:
+  product: aws
+  service: cloudtrail
+detection:
+  remove_block:
+    eventName:
+      - DeleteBucketPublicAccessBlock
+      - DeleteAccountPublicAccessBlock
+  grant_change:
+    eventName:
+      - PutBucketAcl
+      - PutBucketPolicy
+  grant_public:
+    - 'AllUsers'
+    - 'AuthenticatedUsers'
+    - '"Principal":"\*"'
+  condition: remove_block or (grant_change and grant_public)
+falsepositives:
+  - Buckets that host public websites
+level: high

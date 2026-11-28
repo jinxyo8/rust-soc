@@ -26,6 +26,9 @@ pub struct Config {
     pub sources: Vec<SourceConfig>,
     #[serde(default)]
     pub alerts: AlertsConfig,
+    /// Sigma detections, run as alert rules.
+    #[serde(default)]
+    pub detections: DetectionsConfig,
     /// Alert channels (`[[notify]]`); rules refer to them by name.
     #[serde(default)]
     pub notify: Vec<soc_notify::ChannelConfig>,
@@ -174,6 +177,54 @@ impl Default for AlertsConfig {
             max_catch_up_hours: default_catch_up(),
         }
     }
+}
+
+/// Sigma rules run as alert rules (`[detections]`). Rules from these files
+/// are kept in step at every start: new ones are added, changed ones updated
+/// and removed ones deleted. They cannot be edited through the API, only
+/// turned on or off.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DetectionsConfig {
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Load the rules that ship with rust-soc (`content/sigma/cloud`).
+    #[serde(default = "yes")]
+    pub bundled: bool,
+    /// More folders of Sigma rules (`.yml`/`.yaml` files directly inside).
+    #[serde(default)]
+    pub dirs: Vec<PathBuf>,
+    /// A logsource mapping file to use instead of the bundled one.
+    pub mappings: Option<PathBuf>,
+    /// Channels every detection notifies.
+    #[serde(default)]
+    pub channels: Vec<String>,
+    #[serde(default = "default_detection_interval")]
+    pub interval_secs: u64,
+    #[serde(default)]
+    pub throttle_secs: u64,
+    /// Whether rules seen for the first time start enabled.
+    #[serde(default = "yes")]
+    pub enable_new: bool,
+}
+
+impl Default for DetectionsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            bundled: true,
+            dirs: Vec::new(),
+            mappings: None,
+            channels: Vec::new(),
+            interval_secs: default_detection_interval(),
+            throttle_secs: 0,
+            enable_new: true,
+        }
+    }
+}
+
+fn default_detection_interval() -> u64 {
+    300
 }
 
 fn default_tick() -> u64 {

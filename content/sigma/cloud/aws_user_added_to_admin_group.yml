@@ -1,0 +1,20 @@
+title: AWS User Added to an Admin Group
+id: 018a5ae8-869b-5e21-bca6-6e07adcb796d
+status: experimental
+description: An IAM user was added to a group whose name contains admin.
+author: rust-soc
+date: 2026-11-27
+tags:
+  - attack.privilege_escalation
+  - attack.t1098
+logsource:
+  product: aws
+  service: cloudtrail
+detection:
+  selection:
+    eventName: AddUserToGroup
+    requestParameters.groupName|contains: admin
+  condition: selection
+falsepositives:
+  - Approved administrator onboarding
+level: medium

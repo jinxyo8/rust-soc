@@ -1,0 +1,190 @@
+//! Sigma detections: rule files become managed alert rules.
+//!
+//! At startup the server reads the bundled content pack and any folders in
+//! `[detections]`, translates each rule (see `soc-sigma`) and hands the result
+//! to [`soc_detect::AlertService::sync_managed`], which adds, updates and
+//! removes rules so they match the files.
+
+use std::collections::HashSet;
+
+use anyhow::Context;
+use soc_detect::ManagedRule;
+use soc_sigma::{LoadedRule, Mappings};
+
+use crate::config::DetectionsConfig;
+
+/// Every managed Sigma rule's origin starts with this.
+pub const ORIGIN_PREFIX: &str = "sigma:";
+
+/// Columns a detection returns; enough to triage without opening the event.
+const COLUMNS: &str = "time, source_type, severity_id, actor_user_name, src_endpoint_ip, \
+                       api_operation, http_request_url, message";
+
+/// The alert SQL for a translated Sigma condition. The `time` bound lets the
+/// store skip old partitions; the window bounds make each run see new events
+/// once.
+pub fn detection_sql(condition: &str) -> String {
+    format!(
+        "SELECT {COLUMNS} FROM events WHERE time > now() - INTERVAL '7 days' \
+         AND received_time >= $window_start AND received_time < $window_end AND ({condition})"
+    )
+}
+
+/// The mappings named in the config, or the bundled ones.
+pub fn mappings(cfg: &DetectionsConfig) -> anyhow::Result<Mappings> {
+    match &cfg.mappings {
+        Some(p) => {
+            let text =
+                std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
+            Mappings::from_yaml(&text).with_context(|| format!("parsing {}", p.display()))
+        }
+        None => Ok(Mappings::bundled()),
+    }
+}
+
+/// Rule files to load: the bundled pack, then each configured folder.
+pub fn rule_files(cfg: &DetectionsConfig) -> anyhow::Result<Vec<(String, String)>> {
+    let mut files = Vec::new();
+    if cfg.bundled {
+        files.extend(
+            soc_sigma::BUNDLED_RULES
+                .iter()
+                .map(|(name, text)| (format!("{ORIGIN_PREFIX}bundled/{name}"), text.to_string())),
+        );
+    }
+    for dir in &cfg.dirs {
+        let found =
+            soc_sigma::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?;
+        files.extend(
+            found
+                .into_iter()
+                .map(|(p, t)| (format!("{ORIGIN_PREFIX}{p}"), t)),
+        );
+    }
+    Ok(files)
+}
+
+/// (origin, reason) for a rule file that could not be used.
+pub type Skipped = (String, String);
+
+/// Loads and translates the configured rules. Returns the rules to sync and
+/// an error message per file that could not be used.
+pub fn load(cfg: &DetectionsConfig) -> anyhow::Result<(Vec<ManagedRule>, Vec<Skipped>)> {
+    let mappings = mappings(cfg)?;
+    let (loaded, bad) = soc_sigma::load(rule_files(cfg)?, &mappings);
+    let mut failed: Vec<Skipped> = bad.into_iter().map(|(o, e)| (o, e.to_string())).collect();
+    let mut seen = HashSet::new();
+    let mut rules = Vec::new();
+    for l in &loaded {
+        let m = managed_rule(l, cfg);
+        if !seen.insert(m.id.clone()) {
+            failed.push((
+                l.origin.clone(),
+                format!("another rule already has id {}", m.id),
+            ));
+            continue;
+        }
+        rules.push(m);
+    }
+    Ok((rules, failed))
+}
+
+/// One translated Sigma rule as an alert rule.
+pub fn managed_rule(l: &LoadedRule, cfg: &DetectionsConfig) -> ManagedRule {
+    let id = l
+        .rule
+        .id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, l.origin.as_bytes()).to_string()
+        });
+    let mut description = l
+        .rule
+        .description
+        .clone()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if !l.rule.tags.is_empty() {
+        if !description.is_empty() {
+            description.push_str("\n\n");
+        }
+        description.push_str("Tags: ");
+        description.push_str(&l.rule.tags.join(", "));
+    }
+    ManagedRule {
+        id,
+        origin: l.origin.clone(),
+        name: l.rule.title.clone(),
+        description: (!description.is_empty()).then_some(description),
+        sql: detection_sql(&l.translated.condition),
+        severity: severity(l.rule.level.as_deref()),
+        interval_secs: cfg.interval_secs,
+        channels: cfg.channels.clone(),
+        throttle_secs: cfg.throttle_secs,
+        enabled_when_new: cfg.enable_new,
+    }
+}
+
+fn severity(level: Option<&str>) -> soc_notify::Severity {
+    use soc_notify::Severity::*;
+    match soc_sigma::severity(level) {
+        "info" => Info,
+        "low" => Low,
+        "high" => High,
+        "critical" => Critical,
+        _ => Medium,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_pack_loads_cleanly() {
+        let cfg = DetectionsConfig::default();
+        let (rules, failed) = load(&cfg).unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(rules.len(), soc_sigma::BUNDLED_RULES.len());
+        assert!(rules.iter().all(|r| r.origin.starts_with("sigma:bundled/")));
+        assert!(rules.iter().all(|r| r.sql.contains("$window_start")));
+    }
+
+    #[test]
+    fn folder_rules_without_id_get_a_stable_one_and_duplicates_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let rule = "title: Test\nlogsource: {product: aws, service: cloudtrail}\n\
+                    detection: {sel: {eventName: ConsoleLogin}, condition: sel}\nlevel: high\n";
+        std::fs::write(dir.path().join("a.yml"), rule).unwrap();
+        let dup = format!(
+            "id: {}\n{}",
+            soc_sigma::parse_rule(soc_sigma::BUNDLED_RULES[0].1)
+                .unwrap()
+                .id
+                .unwrap(),
+            rule
+        );
+        std::fs::write(dir.path().join("b.yml"), dup).unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "ignored").unwrap();
+        let cfg = DetectionsConfig {
+            dirs: vec![dir.path().into()],
+            ..Default::default()
+        };
+        let (rules, failed) = load(&cfg).unwrap();
+        let a = rules.iter().find(|r| r.origin.ends_with("/a.yml")).unwrap();
+        assert_eq!(a.severity, soc_notify::Severity::High);
+        let (again, _) = load(&cfg).unwrap();
+        assert_eq!(
+            again
+                .iter()
+                .find(|r| r.origin.ends_with("/a.yml"))
+                .unwrap()
+                .id,
+            a.id
+        );
+        assert_eq!(failed.len(), 1);
+        assert!(failed[0].0.ends_with("b.yml") && failed[0].1.contains("already has id"));
+    }
+}

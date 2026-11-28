@@ -1,0 +1,21 @@
+title: GCP Owner Role Granted
+id: 4217b5bf-fb87-595b-9712-d115ceb080d6
+status: experimental
+description: An IAM policy change granted the Owner role.
+author: rust-soc
+date: 2026-11-27
+tags:
+  - attack.privilege_escalation
+  - attack.t1098
+logsource:
+  product: gcp
+  service: gcp.audit
+detection:
+  selection:
+    protoPayload.methodName|endswith: SetIamPolicy
+  owner:
+    - 'roles/owner'
+  condition: selection and owner
+falsepositives:
+  - Approved project ownership changes
+level: high
