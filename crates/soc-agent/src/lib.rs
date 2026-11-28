@@ -173,6 +173,22 @@ struct Position {
     /// reused by a new file has a different one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     created: Option<(u64, u32)>,
+    /// The rest of an over-long line is being skipped from `offset` on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    skipping: bool,
+    /// For a file that left every pattern: when (Unix seconds). Kept for
+    /// [`FORGET_AFTER`] in case it comes back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    left: Option<u64>,
+}
+
+/// How long the position of a file that left every pattern is kept.
+const FORGET_AFTER: u64 = 7 * 24 * 3600;
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// A file's creation time, where available.
@@ -237,7 +253,6 @@ impl Tracked {
 struct Batch {
     lines: Vec<String>,
     bytes: usize,
-    /// Offsets to commit when the batch is stored.
     /// (file, offset, skipping there): committed when the batch is stored.
     upto: Vec<(FileId, u64, bool)>,
 }
@@ -299,8 +314,17 @@ impl Agent {
         let (saved, first_start) = match std::fs::read(&cfg.state_file) {
             Ok(b) => {
                 let s: State = serde_json::from_slice(&b)?;
+                // A file that was followed but is not found again counts as
+                // let go from now on.
+                let now = now_secs();
                 (
-                    s.files.into_iter().map(|p| ((p.dev, p.ino), p)).collect(),
+                    s.files
+                        .into_iter()
+                        .map(|mut p| {
+                            p.left.get_or_insert(now);
+                            ((p.dev, p.ino), p)
+                        })
+                        .collect(),
                     false,
                 )
             }
@@ -416,11 +440,11 @@ impl Agent {
                                 (Some(was), Some(now)) => was == now,
                                 _ => true,
                             });
-                    let offset = match saved {
-                        Some(p) if p.offset <= meta.len() => p.offset,
-                        Some(_) => 0,
-                        None if self.first_start && !input.from_beginning => meta.len(),
-                        None => 0,
+                    let (offset, skipping) = match saved {
+                        Some(p) if p.offset <= meta.len() => (p.offset, p.skipping),
+                        Some(_) => (0, false),
+                        None if self.first_start && !input.from_beginning => (meta.len(), false),
+                        None => (0, false),
                     };
                     tracing::info!(path = %path.display(), offset, "following file");
                     self.opened += 1;
@@ -434,8 +458,8 @@ impl Agent {
                             detached: false,
                             input: idx,
                             mark: Vec::new(),
-                            skipping: false,
-                            committed_skipping: false,
+                            skipping,
+                            committed_skipping: skipping,
                             since: self.opened,
                         },
                     );
@@ -680,10 +704,15 @@ impl Agent {
                         ino: id.1,
                         offset: t.committed,
                         created: meta.as_ref().and_then(created),
+                        skipping: t.committed_skipping,
+                        left: Some(now_secs()),
                     },
                 );
             }
         }
+        let now = now_secs();
+        self.saved
+            .retain(|_, p| p.left.is_none_or(|l| now.saturating_sub(l) < FORGET_AFTER));
         self.save()?;
         if down {
             anyhow::bail!("sending failed");
@@ -691,20 +720,25 @@ impl Agent {
         Ok(stored)
     }
 
+    /// Writes the positions of followed files and of files let go, so a file
+    /// that comes back after a restart resumes too.
     fn save(&self) -> std::io::Result<()> {
-        let state = State {
-            files: self
-                .files
-                .iter()
-                .map(|((dev, ino), t)| Position {
-                    path: t.path.clone(),
-                    dev: *dev,
-                    ino: *ino,
-                    offset: t.committed,
-                    created: t.file.metadata().ok().as_ref().and_then(created),
-                })
-                .collect(),
-        };
+        let mut files: Vec<Position> = self
+            .files
+            .iter()
+            .map(|((dev, ino), t)| Position {
+                path: t.path.clone(),
+                dev: *dev,
+                ino: *ino,
+                offset: t.committed,
+                created: t.file.metadata().ok().as_ref().and_then(created),
+                skipping: t.committed_skipping,
+                left: None,
+            })
+            .chain(self.saved.values().cloned())
+            .collect();
+        files.sort_by_key(|p| (p.dev, p.ino));
+        let state = State { files };
         let path = &self.cfg.state_file;
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
