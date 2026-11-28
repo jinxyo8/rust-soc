@@ -512,3 +512,227 @@ async fn approval_and_finish_are_both_audited_even_if_storing_fails() {
         "both on record, in order"
     );
 }
+
+// ---- external programs (`run` steps) ----
+
+/// A responder whose only playbook runs `actions` in order.
+fn with_programs(
+    steps: serde_json::Value,
+    actions: serde_json::Value,
+) -> (Responder, AlertHistory) {
+    let history = AlertHistory::in_memory();
+    let cases = CaseService::in_memory(history.clone());
+    let p: Vec<Playbook> =
+        serde_json::from_value(serde_json::json!([{ "name": "ext", "steps": steps }])).unwrap();
+    let actions: Vec<ExternalAction> = serde_json::from_value(actions).unwrap();
+    let r = Responder::new(p, Channels::default(), cases, history.clone(), None)
+        .unwrap()
+        .with_actions(actions, |name| {
+            (name == "TICKET_TOKEN").then(|| "s3cret".to_string())
+        })
+        .unwrap();
+    history
+        .append(&alert("a1", "AWS Root Account Used", Severity::High, 0))
+        .unwrap();
+    (r, history)
+}
+
+const PY_ACTION: &str = r#"
+import json, os, sys
+req = json.load(sys.stdin)
+leaked = [k for k in os.environ if k.startswith("SOC_TEST_SERVER_")]
+print(json.dumps({"detail": "ticket for %s (%s) by %s, ip=%s, token=%s, leaked=%s, run=%s" % (
+    req["alert"]["rule_name"], req["alert"]["id"], req["approved_by"], req["params"]["ip"],
+    os.environ.get("TICKET_TOKEN"), leaked, os.environ["SOC_RUN_ID"] == req["run_id"])}))
+"#;
+
+#[tokio::test]
+async fn a_run_step_starts_a_program_with_the_alert_on_stdin() {
+    // SAFETY: test-only variable; the program must not see it.
+    unsafe { std::env::set_var("SOC_TEST_SERVER_SECRET", "do-not-leak") };
+    let (r, _) = with_programs(
+        serde_json::json!([{ "action": "run", "name": "ticket", "params": { "ip": "{rule_name}" } }]),
+        serde_json::json!([{ "name": "ticket", "command": ["python3", "-c", PY_ACTION],
+                             "secrets": ["TICKET_TOKEN"], "timeout_secs": 20 }]),
+    );
+    let run = r.propose("a1", "ext", "ann").unwrap();
+    assert!(
+        run.plan[0].starts_with("run ticket (python3 -c")
+            && run.plan[0].ends_with("with ip=AWS Root Account Used"),
+        "{:?}",
+        run.plan
+    );
+    let done = r.approve(&run.id, "bo").await.unwrap();
+    assert_eq!(done.status, RunStatus::Done, "{:?}", done.results);
+    assert_eq!(
+        done.results[0].detail,
+        "ticket for AWS Root Account Used (a1) by bo, ip=AWS Root Account Used, token=s3cret, leaked=[], run=True"
+    );
+}
+
+#[tokio::test]
+async fn a_failing_program_fails_the_run_and_stops_it() {
+    let (r, _) = with_programs(
+        serde_json::json!([
+            { "action": "run", "name": "boom" },
+            { "action": "run", "name": "never" } ]),
+        serde_json::json!([
+            { "name": "boom", "command": ["python3", "-c", "import sys; sys.stdout.write('partial'); sys.exit('KeyError: ip')"] },
+            { "name": "never", "command": ["python3", "-c", "print('ran')"] } ]),
+    );
+    let run = r.propose("a1", "ext", "ann").unwrap();
+    let done = r.approve(&run.id, "bo").await.unwrap();
+    assert_eq!(done.status, RunStatus::Failed);
+    assert_eq!(done.results.len(), 1, "later steps do not run");
+    assert_eq!(done.results[0].detail, "exited with 1: KeyError: ip");
+
+    let (r, _) = with_programs(
+        serde_json::json!([{ "action": "run", "name": "missing" }]),
+        serde_json::json!([{ "name": "missing", "command": ["/nonexistent/program"] }]),
+    );
+    let run = r.propose("a1", "ext", "ann").unwrap();
+    let done = r.approve(&run.id, "bo").await.unwrap();
+    assert!(
+        done.results[0]
+            .detail
+            .starts_with("cannot start `/nonexistent/program`")
+    );
+
+    let (r, _) = with_programs(
+        serde_json::json!([{ "action": "run", "name": "needs" }]),
+        serde_json::json!([{ "name": "needs", "command": ["python3", "-c",
+            "import os; print('UNSET_TOKEN' in os.environ, os.environ['TICKET_TOKEN'])"],
+            "secrets": ["UNSET_TOKEN", "TICKET_TOKEN"] }]),
+    );
+    let run = r.propose("a1", "ext", "ann").unwrap();
+    let done = r.approve(&run.id, "bo").await.unwrap();
+    assert_eq!(
+        done.results[0].detail, "False s3cret",
+        "a secret that is not set is left out"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_program_that_runs_too_long_is_stopped_with_what_it_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let pidfile = dir.path().join("child.pid");
+    let script = format!("sleep 60 & echo $! > {}; wait", pidfile.display());
+    let (r, _) = with_programs(
+        serde_json::json!([{ "action": "run", "name": "slow" }]),
+        serde_json::json!([{ "name": "slow", "command": ["sh", "-c", script], "timeout_secs": 1 }]),
+    );
+    let run = r.propose("a1", "ext", "ann").unwrap();
+    let started = std::time::Instant::now();
+    let done = r.approve(&run.id, "bo").await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(done.status, RunStatus::Failed);
+    assert_eq!(done.results[0].detail, "stopped after 1 s (timeout_secs)");
+    let child: i32 = std::fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // The grandchild got SIGKILL with its group; wait for it to be reaped.
+    let mut alive = true;
+    for _ in 0..50 {
+        // SAFETY: signal 0 only checks whether the process exists.
+        alive = unsafe { libc::kill(child, 0) } == 0
+            && !std::fs::read_to_string(format!("/proc/{child}/stat"))
+                .is_ok_and(|s| s.contains(") Z "));
+        if !alive {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!alive, "the program's own child was stopped too");
+}
+
+#[test]
+fn actions_are_checked() {
+    let history = AlertHistory::in_memory();
+    let cases = CaseService::in_memory(history.clone());
+    let make = |steps: serde_json::Value, actions: serde_json::Value| {
+        let p: Vec<Playbook> =
+            serde_json::from_value(serde_json::json!([{ "name": "ext", "steps": steps }])).unwrap();
+        Responder::new(p, Channels::default(), cases.clone(), history.clone(), None)
+            .unwrap()
+            .with_actions(serde_json::from_value(actions).unwrap(), |_| None)
+            .err()
+            .map(|e| e.to_string())
+    };
+    let run = serde_json::json!([{ "action": "run", "name": "x" }]);
+    assert!(
+        make(run.clone(), serde_json::json!([]))
+            .unwrap()
+            .contains("no action named `x`")
+    );
+    assert!(
+        make(
+            run.clone(),
+            serde_json::json!([{ "name": "x", "command": ["a"] }, { "name": "x", "command": ["b"] }])
+        )
+        .unwrap()
+        .contains("unique")
+    );
+    assert!(
+        make(
+            run.clone(),
+            serde_json::json!([{ "name": "x", "command": [] }])
+        )
+        .unwrap()
+        .contains("empty")
+    );
+    assert_eq!(
+        make(run, serde_json::json!([{ "name": "x", "command": ["a"] }])),
+        None
+    );
+}
+
+#[tokio::test]
+async fn the_example_python_action_works() {
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../content/actions/example_block_ip.py"
+    );
+    let history = AlertHistory::in_memory();
+    let cases = CaseService::in_memory(history.clone());
+    let p: Vec<Playbook> = serde_json::from_value(serde_json::json!([
+        { "name": "dry", "steps": [{ "action": "run", "name": "block_ip", "params": { "column": "src_endpoint_ip" } }] },
+        { "name": "live", "steps": [{ "action": "run", "name": "block_ip", "params": { "dry_run": "false" } }] }
+    ]))
+    .unwrap();
+    let actions: Vec<ExternalAction> = serde_json::from_value(serde_json::json!([
+        { "name": "block_ip", "command": ["python3", script], "secrets": ["FIREWALL_TOKEN"] }
+    ]))
+    .unwrap();
+    let r = Responder::new(p, Channels::default(), cases, history.clone(), None)
+        .unwrap()
+        .with_actions(actions, |_| None)
+        .unwrap();
+    let mut e = alert("a1", "Web Scanner", Severity::High, 0);
+    e.alert.columns = vec!["src_endpoint_ip".into(), "hits".into()];
+    e.alert.rows = vec![
+        vec!["203.0.113.7".into(), 40.into()],
+        vec!["203.0.113.7".into(), 3.into()],
+        vec!["not-an-ip".into(), 1.into()],
+        vec!["2001:db8::1".into(), 9.into()],
+    ];
+    history.append(&e).unwrap();
+    let run = r.propose("a1", "dry", "ann").unwrap();
+    let done = r.approve(&run.id, "bo").await.unwrap();
+    assert_eq!(done.status, RunStatus::Done, "{:?}", done.results);
+    assert_eq!(
+        done.results[0].detail,
+        "dry run: would block 203.0.113.7, 2001:db8::1"
+    );
+    // Live mode needs its secret; without it the program fails, and its
+    // stderr is the detail.
+    let run = r.propose("a1", "live", "ann").unwrap();
+    let done = r.approve(&run.id, "bo").await.unwrap();
+    assert_eq!(done.status, RunStatus::Failed);
+    assert_eq!(
+        done.results[0].detail,
+        "exited with 2: FIREWALL_TOKEN is not set"
+    );
+}

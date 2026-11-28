@@ -211,7 +211,7 @@ It only reads and reports: queries go through the same checks as the search page
 
 ### Response playbooks
 
-A playbook is a list of steps in the config. Three actions exist: `notify` (send the alert to a `[[notify]]` channel — a signed webhook or email), `open_case` (open a case with the alert, unless it is in one already) and `case_comment` (comment on the alert's case). Text may use `{rule_name}`, `{severity}`, `{alert_id}`, `{row_count}` and `{fired_at}`.
+A playbook is a list of steps in the config. Four actions exist: `notify` (send the alert to a `[[notify]]` channel — a signed webhook or email), `open_case` (open a case with the alert, unless it is in one already), `case_comment` (comment on the alert's case) and `run` (start an external program listed in `[[actions]]`, see below). Text may use `{rule_name}`, `{severity}`, `{alert_id}`, `{row_count}` and `{fired_at}`.
 
 ```toml
 [[playbooks]]
@@ -225,7 +225,26 @@ steps = [
 ]
 ```
 
-When an alert fires that a playbook's `when` matches, a run is **proposed**; analysts can also propose any playbook from the alert's page (a playbook without `when` is only run that way). **Nothing runs until an analyst approves.** Then the steps run in order, stopping at the first failure, and each result is kept with the run, with who proposed, approved or rejected it. Cases are opened and commented on in the approver's name, and webhooks say which playbook sent them and who approved it. Pending runs are listed at the top of the Alerts page; proposals nobody decides on within 7 days expire. An approved run finishes and is written to the audit log even if the browser goes away, and a server restart in the middle of a run marks it failed instead of running it again. Actions on outside systems (disabling accounts, blocking IPs) are not included yet. API: `GET /api/v1/playbooks`, `GET/POST /api/v1/responses`, `POST /api/v1/responses/{id}/approve` and `/reject`.
+When an alert fires that a playbook's `when` matches, a run is **proposed**; analysts can also propose any playbook from the alert's page (a playbook without `when` is only run that way). **Nothing runs until an analyst approves.** Then the steps run in order, stopping at the first failure, and each result is kept with the run, with who proposed, approved or rejected it. Cases are opened and commented on in the approver's name, and webhooks say which playbook sent them and who approved it. Pending runs are listed at the top of the Alerts page; proposals nobody decides on within 7 days expire. An approved run finishes and is written to the audit log even if the browser goes away, and a server restart in the middle of a run marks it failed instead of running it again. API: `GET /api/v1/playbooks`, `GET/POST /api/v1/responses`, `POST /api/v1/responses/{id}/approve` and `/reject`.
+
+**Actions on outside systems** (blocking an IP, disabling an account, opening a ticket) are external programs, in Python or any other language. An admin lists each one in `[[actions]]`; a playbook step runs it by name, only after approval.
+
+```toml
+[[actions]]
+name = "block_ip"
+command = ["python3", "content/actions/example_block_ip.py"]   # no shell
+timeout_secs = 30                 # 1 to 600; the program and what it started are stopped after this
+secrets = ["FIREWALL_TOKEN"]      # passed as environment variables
+# env = { FIREWALL_URL = "https://fw.example.com" }
+# dir = "/opt/soc/actions"
+
+[[playbooks]]
+name = "block-scanner"
+when = { rule_name_contains = "scanner", min_severity = "high" }
+steps = [{ action = "run", name = "block_ip", params = { column = "src_endpoint_ip" } }]
+```
+
+The program gets one JSON object on stdin: `run_id`, `playbook`, `approved_by`, `params` (with placeholders filled) and `alert` (with its columns and rows). It starts with an empty environment except `PATH`, `SOC_RUN_ID`, `SOC_PLAYBOOK`, its `env` and its `secrets`, so the server's own secrets do not reach it. Exit code 0 means success. Its output becomes the step's result: a JSON object's `detail` (`"ok": false` reports a failure), or the text; on failure, the end of stderr. The plan an analyst approves shows the command and the params. `content/actions/example_block_ip.py` is a template; by default it only reports what it would block. See ADR 0016.
 
 ### Filter mode (Discover)
 
@@ -480,9 +499,13 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 ### 响应剧本
 
-剧本是配置中的一组步骤，共有三种动作：`notify`（将告警发送到 `[[notify]]` 通道——带签名的 Webhook 或邮件）、`open_case`（为该告警创建案件，已在案件中则跳过）和 `case_comment`（在告警所属案件中添加评论）。文本中可使用 `{rule_name}`、`{severity}`、`{alert_id}`、`{row_count}` 和 `{fired_at}`。配置示例见英文部分。
+剧本是配置中的一组步骤，共有四种动作：`notify`（将告警发送到 `[[notify]]` 通道——带签名的 Webhook 或邮件）、`open_case`（为该告警创建案件，已在案件中则跳过）、`case_comment`（在告警所属案件中添加评论）和 `run`（启动 `[[actions]]` 中列出的外部程序，见下文）。文本中可使用 `{rule_name}`、`{severity}`、`{alert_id}`、`{row_count}` 和 `{fired_at}`。配置示例见英文部分。
 
-当触发的告警符合剧本的 `when` 条件时，系统会**提议**一次运行；分析员也可以在告警页面为任意剧本发起提议（没有 `when` 的剧本只能这样运行）。**在分析员批准之前，不会执行任何操作。** 批准后按顺序执行各步骤，遇到第一个失败即停止；每一步的结果都与该次运行一起保存，并记录提议人、批准人或拒绝人。案件以批准人的名义创建和评论，Webhook 会注明来自哪个剧本以及由谁批准。待批准的运行列在告警页面顶部；7 天内无人处理的提议会过期。已批准的运行即使浏览器断开也会执行完毕并写入审计日志；运行过程中服务器重启时，该运行会被标记为失败，而不会再次执行。对外部系统的操作（停用账号、封禁 IP）暂未包含。API 见英文部分。
+当触发的告警符合剧本的 `when` 条件时，系统会**提议**一次运行；分析员也可以在告警页面为任意剧本发起提议（没有 `when` 的剧本只能这样运行）。**在分析员批准之前，不会执行任何操作。** 批准后按顺序执行各步骤，遇到第一个失败即停止；每一步的结果都与该次运行一起保存，并记录提议人、批准人或拒绝人。案件以批准人的名义创建和评论，Webhook 会注明来自哪个剧本以及由谁批准。待批准的运行列在告警页面顶部；7 天内无人处理的提议会过期。已批准的运行即使浏览器断开也会执行完毕并写入审计日志；运行过程中服务器重启时，该运行会被标记为失败，而不会再次执行。API 见英文部分。
+
+**对外部系统的操作**（封禁 IP、停用账号、创建工单）由外部程序完成，可以用 Python 或任何其他语言编写。管理员在 `[[actions]]` 中逐一列出这些程序；剧本步骤按名称运行它们，并且只在批准之后运行。配置示例见英文部分。
+
+程序通过 stdin 接收一个 JSON 对象：`run_id`、`playbook`、`approved_by`、`params`（占位符已填充）和 `alert`（含列和行）。程序启动时的环境变量是空的，只有 `PATH`、`SOC_RUN_ID`、`SOC_PLAYBOOK`、它的 `env` 和 `secrets`，因此服务端自己的密钥不会传给它。退出码 0 表示成功。程序的输出就是该步骤的结果：JSON 对象中的 `detail`（`"ok": false` 表示失败），或纯文本；失败时显示 stderr 的末尾部分。分析员批准的执行计划会显示命令和参数。`content/actions/example_block_ip.py` 是一个模板，默认只报告将要封禁的地址。详见 ADR 0016。
 
 ### 筛选模式（浏览）
 
