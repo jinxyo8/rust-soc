@@ -538,7 +538,7 @@ impl SearchParser<'_> {
         let sql_op = if op == "!=" { "<>" } else { op };
         match def.kind {
             FieldKind::Int | FieldKind::UInt => {
-                if value.parse::<f64>().is_err() {
+                if !is_number(value) {
                     return err(format!("`{field}` is a number; `{value}` is not"));
                 }
                 Ok(Some(format!("{col} {sql_op} {value}")))
@@ -639,7 +639,17 @@ fn relative_secs(v: &str) -> Option<i64> {
         "w" => 7 * 86_400,
         _ => return None,
     };
-    Some(n * mult)
+    n.checked_mul(mult)
+}
+
+/// A plain decimal number: `12`, `-3`, `4.5`. Not `inf`, `NaN` or `1e5`.
+fn is_number(v: &str) -> bool {
+    let v = v.strip_prefix('-').unwrap_or(v);
+    let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    match v.split_once('.') {
+        Some((int, frac)) => digits(int) && digits(frac),
+        None => digits(v),
+    }
 }
 
 fn base(search: &str, opts: &Options) -> Result<State> {
@@ -674,8 +684,9 @@ fn base(search: &str, opts: &Options) -> Result<State> {
         })
         .collect();
     let list: Vec<String> = cols.iter().map(|c| q(&c.name)).collect();
-    let range_secs = relative_secs(&earliest).unwrap_or(86_400)
-        - p.latest.as_deref().and_then(relative_secs).unwrap_or(0);
+    let range_secs = relative_secs(&earliest)
+        .unwrap_or(86_400)
+        .saturating_sub(p.latest.as_deref().and_then(relative_secs).unwrap_or(0));
     Ok(State {
         sql: format!(
             "SELECT {} FROM events WHERE {} ORDER BY \"time\" DESC",
@@ -715,6 +726,12 @@ fn expr(st: &State, text: &str) -> Result<String> {
             && !st.has(&resolve(value))
         {
             unknown = Some(value.clone());
+            return ControlFlow::Break(());
+        }
+        // `a.b`: the pipe has no table names, so this is never a field here.
+        if let Expr::CompoundIdentifier(parts) = x {
+            let name: Vec<&str> = parts.iter().map(|p| p.value.as_str()).collect();
+            unknown = Some(name.join("."));
             return ControlFlow::Break(());
         }
         if matches!(
