@@ -297,7 +297,7 @@ The positions of files that were let go are kept for seven days, across restarts
 
 ### License
 
-Server crates: AGPL-3.0-only ([LICENSE](LICENSE)). `soc-schema` (the SDK contract): Apache-2.0 ([crates/soc-schema/LICENSE](crates/soc-schema/LICENSE)). Add-ons for paid or internal editions are licensed separately. Dependencies are checked in CI (`cargo deny check licenses`, see `deny.toml`) to have licenses that can be combined with the AGPL.
+Server crates: AGPL-3.0-only ([LICENSE](LICENSE)). `soc-schema` (the SDK contract): Apache-2.0 ([crates/soc-schema/LICENSE](crates/soc-schema/LICENSE)). Add-ons for paid or internal editions are licensed separately. Dependencies are checked in CI (`cargo deny check licenses`, see `deny.toml`) to have licenses that can be combined with the AGPL. Release archives and the container image carry `THIRD-PARTY-LICENSES.md`, the dependencies' license notices, generated with `cargo about` (`about.toml`, `about.hbs`).
 
 The AGPL asks that people who use a modified version over a network can get its source. The search page links to the source given by `repository` in the workspace `Cargo.toml`; if you run a modified build, point it at your own source.
 
@@ -524,7 +524,7 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 ### 许可证
 
-服务端 crate：AGPL-3.0-only（[LICENSE](LICENSE)）。`soc-schema`（SDK 契约）：Apache-2.0（[crates/soc-schema/LICENSE](crates/soc-schema/LICENSE)）。付费或内部版本的附加组件单独授权。CI 会检查依赖的许可证（`cargo deny check licenses`，见 `deny.toml`），确保它们可以与 AGPL 组合使用。
+服务端 crate：AGPL-3.0-only（[LICENSE](LICENSE)）。`soc-schema`（SDK 契约）：Apache-2.0（[crates/soc-schema/LICENSE](crates/soc-schema/LICENSE)）。付费或内部版本的附加组件单独授权。CI 会检查依赖的许可证（`cargo deny check licenses`，见 `deny.toml`），确保它们可以与 AGPL 组合使用。发布包和容器镜像附带 `THIRD-PARTY-LICENSES.md`，即依赖的许可声明，由 `cargo about` 生成（`about.toml`、`about.hbs`）。
 
 AGPL 要求通过网络使用修改版的用户能够获得其源代码。搜索页面链接到工作区 `Cargo.toml` 中 `repository` 指定的源代码地址；如果你运行的是修改后的版本，请把它指向你自己的源代码。
 

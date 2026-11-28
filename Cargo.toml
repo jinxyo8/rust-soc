@@ -8,6 +8,8 @@ edition = "2024"
 rust-version = "1.95"
 license = "AGPL-3.0-only"
 repository = "https://github.com/jinxyo8/rust-soc"
+# Nothing is published to crates.io yet. / 目前不发布到 crates.io。
+publish = false
 
 [workspace.dependencies]
 soc-schema = { path = "crates/soc-schema" }
