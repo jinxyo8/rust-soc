@@ -33,6 +33,7 @@ An open-source security operations platform written in Rust: a SIEM first, growi
 | `soc-cases` | Alert triage (status, assignee, disposition, notes) and cases with a timeline |
 | `soc-pipes` | Piped, Splunk-style search language compiled to checked SQL |
 | `soc-investigate` | AI investigation agent: read-only queries step by step, then a report |
+| `soc-respond` | Response playbooks: proposed on alerts, run only after an analyst approves |
 | `soc-notify` | `Notifier` trait; webhook (HMAC-signed) and email channels |
 | `soc-auth` | Local accounts: Argon2id passwords, TOTP MFA, recovery codes, sessions, roles |
 | `soc-secrets` | `Secrets` trait; master key and encrypted secret store (XChaCha20-Poly1305) |
@@ -204,6 +205,24 @@ With `[ai]` configured, alerts and cases have an **Investigate with AI** button 
 
 It only reads and reports: queries go through the same checks as the search page, and the agent never changes a status, an assignee or a verdict — the analyst decides. With `mask_fields` on and an external provider, IPs, emails and account ids are replaced by placeholders that stay the same for the whole conversation; placeholders in the model's queries are put back before they run, and the report shows the real values. Masking covers IPs, emails and 12-digit account ids only: user names, host names, URLs and message text are sent as they are, so use a provider you trust with them, or a model on your own network (`external = false`). Each result sent to the model is capped (20 rows, 12 000 characters, without `raw_data` and `unmapped` unless asked for alone), and at most `investigate_concurrent` investigations run at once (default 2), `investigate_per_user_hour` per user (default 20); over the limit the API answers 429. Each investigation is in the AI audit log. Set `investigate = false` under `[ai]` to turn the agent off. API: `POST /api/v1/alerts/fired/{id}/investigate`, `POST /api/v1/cases/{id}/investigate`.
 
+### Response playbooks
+
+A playbook is a list of steps in the config. Three actions exist: `notify` (send the alert to a `[[notify]]` channel — a signed webhook or email), `open_case` (open a case with the alert, unless it is in one already) and `case_comment` (comment on the alert's case). Text may use `{rule_name}`, `{severity}`, `{alert_id}`, `{row_count}` and `{fired_at}`.
+
+```toml
+[[playbooks]]
+name = "root-response"
+description = "Open a case, note it, tell on-call"
+when = { rule_name_contains = "root", min_severity = "high" }   # also: rule_ids, origin_prefix = "sigma:"
+steps = [
+  { action = "open_case", title = "Root use: {rule_name}" },
+  { action = "case_comment", text = "{row_count} events matched; confirm with the account owner." },
+  { action = "notify", channel = "soc-webhook" },
+]
+```
+
+When an alert fires that a playbook's `when` matches, a run is **proposed**; analysts can also propose any playbook from the alert's page (a playbook without `when` is only run that way). **Nothing runs until an analyst approves.** Then the steps run in order, stopping at the first failure, and each result is kept with the run, with who proposed, approved or rejected it. Cases are opened and commented on in the approver's name, and webhooks say which playbook sent them and who approved it. Pending runs are listed at the top of the Alerts page. A server restart in the middle of a run marks it failed instead of running it again. Actions on outside systems (disabling accounts, blocking IPs) are not included yet. API: `GET /api/v1/playbooks`, `GET/POST /api/v1/responses`, `POST /api/v1/responses/{id}/approve` and `/reject`.
+
 ### Phase 1 status
 
 | Item | Status |
@@ -237,7 +256,8 @@ It only reads and reports: queries go through the same checks as the search page
 |---|---|
 | Piped, Splunk-style search language (compiled to checked SQL) | Done |
 | AI investigation agent (read-only queries, masked, report as note or comment) | Done |
-| Basic SOAR | Next |
+| Basic SOAR: playbooks proposed on alerts, run after analyst approval | Done |
+| Own collection agent | Next |
 
 ### Roadmap
 
@@ -281,6 +301,7 @@ Server crates: AGPL-3.0. `soc-schema` (the SDK contract): Apache-2.0. Add-ons fo
 | `soc-cases` | 告警分诊（状态、负责人、处置结论、备注）与带时间线的案件 |
 | `soc-pipes` | Splunk 风格的管道搜索语言，编译为经检查的 SQL |
 | `soc-investigate` | AI 调查代理：逐步运行只读查询，然后给出报告 |
+| `soc-respond` | 响应剧本：针对告警提议，经分析员批准后才执行 |
 | `soc-notify` | `Notifier` trait；Webhook（HMAC 签名）与邮件通道 |
 | `soc-auth` | 本地账号：Argon2id 密码、TOTP 多因素登录、恢复码、会话、角色 |
 | `soc-secrets` | `Secrets` trait；主密钥与加密密钥存储（XChaCha20-Poly1305） |
@@ -395,6 +416,12 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 代理只读取和报告：查询经过与搜索页面相同的检查，代理从不修改状态、负责人或处置结论——由分析员决定。开启 `mask_fields` 且使用外部模型时，IP、邮箱和账号 ID 会被替换为在整个对话中保持一致的占位符；模型查询中的占位符会在运行前还原，报告显示真实值。脱敏只覆盖 IP、邮箱和 12 位账号 ID：用户名、主机名、URL 和消息文本会原样发送，因此请使用你信任的模型提供方，或使用部署在自己网络中的模型（`external = false`）。每次发送给模型的结果都有上限（20 行、12 000 个字符，且不含 `raw_data` 和 `unmapped`，除非单独查询它们）；同时最多运行 `investigate_concurrent` 个调查（默认 2 个），每个用户每小时最多 `investigate_per_user_hour` 个（默认 20 个），超出时 API 返回 429。每次调查都记录在 AI 审计日志中。在 `[ai]` 中设置 `investigate = false` 可关闭代理。API 见英文部分。
 
+### 响应剧本
+
+剧本是配置中的一组步骤，共有三种动作：`notify`（将告警发送到 `[[notify]]` 通道——带签名的 Webhook 或邮件）、`open_case`（为该告警创建案件，已在案件中则跳过）和 `case_comment`（在告警所属案件中添加评论）。文本中可使用 `{rule_name}`、`{severity}`、`{alert_id}`、`{row_count}` 和 `{fired_at}`。配置示例见英文部分。
+
+当触发的告警符合剧本的 `when` 条件时，系统会**提议**一次运行；分析员也可以在告警页面为任意剧本发起提议（没有 `when` 的剧本只能这样运行）。**在分析员批准之前，不会执行任何操作。** 批准后按顺序执行各步骤，遇到第一个失败即停止；每一步的结果都与该次运行一起保存，并记录提议人、批准人或拒绝人。案件以批准人的名义创建和评论，Webhook 会注明来自哪个剧本以及由谁批准。待批准的运行列在告警页面顶部。运行过程中服务器重启时，该运行会被标记为失败，而不会再次执行。对外部系统的操作（停用账号、封禁 IP）暂未包含。API 见英文部分。
+
 ### 第一阶段进度
 
 | 项目 | 状态 |
@@ -428,7 +455,8 @@ cargo run -p soc-server -- --config config/soc.example.toml
 |---|---|
 | Splunk 风格的管道搜索语言（编译为经检查的 SQL） | 已完成 |
 | AI 调查代理（只读查询、脱敏、报告写入备注或评论） | 已完成 |
-| 基础 SOAR | 下一步 |
+| 基础 SOAR：针对告警提议剧本，经分析员批准后执行 | 已完成 |
+| 自研采集代理 | 下一步 |
 
 ### 路线图
 

@@ -67,6 +67,12 @@ name = "hook"
 type = "webhook"
 url = "{hook}"
 secret_env = "SOC_TEST_ALERT_SECRET"
+
+# Proposed when the root rule fires; runs only after approval.
+[[playbooks]]
+name = "root-case"
+when = {{ rule_name_contains = "root", min_severity = "high" }}
+steps = [{{ action = "open_case", title = "Root: {{rule_name}}" }}]
 "#,
         data = dir.path().display()
     ))
@@ -184,6 +190,34 @@ secret_env = "SOC_TEST_ALERT_SECRET"
         .await
         .unwrap();
     assert_eq!(health["alerts"]["rules"], 1);
+
+    // The fired alert got a proposal from the playbook, and nothing ran.
+    let mut runs = Value::Null;
+    for _ in 0..50 {
+        runs = http
+            .get(format!("{base}/api/v1/responses?status=pending"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if runs.as_array().is_some_and(|r| !r.is_empty()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(runs[0]["playbook"], "root-case", "{runs}");
+    assert_eq!(runs[0]["proposed_by"], "auto");
+    let cases: Value = http
+        .get(format!("{base}/api/v1/cases"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cases, json!([]), "no case until approved");
 
     // A dry run now covers only events after the first window: nothing new.
     let t: Value = http

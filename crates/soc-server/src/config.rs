@@ -39,6 +39,9 @@ pub struct Config {
     /// VRL parsers (`[[parsers]]`); sources use them by name.
     #[serde(default)]
     pub parsers: Vec<ParserConfig>,
+    /// Response playbooks (`[[playbooks]]`); every run waits for an analyst.
+    #[serde(default)]
+    pub playbooks: Vec<soc_respond::Playbook>,
 }
 
 /// A parser written in VRL. Give either `file` (relative to the working
