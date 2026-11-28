@@ -304,3 +304,138 @@ fn a_fresh_install_proposes_for_its_first_alert() {
     let proposed = r.scan().unwrap();
     assert_eq!(proposed.len(), 1, "the first alert after start is matched");
 }
+
+/// A channel that takes a while, like a webhook with retries.
+struct Slow(Arc<Recorder>);
+
+#[async_trait]
+impl Notifier for Slow {
+    fn name(&self) -> &str {
+        "soc-webhook"
+    }
+    fn kind(&self) -> &'static str {
+        "webhook"
+    }
+    async fn send(&self, a: &Alert) -> std::result::Result<(), NotifyError> {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        self.0.send(a).await
+    }
+}
+
+#[tokio::test]
+async fn an_approved_run_finishes_and_is_audited_even_if_the_caller_goes_away() {
+    let history = AlertHistory::in_memory();
+    history
+        .append(&alert("a1", "Root", Severity::High, 0))
+        .unwrap();
+    let rec = Arc::new(Recorder::default());
+    let mut channels = Channels::default();
+    channels.insert(Arc::new(Slow(rec.clone())));
+    let audited = Arc::new(Mutex::new(Vec::new()));
+    let r = Responder::new(
+        playbooks(),
+        channels,
+        CaseService::in_memory(history.clone()),
+        history,
+        None,
+    )
+    .unwrap()
+    .on_finished({
+        let audited = audited.clone();
+        move |run| audited.lock().unwrap().push((run.id.clone(), run.status))
+    });
+    let run = r.propose("a1", "manual-notify", "ann").unwrap();
+    // The caller (an HTTP request) is dropped while the step runs.
+    let r2 = r.clone();
+    let id = run.id.clone();
+    let caller = tokio::spawn(async move { r2.approve(&id, "ann").await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    caller.abort();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(rec.sent.lock().unwrap().len(), 1, "the step finished");
+    assert_eq!(r.run(&run.id).unwrap().status, RunStatus::Done);
+    assert_eq!(
+        audited.lock().unwrap().clone(),
+        vec![(run.id.clone(), RunStatus::Done)],
+        "audited once"
+    );
+}
+
+#[test]
+fn pruning_keeps_running_runs_and_results_are_never_lost() {
+    let (r, history, _, _) = setup();
+    history
+        .append(&alert("a1", "Root", Severity::High, 0))
+        .unwrap();
+    let running = r.propose("a1", "manual-notify", "ann").unwrap();
+    r.db.update(|db| {
+        db.runs[0].status = RunStatus::Running;
+        db.runs[0].proposed = Utc::now() - chrono::Duration::days(30);
+        let template = db.runs[0].clone();
+        for i in 0..KEEP_RUNS + 1 {
+            let mut done = template.clone();
+            done.id = format!("done-{i}");
+            done.status = RunStatus::Done;
+            done.proposed = Utc::now();
+            db.runs.push(done);
+        }
+        prune(&mut db.runs);
+        Ok::<_, RespondError>(())
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        r.run(&running.id).unwrap().status,
+        RunStatus::Running,
+        "a running run is kept"
+    );
+    // Even if a run is gone when its steps finish, the result is stored.
+    r.db.update(|db| {
+        db.runs.retain(|x| x.id != running.id);
+        Ok::<_, RespondError>(())
+    })
+    .unwrap()
+    .unwrap();
+    let stored = r
+        .record(
+            running.clone(),
+            vec![result("notify soc-webhook", true, "sent".into())],
+        )
+        .unwrap();
+    assert_eq!(stored.status, RunStatus::Done);
+    assert_eq!(r.run(&running.id).unwrap().results.len(), 1);
+}
+
+#[test]
+fn first_start_matches_alerts_stamped_before_the_scan() {
+    let (r, history, _, _) = setup();
+    assert!(r.scan().unwrap().is_empty());
+    // The scheduler stamps fired_at at its tick, which can be before the
+    // first scan, and appends the alert later.
+    history
+        .append(&alert("early", "Root", Severity::High, 30))
+        .unwrap();
+    assert_eq!(r.scan().unwrap().len(), 1);
+}
+
+#[test]
+fn undecided_proposals_expire() {
+    let (r, history, _, _) = setup();
+    history
+        .append(&alert("a1", "Root", Severity::High, 0))
+        .unwrap();
+    let old = r.propose("a1", "manual-notify", "ann").unwrap();
+    let r = r.with_pending_ttl(chrono::Duration::days(7));
+    r.db.update(|db| {
+        db.runs[0].proposed = Utc::now() - chrono::Duration::days(8);
+        Ok::<_, RespondError>(())
+    })
+    .unwrap()
+    .unwrap();
+    r.scan().unwrap();
+    r.scan().unwrap();
+    let got = r.run(&old.id).unwrap();
+    assert_eq!(got.status, RunStatus::Expired);
+    assert_eq!(got.reason.as_deref(), Some("not decided within 7 days"));
+    assert_eq!(r.pending_count(), 0);
+}

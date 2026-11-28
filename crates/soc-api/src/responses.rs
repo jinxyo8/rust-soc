@@ -86,12 +86,9 @@ async fn approve(
     Extension(p): Extension<Principal>,
     Path(id): Path<String>,
 ) -> ApiResult<Run> {
+    // The responder writes the audit record when the steps finish, so it is
+    // kept even if this request is cut off.
     let run = s.responder.approve(&id, &p.username).await?;
-    s.audit.record(
-        "response.approve",
-        Some(&p.username),
-        json!({ "id": run.id, "playbook": run.playbook, "alert_id": run.alert_id, "status": run.status, "results": run.results }),
-    );
     Ok(Json(run))
 }
 

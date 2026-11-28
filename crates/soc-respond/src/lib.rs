@@ -121,6 +121,8 @@ pub enum RunStatus {
     /// A step failed; later steps did not run.
     Failed,
     Rejected,
+    /// Nobody decided within the pending time limit.
+    Expired,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -199,7 +201,16 @@ pub struct Responder {
     origins: OriginLookup,
     db: JsonFile<Db>,
     retry: RetryPolicy,
+    /// Called once when an approved run has finished, for the audit log.
+    finished: FinishedHook,
+    /// Pending runs older than this expire.
+    pending_ttl: chrono::Duration,
 }
+
+type FinishedHook = Arc<dyn Fn(&Run) + Send + Sync>;
+
+/// Pending runs expire after this long by default.
+pub const DEFAULT_PENDING_DAYS: i64 = 7;
 
 impl Responder {
     /// Checks the playbooks: unique names, at least one step, known channels.
@@ -256,6 +267,8 @@ impl Responder {
             origins: Arc::new(|_| None),
             db,
             retry: RetryPolicy::default(),
+            finished: Arc::new(|_| {}),
+            pending_ttl: chrono::Duration::days(DEFAULT_PENDING_DAYS),
         })
     }
 
@@ -265,6 +278,19 @@ impl Responder {
         f: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
     ) -> Self {
         self.origins = Arc::new(f);
+        self
+    }
+
+    /// Called once for each approved run when its steps are done, even if
+    /// whoever approved it has gone away. Use it to write the audit log.
+    pub fn on_finished(mut self, f: impl Fn(&Run) + Send + Sync + 'static) -> Self {
+        self.finished = Arc::new(f);
+        self
+    }
+
+    /// How long a proposal may wait for a decision before it expires.
+    pub fn with_pending_ttl(mut self, ttl: chrono::Duration) -> Self {
+        self.pending_ttl = ttl;
         self
     }
 
@@ -374,17 +400,16 @@ impl Responder {
     /// whose `when` matches. On the first call it only notes where it is, so
     /// old alerts get no proposals. Returns the new proposals.
     pub fn scan(&self) -> Result<Vec<Run>> {
-        // Taken before reading, so an alert fired meanwhile is still new.
-        let started = Utc::now();
         let entries = self.history.recent(usize::MAX, None)?;
         let cursor = self.db.get().cursor;
         let newest = entries.iter().map(|e| e.alert.fired_at).max();
         let Some(at) = cursor.at else {
             // First start: begin after what is already there.
             self.db.update(|db| {
-                // With no history yet, everything from now on is new.
+                // With no history yet there is nothing old to skip: any alert
+                // that appears is new, even one stamped before this scan.
                 db.cursor = Cursor {
-                    at: Some(newest.unwrap_or(started)),
+                    at: Some(newest.unwrap_or(DateTime::<Utc>::MIN_UTC)),
                     ids: entries
                         .iter()
                         .filter(|e| Some(e.alert.fired_at) == newest)
@@ -395,6 +420,7 @@ impl Responder {
             })??;
             return Ok(Vec::new());
         };
+        self.expire()?;
         let fresh: Vec<&HistoryEntry> = entries
             .iter()
             .filter(|e| {
@@ -487,6 +513,16 @@ impl Responder {
             r.decided = Some(Utc::now());
             Ok(r.clone())
         })??;
+        // The steps run in their own task, so they finish and are recorded
+        // even if the caller (an HTTP request) goes away part-way.
+        let me = self.clone();
+        let by = by.to_string();
+        tokio::spawn(async move { me.finish(run, &by).await })
+            .await
+            .map_err(|e| RespondError::Invalid(format!("the response task stopped: {e}")))?
+    }
+
+    async fn finish(&self, run: Run, by: &str) -> Result<Run> {
         let results = match self.playbooks.iter().find(|p| p.name == run.playbook) {
             None => vec![result(
                 "playbook",
@@ -498,17 +534,59 @@ impl Responder {
                 Ok(entry) => self.execute(p, &entry.alert, by).await,
             },
         };
+        let done = self.record(run, results)?;
+        (self.finished)(&done);
+        Ok(done)
+    }
+
+    /// Stores a finished run's results. A run that is no longer in the list
+    /// is put back rather than lost.
+    fn record(&self, mut run: Run, results: Vec<StepResult>) -> Result<Run> {
         let ok = results.iter().all(|r| r.ok);
+        run.status = if ok {
+            RunStatus::Done
+        } else {
+            RunStatus::Failed
+        };
+        run.results = results;
         self.db.update(|db| {
-            let r = db.runs.iter_mut().find(|r| r.id == id).expect("run exists");
-            r.results = results;
-            r.status = if ok {
-                RunStatus::Done
-            } else {
-                RunStatus::Failed
-            };
-            Ok::<_, RespondError>(r.clone())
-        })?
+            match db.runs.iter_mut().find(|r| r.id == run.id) {
+                Some(r) => {
+                    r.results = run.results.clone();
+                    r.status = run.status;
+                }
+                None => db.runs.push(run.clone()),
+            }
+            Ok::<_, RespondError>(())
+        })??;
+        Ok(run)
+    }
+
+    /// Pending runs nobody decided on in time expire.
+    fn expire(&self) -> Result<()> {
+        let cutoff = Utc::now() - self.pending_ttl;
+        if !self
+            .db
+            .get()
+            .runs
+            .iter()
+            .any(|r| r.status == RunStatus::Pending && r.proposed < cutoff)
+        {
+            return Ok(());
+        }
+        let days = self.pending_ttl.num_days();
+        self.db.update(|db| {
+            for r in db
+                .runs
+                .iter_mut()
+                .filter(|r| r.status == RunStatus::Pending && r.proposed < cutoff)
+            {
+                r.status = RunStatus::Expired;
+                r.reason = Some(format!("not decided within {days} days"));
+            }
+            Ok::<_, RespondError>(())
+        })??;
+        Ok(())
     }
 
     async fn execute(&self, p: &Playbook, a: &Alert, by: &str) -> Vec<StepResult> {
@@ -586,8 +664,12 @@ impl Responder {
             tokio::select! {
                 _ = shutdown.cancelled() => return,
                 _ = tick.tick() => {
-                    if let Err(e) = self.scan() {
-                        tracing::warn!(error = %e, "looking for alerts to respond to");
+                    // Reading the history file blocks; keep it off the runtime.
+                    let me = self.clone();
+                    match tokio::task::spawn_blocking(move || me.scan()).await {
+                        Ok(Err(e)) => tracing::warn!(error = %e, "looking for alerts to respond to"),
+                        Err(e) => tracing::warn!(error = %e, "alert scan stopped"),
+                        Ok(Ok(_)) => {}
                     }
                 }
             }
@@ -604,7 +686,7 @@ fn result(step: &str, ok: bool, detail: String) -> StepResult {
     }
 }
 
-/// Keeps every pending run and the newest others.
+/// Keeps every pending or running run and the newest others.
 fn prune(runs: &mut Vec<Run>) {
     if runs.len() <= KEEP_RUNS {
         return;
@@ -613,7 +695,7 @@ fn prune(runs: &mut Vec<Run>) {
     let mut kept = 0;
     runs.retain(|r| {
         kept += 1;
-        r.status == RunStatus::Pending || kept <= KEEP_RUNS
+        matches!(r.status, RunStatus::Pending | RunStatus::Running) || kept <= KEEP_RUNS
     });
 }
 
