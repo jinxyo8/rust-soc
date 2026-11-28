@@ -24,3 +24,11 @@ jobs:
       - run: cargo test --workspace
         env:
           SOC_GREPTIME_URL: http://127.0.0.1:4000
+  licenses:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - run: cargo deny check licenses sources

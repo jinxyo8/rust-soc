@@ -176,8 +176,17 @@ fn ct_eq(a: &str, b: &str) -> bool {
             == 0
 }
 
+/// The search page, with a link to this server's source code: the AGPL asks
+/// that users of a network service can get its source. A modified build
+/// should set `repository` in the workspace `Cargo.toml` to its own source.
+static INDEX: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    include_str!("ui/index.html")
+        .replace("__SOURCE_URL__", env!("CARGO_PKG_REPOSITORY"))
+        .replace("__VERSION__", env!("CARGO_PKG_VERSION"))
+});
+
 async fn index() -> impl IntoResponse {
-    Html(include_str!("ui/index.html"))
+    Html(INDEX.as_str())
 }
 
 async fn health(State(s): State<AppState>) -> Json<Value> {
