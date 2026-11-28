@@ -306,3 +306,28 @@ fn runs_are_limited_in_total_and_per_user() {
     assert_eq!(agent.admit("ann").err(), Some(Busy::UserLimit { limit: 3 }));
     assert!(agent.admit("bo").is_ok(), "other users are not affected");
 }
+
+#[test]
+fn short_rows_do_not_panic() {
+    let agent = Investigator::new(Scripted::new(&[]), Arc::new(NoAudit), Options::default());
+    let out = QueryOutput {
+        query: soc_query::CheckedQuery {
+            sql: "SELECT 1".into(),
+            from: Utc::now(),
+            to: Utc::now(),
+        },
+        result: soc_store::QueryResult {
+            columns: ["a", "b"]
+                .iter()
+                .map(|n| soc_store::ColumnInfo {
+                    name: n.to_string(),
+                    data_type: "Utf8".into(),
+                })
+                .collect(),
+            rows: vec![vec![serde_json::json!("only one")]],
+            truncated: false,
+        },
+        elapsed_ms: 0,
+    };
+    assert!(agent.observe(1, &out).contains("[\"only one\",null]"));
+}
