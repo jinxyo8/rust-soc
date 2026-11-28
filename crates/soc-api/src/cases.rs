@@ -203,6 +203,9 @@ async fn investigate_alert(
     Path(id): Path<String>,
 ) -> ApiResult<serde_json::Value> {
     let agent = investigator(&s)?;
+    let _slot = agent
+        .admit(&p.username)
+        .map_err(|b| ApiError(StatusCode::TOO_MANY_REQUESTS, b.to_string()))?;
     let item = s.cases.alert(&id)?;
     let notes: Vec<String> = item.triage.notes.iter().map(|n| n.text.clone()).collect();
     let brief = soc_investigate::alert_brief(&item.entry.alert, &notes);
@@ -234,6 +237,9 @@ async fn investigate_case(
     Path(id): Path<String>,
 ) -> ApiResult<serde_json::Value> {
     let agent = investigator(&s)?;
+    let _slot = agent
+        .admit(&p.username)
+        .map_err(|b| ApiError(StatusCode::TOO_MANY_REQUESTS, b.to_string()))?;
     let case = s.cases.case(&id)?;
     // Alerts that left the history file are described from the case's copy.
     let alerts: Vec<soc_notify::Alert> = case

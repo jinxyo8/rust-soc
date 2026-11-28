@@ -41,6 +41,13 @@ pub struct Options {
     pub max_cell: usize,
     /// Mask identifiers when the provider is external.
     pub mask_fields: bool,
+    /// Characters of one result shown to the model, all rows together. The
+    /// whole conversation is sent on every turn, so this bounds its size.
+    pub max_observation: usize,
+    /// Investigations running at once, across all users.
+    pub max_concurrent: usize,
+    /// Investigations one user may start per hour.
+    pub per_user_per_hour: usize,
 }
 
 impl Default for Options {
@@ -50,7 +57,56 @@ impl Default for Options {
             sample_rows: 20,
             max_cell: 200,
             mask_fields: true,
+            max_observation: 12_000,
+            max_concurrent: 2,
+            per_user_per_hour: 20,
         }
+    }
+}
+
+/// Columns left out of samples when a result has others: they are long and
+/// mostly repeat the mapped columns.
+const BULKY: &[&str] = &["raw_data", "unmapped"];
+
+/// Why an investigation could not start now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Busy {
+    /// `max_concurrent` investigations are running.
+    Full,
+    /// The user started `per_user_per_hour` in the last hour.
+    UserLimit { limit: usize },
+}
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Busy::Full => write!(
+                f,
+                "other AI investigations are running; try again in a minute"
+            ),
+            Busy::UserLimit { limit } => write!(
+                f,
+                "you started {limit} AI investigations in the last hour; try again later"
+            ),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Usage {
+    running: usize,
+    started: std::collections::HashMap<String, Vec<DateTime<Utc>>>,
+}
+
+/// A slot for one investigation; dropping it frees the slot.
+pub struct Admission<'a> {
+    usage: &'a std::sync::Mutex<Usage>,
+}
+
+impl Drop for Admission<'_> {
+    fn drop(&mut self) {
+        let mut u = self.usage.lock().expect("usage lock");
+        u.running = u.running.saturating_sub(1);
     }
 }
 
@@ -189,6 +245,7 @@ pub struct Investigator {
     provider: Arc<dyn LlmProvider>,
     audit: Arc<dyn AiAudit>,
     opts: Options,
+    usage: std::sync::Mutex<Usage>,
 }
 
 impl Investigator {
@@ -197,7 +254,28 @@ impl Investigator {
             provider,
             audit,
             opts,
+            usage: Default::default(),
         }
+    }
+
+    /// Takes a slot for `user`, or says why not. Hold the slot while the
+    /// investigation runs. Each model request costs money on paid APIs, so
+    /// runs are limited per user and in total.
+    pub fn admit(&self, user: &str) -> Result<Admission<'_>, Busy> {
+        let mut u = self.usage.lock().expect("usage lock");
+        if u.running >= self.opts.max_concurrent.max(1) {
+            return Err(Busy::Full);
+        }
+        let now = Utc::now();
+        let limit = self.opts.per_user_per_hour.max(1);
+        let started = u.started.entry(user.to_string()).or_default();
+        started.retain(|t| now - *t < chrono::Duration::hours(1));
+        if started.len() >= limit {
+            return Err(Busy::UserLimit { limit });
+        }
+        started.push(now);
+        u.running += 1;
+        Ok(Admission { usage: &self.usage })
     }
 
     fn system_prompt(&self, engine: &QueryEngine) -> String {
@@ -392,10 +470,19 @@ impl Investigator {
         }
     }
 
-    /// A result as the model sees it: columns, then up to `sample_rows` rows
-    /// as compact JSON, cells cut to `max_cell` characters.
+    /// A result as the model sees it: columns, then rows as compact JSON,
+    /// cells cut to `max_cell` characters, until `sample_rows` rows or
+    /// `max_observation` characters. `raw_data` and `unmapped` are left out
+    /// when the result has other columns.
     fn observe(&self, n: usize, out: &QueryOutput) -> String {
         let cols: Vec<&str> = out.result.columns.iter().map(|c| c.name.as_str()).collect();
+        let keep: Vec<usize> = if cols.iter().all(|c| BULKY.contains(c)) {
+            (0..cols.len()).collect()
+        } else {
+            (0..cols.len())
+                .filter(|i| !BULKY.contains(&cols[*i]))
+                .collect()
+        };
         let total = out.result.rows.len();
         let mut s = format!(
             "Query {n} returned {total} rows{}. Columns: {}\n",
@@ -404,12 +491,16 @@ impl Investigator {
             } else {
                 ""
             },
-            cols.join(", ")
+            keep.iter().map(|i| cols[*i]).collect::<Vec<_>>().join(", ")
         );
+        if keep.len() < cols.len() {
+            s.push_str("(raw_data and unmapped are left out; select them alone, or use json_get_string, to read them.)\n");
+        }
+        let mut shown = 0;
         for row in out.result.rows.iter().take(self.opts.sample_rows) {
-            let cells: Vec<serde_json::Value> = row
+            let cells: Vec<serde_json::Value> = keep
                 .iter()
-                .map(|v| match v {
+                .map(|i| match &row[*i] {
                     serde_json::Value::String(t) if t.chars().count() > self.opts.max_cell => {
                         serde_json::Value::String(
                             t.chars().take(self.opts.max_cell).collect::<String>() + "…",
@@ -418,13 +509,18 @@ impl Investigator {
                     other => other.clone(),
                 })
                 .collect();
-            s.push_str(&serde_json::Value::Array(cells).to_string());
+            let line = serde_json::Value::Array(cells).to_string();
+            if shown > 0 && s.len() + line.len() + 1 > self.opts.max_observation {
+                break;
+            }
+            s.push_str(&line);
             s.push('\n');
+            shown += 1;
         }
-        if total > self.opts.sample_rows {
+        if total > shown {
             s.push_str(&format!(
-                "({} more rows not shown; aggregate to see them all.)\n",
-                total - self.opts.sample_rows
+                "({} more rows not shown; aggregate or select fewer columns to see more.)\n",
+                total - shown
             ));
         }
         s

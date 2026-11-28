@@ -1351,3 +1351,37 @@ async fn ai_investigation_adds_a_report_without_changing_triage() {
     .await;
     assert_eq!(cat["investigate_enabled"], true);
 }
+
+#[tokio::test]
+async fn investigations_are_rate_limited_per_user() {
+    let f = fixture(None).await;
+    f.history
+        .append(&fired("a1", soc_notify::Severity::Low))
+        .unwrap();
+    f.auth
+        .create_user("ann", None, soc_auth::Role::Analyst, PW)
+        .unwrap();
+    let ann = signed_in(&f, "ann").await;
+    // The default allows 20 per user per hour.
+    for i in 0..20 {
+        let (s, v) = call(
+            &f.app,
+            Method::POST,
+            "/api/v1/alerts/fired/a1/investigate",
+            None,
+            Some(ann.as_str()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "run {i}: {v}");
+    }
+    let (s, v) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/alerts/fired/a1/investigate",
+        None,
+        Some(ann.as_str()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("last hour"));
+}

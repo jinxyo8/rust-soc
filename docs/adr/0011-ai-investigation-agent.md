@@ -12,6 +12,10 @@ Status: accepted, 2026-11-28
 
 **Masking holds across the conversation.** With an external provider and `mask_fields` on, one `Masker` masks the brief and every result. The same IP is `IP_1` in the alert, in later results and in the model's queries. Placeholders in the model's queries are put back before checking and running, and the report shows real values. Masking is off for providers marked `external = false`.
 
+**What masking does not cover.** Masking replaces IPs, emails and 12-digit account ids. User names, host names, URLs, API operation names and message text are sent as they are, and the agent sends many more rows than ask mode. Deployments that must not send those to an outside provider should use a model on their own network (`external = false`).
+
+**Cost and size.** Each result sent to the model is capped at 20 rows and 12 000 characters, and leaves out `raw_data` and `unmapped` unless they are the only columns asked for. The whole conversation is re-sent on every turn, so this keeps it small enough for smaller models and cheap on paid APIs. At most `investigate_concurrent` investigations run at once (default 2), and each user may start `investigate_per_user_hour` per hour (default 20). Over either limit the API answers 429.
+
 **Provider-agnostic protocol.** The model answers with one JSON object (`{"action":"query",...}` or `{"action":"finish",...}`) in its text reply. This works with any OpenAI-compatible endpoint (DeepSeek, proxies, vLLM, Ollama) without relying on a provider's tool-calling format.
 
 **Audit.** Each investigation writes one AI audit record: who asked, the provider, the masked brief and every SQL statement that ran. The API audit log records the alert or case and the outcome.
@@ -27,6 +31,10 @@ Status: accepted, 2026-11-28
 **有界。** 最多运行 `investigate_steps` 条查询（默认 6 条，最多 20 条），然后有一轮用于结束。每个结果模型最多看到 20 行，过长的单元格会被截断。模型连续三次不遵守协议或始终不结束时，运行会终止，并生成一份“未完成”的报告，其中仍列出它运行过的每条查询。
 
 **脱敏贯穿整个对话。** 使用外部模型且开启 `mask_fields` 时，由同一个 `Masker` 对简报和每个结果进行脱敏。同一个 IP 在告警、后续结果和模型查询中都是 `IP_1`。模型查询中的占位符在检查和运行前还原，报告中显示真实值。对标记为 `external = false` 的模型不进行脱敏。
+
+**脱敏不覆盖的内容。** 脱敏替换 IP、邮箱和 12 位账号 ID。用户名、主机名、URL、API 操作名和消息文本会原样发送，而且代理发送的数据行远多于提问模式。不能把这些内容发给外部提供方的部署，应使用部署在自己网络中的模型（`external = false`）。
+
+**成本与大小。** 每次发送给模型的结果最多 20 行、12 000 个字符，且不含 `raw_data` 和 `unmapped`，除非只查询这两列。整个对话每一轮都会重发，因此这样可以让对话足够小，适合较小的模型，在付费 API 上也更省钱。同时最多运行 `investigate_concurrent` 个调查（默认 2 个），每个用户每小时最多发起 `investigate_per_user_hour` 个（默认 20 个）。超出任一限制时 API 返回 429。
 
 **与模型提供方无关的协议。** 模型在文本回复中给出一个 JSON 对象（`{"action":"query",...}` 或 `{"action":"finish",...}`）。这适用于任何兼容 OpenAI 的接口（DeepSeek、代理、vLLM、Ollama），不依赖特定提供方的工具调用格式。
 

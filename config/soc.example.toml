@@ -36,6 +36,11 @@ mask_fields = true
 # 告警和案件的 AI 调查代理（只运行只读查询，然后给出报告）
 investigate = true
 investigate_steps = 6
+investigate_concurrent = 2      # at once, all users / 同时运行数（所有用户）
+investigate_per_user_hour = 20  # per user per hour / 每用户每小时
+# mask_fields hides IPs, emails and 12-digit account ids only; user names,
+# host names, URLs and message text are sent as they are.
+# mask_fields 只隐藏 IP、邮箱和 12 位账号 ID；用户名、主机名、URL 和消息文本会原样发送。
 
 [[sources]]
 name = "syslog_udp"
