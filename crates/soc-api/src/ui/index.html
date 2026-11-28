@@ -576,7 +576,7 @@ async function loadSummary() {
 
 let picked = new Set(), current = null;
 // ---- Responses / 响应 ----
-const RUN_STATUS = { pending: "awaiting approval / 待批准", running: "running / 运行中", done: "done / 完成", failed: "failed / 失败", rejected: "rejected / 已拒绝" };
+const RUN_STATUS = { pending: "awaiting approval / 待批准", running: "running / 运行中", done: "done / 完成", failed: "failed / 失败", rejected: "rejected / 已拒绝", expired: "expired / 已过期" };
 
 /// Runs for one alert, with approve and reject for pending ones, and a way
 /// to propose another playbook.
