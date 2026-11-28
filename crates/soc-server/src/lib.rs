@@ -356,11 +356,21 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         let alerts = alerts.clone();
         move |rule_id| alerts.get(rule_id).ok().and_then(|v| v.rule.origin)
     })
-    .on_finished({
+    .on_approved({
         let audit = audit.clone();
         move |run| {
             audit.record(
                 "response.approve",
+                run.decided_by.as_deref(),
+                serde_json::json!({ "id": run.id, "playbook": run.playbook, "alert_id": run.alert_id, "plan": run.plan }),
+            )
+        }
+    })
+    .on_finished({
+        let audit = audit.clone();
+        move |run| {
+            audit.record(
+                "response.finished",
                 run.decided_by.as_deref(),
                 serde_json::json!({ "id": run.id, "playbook": run.playbook, "alert_id": run.alert_id,
                                     "status": run.status, "results": run.results }),
