@@ -147,3 +147,16 @@ create_key_file = true       # create the key file on first start / 首次启动
 # name = "my_app"
 # file = "parsers/my_app.vrl"
 # source_type = "myapp:auth"
+
+# Response playbooks. A run is proposed when `when` matches a fired alert (or
+# by an analyst) and does nothing until an analyst approves it.
+# 响应剧本。告警符合 `when` 时（或由分析员）提议运行，经分析员批准后才执行。
+# [[playbooks]]
+# name = "root-response"
+# description = "Open a case, note it, tell on-call"
+# when = { rule_name_contains = "root", min_severity = "high" }
+# steps = [
+#   { action = "open_case", title = "Root use: {rule_name}" },
+#   { action = "case_comment", text = "{row_count} events matched; confirm with the account owner." },
+#   { action = "notify", channel = "soc-webhook" },
+# ]

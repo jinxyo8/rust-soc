@@ -1,0 +1,695 @@
+//! Response playbooks.
+//!
+//! A playbook is a list of steps from config (`[[playbooks]]`): notify a
+//! channel, open a case for the alert, or comment on the alert's case. When an
+//! alert fires that a playbook's `when` matches, a run is *proposed*; an
+//! analyst can also propose any playbook for any alert. Nothing happens until
+//! an analyst approves the run. Then the steps run in order and each result is
+//! kept with the run, along with who proposed, approved or rejected it.
+//!
+//! There are no actions on outside systems here (disabling users, blocking
+//! IPs); those come later, behind the same approval.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use soc_cases::{CaseService, NewCase};
+use soc_detect::{AlertHistory, HistoryEntry};
+use soc_notify::{Alert, Channels, RetryPolicy, Severity};
+use tokio_util::sync::CancellationToken;
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Debug, thiserror::Error)]
+pub enum RespondError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0} not found")]
+    NotFound(String),
+    #[error("{0}")]
+    Conflict(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+pub type Result<T> = std::result::Result<T, RespondError>;
+
+/// Which alerts a playbook is proposed for. Every condition given must hold;
+/// a playbook without `when` is only run when an analyst picks it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Match {
+    /// Exact rule ids.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rule_ids: Vec<String>,
+    /// Rule origin prefix, e.g. `sigma:` for all Sigma detections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_prefix: Option<String>,
+    /// Case-insensitive text in the rule name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_name_contains: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_severity: Option<Severity>,
+}
+
+/// One step. Text may use `{rule_name}`, `{severity}`, `{alert_id}`,
+/// `{row_count}` and `{fired_at}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Step {
+    /// Send the alert to a configured channel (webhook or email).
+    Notify { channel: String },
+    /// Open a case with the alert in it (skipped when it is in a case already).
+    OpenCase {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    /// Comment on the alert's case.
+    CaseComment { text: String },
+}
+
+impl Step {
+    fn describe(&self) -> String {
+        match self {
+            Step::Notify { channel } => format!("notify {channel}"),
+            Step::OpenCase { .. } => "open a case".into(),
+            Step::CaseComment { .. } => "comment on the case".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Playbook {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<Match>,
+    pub steps: Vec<Step>,
+}
+
+impl Playbook {
+    fn matches(&self, rule_origin: Option<&str>, a: &Alert) -> bool {
+        let Some(m) = &self.when else { return false };
+        (m.rule_ids.is_empty() || m.rule_ids.contains(&a.rule_id))
+            && m.origin_prefix
+                .as_deref()
+                .is_none_or(|p| rule_origin.is_some_and(|o| o.starts_with(p)))
+            && m.rule_name_contains
+                .as_deref()
+                .is_none_or(|t| a.rule_name.to_lowercase().contains(&t.to_lowercase()))
+            && m.min_severity.is_none_or(|s| a.severity >= s)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    /// Waiting for an analyst.
+    Pending,
+    /// Approved; steps are running.
+    Running,
+    /// Every step succeeded.
+    Done,
+    /// A step failed; later steps did not run.
+    Failed,
+    Rejected,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepResult {
+    pub step: String,
+    pub ok: bool,
+    pub detail: String,
+    pub at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Run {
+    pub id: String,
+    pub playbook: String,
+    pub alert_id: String,
+    pub rule_name: String,
+    pub severity: Severity,
+    pub status: RunStatus,
+    /// `auto` when a playbook's `when` matched, else the analyst.
+    pub proposed_by: String,
+    pub proposed: DateTime<Utc>,
+    /// What will run, for the analyst deciding.
+    pub plan: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub results: Vec<StepResult>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RunFilter {
+    pub status: Option<RunStatus>,
+    pub alert_id: Option<String>,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+}
+
+fn default_limit() -> usize {
+    100
+}
+
+/// The newest alerts already looked at, so each is matched once.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Cursor {
+    at: Option<DateTime<Utc>>,
+    /// Alerts fired exactly at `at` that were seen.
+    ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Db {
+    #[serde(default)]
+    runs: Vec<Run>,
+    #[serde(default)]
+    cursor: Cursor,
+}
+
+/// Runs kept: the newest, plus every pending one.
+const KEEP_RUNS: usize = 5_000;
+
+/// Finds a rule's origin by rule id.
+type OriginLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// Proposes, approves and runs playbooks.
+#[derive(Clone)]
+pub struct Responder {
+    playbooks: Arc<Vec<Playbook>>,
+    channels: Channels,
+    cases: CaseService,
+    history: AlertHistory,
+    /// Rule id to origin, for `origin_prefix`.
+    origins: OriginLookup,
+    db: JsonFile<Db>,
+    retry: RetryPolicy,
+}
+
+impl Responder {
+    /// Checks the playbooks: unique names, at least one step, known channels.
+    pub fn new(
+        playbooks: Vec<Playbook>,
+        channels: Channels,
+        cases: CaseService,
+        history: AlertHistory,
+        dir: Option<&Path>,
+    ) -> Result<Self> {
+        let mut names = std::collections::HashSet::new();
+        for p in &playbooks {
+            if p.name.trim().is_empty() || !names.insert(p.name.clone()) {
+                return Err(RespondError::Invalid(format!(
+                    "playbook names must be unique and not empty: `{}`",
+                    p.name
+                )));
+            }
+            if p.steps.is_empty() {
+                return Err(RespondError::Invalid(format!(
+                    "playbook `{}` has no steps",
+                    p.name
+                )));
+            }
+            for s in &p.steps {
+                if let Step::Notify { channel } = s
+                    && !channels.contains(channel)
+                {
+                    return Err(RespondError::Invalid(format!(
+                        "playbook `{}`: no notification channel named `{channel}`",
+                        p.name
+                    )));
+                }
+            }
+        }
+        let db: JsonFile<Db> = match dir {
+            Some(d) => JsonFile::open(d.join("responses.json"))?,
+            None => JsonFile::in_memory(),
+        };
+        // A run cut off by a restart may have done some steps; say so rather
+        // than run it again.
+        db.update(|db| {
+            for r in db.runs.iter_mut().filter(|r| r.status == RunStatus::Running) {
+                r.status = RunStatus::Failed;
+                r.results.push(result("run", false, "the server stopped while this response was running; check what was done before running it again".into()));
+            }
+            Ok::<_, RespondError>(())
+        })??;
+        Ok(Self {
+            playbooks: Arc::new(playbooks),
+            channels,
+            cases,
+            history,
+            origins: Arc::new(|_| None),
+            db,
+            retry: RetryPolicy::default(),
+        })
+    }
+
+    /// How to find a rule's origin (for `origin_prefix`).
+    pub fn with_origins(
+        mut self,
+        f: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.origins = Arc::new(f);
+        self
+    }
+
+    pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
+    }
+
+    pub fn playbooks(&self) -> &[Playbook] {
+        &self.playbooks
+    }
+
+    pub fn runs(&self, f: &RunFilter) -> Vec<Run> {
+        let mut v: Vec<Run> = self
+            .db
+            .get()
+            .runs
+            .into_iter()
+            .filter(|r| f.status.is_none_or(|s| r.status == s))
+            .filter(|r| f.alert_id.as_deref().is_none_or(|a| r.alert_id == a))
+            .collect();
+        v.sort_by_key(|r| std::cmp::Reverse(r.proposed));
+        v.truncate(f.limit.clamp(1, 1000));
+        v
+    }
+
+    pub fn run(&self, id: &str) -> Result<Run> {
+        self.db
+            .get()
+            .runs
+            .into_iter()
+            .find(|r| r.id == id)
+            .ok_or_else(|| RespondError::NotFound(format!("response {id}")))
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.db
+            .get()
+            .runs
+            .iter()
+            .filter(|r| r.status == RunStatus::Pending)
+            .count()
+    }
+
+    fn plan(p: &Playbook, a: &Alert) -> Vec<String> {
+        p.steps
+            .iter()
+            .map(|s| match s {
+                Step::Notify { .. } => s.describe(),
+                Step::OpenCase { title } => format!(
+                    "open a case: {}",
+                    fill(title.as_deref().unwrap_or("{rule_name}"), a)
+                ),
+                Step::CaseComment { text } => format!("comment on the case: {}", fill(text, a)),
+            })
+            .collect()
+    }
+
+    fn new_run(p: &Playbook, a: &Alert, by: &str) -> Run {
+        Run {
+            id: uuid::Uuid::now_v7().to_string(),
+            playbook: p.name.clone(),
+            alert_id: a.id.clone(),
+            rule_name: a.rule_name.clone(),
+            severity: a.severity,
+            status: RunStatus::Pending,
+            proposed_by: by.to_string(),
+            proposed: Utc::now(),
+            plan: Self::plan(p, a),
+            decided_by: None,
+            decided: None,
+            reason: None,
+            results: Vec::new(),
+        }
+    }
+
+    /// An analyst proposes a playbook for an alert.
+    pub fn propose(&self, alert_id: &str, playbook: &str, by: &str) -> Result<Run> {
+        let p = self
+            .playbooks
+            .iter()
+            .find(|p| p.name == playbook)
+            .ok_or_else(|| RespondError::NotFound(format!("playbook {playbook}")))?;
+        let entry = self.find_alert(alert_id)?;
+        let run = Self::new_run(p, &entry.alert, by);
+        self.db.update(|db| {
+            if db.runs.iter().any(|r| {
+                r.alert_id == alert_id && r.playbook == playbook && r.status == RunStatus::Pending
+            }) {
+                return Err(RespondError::Conflict(format!(
+                    "`{playbook}` is already waiting for approval on this alert"
+                )));
+            }
+            db.runs.push(run.clone());
+            Ok(())
+        })??;
+        Ok(run)
+    }
+
+    fn find_alert(&self, id: &str) -> Result<HistoryEntry> {
+        self.history
+            .find(id)?
+            .ok_or_else(|| RespondError::NotFound(format!("alert {id}")))
+    }
+
+    /// Looks at alerts fired since the last call and proposes the playbooks
+    /// whose `when` matches. On the first call it only notes where it is, so
+    /// old alerts get no proposals. Returns the new proposals.
+    pub fn scan(&self) -> Result<Vec<Run>> {
+        // Taken before reading, so an alert fired meanwhile is still new.
+        let started = Utc::now();
+        let entries = self.history.recent(usize::MAX, None)?;
+        let cursor = self.db.get().cursor;
+        let newest = entries.iter().map(|e| e.alert.fired_at).max();
+        let Some(at) = cursor.at else {
+            // First start: begin after what is already there.
+            self.db.update(|db| {
+                // With no history yet, everything from now on is new.
+                db.cursor = Cursor {
+                    at: Some(newest.unwrap_or(started)),
+                    ids: entries
+                        .iter()
+                        .filter(|e| Some(e.alert.fired_at) == newest)
+                        .map(|e| e.alert.id.clone())
+                        .collect(),
+                };
+                Ok::<_, RespondError>(())
+            })??;
+            return Ok(Vec::new());
+        };
+        let fresh: Vec<&HistoryEntry> = entries
+            .iter()
+            .filter(|e| {
+                e.alert.fired_at > at
+                    || (e.alert.fired_at == at && !cursor.ids.contains(&e.alert.id))
+            })
+            .collect();
+        if fresh.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut proposed = Vec::new();
+        for e in fresh.iter().rev() {
+            let origin = (self.origins)(&e.alert.rule_id);
+            for p in self
+                .playbooks
+                .iter()
+                .filter(|p| p.matches(origin.as_deref(), &e.alert))
+            {
+                proposed.push(Self::new_run(p, &e.alert, "auto"));
+            }
+        }
+        let new_at = fresh
+            .iter()
+            .map(|e| e.alert.fired_at)
+            .max()
+            .expect("not empty")
+            .max(at);
+        let mut new_ids: Vec<String> = entries
+            .iter()
+            .filter(|e| e.alert.fired_at == new_at)
+            .map(|e| e.alert.id.clone())
+            .collect();
+        if new_at == at {
+            new_ids.extend(cursor.ids);
+        }
+        self.db.update(|db| {
+            db.runs.extend(proposed.iter().cloned());
+            db.cursor = Cursor {
+                at: Some(new_at),
+                ids: new_ids,
+            };
+            prune(&mut db.runs);
+            Ok::<_, RespondError>(())
+        })??;
+        for r in &proposed {
+            tracing::info!(playbook = %r.playbook, alert = %r.alert_id, "response proposed; waiting for approval");
+        }
+        Ok(proposed)
+    }
+
+    pub fn reject(&self, id: &str, by: &str, reason: Option<String>) -> Result<Run> {
+        self.db.update(|db| {
+            let r = db
+                .runs
+                .iter_mut()
+                .find(|r| r.id == id)
+                .ok_or_else(|| RespondError::NotFound(format!("response {id}")))?;
+            if r.status != RunStatus::Pending {
+                return Err(RespondError::Conflict(
+                    format!("this response is {:?}, not pending", r.status).to_lowercase(),
+                ));
+            }
+            r.status = RunStatus::Rejected;
+            r.decided_by = Some(by.to_string());
+            r.decided = Some(Utc::now());
+            r.reason = reason
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            Ok(r.clone())
+        })?
+    }
+
+    /// Approves a pending run and runs its steps in order, stopping at the
+    /// first failure. Cases are opened and commented on as `by`.
+    pub async fn approve(&self, id: &str, by: &str) -> Result<Run> {
+        // Pending to running under the lock, so a run is never run twice.
+        let run = self.db.update(|db| {
+            let r = db
+                .runs
+                .iter_mut()
+                .find(|r| r.id == id)
+                .ok_or_else(|| RespondError::NotFound(format!("response {id}")))?;
+            if r.status != RunStatus::Pending {
+                return Err(RespondError::Conflict(
+                    format!("this response is {:?}, not pending", r.status).to_lowercase(),
+                ));
+            }
+            r.status = RunStatus::Running;
+            r.decided_by = Some(by.to_string());
+            r.decided = Some(Utc::now());
+            Ok(r.clone())
+        })??;
+        let results = match self.playbooks.iter().find(|p| p.name == run.playbook) {
+            None => vec![result(
+                "playbook",
+                false,
+                "this playbook is no longer in the config".into(),
+            )],
+            Some(p) => match self.find_alert(&run.alert_id) {
+                Err(e) => vec![result("alert", false, e.to_string())],
+                Ok(entry) => self.execute(p, &entry.alert, by).await,
+            },
+        };
+        let ok = results.iter().all(|r| r.ok);
+        self.db.update(|db| {
+            let r = db.runs.iter_mut().find(|r| r.id == id).expect("run exists");
+            r.results = results;
+            r.status = if ok {
+                RunStatus::Done
+            } else {
+                RunStatus::Failed
+            };
+            Ok::<_, RespondError>(r.clone())
+        })?
+    }
+
+    async fn execute(&self, p: &Playbook, a: &Alert, by: &str) -> Vec<StepResult> {
+        let mut out = Vec::new();
+        for step in &p.steps {
+            let (ok, detail) = match step {
+                Step::Notify { channel } => match self.channels.get(channel) {
+                    None => (false, format!("no channel named `{channel}`")),
+                    Some(n) => {
+                        let mut sent = a.clone();
+                        sent.description = Some(match &a.description {
+                            Some(d) => format!("Playbook {} (approved by {by}). {d}", p.name),
+                            None => format!("Playbook {} (approved by {by}).", p.name),
+                        });
+                        let d = soc_notify::deliver(n.as_ref(), &sent, &self.retry).await;
+                        match d.error {
+                            None if d.ok => (true, format!("sent after {} attempt(s)", d.attempts)),
+                            e => (false, e.unwrap_or_else(|| "not delivered".into())),
+                        }
+                    }
+                },
+                Step::OpenCase { title } => match self.cases.alert(&a.id) {
+                    Err(e) => (false, e.to_string()),
+                    Ok(item) if item.triage.case_id.is_some() => (
+                        true,
+                        format!(
+                            "already in case {}",
+                            item.triage.case_id.unwrap_or_default()
+                        ),
+                    ),
+                    Ok(_) => {
+                        let n = NewCase {
+                            title: fill(title.as_deref().unwrap_or("{rule_name}"), a),
+                            description: format!("Opened by playbook {}.", p.name),
+                            severity: None,
+                            assignee: None,
+                            alert_ids: vec![a.id.clone()],
+                        };
+                        match self.cases.create_case(n, by) {
+                            Ok(c) => (true, format!("opened case {}", c.id)),
+                            Err(e) => (false, e.to_string()),
+                        }
+                    }
+                },
+                Step::CaseComment { text } => {
+                    match self.cases.alert(&a.id).map(|i| i.triage.case_id) {
+                        Err(e) => (false, e.to_string()),
+                        Ok(None) => (
+                            false,
+                            "the alert is in no case; put an open_case step first".into(),
+                        ),
+                        Ok(Some(case_id)) => {
+                            let text = format!("[playbook {}] {}", p.name, fill(text, a));
+                            match self.cases.comment(&case_id, &text, by) {
+                                Ok(_) => (true, format!("commented on case {case_id}")),
+                                Err(e) => (false, e.to_string()),
+                            }
+                        }
+                    }
+                }
+            };
+            let failed = !ok;
+            out.push(result(&step.describe(), ok, detail));
+            if failed {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Scans for new alerts every `every` until `shutdown`.
+    pub async fn watch(self, every: Duration, shutdown: CancellationToken) {
+        let mut tick = tokio::time::interval(every);
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = tick.tick() => {
+                    if let Err(e) = self.scan() {
+                        tracing::warn!(error = %e, "looking for alerts to respond to");
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn result(step: &str, ok: bool, detail: String) -> StepResult {
+    StepResult {
+        step: step.to_string(),
+        ok,
+        detail,
+        at: Utc::now(),
+    }
+}
+
+/// Keeps every pending run and the newest others.
+fn prune(runs: &mut Vec<Run>) {
+    if runs.len() <= KEEP_RUNS {
+        return;
+    }
+    runs.sort_by_key(|r| std::cmp::Reverse(r.proposed));
+    let mut kept = 0;
+    runs.retain(|r| {
+        kept += 1;
+        r.status == RunStatus::Pending || kept <= KEEP_RUNS
+    });
+}
+
+/// Fills `{rule_name}`, `{severity}`, `{alert_id}`, `{row_count}`, `{fired_at}`.
+pub fn fill(template: &str, a: &Alert) -> String {
+    let vars: BTreeMap<&str, String> = BTreeMap::from([
+        ("{rule_name}", a.rule_name.clone()),
+        ("{severity}", format!("{:?}", a.severity).to_lowercase()),
+        ("{alert_id}", a.id.clone()),
+        ("{row_count}", a.row_count.to_string()),
+        (
+            "{fired_at}",
+            a.fired_at.format("%Y-%m-%d %H:%M UTC").to_string(),
+        ),
+    ]);
+    let mut s = template.to_string();
+    for (k, v) in vars {
+        s = s.replace(k, &v);
+    }
+    s
+}
+
+/// A JSON file holding a value, written atomically (temp file, then rename).
+#[derive(Clone)]
+struct JsonFile<T> {
+    path: Option<PathBuf>,
+    value: Arc<Mutex<T>>,
+}
+
+impl<T: Serialize + DeserializeOwned + Default + Clone> JsonFile<T> {
+    fn open(path: PathBuf) -> std::io::Result<Self> {
+        let value = match std::fs::read(&path) {
+            Ok(b) => serde_json::from_slice(&b).map_err(std::io::Error::other)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => T::default(),
+            Err(e) => return Err(e),
+        };
+        Ok(Self {
+            path: Some(path),
+            value: Arc::new(Mutex::new(value)),
+        })
+    }
+
+    fn in_memory() -> Self {
+        Self {
+            path: None,
+            value: Arc::default(),
+        }
+    }
+
+    fn get(&self) -> T {
+        self.value.lock().expect("json file lock").clone()
+    }
+
+    /// Changes the value and saves it; kept only if `f` and the write succeed.
+    fn update<R, E>(
+        &self,
+        f: impl FnOnce(&mut T) -> std::result::Result<R, E>,
+    ) -> std::io::Result<std::result::Result<R, E>> {
+        let mut g = self.value.lock().expect("json file lock");
+        let mut next = g.clone();
+        let r = match f(&mut next) {
+            Ok(r) => r,
+            Err(e) => return Ok(Err(e)),
+        };
+        if let Some(path) = &self.path {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let tmp = path.with_extension("tmp");
+            std::fs::write(
+                &tmp,
+                serde_json::to_vec_pretty(&next).map_err(std::io::Error::other)?,
+            )?;
+            std::fs::rename(&tmp, path)?;
+        }
+        *g = next;
+        Ok(Ok(r))
+    }
+}

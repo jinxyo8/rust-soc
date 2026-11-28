@@ -59,6 +59,7 @@
   tr.pick:hover, tr.sel { background:var(--bg); }
   select { font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:5px 6px; }
   .detail h3 { font-size:15px; margin:0 0 4px; }
+  .detail select { flex:1; min-width:0; max-width:100%; }
   .detail .row button { padding:4px 8px; }
   .kv { display:grid; grid-template-columns:auto 1fr; gap:2px 10px; font-size:13px; margin:8px 0; }
   .kv span:nth-child(odd) { color:var(--muted); }
@@ -177,6 +178,7 @@ LIMIT 100</textarea>
       <button id="newcase" class="secondary write" disabled>New case from selected / 用所选创建案件</button>
     </div>
     <div id="aerror" class="err"></div>
+    <div id="pendingbox" class="strip" hidden></div>
     <div class="table-wrap"><table id="queue"></table></div>
   </section>
   <aside class="detail" id="alertdetail"><span class="muted">Pick an alert / 选择一条告警</span></aside>
@@ -227,7 +229,7 @@ async function api(method, path, body) {
   return data;
 }
 
-let principal = null, canInvestigate = false;
+let principal = null, canInvestigate = false, playbookList = [];
 function screen(name) {
   for (const id of ["login", "enroll", "app", "alertsview", "casesview", "dashview"]) show(id, id === name);
   for (const b of document.querySelectorAll("nav button")) b.classList.toggle("on", b.dataset.view === name);
@@ -289,6 +291,7 @@ async function start() {
   loadSaved();
   loadSummary();
   api("GET", "/catalog").then((c) => { canInvestigate = !!c.investigate_enabled; }).catch(() => {});
+  api("GET", "/playbooks").then((p) => { playbookList = p; }).catch(() => {});
 }
 
 function showError(e) { $("error").textContent = e ? String(e.message || e) : ""; }
@@ -572,7 +575,62 @@ async function loadSummary() {
 }
 
 let picked = new Set(), current = null;
+// ---- Responses / 响应 ----
+const RUN_STATUS = { pending: "awaiting approval / 待批准", running: "running / 运行中", done: "done / 完成", failed: "failed / 失败", rejected: "rejected / 已拒绝" };
+
+/// Runs for one alert, with approve and reject for pending ones, and a way
+/// to propose another playbook.
+async function drawResponses(box, alertId) {
+  let runs = [];
+  try { runs = await api("GET", "/responses?alert_id=" + encodeURIComponent(alertId)); } catch (_) { return; }
+  if (!runs.length && !(canWrite() && playbookList.length)) return;
+  h("strong", {}, box, "Responses / 响应");
+  const ul = h("ul", { class: "timeline" }, box);
+  for (const r of runs) {
+    const li = h("li", {}, ul);
+    h("div", { class: "muted" }, li, r.playbook + " · " + (RUN_STATUS[r.status] || r.status) + " · " + (r.proposed_by === "auto" ? "proposed automatically / 自动提议" : "proposed by / 提议人 " + r.proposed_by) + (r.decided_by ? " · " + r.decided_by : ""));
+    const lines = r.results.length
+      ? r.results.map((x) => (x.ok ? "✓ " : "✗ ") + x.step + ": " + x.detail)
+      : r.plan.map((p) => "• " + p);
+    if (r.reason) lines.push("Reason / 原因: " + r.reason);
+    h("div", { style: "white-space:pre-wrap" }, li, lines.join("\n"));
+    if (r.status === "pending" && canWrite()) {
+      const row = h("div", { class: "row" }, li);
+      row.append(btn("Approve and run / 批准并执行", () => decide(r.id, "approve", alertId)));
+      row.append(btn("Reject / 拒绝", () => { const reason = prompt("Reason (optional) / 原因（可选）"); if (reason !== null) decide(r.id, "reject", alertId, { reason }); }, "secondary"));
+    }
+  }
+  if (canWrite() && playbookList.length) {
+    const row = h("div", { class: "row" }, box);
+    const sel = h("select", {}, row);
+    for (const p of playbookList) h("option", { value: p.name }, sel, p.name + (p.description ? " — " + p.description : ""));
+    row.append(btn("Propose / 提议", async () => {
+      try { await api("POST", "/responses", { alert_id: alertId, playbook: sel.value }); showAlert(alertId); loadPending(); }
+      catch (e) { $("aerror").textContent = e.message; }
+    }, "secondary"));
+  }
+}
+
+async function decide(runId, what, alertId, body) {
+  try { await api("POST", "/responses/" + encodeURIComponent(runId) + "/" + what, body || {}); }
+  catch (e) { $("aerror").textContent = e.message; }
+  await showAlert(alertId); loadQueue();
+}
+
+/// Runs waiting for approval, at the top of the Alerts page.
+async function loadPending() {
+  const box = $("pendingbox");
+  let runs = [];
+  try { runs = await api("GET", "/responses?status=pending&limit=20"); } catch (_) {}
+  box.replaceChildren(); show("pendingbox", runs.length > 0);
+  if (!runs.length) return;
+  h("b", {}, box, String(runs.length));
+  h("span", {}, box, "responses awaiting approval / 个响应待批准:");
+  for (const r of runs) { const a = h("a", {}, box, r.playbook + " · " + r.rule_name); a.onclick = () => showAlert(r.alert_id); }
+}
+
 async function loadQueue() {
+  loadPending();
   $("aerror").textContent = "";
   const q = new URLSearchParams({ limit: "200" });
   if ($("fstatus").value) q.set("status", $("fstatus").value);
@@ -647,6 +705,7 @@ async function showAlert(id) {
     const hr = h("tr", {}, tb); for (const c of a.columns) h("th", {}, hr, c);
     for (const row of a.rows) { const tr = h("tr", {}, tb); for (const v of row) h("td", {}, tr, v === null ? "" : typeof v === "object" ? JSON.stringify(v) : String(v)); }
   }
+  await drawResponses(box, id);
   h("strong", {}, box, "Notes / 备注");
   const ul = h("ul", { class: "timeline" }, box);
   for (const n of t.notes || []) { const li = h("li", {}, ul); h("div", { class: "muted" }, li, n.by + " · " + when(n.at)); h("div", {}, li, n.text); }

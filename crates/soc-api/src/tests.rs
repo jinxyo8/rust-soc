@@ -104,6 +104,20 @@ async fn fixture(token: Option<&str>) -> Fixture {
     let history = alerts.history().clone();
     let cases = soc_cases::CaseService::in_memory(history.clone())
         .with_users(cases::assignees(auth.clone()));
+    let playbooks: Vec<soc_respond::Playbook> = serde_json::from_value(json!([
+        { "name": "triage-root", "when": { "rule_name_contains": "root" },
+          "steps": [ { "action": "open_case" }, { "action": "case_comment", "text": "Started by playbook" }, { "action": "notify", "channel": "ops" } ] },
+        { "name": "tell-ops", "steps": [ { "action": "notify", "channel": "ops" } ] }
+    ]))
+    .unwrap();
+    let responder = soc_respond::Responder::new(
+        playbooks,
+        alerts.channels().clone(),
+        cases.clone(),
+        history.clone(),
+        None,
+    )
+    .unwrap();
     let state = AppState {
         engine,
         ask: Some(Arc::new(AskMode::new(
@@ -120,6 +134,7 @@ async fn fixture(token: Option<&str>) -> Fixture {
         saved: SavedSearches::in_memory(),
         alerts,
         cases,
+        responder,
         dashboards: dashboards::Dashboards::in_memory(),
         audit: AuditLog::disabled(),
         health: Arc::new(|| json!({"status": "ok"})),
@@ -1396,4 +1411,151 @@ async fn investigations_are_rate_limited_per_user() {
     .await;
     assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{v}");
     assert!(v["error"].as_str().unwrap().contains("last hour"));
+}
+
+#[tokio::test]
+async fn playbooks_run_only_after_an_analyst_approves() {
+    let f = fixture(None).await;
+    f.auth
+        .create_user("ann", None, soc_auth::Role::Analyst, PW)
+        .unwrap();
+    f.auth
+        .create_user("vic", None, soc_auth::Role::Viewer, PW)
+        .unwrap();
+    let ann = signed_in(&f, "ann").await;
+    let vic = signed_in(&f, "vic").await;
+    let (ann, vic) = (Some(ann.as_str()), Some(vic.as_str()));
+    f.history
+        .append(&fired("a1", soc_notify::Severity::High))
+        .unwrap();
+
+    let (s, pb) = call(&f.app, Method::GET, "/api/v1/playbooks", None, vic).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(pb.as_array().unwrap().len(), 2);
+    // Viewers cannot propose or approve.
+    let (s, _) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/responses",
+        Some(json!({"alert_id": "a1", "playbook": "triage-root"})),
+        vic,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    let (s, run) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/responses",
+        Some(json!({"alert_id": "a1", "playbook": "triage-root"})),
+        ann,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{run}");
+    assert_eq!(run["status"], "pending");
+    assert_eq!(run["plan"][0], "open a case: Root logins");
+    let id = run["id"].as_str().unwrap();
+    // Proposing does nothing yet.
+    let (_, a) = call(&f.app, Method::GET, "/api/v1/alerts/fired/a1", None, vic).await;
+    assert!(a["triage"].get("case_id").is_none());
+    let (s, _) = call(
+        &f.app,
+        Method::POST,
+        &format!("/api/v1/responses/{id}/approve"),
+        None,
+        vic,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    let (s, done) = call(
+        &f.app,
+        Method::POST,
+        &format!("/api/v1/responses/{id}/approve"),
+        None,
+        ann,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{done}");
+    assert_eq!(done["status"], "done", "{done}");
+    assert_eq!(done["decided_by"], "ann");
+    let (_, a) = call(&f.app, Method::GET, "/api/v1/alerts/fired/a1", None, vic).await;
+    let case_id = a["triage"]["case_id"].as_str().expect("a case was opened");
+    let (_, c) = call(
+        &f.app,
+        Method::GET,
+        &format!("/api/v1/cases/{case_id}"),
+        None,
+        vic,
+    )
+    .await;
+    assert_eq!(c["created_by"], "ann");
+    let (s, _) = call(
+        &f.app,
+        Method::POST,
+        &format!("/api/v1/responses/{id}/approve"),
+        None,
+        ann,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT, "never twice");
+
+    // Rejection, with and without a reason.
+    let (_, run) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/responses",
+        Some(json!({"alert_id": "a1", "playbook": "tell-ops"})),
+        ann,
+    )
+    .await;
+    let id = run["id"].as_str().unwrap();
+    let (s, r) = call(
+        &f.app,
+        Method::POST,
+        &format!("/api/v1/responses/{id}/reject"),
+        Some(json!({"reason": "duplicate"})),
+        ann,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    assert_eq!(
+        (r["status"].as_str(), r["reason"].as_str()),
+        (Some("rejected"), Some("duplicate"))
+    );
+    let (_, run) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/responses",
+        Some(json!({"alert_id": "a1", "playbook": "tell-ops"})),
+        ann,
+    )
+    .await;
+    let (s, _) = call(
+        &f.app,
+        Method::POST,
+        &format!("/api/v1/responses/{}/reject", run["id"].as_str().unwrap()),
+        None,
+        ann,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, list) = call(
+        &f.app,
+        Method::GET,
+        "/api/v1/responses?alert_id=a1",
+        None,
+        vic,
+    )
+    .await;
+    assert_eq!(list.as_array().unwrap().len(), 3);
+    let (s, _) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/responses",
+        Some(json!({"alert_id": "a1", "playbook": "nope"})),
+        ann,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
 }
