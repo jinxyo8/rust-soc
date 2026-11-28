@@ -296,6 +296,9 @@ async fn serves_search_page() {
     let html = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
     let html = std::str::from_utf8(&html).unwrap();
     assert!(html.contains("Ask / 提问") && html.contains("Cases / 案件"));
+    // AGPL: the page links to this server's source.
+    assert!(html.contains(&format!("href=\"{}\"", env!("CARGO_PKG_REPOSITORY"))));
+    assert!(!html.contains("__SOURCE_URL__") && !html.contains("__VERSION__"));
 }
 
 #[tokio::test]

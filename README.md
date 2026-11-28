@@ -60,6 +60,8 @@ docker compose up -d
 open http://localhost:8080          # sign in, then set up multi-factor sign-in
 ```
 
+Release builds: each [release](https://github.com/jinxyo8/rust-soc/releases) has archives of `soc-server` and `soc-agent` for Linux (x86_64, arm64), `soc-agent` for macOS (arm64), and a `SHA256SUMS` file. The container image is `ghcr.io/jinxyo8/rust-soc`. Changes between versions are in [CHANGELOG.md](CHANGELOG.md).
+
 ### Accounts and sign-in
 
 - **First admin:** `soc-server create-admin <name>` (or `docker compose run --rm soc create-admin <name>`) with the server stopped. The password comes from `SOC_ADMIN_PASSWORD` or standard input, never the command line.
@@ -295,7 +297,11 @@ The positions of files that were let go are kept for seven days, across restarts
 
 ### License
 
-Server crates: AGPL-3.0. `soc-schema` (the SDK contract): Apache-2.0. Add-ons for paid or internal editions are licensed separately.
+Server crates: AGPL-3.0-only ([LICENSE](LICENSE)). `soc-schema` (the SDK contract): Apache-2.0 ([crates/soc-schema/LICENSE](crates/soc-schema/LICENSE)). Add-ons for paid or internal editions are licensed separately. Dependencies are checked in CI (`cargo deny check licenses`, see `deny.toml`) to have licenses that can be combined with the AGPL.
+
+The AGPL asks that people who use a modified version over a network can get its source. The search page links to the source given by `repository` in the workspace `Cargo.toml`; if you run a modified build, point it at your own source.
+
+Security problems: see [SECURITY.md](SECURITY.md).
 
 ## 中文
 
@@ -347,6 +353,8 @@ docker compose run --rm soc create-admin admin # 创建第一个管理员；输�
 docker compose up -d
 open http://localhost:8080          # 登录后设置多因素登录
 ```
+
+发布版本：每个[发布](https://github.com/jinxyo8/rust-soc/releases)都包含 Linux（x86_64、arm64）的 `soc-server` 和 `soc-agent`、macOS（arm64）的 `soc-agent`，以及 `SHA256SUMS` 文件。容器镜像为 `ghcr.io/jinxyo8/rust-soc`。各版本的变化见 [CHANGELOG.md](CHANGELOG.md)。
 
 ### 账号与登录
 
@@ -516,4 +524,8 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 ### 许可证
 
-服务端 crate：AGPL-3.0。`soc-schema`（SDK 契约）：Apache-2.0。付费或内部版本的附加组件单独授权。
+服务端 crate：AGPL-3.0-only（[LICENSE](LICENSE)）。`soc-schema`（SDK 契约）：Apache-2.0（[crates/soc-schema/LICENSE](crates/soc-schema/LICENSE)）。付费或内部版本的附加组件单独授权。CI 会检查依赖的许可证（`cargo deny check licenses`，见 `deny.toml`），确保它们可以与 AGPL 组合使用。
+
+AGPL 要求通过网络使用修改版的用户能够获得其源代码。搜索页面链接到工作区 `Cargo.toml` 中 `repository` 指定的源代码地址；如果你运行的是修改后的版本，请把它指向你自己的源代码。
+
+安全问题：见 [SECURITY.md](SECURITY.md)。

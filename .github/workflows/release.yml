@@ -1,0 +1,88 @@
+# Builds release archives and a container image when a version tag is pushed.
+# 推送版本标签时构建发布包和容器镜像。
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, bins: "soc-server soc-agent" }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, bins: "soc-server soc-agent" }
+          - { os: macos-latest, target: aarch64-apple-darwin, bins: "soc-agent" }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        shell: bash
+        run: |
+          for b in ${{ matrix.bins }}; do args="$args -p $b"; done
+          cargo build --release --locked $args
+      - name: Package
+        shell: bash
+        run: |
+          name="rust-soc-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir -p "dist/$name/config" "dist/$name/deploy"
+          for b in ${{ matrix.bins }}; do cp "target/release/$b" "dist/$name/"; done
+          cp LICENSE README.md CHANGELOG.md SECURITY.md "dist/$name/"
+          cp config/*.example.toml "dist/$name/config/"
+          cp deploy/* "dist/$name/deploy/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*.tar.gz
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum *.tar.gz > SHA256SUMS
+      - name: Release notes from CHANGELOG.md
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          awk -v v="$v" '$0 ~ "^## \\[" v "\\]" {p=1; next} /^## \[/ {p=0} p' CHANGELOG.md > notes.md
+          test -s notes.md
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "rust-soc $GITHUB_REF_NAME" --notes-file notes.md --verify-tag
+
+  image:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+            ghcr.io/${{ github.repository }}:latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.licenses=AGPL-3.0-only
+            org.opencontainers.image.version=${{ github.ref_name }}

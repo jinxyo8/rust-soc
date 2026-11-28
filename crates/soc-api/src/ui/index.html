@@ -12,6 +12,8 @@
   header { padding:12px 16px; border-bottom:1px solid var(--line); display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
   header h1 { font-size:16px; margin:0; }
   #who { margin-left:auto; display:flex; gap:8px; align-items:center; }
+  #source { font-size:12px; }
+  #who[hidden] + #source { margin-left:auto; }
   .gate { max-width:380px; margin:8vh auto; background:var(--card); border:1px solid var(--line); border-radius:8px; padding:20px; }
   .gate h2 { font-size:16px; margin:0 0 12px; }
   .gate input { width:100%; margin:6px 0; }
@@ -115,6 +117,7 @@
     <button data-view="discoverview">Discover / 浏览</button>
   </nav>
   <span id="who" hidden><span id="whoname" class="muted"></span><button id="logout" class="secondary">Sign out / 退出</button></span>
+  <a id="source" class="muted" href="__SOURCE_URL__" target="_blank" rel="noopener" title="AGPL-3.0: the source of this server / 本服务的源代码">Source / 源代码 (v__VERSION__)</a>
 </header>
 
 <div id="login" class="gate" hidden>
