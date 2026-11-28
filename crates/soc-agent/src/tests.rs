@@ -431,6 +431,8 @@ async fn deleted_files_are_forgotten_and_reused_inodes_start_fresh() {
                 ino: meta.ino(),
                 offset: 3,
                 created: Some((1, 0)),
+                skipping: false,
+                left: None,
             },
         );
     }
@@ -456,4 +458,83 @@ fn loopback_means_a_loopback_address() {
     assert!(cfg("http://127.0.0.2:9000").is_ok());
     assert!(cfg("http://LOCALHOST").is_ok());
     assert!(cfg("http://[::1]:8080/x").is_ok());
+}
+
+/// Review of #29, nit 1: a restart while the rest of a cut line is being
+/// skipped keeps skipping it.
+#[tokio::test]
+async fn a_restart_keeps_skipping_the_rest_of_a_cut_line() {
+    let s = Server::default();
+    let url = start(s.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = || {
+        let mut c = config(&url, dir.path(), true);
+        c.max_line_bytes = 8;
+        c.max_bytes = 1024;
+        c
+    };
+    let log = dir.path().join("access.log");
+    let mut a = Agent::new(cfg()).unwrap();
+    append(&log, &"A".repeat(2000));
+    a.poll_once().await.unwrap(); // sends the first 8 bytes, then skips
+    drop(a);
+    append(&log, "\nnext\n");
+    let mut a = Agent::new(cfg()).unwrap();
+    drain(&mut a).await;
+    assert_eq!(sent(&s), ["web:AAAAAAAA", "web:next"]);
+}
+
+/// Review of #29, nit 2: a file that left every pattern and comes back
+/// after a restart resumes where it was.
+#[tokio::test]
+async fn a_file_let_go_resumes_after_a_restart() {
+    let s = Server::default();
+    let url = start(s.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let log = d.join("access.log");
+    let mut a = Agent::new(config(&url, d, true)).unwrap();
+    append(&log, "c1\nc2\n");
+    drain(&mut a).await;
+    std::fs::rename(&log, d.join("moved.txt")).unwrap();
+    drain(&mut a).await;
+    drop(a);
+    let mut a = Agent::new(config(&url, d, true)).unwrap();
+    drain(&mut a).await;
+    std::fs::rename(d.join("moved.txt"), d.join("access.log.1")).unwrap();
+    append(&d.join("access.log.1"), "c3\n");
+    drain(&mut a).await;
+    let web: Vec<String> = sent(&s)
+        .into_iter()
+        .filter(|l| l.starts_with("web:"))
+        .collect();
+    assert_eq!(web, ["web:c1", "web:c2", "web:c3"]);
+}
+
+/// Positions of files let go are forgotten after a week, and old state
+/// files (no `left`, no `skipping`) still load.
+#[tokio::test]
+async fn old_let_go_positions_are_forgotten() {
+    let s = Server::default();
+    let url = start(s.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state.json");
+    std::fs::write(
+        &state,
+        r#"{"files":[
+            {"path":"/gone/a.log","dev":1,"ino":2,"offset":10,"left":1},
+            {"path":"/gone/b.log","dev":1,"ino":3,"offset":20}
+        ]}"#,
+    )
+    .unwrap();
+    let mut a = Agent::new(config(&url, dir.path(), true)).unwrap();
+    a.poll_once().await.unwrap();
+    assert_eq!(a.saved.keys().copied().collect::<Vec<_>>(), [(1, 3)]);
+    let written: super::State = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    assert_eq!(written.files.len(), 1);
+    assert_eq!(written.files[0].offset, 20);
+    assert!(
+        written.files[0].left.is_some(),
+        "not found again: let go from now"
+    );
 }
