@@ -222,7 +222,13 @@ steps = [
 ]
 ```
 
-When an alert fires that a playbook's `when` matches, a run is **proposed**; analysts can also propose any playbook from the alert's page (a playbook without `when` is only run that way). **Nothing runs until an analyst approves.** Then the steps run in order, stopping at the first failure, and each result is kept with the run, with who proposed, approved or rejected it. Cases are opened and commented on in the approver's name, and webhooks say which playbook sent them and who approved it. Pending runs are listed at the top of the Alerts page. A server restart in the middle of a run marks it failed instead of running it again. Actions on outside systems (disabling accounts, blocking IPs) are not included yet. API: `GET /api/v1/playbooks`, `GET/POST /api/v1/responses`, `POST /api/v1/responses/{id}/approve` and `/reject`.
+When an alert fires that a playbook's `when` matches, a run is **proposed**; analysts can also propose any playbook from the alert's page (a playbook without `when` is only run that way). **Nothing runs until an analyst approves.** Then the steps run in order, stopping at the first failure, and each result is kept with the run, with who proposed, approved or rejected it. Cases are opened and commented on in the approver's name, and webhooks say which playbook sent them and who approved it. Pending runs are listed at the top of the Alerts page; proposals nobody decides on within 7 days expire. An approved run finishes and is written to the audit log even if the browser goes away, and a server restart in the middle of a run marks it failed instead of running it again. Actions on outside systems (disabling accounts, blocking IPs) are not included yet. API: `GET /api/v1/playbooks`, `GET/POST /api/v1/responses`, `POST /api/v1/responses/{id}/approve` and `/reject`.
+
+### Filter mode (Discover)
+
+The **Discover** page works like Kibana's: a query bar, a time range, filter pills, a count histogram, the field list and the events, newest first. Click a field to see its five most common values and add a filter for (`+`) or against (`−`) one; click a pill to turn it off, `!` to negate it, `×` to remove it. Click an event to see every field, with `+`/`−` buttons on each.
+
+The query bar takes a KQL-style language: `field:value` (case-insensitive, `*` wildcards), `field:*` (present), `field:(a or b)`, `status >= 400` (and `<`, `>`, `<=`), bare words and "quoted phrases" (full text on the message), `and`, `or`, `not` in any case, and parentheses. Short names such as `sourcetype`, `user`, `src` and `status` work as in pipes; values with a colon are quoted (`src:"fe80::1"`). The query and the pills compile to a SQL condition and every statement goes through the same checks as the search page. API: `POST /api/v1/discover/search` and `/api/v1/discover/values`.
 
 ### Collection agent
 
@@ -270,6 +276,13 @@ Delivery is at least once: the server answers only after the events are in its w
 | AI investigation agent (read-only queries, masked, report as note or comment) | Done |
 | Basic SOAR: playbooks proposed on alerts, run after analyst approval | Done |
 | Own collection agent (file tailing, rotation, at-least-once delivery) | Done |
+
+### Phase 4 status
+
+| Item | Status |
+|---|---|
+| Filter mode: Discover page with KQL-style queries, filter pills, field values | Done |
+| Add-ons, public release | Next |
 
 ### Roadmap
 
@@ -433,7 +446,13 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 剧本是配置中的一组步骤，共有三种动作：`notify`（将告警发送到 `[[notify]]` 通道——带签名的 Webhook 或邮件）、`open_case`（为该告警创建案件，已在案件中则跳过）和 `case_comment`（在告警所属案件中添加评论）。文本中可使用 `{rule_name}`、`{severity}`、`{alert_id}`、`{row_count}` 和 `{fired_at}`。配置示例见英文部分。
 
-当触发的告警符合剧本的 `when` 条件时，系统会**提议**一次运行；分析员也可以在告警页面为任意剧本发起提议（没有 `when` 的剧本只能这样运行）。**在分析员批准之前，不会执行任何操作。** 批准后按顺序执行各步骤，遇到第一个失败即停止；每一步的结果都与该次运行一起保存，并记录提议人、批准人或拒绝人。案件以批准人的名义创建和评论，Webhook 会注明来自哪个剧本以及由谁批准。待批准的运行列在告警页面顶部。运行过程中服务器重启时，该运行会被标记为失败，而不会再次执行。对外部系统的操作（停用账号、封禁 IP）暂未包含。API 见英文部分。
+当触发的告警符合剧本的 `when` 条件时，系统会**提议**一次运行；分析员也可以在告警页面为任意剧本发起提议（没有 `when` 的剧本只能这样运行）。**在分析员批准之前，不会执行任何操作。** 批准后按顺序执行各步骤，遇到第一个失败即停止；每一步的结果都与该次运行一起保存，并记录提议人、批准人或拒绝人。案件以批准人的名义创建和评论，Webhook 会注明来自哪个剧本以及由谁批准。待批准的运行列在告警页面顶部；7 天内无人处理的提议会过期。已批准的运行即使浏览器断开也会执行完毕并写入审计日志；运行过程中服务器重启时，该运行会被标记为失败，而不会再次执行。对外部系统的操作（停用账号、封禁 IP）暂未包含。API 见英文部分。
+
+### 筛选模式（浏览）
+
+**浏览**页面的用法与 Kibana 类似：查询栏、时间范围、筛选标签、计数直方图、字段列表，以及按时间从新到旧排列的事件。点击字段可查看其最常见的五个值，并为某个值添加正向（`+`）或反向（`−`）筛选；点击标签可停用或启用，`!` 取反，`×` 删除。点击事件可查看全部字段，每个字段都有 `+`/`−` 按钮。
+
+查询栏使用类似 KQL 的语法：`field:value`（不区分大小写，支持 `*` 通配符）、`field:*`（字段存在）、`field:(a or b)`、`status >= 400`（以及 `<`、`>`、`<=`）、单词和 "带引号的短语"（对消息做全文搜索）、不区分大小写的 `and`、`or`、`not`，以及括号。`sourcetype`、`user`、`src`、`status` 等简称与管道搜索相同；含冒号的值需加引号（`src:"fe80::1"`）。查询和筛选标签会编译为 SQL 条件，每条语句都经过与搜索页面相同的检查。API 见英文部分。
 
 ### 采集代理
 
@@ -476,6 +495,13 @@ cargo run -p soc-server -- --config config/soc.example.toml
 | AI 调查代理（只读查询、脱敏、报告写入备注或评论） | 已完成 |
 | 基础 SOAR：针对告警提议剧本，经分析员批准后执行 | 已完成 |
 | 自研采集代理（文件跟踪、日志轮转、至少一次投递） | 已完成 |
+
+### 第四阶段进度
+
+| 项目 | 状态 |
+|---|---|
+| 筛选模式：浏览页面，支持类 KQL 查询、筛选标签、字段取值 | 已完成 |
+| 附加组件、公开发布 | 下一步 |
 
 ### 路线图
 

@@ -358,6 +358,11 @@ enum Tok {
 }
 
 fn lex_search(s: &str) -> Result<Vec<Tok>> {
+    lex(s, false)
+}
+
+/// `kql`: `:` is `=`, and `and`, `or`, `not` work in any case.
+fn lex(s: &str, kql: bool) -> Result<Vec<Tok>> {
     let chars: Vec<char> = s.chars().collect();
     let mut out = Vec::new();
     let mut i = 0;
@@ -392,6 +397,9 @@ fn lex_search(s: &str) -> Result<Vec<Tok>> {
                 }
             }
             out.push(Tok::Quoted(v));
+        } else if kql && c == ':' {
+            out.push(Tok::Op("="));
+            i += 1;
         } else if let Some(op) = ["!=", "<=", ">=", "=", "<", ">"]
             .iter()
             .find(|op| s_at(&chars, i, op))
@@ -400,10 +408,17 @@ fn lex_search(s: &str) -> Result<Vec<Tok>> {
             i += op.chars().count();
         } else {
             let start = i;
-            while i < chars.len() && !chars[i].is_whitespace() && !"()=!<>\"'".contains(chars[i]) {
+            let stop = if kql { "()=!<>\"':" } else { "()=!<>\"'" };
+            while i < chars.len() && !chars[i].is_whitespace() && !stop.contains(chars[i]) {
                 i += 1;
             }
-            out.push(Tok::Word(chars[start..i].iter().collect()));
+            let w: String = chars[start..i].iter().collect();
+            let upper = w.to_ascii_uppercase();
+            if kql && matches!(upper.as_str(), "AND" | "OR" | "NOT") {
+                out.push(Tok::Word(upper));
+            } else {
+                out.push(Tok::Word(w));
+            }
         }
     }
     Ok(out)
@@ -419,6 +434,8 @@ struct SearchParser<'a> {
     toks: Vec<Tok>,
     pos: usize,
     opts: &'a Options,
+    /// `field:(a or b)` value groups are allowed.
+    kql: bool,
     earliest: Option<String>,
     latest: Option<String>,
 }
@@ -485,6 +502,9 @@ impl SearchParser<'_> {
                     unreachable!()
                 };
                 self.pos += 1;
+                if self.kql && op == "=" && self.peek() == Some(&Tok::Open) {
+                    return self.value_group(&w);
+                }
                 let value = match self.toks.get(self.pos).cloned() {
                     Some(Tok::Word(v)) => (v, false),
                     Some(Tok::Quoted(v)) => (v, true),
@@ -496,6 +516,77 @@ impl SearchParser<'_> {
             Tok::Word(w) => Ok(self.term(&w)),
             Tok::Quoted(v) => Ok(self.term(&v)),
         }
+    }
+
+    /// `field:(a or b)`, `field:(a and b)`, `field:(not a)`: values joined
+    /// like terms, each compared to the field.
+    fn value_group(&mut self, field: &str) -> Result<Option<String>> {
+        self.pos += 1; // (
+        let mut parts: Vec<String> = Vec::new();
+        let mut joins: Vec<&str> = Vec::new();
+        loop {
+            let mut negate = false;
+            if self.keyword("NOT") {
+                self.pos += 1;
+                negate = true;
+            }
+            let (v, quoted) = match self.toks.get(self.pos).cloned() {
+                Some(Tok::Word(v)) => (v, false),
+                Some(Tok::Quoted(v)) => (v, true),
+                _ => {
+                    return err(format!(
+                        "`{field}:(...)` needs values, like {field}:(a or b)"
+                    ));
+                }
+            };
+            self.pos += 1;
+            let c = self
+                .comparison(field, "=", &v, quoted)?
+                .unwrap_or_else(|| "TRUE".into());
+            parts.push(if negate {
+                format!("NOT COALESCE({c}, FALSE)")
+            } else {
+                c
+            });
+            match self.peek() {
+                Some(Tok::Close) => {
+                    self.pos += 1;
+                    break;
+                }
+                Some(Tok::Word(w)) if w == "OR" => joins.push(" OR "),
+                Some(Tok::Word(w)) if w == "AND" => joins.push(" AND "),
+                _ => {
+                    return err(format!(
+                        "in `{field}:(...)`, put or / and between values and close with `)`"
+                    ));
+                }
+            }
+            self.pos += 1;
+        }
+        // `and` binds tighter than `or`.
+        let mut groups: Vec<Vec<String>> = vec![vec![parts.remove(0)]];
+        for (j, p) in joins.into_iter().zip(parts) {
+            if j == " OR " {
+                groups.push(vec![p]);
+            } else {
+                groups.last_mut().expect("one group").push(p);
+            }
+        }
+        let ors: Vec<String> = groups
+            .into_iter()
+            .map(|g| {
+                if g.len() == 1 {
+                    g.into_iter().next().unwrap()
+                } else {
+                    format!("({})", g.join(" AND "))
+                }
+            })
+            .collect();
+        Ok(Some(if ors.len() == 1 {
+            ors.into_iter().next().unwrap()
+        } else {
+            format!("({})", ors.join(" OR "))
+        }))
     }
 
     fn comparison(
@@ -523,9 +614,13 @@ impl SearchParser<'_> {
         }
         let name = resolve(field);
         let Some(def) = FIELDS.iter().find(|f| f.name == name) else {
-            return err(format!(
-                "unknown field `{field}`; for other fields use | where with json_get_string(parse_json(raw_data), 'path')"
-            ));
+            return err(if self.kql {
+                format!("unknown field `{field}`; the field list shows the fields you can use")
+            } else {
+                format!(
+                    "unknown field `{field}`; for other fields use | where with json_get_string(parse_json(raw_data), 'path')"
+                )
+            });
         };
         let col = q(def.name);
         if value == "*" && !quoted {
@@ -652,6 +747,72 @@ fn is_number(v: &str) -> bool {
     }
 }
 
+/// A filter pill: `field` is (or with `negate`, is not) `value`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Filter {
+    pub field: String,
+    pub value: String,
+    #[serde(default)]
+    pub negate: bool,
+    /// Kept in the list but not applied.
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+/// The SQL condition for a KQL-style query and filter pills, without the
+/// time range. `None` matches everything.
+///
+/// KQL here: `field:value` (case-insensitive, `*` wildcards), `field:*`,
+/// `field:(a or b)`, `field > 10` (and `<`, `>=`, `<=`), bare words and
+/// "phrases" (full text on the message), `and`, `or`, `not` in any case,
+/// and parentheses. The time range comes from the time picker.
+pub fn filter_condition(kql: &str, filters: &[Filter], opts: &Options) -> Result<Option<String>> {
+    let mut p = SearchParser {
+        toks: lex(kql.trim(), true)?,
+        pos: 0,
+        opts,
+        kql: true,
+        earliest: None,
+        latest: None,
+    };
+    let query = if p.toks.is_empty() { None } else { p.or()? };
+    if p.pos < p.toks.len() {
+        return err("unexpected `)` in the query");
+    }
+    if p.earliest.is_some() || p.latest.is_some() {
+        return err("set the time range with the time picker, not earliest/latest");
+    }
+    let mut parts: Vec<Option<String>> = vec![query];
+    for f in filters.iter().filter(|f| !f.disabled) {
+        let c = exact(&f.field, &f.value)?;
+        parts.push(Some(if f.negate {
+            format!("NOT COALESCE({c}, FALSE)")
+        } else {
+            c
+        }));
+    }
+    Ok(join(parts, " AND "))
+}
+
+/// `field` equals `value` exactly (case-insensitive for text); no wildcards.
+fn exact(field: &str, value: &str) -> Result<String> {
+    let name = resolve(field);
+    let Some(def) = FIELDS.iter().find(|f| f.name == name) else {
+        return err(format!("unknown field `{field}`"));
+    };
+    let col = q(def.name);
+    Ok(match def.kind {
+        FieldKind::Int | FieldKind::UInt => {
+            if !is_number(value) {
+                return err(format!("`{field}` is a number; `{value}` is not"));
+            }
+            format!("{col} = {value}")
+        }
+        FieldKind::Timestamp => format!("{col} = {}", time_expr(value)?),
+        FieldKind::String => format!("lower({col}) = {}", lit(&value.to_lowercase())),
+    })
+}
+
 fn base(search: &str, opts: &Options) -> Result<State> {
     let mut text = search.trim();
     if let Some(rest) = text.strip_prefix("search ") {
@@ -663,6 +824,7 @@ fn base(search: &str, opts: &Options) -> Result<State> {
         toks: lex_search(text)?,
         pos: 0,
         opts,
+        kql: false,
         earliest: None,
         latest: None,
     };

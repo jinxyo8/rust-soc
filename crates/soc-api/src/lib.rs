@@ -16,6 +16,7 @@
 //! | * | `/api/v1/alerts/...` | Scheduled-query alert rules and history; see [`alerts`] |
 //! | * | `/api/v1/alerts/fired/...`, `/api/v1/cases/...` | Alert triage and cases; see [`cases`] |
 //! | * | `/api/v1/dashboards/...` | Dashboards of checked SQL panels; see [`dashboards`] |
+//! | POST | `/api/v1/discover/...` | Filter mode: KQL-style query, filters, histogram, field values; see [`discover`] |
 //! | * | `/api/v1/playbooks`, `/api/v1/responses/...` | Response playbooks and their runs; see [`responses`] |
 //!
 //! | * | `/api/v1/auth/...`, `/api/v1/users/...` | Sign-in, MFA, sessions, users; see [`auth`] |
@@ -34,6 +35,7 @@ pub mod audit;
 pub mod auth;
 pub mod cases;
 pub mod dashboards;
+pub mod discover;
 pub mod responses;
 pub mod saved;
 pub mod secrets;
@@ -124,6 +126,7 @@ pub fn router(state: AppState) -> Router {
         .merge(alerts::read_routes())
         .merge(cases::read_routes())
         .merge(dashboards::read_routes())
+        .merge(discover::routes())
         .merge(responses::read_routes())
         .route_layer(role(Role::Viewer));
     let analyst = Router::new()
