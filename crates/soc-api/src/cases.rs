@@ -1,0 +1,183 @@
+//! Alert triage and case routes.
+//!
+//! | Method | Path | Purpose |
+//! |---|---|---|
+//! | GET | `/alerts/fired?status=&severity=&assignee=&rule_id=&case_id=&limit=` | Fired alerts with their triage, newest first |
+//! | GET | `/alerts/fired/{id}` | One fired alert with its triage |
+//! | POST | `/alerts/fired/{id}/triage` | Change status, assignee or disposition, or add a note |
+//! | GET | `/alerts/summary` | Alert counts by status and open cases |
+//! | GET/POST | `/cases?status=&assignee=&limit=` | List or open cases |
+//! | GET/PATCH | `/cases/{id}` | Read or change a case |
+//! | POST | `/cases/{id}/comments` | Comment `{ "text": ... }` |
+//! | POST | `/cases/{id}/alerts` | `{ "add": [...], "remove": [...] }` alert ids |
+//!
+//! `assignee=none` lists unassigned alerts or cases. Viewers read; analysts change.
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router};
+use serde::Deserialize;
+use serde_json::json;
+use soc_auth::Principal;
+use soc_cases::{
+    Case, CaseError, CaseFilter, CaseUpdate, NewCase, QueueFilter, QueueItem, Summary, TriageUpdate,
+};
+
+use crate::{ApiError, ApiResult, AppState};
+
+impl From<CaseError> for ApiError {
+    fn from(e: CaseError) -> Self {
+        let status = match e {
+            CaseError::Invalid(_) => StatusCode::BAD_REQUEST,
+            CaseError::NotFound(_) => StatusCode::NOT_FOUND,
+            CaseError::Conflict(_) => StatusCode::CONFLICT,
+            CaseError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        ApiError(status, e.to_string())
+    }
+}
+
+/// Who may be assigned alerts and cases: enabled accounts, or anyone before
+/// the first account exists.
+pub fn assignees(
+    auth: soc_auth::AuthService,
+) -> impl Fn() -> Option<Vec<String>> + Send + Sync + 'static {
+    move || {
+        auth.has_users().then(|| {
+            auth.list_users()
+                .into_iter()
+                .filter(|u| !u.disabled)
+                .map(|u| u.username)
+                .collect()
+        })
+    }
+}
+
+pub(crate) fn read_routes() -> Router<AppState> {
+    Router::new()
+        .route("/alerts/fired", get(queue))
+        .route("/alerts/fired/{id}", get(alert))
+        .route("/alerts/summary", get(summary))
+        .route("/cases", get(list_cases))
+        .route("/cases/{id}", get(read_case))
+}
+
+pub(crate) fn write_routes() -> Router<AppState> {
+    Router::new()
+        .route("/alerts/fired/{id}/triage", post(triage))
+        .route("/cases", post(create_case))
+        .route("/cases/{id}", axum::routing::patch(update_case))
+        .route("/cases/{id}/comments", post(comment))
+        .route("/cases/{id}/alerts", post(change_alerts))
+}
+
+async fn queue(
+    State(s): State<AppState>,
+    Query(f): Query<QueueFilter>,
+) -> ApiResult<Vec<QueueItem>> {
+    Ok(Json(s.cases.queue(&f)?))
+}
+
+async fn alert(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<QueueItem> {
+    Ok(Json(s.cases.alert(&id)?))
+}
+
+async fn summary(State(s): State<AppState>) -> ApiResult<Summary> {
+    Ok(Json(s.cases.summary()?))
+}
+
+async fn triage(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+    Json(u): Json<TriageUpdate>,
+) -> ApiResult<QueueItem> {
+    let item = s.cases.triage(&id, u, &p.username)?;
+    s.audit.record(
+        "alert.triage",
+        Some(&p.username),
+        json!({ "id": id, "status": item.triage.status, "assignee": item.triage.assignee,
+                "disposition": item.triage.disposition }),
+    );
+    Ok(Json(item))
+}
+
+async fn list_cases(State(s): State<AppState>, Query(f): Query<CaseFilter>) -> Json<Vec<Case>> {
+    Json(s.cases.cases(&f))
+}
+
+async fn read_case(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Case> {
+    Ok(Json(s.cases.case(&id)?))
+}
+
+async fn create_case(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Json(n): Json<NewCase>,
+) -> Result<(StatusCode, Json<Case>), ApiError> {
+    let c = s.cases.create_case(n, &p.username)?;
+    s.audit.record(
+        "case.create",
+        Some(&p.username),
+        json!({ "id": c.id, "title": c.title, "alerts": c.alerts.len() }),
+    );
+    Ok((StatusCode::CREATED, Json(c)))
+}
+
+async fn update_case(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+    Json(u): Json<CaseUpdate>,
+) -> ApiResult<Case> {
+    let c = s.cases.update_case(&id, u, &p.username)?;
+    s.audit.record(
+        "case.update",
+        Some(&p.username),
+        json!({ "id": c.id, "status": c.status, "assignee": c.assignee, "disposition": c.disposition }),
+    );
+    Ok(Json(c))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommentBody {
+    text: String,
+}
+
+async fn comment(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+    Json(b): Json<CommentBody>,
+) -> ApiResult<Case> {
+    let c = s.cases.comment(&id, &b.text, &p.username)?;
+    s.audit
+        .record("case.comment", Some(&p.username), json!({ "id": id }));
+    Ok(Json(c))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AlertsBody {
+    #[serde(default)]
+    add: Vec<String>,
+    #[serde(default)]
+    remove: Vec<String>,
+}
+
+async fn change_alerts(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+    Json(b): Json<AlertsBody>,
+) -> ApiResult<Case> {
+    let c = s.cases.change_alerts(&id, &b.add, &b.remove, &p.username)?;
+    s.audit.record(
+        "case.alerts",
+        Some(&p.username),
+        json!({ "id": id, "add": b.add, "remove": b.remove }),
+    );
+    Ok(Json(c))
+}

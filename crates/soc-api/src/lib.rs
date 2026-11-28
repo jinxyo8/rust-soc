@@ -12,6 +12,7 @@
 //! | DELETE | `/api/v1/saved-searches/{id}` | Delete a saved search |
 //! | POST | `/api/v1/ingest/{source}` | Push events to an HTTP source |
 //! | * | `/api/v1/alerts/...` | Scheduled-query alert rules and history; see [`alerts`] |
+//! | * | `/api/v1/alerts/fired/...`, `/api/v1/cases/...` | Alert triage and cases; see [`cases`] |
 //!
 //! | * | `/api/v1/auth/...`, `/api/v1/users/...` | Sign-in, MFA, sessions, users; see [`auth`] |
 //! | * | `/api/v1/secrets/...` | Encrypted secrets, admin only, values never returned; see [`secrets`] |
@@ -19,13 +20,15 @@
 //! Every route except `health`, `ingest` (per-source tokens) and sign-in needs
 //! a session (cookie or bearer) or the API token. Roles:
 //!
-//! - **viewer**: search, catalog, saved searches, alert rules and history (read);
-//! - **analyst**: also AI ask, save or delete searches, create and change alert rules;
+//! - **viewer**: search, catalog, saved searches, alert rules, history, triage and cases (read);
+//! - **analyst**: also AI ask, save or delete searches, create and change alert rules,
+//!   triage alerts and work on cases;
 //! - **admin**: also manage users and secrets.
 
 pub mod alerts;
 pub mod audit;
 pub mod auth;
+pub mod cases;
 pub mod saved;
 pub mod secrets;
 
@@ -58,6 +61,8 @@ pub struct AppState {
     pub http_sources: HttpReceivers,
     pub saved: SavedSearches,
     pub alerts: soc_detect::AlertService,
+    /// Triage of fired alerts and cases.
+    pub cases: soc_cases::CaseService,
     pub audit: AuditLog,
     pub health: HealthFn,
     /// Service credential with the admin role (`SOC_API_TOKEN`).
@@ -104,12 +109,14 @@ pub fn router(state: AppState) -> Router {
         .route("/query/check", post(check_query))
         .route("/saved-searches", get(list_saved))
         .merge(alerts::read_routes())
+        .merge(cases::read_routes())
         .route_layer(role(Role::Viewer));
     let analyst = Router::new()
         .route("/ask", post(ask))
         .route("/saved-searches", post(create_saved))
         .route("/saved-searches/{id}", delete(delete_saved))
         .merge(alerts::write_routes())
+        .merge(cases::write_routes())
         .route_layer(role(Role::Analyst));
     let admin = auth::admin_routes()
         .merge(secrets::routes())
