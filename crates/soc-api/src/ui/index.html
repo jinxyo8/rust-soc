@@ -81,6 +81,26 @@
   .strip { display:flex; gap:16px; flex-wrap:wrap; align-items:center; font-size:13px; }
   .strip b { font-size:18px; margin-right:4px; }
   #dashview { display:block; }
+  .disc { grid-template-columns: 230px 1fr; }
+  @media (max-width: 800px) { .disc { grid-template-columns: 1fr; } }
+  .fields li { display:block; padding:3px 0; }
+  .fields li > a { display:block; }
+  .fields .vals { font-size:12px; margin:4px 0 6px 8px; }
+  .fields .vals div { display:flex; gap:4px; align-items:center; }
+  .fields .vals span.v { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .fields .vals button, .pill button, .kvbtn { padding:0 5px; font-size:11px; }
+  .pills { display:flex; gap:6px; flex-wrap:wrap; margin:6px 0; }
+  .pill { display:inline-flex; gap:4px; align-items:center; border:1px solid var(--accent); border-radius:12px; padding:1px 4px 1px 8px; font-size:12px; }
+  .pill.neg { border-color:var(--err); }
+  .pill.off { opacity:.45; text-decoration:line-through; }
+  .pill a { cursor:pointer; }
+  #dhist { margin:6px 0; }
+  #dhist svg { display:block; width:100%; height:auto; }
+  #dhist text { fill:var(--muted); font-size:11px; }
+  tr.doc td { white-space:normal; }
+  .doc .kv { grid-template-columns:auto auto 1fr; }
+  .doc .kv span:nth-child(odd) { color:inherit; }
+  .doc .kv span:nth-child(3n+2) { color:var(--muted); }
   .detail li > span { display:flex; gap:4px; align-items:flex-start; white-space:nowrap; }
 </style>
 </head>
@@ -92,6 +112,7 @@
     <button data-view="alertsview">Alerts / 告警<span id="newcount" class="badge" hidden></span></button>
     <button data-view="casesview">Cases / 案件</button>
     <button data-view="dashview">Dashboards / 仪表盘</button>
+    <button data-view="discoverview">Discover / 浏览</button>
   </nav>
   <span id="who" hidden><span id="whoname" class="muted"></span><button id="logout" class="secondary">Sign out / 退出</button></span>
 </header>
@@ -212,6 +233,25 @@ LIMIT 100</textarea>
     <div class="muted" style="margin-top:8px">Panel SQL can use $from, $to and $bucket (e.g. date_bin($bucket, time)); add panels from the search page. / 面板 SQL 可使用 $from、$to 和 $bucket（如 date_bin($bucket, time)）；在搜索页面添加面板。</div>
   </section>
 </main>
+
+<main id="discoverview" class="disc" hidden>
+  <aside>
+    <strong>Fields / 字段</strong>
+    <ul class="fields" id="dfields"></ul>
+  </aside>
+  <section>
+    <div class="row">
+      <input id="dquery" placeholder="KQL, e.g. sourcetype:nginx* and status >= 400 and not src:10.0.0.1 / 例如 user:(alice or bob)">
+      <select id="drange"><option value="900">15 minutes / 15 分钟</option><option value="3600">1 hour / 1 小时</option><option value="86400" selected>24 hours / 24 小时</option><option value="604800">7 days / 7 天</option></select>
+      <button id="dsearch">Search / 搜索</button>
+    </div>
+    <div class="pills" id="dpills"></div>
+    <div class="err" id="derror"></div>
+    <div class="muted" id="dstatus"></div>
+    <div id="dhist"></div>
+    <div class="table-wrap"><table id="dhits"></table></div>
+  </section>
+</main>
 <script>
 const $ = (id) => document.getElementById(id);
 const show = (id, on) => { $(id).hidden = !on; };
@@ -231,7 +271,7 @@ async function api(method, path, body) {
 
 let principal = null, canInvestigate = false, playbookList = [];
 function screen(name) {
-  for (const id of ["login", "enroll", "app", "alertsview", "casesview", "dashview"]) show(id, id === name);
+  for (const id of ["login", "enroll", "app", "alertsview", "casesview", "dashview", "discoverview"]) show(id, id === name);
   for (const b of document.querySelectorAll("nav button")) b.classList.toggle("on", b.dataset.view === name);
   if (name !== "login" && name !== "enroll") show("nav", true); else show("nav", false);
 }
@@ -550,6 +590,7 @@ for (const b of document.querySelectorAll("nav button")) {
     if (b.dataset.view === "alertsview") loadQueue();
     if (b.dataset.view === "casesview") loadCases();
     if (b.dataset.view === "dashview") loadDashboards();
+    if (b.dataset.view === "discoverview") openDiscover();
   };
 }
 
@@ -919,6 +960,118 @@ $("todash").onclick = async () => {
     $("status").textContent = "Added to " + saved.name + " / 已添加";
   } catch (e) { showError(e); }
 };
+
+// ---- Discover / 浏览 ----
+let dfilters = [], dfields = [], dopen = new Set();
+const DCOLS = ["time", "source_type", "actor_user_name", "src_endpoint_ip", "api_operation", "http_request_url", "http_response_code", "message"];
+
+function drange() {
+  const to = new Date(), from = new Date(to.getTime() - Number($("drange").value) * 1000);
+  return { from: from.toISOString(), to: to.toISOString() };
+}
+function dbody(extra) { return Object.assign({ query: $("dquery").value, filters: dfilters }, drange(), extra || {}); }
+
+async function openDiscover() {
+  if (!dfields.length) {
+    try { dfields = (await api("GET", "/catalog")).tables[0].fields.map((f) => f.name).filter((n) => !["unmapped", "raw_data", "uid"].includes(n)); } catch (_) {}
+    const ul = $("dfields"); ul.replaceChildren();
+    for (const name of dfields) {
+      const li = h("li", {}, ul);
+      const a = h("a", {}, li, name);
+      a.onclick = () => toggleField(li, name);
+    }
+  }
+  dsearch();
+}
+
+async function toggleField(li, name) {
+  const old = li.querySelector(".vals");
+  if (old) { old.remove(); return; }
+  const box = h("div", { class: "vals muted" }, li, "…");
+  if (name === "time" || name === "received_time") { box.textContent = "Use the histogram / 请看直方图"; return; }
+  try {
+    const r = await api("POST", "/discover/values", dbody({ field: name }));
+    box.replaceChildren();
+    if (!r.values.length) { box.textContent = "No values / 无值"; return; }
+    for (const v of r.values) {
+      const row = h("div", {}, box);
+      const pct = r.present ? Math.round((v.count / r.present) * 100) : 0;
+      h("span", { class: "v", title: String(v.value) }, row, String(v.value));
+      h("span", {}, row, pct + "%");
+      row.append(btn("+", () => addFilter(name, String(v.value), false), "secondary"));
+      row.append(btn("−", () => addFilter(name, String(v.value), true), "secondary"));
+    }
+    h("div", {}, box, "in " + r.present + " events / 个事件中出现");
+  } catch (e) { box.textContent = e.message; }
+}
+
+function addFilter(field, value, negate) {
+  if (!dfilters.some((f) => f.field === field && f.value === value && f.negate === negate)) dfilters.push({ field, value, negate, disabled: false });
+  drawPills(); dsearch();
+}
+
+function drawPills() {
+  const box = $("dpills"); box.replaceChildren();
+  dfilters.forEach((f, i) => {
+    const pill = h("span", { class: "pill" + (f.negate ? " neg" : "") + (f.disabled ? " off" : "") }, box);
+    const label = h("a", { title: "Click to turn off or on / 点击停用或启用" }, pill, (f.negate ? "NOT " : "") + f.field + ": " + f.value);
+    label.onclick = () => { f.disabled = !f.disabled; drawPills(); dsearch(); };
+    pill.append(btn("!", () => { f.negate = !f.negate; drawPills(); dsearch(); }, "secondary"));
+    pill.append(btn("×", () => { dfilters.splice(i, 1); drawPills(); dsearch(); }, "secondary"));
+  });
+}
+
+async function dsearch() {
+  $("derror").textContent = ""; $("dstatus").textContent = "Searching… / 搜索中…";
+  for (const v of document.querySelectorAll("#dfields .vals")) v.remove();
+  let r;
+  try { r = await api("POST", "/discover/search", dbody({ limit: 200 })); }
+  catch (e) { $("derror").textContent = e.message; $("dstatus").textContent = ""; return; }
+  $("dstatus").textContent = r.total + " events / 个事件 · " + r.hits.rows.length + " shown / 显示 · " + r.elapsed_ms + " ms · interval / 间隔 " + r.interval;
+  const hist = $("dhist"); hist.replaceChildren();
+  const spec = chartSpec(r.histogram);
+  if (spec) lineChart(hist, r.histogram, spec);
+  const cols = r.hits.columns.map((c) => c.name);
+  const idx = DCOLS.map((c) => cols.indexOf(c)).filter((i) => i >= 0);
+  const t = $("dhits"); t.replaceChildren();
+  const hr = h("tr", {}, t); for (const i of idx) h("th", {}, hr, cols[i]);
+  r.hits.rows.forEach((row, n) => {
+    const key = (row[cols.indexOf("uid")] || n) + "";
+    const tr = h("tr", { class: "pick" }, t);
+    for (const i of idx) h("td", { title: row[i] === null ? "" : String(row[i]) }, tr, row[i] === null ? "" : String(row[i]));
+    const detail = h("tr", { class: "doc" }, t); detail.hidden = !dopen.has(key);
+    const td = h("td", { colspan: String(idx.length) }, detail);
+    tr.onclick = () => {
+      if (dopen.has(key)) dopen.delete(key); else dopen.add(key);
+      detail.hidden = !dopen.has(key);
+      if (!detail.hidden && !td.childNodes.length) drawDoc(td, cols, row);
+    };
+    if (!detail.hidden) drawDoc(td, cols, row);
+  });
+  if (!r.hits.rows.length) { const tr = h("tr", {}, t); h("td", { class: "muted" }, tr, "No events / 没有事件"); }
+}
+
+/// Every field of one event, with filter buttons.
+function drawDoc(td, cols, row) {
+  const kv = h("div", { class: "kv" }, td);
+  cols.forEach((c, i) => {
+    const v = row[i];
+    if (v === null || v === "") return;
+    const btns = h("span", {}, kv);
+    if (dfields.includes(c) && c !== "time" && c !== "received_time") {
+      const plus = btn("+", (e) => { e.stopPropagation(); addFilter(c, String(v), false); }, "secondary kvbtn");
+      const minus = btn("−", (e) => { e.stopPropagation(); addFilter(c, String(v), true); }, "secondary kvbtn");
+      btns.append(plus, minus);
+    }
+    h("span", {}, kv, c);
+    const val = h("span", { style: "white-space:pre-wrap; overflow-wrap:anywhere" }, kv, typeof v === "object" ? JSON.stringify(v) : String(v));
+    if (c === "raw_data") { try { val.textContent = JSON.stringify(JSON.parse(v), null, 2); } catch (_) {} }
+  });
+}
+
+$("dsearch").onclick = dsearch;
+$("drange").onchange = dsearch;
+$("dquery").addEventListener("keydown", (e) => { if (e.key === "Enter") dsearch(); });
 start();
 </script>
 </body>

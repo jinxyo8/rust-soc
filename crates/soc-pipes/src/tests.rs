@@ -332,3 +332,116 @@ fn review_follow_ups() {
     assert!(sql("status=-1").contains("\"http_response_code\" = -1"));
     assert!(sql("status>=4.5").contains(">= 4.5"));
 }
+
+fn kql(q: &str) -> Option<String> {
+    filter_condition(q, &[], &Options::default()).unwrap_or_else(|e| panic!("{q}: {e}"))
+}
+
+#[test]
+fn kql_compiles_like_search_terms() {
+    assert_eq!(kql(""), None);
+    assert_eq!(
+        kql("user:root").unwrap(),
+        "lower(\"actor_user_name\") = 'root'"
+    );
+    // Keywords in any case; `:` and `=` both compare.
+    let s = kql("sourcetype:nginx* and not status:200").unwrap();
+    assert!(
+        s.contains("LIKE 'nginx%'") && !s.contains("NOT COALESCE(lower(\"http_response_code\")"),
+        "{s}"
+    );
+    assert!(
+        s.contains("NOT COALESCE(\"http_response_code\" = 200, FALSE)"),
+        "{s}"
+    );
+    let s = kql("user:(alice or bob) OR src:*").unwrap();
+    assert!(
+        s.contains("(lower(\"actor_user_name\") = 'alice' OR lower(\"actor_user_name\") = 'bob')"),
+        "{s}"
+    );
+    assert!(s.contains("\"src_endpoint_ip\" IS NOT NULL"), "{s}");
+    let s = kql("user:(a and not b or c)").unwrap();
+    assert_eq!(
+        s,
+        "((lower(\"actor_user_name\") = 'a' AND NOT COALESCE(lower(\"actor_user_name\") = 'b', FALSE)) OR lower(\"actor_user_name\") = 'c')"
+    );
+    assert!(
+        kql("status >= 400")
+            .unwrap()
+            .contains("\"http_response_code\" >= 400")
+    );
+    assert!(
+        kql("\"failed password\"")
+            .unwrap()
+            .contains("LIKE '%failed password%'")
+    );
+    // Values with a colon are quoted.
+    assert!(kql("src:\"fe80::1\"").unwrap().contains("= 'fe80::1'"));
+}
+
+#[test]
+fn kql_and_filters_errors_and_pills() {
+    let e = |q: &str| filter_condition(q, &[], &Options::default()).unwrap_err().0;
+    assert!(e("bogus:1").contains("unknown field"));
+    assert!(e("user:(a or").contains("needs values"));
+    assert!(e("user:(a b)").contains("put or / and"));
+    assert!(e("earliest=-7d").contains("time picker"));
+    assert!(e("(user:a").contains("parentheses") || e("(user:a").contains("missing"));
+    let pills = vec![
+        Filter {
+            field: "user".into(),
+            value: "o'brien".into(),
+            negate: false,
+            disabled: false,
+        },
+        Filter {
+            field: "status".into(),
+            value: "404".into(),
+            negate: true,
+            disabled: false,
+        },
+        Filter {
+            field: "src".into(),
+            value: "x".into(),
+            negate: false,
+            disabled: true,
+        },
+    ];
+    let s = filter_condition(
+        "error",
+        &pills,
+        &Options {
+            full_text: true,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        s.contains("matches_term(lower(\"message\"), 'error')"),
+        "{s}"
+    );
+    assert!(s.contains("lower(\"actor_user_name\") = 'o''brien'"), "{s}");
+    assert!(
+        s.contains("NOT COALESCE(\"http_response_code\" = 404, FALSE)"),
+        "{s}"
+    );
+    assert!(
+        !s.contains("src_endpoint_ip"),
+        "disabled pills are not applied: {s}"
+    );
+    // A pill value is always literal: `*` is not a wildcard there.
+    let lit = filter_condition(
+        "",
+        &[Filter {
+            field: "user".into(),
+            value: "*".into(),
+            negate: false,
+            disabled: false,
+        }],
+        &Options::default(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(lit, "lower(\"actor_user_name\") = '*'");
+}
