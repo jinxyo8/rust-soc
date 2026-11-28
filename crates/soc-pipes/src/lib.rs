@@ -496,6 +496,9 @@ impl SearchParser<'_> {
                 Ok(e)
             }
             Tok::Close => err("unexpected `)`"),
+            Tok::Op("=") if self.kql => err(
+                "`:` needs a field name before it; quote values that contain `:`, like src:\"fe80::1\" or url:\"http://x\"",
+            ),
             Tok::Op(op) => err(format!("`{op}` needs a field name before it")),
             Tok::Word(w) if matches!(self.peek(), Some(Tok::Op(_))) => {
                 let Some(Tok::Op(op)) = self.peek().cloned() else {
@@ -808,7 +811,11 @@ fn exact(field: &str, value: &str) -> Result<String> {
             }
             format!("{col} = {value}")
         }
-        FieldKind::Timestamp => format!("{col} = {}", time_expr(value)?),
+        FieldKind::Timestamp => {
+            return err(format!(
+                "`{field}` is a time; set the time range instead of a filter"
+            ));
+        }
         FieldKind::String => format!("lower({col}) = {}", lit(&value.to_lowercase())),
     })
 }

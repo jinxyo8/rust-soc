@@ -124,7 +124,11 @@ async fn search(
     })))
 }
 
-async fn values(State(s): State<AppState>, Json(b): Json<Body>) -> ApiResult<Value> {
+async fn values(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Json(b): Json<Body>,
+) -> ApiResult<Value> {
     let name = b.field.as_deref().ok_or_else(|| bad("give a `field`"))?;
     let def = FIELDS
         .iter()
@@ -140,6 +144,11 @@ async fn values(State(s): State<AppState>, Json(b): Json<Body>) -> ApiResult<Val
     );
     let present = format!("SELECT count(\"{name}\") AS n FROM events WHERE {cond}");
     let (top, n) = tokio::join!(s.engine.run(&sql), s.engine.run(&present));
+    s.audit.record(
+        "query",
+        Some(&p.username),
+        json!({ "discover_values": name, "query": b.query, "filters": b.filters.len(), "sql": sql, "ok": top.is_ok() }),
+    );
     let (top, n) = (top?, n?);
     Ok(Json(json!({
         "field": name,

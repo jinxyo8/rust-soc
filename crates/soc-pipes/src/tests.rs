@@ -445,3 +445,26 @@ fn kql_and_filters_errors_and_pills() {
     .unwrap();
     assert_eq!(lit, "lower(\"actor_user_name\") = '*'");
 }
+
+#[test]
+fn kql_explains_colons_and_refuses_time_pills() {
+    let e = filter_condition("src:fe80::1", &[], &Options::default())
+        .unwrap_err()
+        .0;
+    assert!(e.contains("quote values that contain `:`"), "{e}");
+    let e = filter_condition("url:http://x", &[], &Options::default())
+        .unwrap_err()
+        .0;
+    assert!(e.contains("quote values"), "{e}");
+    assert!(filter_condition("url:\"http://x\"", &[], &Options::default()).is_ok());
+    let pill = Filter {
+        field: "time".into(),
+        value: "-1h".into(),
+        negate: false,
+        disabled: false,
+    };
+    let e = filter_condition("", &[pill], &Options::default())
+        .unwrap_err()
+        .0;
+    assert!(e.contains("set the time range"), "{e}");
+}
