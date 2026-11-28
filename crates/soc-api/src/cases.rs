@@ -10,6 +10,8 @@
 //! | GET/PATCH | `/cases/{id}` | Read or change a case |
 //! | POST | `/cases/{id}/comments` | Comment `{ "text": ... }` |
 //! | POST | `/cases/{id}/alerts` | `{ "add": [...], "remove": [...] }` alert ids |
+//! | POST | `/alerts/fired/{id}/investigate` | Run the AI investigation agent; its report becomes a note |
+//! | POST | `/cases/{id}/investigate` | The same for a case; the report becomes a comment |
 //!
 //! `assignee=none` lists unassigned alerts or cases. Viewers read; analysts change.
 
@@ -70,6 +72,8 @@ pub(crate) fn write_routes() -> Router<AppState> {
         .route("/cases/{id}", axum::routing::patch(update_case))
         .route("/cases/{id}/comments", post(comment))
         .route("/cases/{id}/alerts", post(change_alerts))
+        .route("/alerts/fired/{id}/investigate", post(investigate_alert))
+        .route("/cases/{id}/investigate", post(investigate_case))
 }
 
 async fn queue(
@@ -180,4 +184,99 @@ async fn change_alerts(
         json!({ "id": id, "add": b.add, "remove": b.remove }),
     );
     Ok(Json(c))
+}
+
+fn investigator(s: &AppState) -> Result<std::sync::Arc<soc_investigate::Investigator>, ApiError> {
+    s.investigator.clone().ok_or_else(|| {
+        ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "AI investigation is not configured; set [ai] in the config".into(),
+        )
+    })
+}
+
+/// Runs the agent on one alert and adds its report as a note. The alert's
+/// status, assignee and verdict do not change.
+async fn investigate_alert(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+) -> ApiResult<serde_json::Value> {
+    let agent = investigator(&s)?;
+    let item = s.cases.alert(&id)?;
+    let notes: Vec<String> = item.triage.notes.iter().map(|n| n.text.clone()).collect();
+    let brief = soc_investigate::alert_brief(&item.entry.alert, &notes);
+    let inv = agent
+        .investigate(
+            &item.entry.alert.rule_name,
+            &brief,
+            &s.engine,
+            Some(&p.username),
+        )
+        .await;
+    let note = TriageUpdate {
+        note: Some(inv.report(&p.username)),
+        ..Default::default()
+    };
+    let item = s.cases.triage(&id, note, &p.username)?;
+    s.audit.record(
+        "alert.investigate",
+        Some(&p.username),
+        json!({ "id": id, "steps": inv.steps.len(), "verdict": inv.verdict, "finished": inv.finished }),
+    );
+    Ok(Json(json!({ "investigation": inv, "alert": item })))
+}
+
+/// Runs the agent on a case and adds its report as a comment.
+async fn investigate_case(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+) -> ApiResult<serde_json::Value> {
+    let agent = investigator(&s)?;
+    let case = s.cases.case(&id)?;
+    // Alerts that left the history file are described from the case's copy.
+    let alerts: Vec<soc_notify::Alert> = case
+        .alerts
+        .iter()
+        .map(|a| match s.cases.alert(&a.id) {
+            Ok(item) => item.entry.alert,
+            Err(_) => soc_notify::Alert {
+                id: a.id.clone(),
+                rule_id: a.rule_id.clone(),
+                rule_name: a.rule_name.clone(),
+                severity: a.severity,
+                description: None,
+                fired_at: a.fired_at,
+                window_from: a.fired_at,
+                window_to: a.fired_at,
+                row_count: a.row_count,
+                truncated: false,
+                columns: vec![],
+                rows: vec![],
+                sql: String::new(),
+            },
+        })
+        .collect();
+    let comments: Vec<String> = case
+        .timeline
+        .iter()
+        .filter_map(|e| match &e.event {
+            soc_cases::CaseEvent::Comment { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    let brief = soc_investigate::case_brief(&case.title, &case.description, &alerts, &comments);
+    let inv = agent
+        .investigate(&case.title, &brief, &s.engine, Some(&p.username))
+        .await;
+    let case = s
+        .cases
+        .comment(&id, &inv.report(&p.username), &p.username)?;
+    s.audit.record(
+        "case.investigate",
+        Some(&p.username),
+        json!({ "id": id, "steps": inv.steps.len(), "verdict": inv.verdict, "finished": inv.finished }),
+    );
+    Ok(Json(json!({ "investigation": inv, "case": case })))
 }

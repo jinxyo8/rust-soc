@@ -25,6 +25,7 @@ soc-secrets = { path = "crates/soc-secrets" }
 soc-sigma = { path = "crates/soc-sigma" }
 soc-cases = { path = "crates/soc-cases" }
 soc-pipes = { path = "crates/soc-pipes" }
+soc-investigate = { path = "crates/soc-investigate" }
 
 anyhow = "1"
 async-trait = "0.1"

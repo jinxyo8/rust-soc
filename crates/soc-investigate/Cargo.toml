@@ -1,0 +1,25 @@
+[package]
+name = "soc-investigate"
+description = "AI investigation agent: runs checked, read-only queries step by step and reports"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+soc-ai.workspace = true
+soc-notify.workspace = true
+soc-pipes.workspace = true
+soc-query.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+soc-schema.workspace = true
+soc-store.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

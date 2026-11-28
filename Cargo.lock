@@ -4354,6 +4354,7 @@ dependencies = [
  "soc-cases",
  "soc-detect",
  "soc-ingest",
+ "soc-investigate",
  "soc-notify",
  "soc-pipes",
  "soc-query",
@@ -4449,6 +4450,25 @@ dependencies = [
  "url",
  "uuid",
  "vrl",
+]
+
+[[package]]
+name = "soc-investigate"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "serde",
+ "serde_json",
+ "soc-ai",
+ "soc-notify",
+ "soc-pipes",
+ "soc-query",
+ "soc-schema",
+ "soc-store",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -4565,6 +4585,7 @@ dependencies = [
  "soc-cases",
  "soc-detect",
  "soc-ingest",
+ "soc-investigate",
  "soc-notify",
  "soc-pipeline",
  "soc-query",

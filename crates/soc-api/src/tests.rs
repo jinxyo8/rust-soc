@@ -27,6 +27,30 @@ impl LlmProvider for FixedLlm {
     }
 }
 
+/// Investigates in two turns: one query, then a finish that quotes the
+/// masked IP back.
+struct AgentLlm;
+
+#[async_trait]
+impl LlmProvider for AgentLlm {
+    fn name(&self) -> String {
+        "agent".into()
+    }
+    async fn complete(&self, p: Prompt) -> soc_ai::Result<String> {
+        let asked = p
+            .messages
+            .iter()
+            .filter(|m| m.role == soc_ai::Role::Assistant)
+            .count();
+        Ok(if asked == 0 {
+            "{\"action\": \"query\", \"reason\": \"count\", \"pipe\": \"user=root | stats count\"}"
+                .into()
+        } else {
+            "{\"action\": \"finish\", \"summary\": \"Root logged in from IP_1.\", \"verdict\": \"benign\", \"confidence\": \"medium\", \"next_steps\": [\"Confirm with the owner\"]}".into()
+        })
+    }
+}
+
 struct NullChannel;
 
 #[async_trait]
@@ -86,6 +110,11 @@ async fn fixture(token: Option<&str>) -> Fixture {
             Arc::new(FixedLlm),
             Arc::new(NoAudit),
             AskOptions::default(),
+        ))),
+        investigator: Some(Arc::new(soc_investigate::Investigator::new(
+            Arc::new(AgentLlm),
+            Arc::new(NoAudit),
+            Default::default(),
         ))),
         http_sources: receivers,
         saved: SavedSearches::in_memory(),
@@ -1220,4 +1249,105 @@ async fn piped_searches_compile_check_and_run() {
     );
     let (_, c) = call(&f.app, Method::GET, "/api/v1/catalog", None, None).await;
     assert!(c["pipe_commands"].as_array().unwrap().len() >= 10);
+}
+
+#[tokio::test]
+async fn ai_investigation_adds_a_report_without_changing_triage() {
+    let f = fixture(None).await;
+    let mut alert = fired("a1", soc_notify::Severity::High);
+    alert.alert.rows = vec![vec![json!("root"), json!("203.0.113.9")]];
+    alert.alert.columns = vec!["actor_user_name".into(), "src_endpoint_ip".into()];
+    f.history.append(&alert).unwrap();
+    let mut e = soc_schema::Event::new(chrono::Utc::now(), "t", "aws:cloudtrail");
+    e.actor_user_name = Some("root".into());
+    f.store
+        .write(soc_schema::to_record_batch(&[e]).unwrap())
+        .await
+        .unwrap();
+    f.auth
+        .create_user("ann", None, soc_auth::Role::Analyst, PW)
+        .unwrap();
+    f.auth
+        .create_user("vic", None, soc_auth::Role::Viewer, PW)
+        .unwrap();
+    let ann = signed_in(&f, "ann").await;
+    let vic = signed_in(&f, "vic").await;
+
+    let (s, _) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/alerts/fired/a1/investigate",
+        None,
+        Some(vic.as_str()),
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::FORBIDDEN,
+        "viewers cannot start investigations"
+    );
+    let (s, v) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/alerts/fired/a1/investigate",
+        None,
+        Some(ann.as_str()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let inv = &v["investigation"];
+    assert_eq!(inv["finished"], true);
+    assert_eq!(inv["verdict"], "benign");
+    assert_eq!(inv["steps"][0]["rows"], 1);
+    assert_eq!(inv["summary"], "Root logged in from 203.0.113.9.");
+    // The report is a note by the analyst who asked; nothing else changed.
+    let t = &v["alert"]["triage"];
+    assert_eq!(t["status"], "new");
+    assert!(t.get("disposition").is_none());
+    let note = t["notes"][0]["text"].as_str().unwrap();
+    assert!(
+        note.contains("AI investigation")
+            && note.contains("benign")
+            && note.contains("user=root | stats count"),
+        "{note}"
+    );
+    assert_eq!(t["notes"][0]["by"], "ann");
+
+    // Cases get the report as a comment.
+    let (_, c) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/cases",
+        Some(json!({"title": "Root", "alert_ids": ["a1"]})),
+        Some(ann.as_str()),
+    )
+    .await;
+    let id = c["id"].as_str().unwrap();
+    let (s, v) = call(
+        &f.app,
+        Method::POST,
+        &format!("/api/v1/cases/{id}/investigate"),
+        None,
+        Some(ann.as_str()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let last = v["case"]["timeline"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(last["event"], "comment");
+    assert!(last["text"].as_str().unwrap().contains("Suggested verdict"));
+    assert_eq!(v["case"]["status"], "open");
+    let (_, cat) = call(
+        &f.app,
+        Method::GET,
+        "/api/v1/catalog",
+        None,
+        Some(ann.as_str()),
+    )
+    .await;
+    assert_eq!(cat["investigate_enabled"], true);
 }

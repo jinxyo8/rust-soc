@@ -62,6 +62,8 @@ pub type HealthFn = Arc<dyn Fn() -> Value + Send + Sync>;
 pub struct AppState {
     pub engine: QueryEngine,
     pub ask: Option<Arc<AskMode>>,
+    /// The AI investigation agent; `None` when AI is off.
+    pub investigator: Option<Arc<soc_investigate::Investigator>>,
     pub http_sources: HttpReceivers,
     pub saved: SavedSearches,
     pub alerts: soc_detect::AlertService,
@@ -180,6 +182,7 @@ async fn catalog(State(s): State<AppState>) -> Json<Value> {
         "functions": s.engine.catalog().functions(),
         "pipe_commands": soc_pipes::COMMANDS.iter().map(|(usage, what)| json!({ "usage": usage, "description": what })).collect::<Vec<_>>(),
         "ai_enabled": s.ask.is_some(),
+        "investigate_enabled": s.investigator.is_some(),
     }))
 }
 
