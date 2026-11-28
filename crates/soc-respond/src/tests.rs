@@ -698,7 +698,8 @@ async fn the_example_python_action_works() {
     let history = AlertHistory::in_memory();
     let cases = CaseService::in_memory(history.clone());
     let p: Vec<Playbook> = serde_json::from_value(serde_json::json!([
-        { "name": "dry", "steps": [{ "action": "run", "name": "block_ip", "params": { "column": "src_endpoint_ip" } }] },
+        { "name": "dry", "steps": [{ "action": "run", "name": "block_ip",
+          "params": { "column": "src_endpoint_ip", "allow": "198.51.100.0/24" } }] },
         { "name": "live", "steps": [{ "action": "run", "name": "block_ip", "params": { "dry_run": "false" } }] }
     ]))
     .unwrap();
@@ -713,10 +714,16 @@ async fn the_example_python_action_works() {
     let mut e = alert("a1", "Web Scanner", Severity::High, 0);
     e.alert.columns = vec!["src_endpoint_ip".into(), "hits".into()];
     e.alert.rows = vec![
-        vec!["203.0.113.7".into(), 40.into()],
-        vec!["203.0.113.7".into(), 3.into()],
+        vec!["1.2.3.4".into(), 40.into()],
+        vec!["1.2.3.4".into(), 3.into()],
         vec!["not-an-ip".into(), 1.into()],
+        vec!["2a00:1450::1".into(), 9.into()],
         vec!["2001:db8::1".into(), 9.into()],
+        // Forged or internal sources are never blocked; a short row is skipped.
+        vec!["10.0.0.5".into(), 2.into()],
+        vec!["127.0.0.1".into(), 2.into()],
+        vec!["198.51.100.7".into(), 2.into()],
+        vec![],
     ];
     history.append(&e).unwrap();
     let run = r.propose("a1", "dry", "ann").unwrap();
@@ -724,7 +731,7 @@ async fn the_example_python_action_works() {
     assert_eq!(done.status, RunStatus::Done, "{:?}", done.results);
     assert_eq!(
         done.results[0].detail,
-        "dry run: would block 203.0.113.7, 2001:db8::1"
+        "dry run: would block 1.2.3.4, 2a00:1450::1; not blocked: 2001:db8::1 (private), 10.0.0.5 (private), 127.0.0.1 (loopback), 198.51.100.7 (allowed)"
     );
     // Live mode needs its secret; without it the program fails, and its
     // stderr is the detail.
@@ -735,4 +742,64 @@ async fn the_example_python_action_works() {
         done.results[0].detail,
         "exited with 2: FIREWALL_TOKEN is not set"
     );
+}
+
+/// Review of #35: the program's exit ends the step, even when a process it
+/// left behind holds its output open.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_program_that_exits_is_done_even_if_its_children_hold_the_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let escaped = dir.path().join("escaped.pid");
+    let (r, _) = with_programs(
+        serde_json::json!([{ "action": "run", "name": "bg" }, { "action": "run", "name": "away" }]),
+        serde_json::json!([
+            // A child in the program's group: killed when the program exits.
+            { "name": "bg", "command": ["sh", "-c", "sleep 30 & echo started"], "timeout_secs": 10 },
+            // A child in its own session escapes the group kill (best effort):
+            // the step still ends one grace period after the program exits.
+            { "name": "away", "command": ["sh", "-c",
+                format!("setsid sh -c 'echo $$ > {}; exec sleep 30' & sleep 0.2; echo left", escaped.display())],
+              "timeout_secs": 10 } ]),
+    );
+    let run = r.propose("a1", "ext", "ann").unwrap();
+    let started = std::time::Instant::now();
+    let done = r.approve(&run.id, "bo").await.unwrap();
+    assert_eq!(done.status, RunStatus::Done, "{:?}", done.results);
+    assert_eq!(done.results[0].detail, "started");
+    assert_eq!(done.results[1].detail, "left");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+    if let Ok(pid) = std::fs::read_to_string(&escaped) {
+        // SAFETY: stops the test's own leftover process.
+        unsafe { libc::kill(pid.trim().parse().unwrap(), libc::SIGKILL) };
+    }
+}
+
+/// Review of #35: approval does not wait longer than `approve_wait`; a slow
+/// run comes back as running and finishes in the background.
+#[tokio::test]
+async fn a_slow_run_is_returned_as_running_and_finishes_later() {
+    let (r, _) = with_programs(
+        serde_json::json!([{ "action": "run", "name": "slow" }]),
+        serde_json::json!([{ "name": "slow", "command": ["python3", "-c", "import time; time.sleep(1); print('finally')"] }]),
+    );
+    let r = r.with_approve_wait(Duration::from_millis(100));
+    let run = r.propose("a1", "ext", "ann").unwrap();
+    let back = r.approve(&run.id, "bo").await.unwrap();
+    assert_eq!(back.status, RunStatus::Running);
+    assert_eq!(back.decided_by.as_deref(), Some("bo"));
+    let mut now = back;
+    for _ in 0..100 {
+        now = r.run(&run.id).unwrap();
+        if now.status != RunStatus::Running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(now.status, RunStatus::Done, "{:?}", now.results);
+    assert_eq!(now.results[0].detail, "finally");
 }

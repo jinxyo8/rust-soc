@@ -244,7 +244,7 @@ when = { rule_name_contains = "scanner", min_severity = "high" }
 steps = [{ action = "run", name = "block_ip", params = { column = "src_endpoint_ip" } }]
 ```
 
-The program gets one JSON object on stdin: `run_id`, `playbook`, `approved_by`, `params` (with placeholders filled) and `alert` (with its columns and rows). It starts with an empty environment except `PATH`, `SOC_RUN_ID`, `SOC_PLAYBOOK`, its `env` and its `secrets`, so the server's own secrets do not reach it. Exit code 0 means success. Its output becomes the step's result: a JSON object's `detail` (`"ok": false` reports a failure), or the text; on failure, the end of stderr. The plan an analyst approves shows the command and the params. `content/actions/example_block_ip.py` is a template; by default it only reports what it would block. See ADR 0016.
+The program gets one JSON object on stdin: `run_id`, `playbook`, `approved_by`, `params` (with placeholders filled) and `alert` (with its columns and rows). It starts with an empty environment except `PATH`, `SOC_RUN_ID`, `SOC_PLAYBOOK`, its `env` and its `secrets`, so the server's own secrets do not reach it. Exit code 0 means success. Its output becomes the step's result: a JSON object's `detail` (`"ok": false` reports a failure), or the text; on failure, the end of stderr. The plan an analyst approves shows the command and the params. Approval waits up to 20 seconds for the steps; a slower run is shown as running and the page refreshes until it ends. Log fields such as source addresses can be forged, so a program must refuse targets it must never act on: the template `content/actions/example_block_ip.py` skips private, loopback and other special addresses and an `allow` list, and by default only reports what it would block. See ADR 0016.
 
 ### Filter mode (Discover)
 
@@ -505,7 +505,7 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 **对外部系统的操作**（封禁 IP、停用账号、创建工单）由外部程序完成，可以用 Python 或任何其他语言编写。管理员在 `[[actions]]` 中逐一列出这些程序；剧本步骤按名称运行它们，并且只在批准之后运行。配置示例见英文部分。
 
-程序通过 stdin 接收一个 JSON 对象：`run_id`、`playbook`、`approved_by`、`params`（占位符已填充）和 `alert`（含列和行）。程序启动时的环境变量是空的，只有 `PATH`、`SOC_RUN_ID`、`SOC_PLAYBOOK`、它的 `env` 和 `secrets`，因此服务端自己的密钥不会传给它。退出码 0 表示成功。程序的输出就是该步骤的结果：JSON 对象中的 `detail`（`"ok": false` 表示失败），或纯文本；失败时显示 stderr 的末尾部分。分析员批准的执行计划会显示命令和参数。`content/actions/example_block_ip.py` 是一个模板，默认只报告将要封禁的地址。详见 ADR 0016。
+程序通过 stdin 接收一个 JSON 对象：`run_id`、`playbook`、`approved_by`、`params`（占位符已填充）和 `alert`（含列和行）。程序启动时的环境变量是空的，只有 `PATH`、`SOC_RUN_ID`、`SOC_PLAYBOOK`、它的 `env` 和 `secrets`，因此服务端自己的密钥不会传给它。退出码 0 表示成功。程序的输出就是该步骤的结果：JSON 对象中的 `detail`（`"ok": false` 表示失败），或纯文本；失败时显示 stderr 的末尾部分。分析员批准的执行计划会显示命令和参数。批准请求最多等待步骤 20 秒；更慢的运行显示为运行中，页面会刷新直到运行结束。源地址等日志字段可能被伪造，因此程序必须拒绝绝不能处理的目标：模板 `content/actions/example_block_ip.py` 会跳过私有、回环等特殊地址以及 `allow` 列表中的地址，并且默认只报告将要封禁的地址。详见 ADR 0016。
 
 ### 筛选模式（浏览）
 
