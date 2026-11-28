@@ -222,7 +222,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         },
     );
     let audit = AuditLog::new(cfg.data_dir.join("audit.jsonl"));
-    let ask = match &cfg.ai {
+    let (ask, investigator) = match &cfg.ai {
         Some(ai) => {
             let key = secrets.get(&ai.api_key_env).filter(|k| !k.is_empty());
             if key.is_none() && ai.external {
@@ -235,16 +235,31 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
                 timeout: Duration::from_secs(ai.timeout_secs),
                 external: ai.external,
             })?;
-            Some(Arc::new(AskMode::new(
-                Arc::new(provider),
-                Arc::new(audit.clone()),
-                AskOptions {
-                    mask_fields: ai.mask_fields,
-                    ..Default::default()
-                },
-            )))
+            let provider: Arc<dyn soc_ai::LlmProvider> = Arc::new(provider);
+            let investigator = ai.investigate.then(|| {
+                Arc::new(soc_investigate::Investigator::new(
+                    provider.clone(),
+                    Arc::new(audit.clone()),
+                    soc_investigate::Options {
+                        max_steps: ai.investigate_steps.clamp(1, 20),
+                        mask_fields: ai.mask_fields,
+                        ..Default::default()
+                    },
+                ))
+            });
+            (
+                Some(Arc::new(AskMode::new(
+                    provider,
+                    Arc::new(audit.clone()),
+                    AskOptions {
+                        mask_fields: ai.mask_fields,
+                        ..Default::default()
+                    },
+                ))),
+                investigator,
+            )
         }
-        None => None,
+        None => (None, None),
     };
 
     // Alerts.
@@ -329,6 +344,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
     let state = AppState {
         engine,
         ask,
+        investigator,
         http_sources: registry.http_receivers(),
         saved: SavedSearches::open(cfg.data_dir.join("saved_searches.json"))?,
         alerts,

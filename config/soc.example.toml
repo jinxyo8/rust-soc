@@ -32,6 +32,10 @@ base_url = "https://api.deepseek.com/v1"
 model = "deepseek-chat"
 api_key_env = "SOC_AI_API_KEY"
 mask_fields = true
+# AI investigation agent on alerts and cases (read-only queries, then a report)
+# 告警和案件的 AI 调查代理（只运行只读查询，然后给出报告）
+investigate = true
+investigate_steps = 6
 
 [[sources]]
 name = "syslog_udp"

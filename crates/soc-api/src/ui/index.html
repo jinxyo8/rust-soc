@@ -64,6 +64,7 @@
   .kv span:nth-child(odd) { color:var(--muted); }
   .timeline { font-size:13px; }
   .timeline li { display:block; }
+  .timeline li div:last-child { white-space:pre-wrap; overflow-wrap:anywhere; }
   pre.sql { white-space:pre-wrap; font-size:12px; background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:6px; max-height:140px; overflow:auto; }
   .wide { grid-template-columns: 1fr 380px; }
   .panels { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:12px; margin-top:12px; align-items:start; }
@@ -226,7 +227,7 @@ async function api(method, path, body) {
   return data;
 }
 
-let principal = null;
+let principal = null, canInvestigate = false;
 function screen(name) {
   for (const id of ["login", "enroll", "app", "alertsview", "casesview", "dashview"]) show(id, id === name);
   for (const b of document.querySelectorAll("nav button")) b.classList.toggle("on", b.dataset.view === name);
@@ -287,6 +288,7 @@ async function start() {
   screen("app");
   loadSaved();
   loadSummary();
+  api("GET", "/catalog").then((c) => { canInvestigate = !!c.investigate_enabled; }).catch(() => {});
 }
 
 function showError(e) { $("error").textContent = e ? String(e.message || e) : ""; }
@@ -636,6 +638,7 @@ async function showAlert(id) {
       for (const [d, label] of DISPOSITIONS) r2.append(btn(label, () => triage(id, { status: "closed", disposition: d }), "secondary"));
     }
     if (t.case_id) r.append(btn("Open case / 打开案件", () => { screen("casesview"); loadCases(); showCase(t.case_id); }, "secondary"));
+    if (canInvestigate) r.append(investigateButton("/alerts/fired/" + encodeURIComponent(id) + "/investigate", () => showAlert(id), $("aerror")));
   }
   const open = btn("Open in search / 在搜索中打开", () => { $("sql").value = windowSql(a); screen("app"); }, "secondary");
   h("div", { class: "row" }, box).append(open);
@@ -662,6 +665,18 @@ $("newcase").onclick = async () => {
     picked.clear(); screen("casesview"); await loadCases(); showCase(c.id);
   } catch (e) { $("aerror").textContent = e.message; }
 };
+
+/// Runs the AI agent; its report lands as a note or comment, then the
+/// panel reloads. It can take a minute, so the button says so.
+function investigateButton(path, reload, errBox) {
+  const b = btn("Investigate with AI / AI 调查", async () => {
+    b.disabled = true; b.textContent = "Investigating… / 调查中…"; errBox.textContent = "";
+    try { await api("POST", path); await reload(); }
+    catch (e) { errBox.textContent = e.message; b.disabled = false; b.textContent = "Investigate with AI / AI 调查"; }
+  }, "secondary");
+  b.title = "Runs read-only queries and adds a report; it never changes the status. / 只运行只读查询并添加报告，不会修改状态。";
+  return b;
+}
 
 async function loadCases() {
   $("cerror").textContent = "";
@@ -714,6 +729,7 @@ async function showCase(id) {
     const r = h("div", { class: "row" }, box);
     if (c.assignee !== principal.username) r.append(btn("Assign to me / 分配给我", () => changeCase(id, "", "PATCH", { assignee: principal.username }), "secondary"));
     if (c.status === "open") r.append(btn("Start / 开始处理", () => changeCase(id, "", "PATCH", { status: "in_progress" }), "secondary"));
+    if (canInvestigate) r.append(investigateButton("/cases/" + encodeURIComponent(id) + "/investigate", () => showCase(id), $("cerror")));
     if (c.status === "closed") r.append(btn("Reopen / 重新打开", () => changeCase(id, "", "PATCH", { status: "in_progress" }), "secondary"));
     else {
       const r2 = h("div", { class: "row" }, box);

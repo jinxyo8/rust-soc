@@ -387,6 +387,16 @@ pub struct AiConfig {
     pub external: bool,
     #[serde(default = "default_ai_timeout")]
     pub timeout_secs: u64,
+    /// Allow the AI investigation agent on alerts and cases.
+    #[serde(default = "yes")]
+    pub investigate: bool,
+    /// Queries one investigation may run.
+    #[serde(default = "default_investigate_steps")]
+    pub investigate_steps: usize,
+}
+
+fn default_investigate_steps() -> usize {
+    6
 }
 
 fn default_ai_key_env() -> String {

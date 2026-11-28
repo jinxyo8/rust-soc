@@ -56,8 +56,35 @@ impl Masks {
 /// Masks identifiers in `text`. The same value always maps to the same
 /// placeholder within one call.
 pub fn mask(text: &str) -> (String, Masks) {
-    let mut out = text.to_string();
     let mut masks = Masks::default();
+    let out = mask_with(text, &mut masks);
+    (out, masks)
+}
+
+/// Masks several texts with one table, so a value gets the same placeholder
+/// everywhere in a conversation (an alert, then query results, then more).
+#[derive(Debug, Default, Clone)]
+pub struct Masker {
+    masks: Masks,
+}
+
+impl Masker {
+    pub fn mask(&mut self, text: &str) -> String {
+        mask_with(text, &mut self.masks)
+    }
+
+    pub fn unmask(&self, text: &str) -> String {
+        self.masks.unmask(text)
+    }
+
+    pub fn masks(&self) -> &Masks {
+        &self.masks
+    }
+}
+
+/// Masks `text`, reusing and extending `masks`.
+pub fn mask_with(text: &str, masks: &mut Masks) -> String {
+    let mut out = text.to_string();
     for (kind, re) in PATTERNS.iter() {
         let mut next = String::with_capacity(out.len());
         let mut last = 0;
@@ -89,7 +116,7 @@ pub fn mask(text: &str) -> (String, Masks) {
         next.push_str(&out[last..]);
         out = next;
     }
-    (out, masks)
+    out
 }
 
 #[cfg(test)]
@@ -106,6 +133,14 @@ mod tests {
             "logins from IP_1 and IP_1 by EMAIL_1 in ACCOUNT_1 via IP_2"
         );
         assert_eq!(masks.unmask(&m), q);
+    }
+
+    #[test]
+    fn masker_keeps_placeholders_across_texts() {
+        let mut m = Masker::default();
+        assert_eq!(m.mask("from 10.0.0.1"), "from IP_1");
+        assert_eq!(m.mask("10.0.0.2 then 10.0.0.1"), "IP_2 then IP_1");
+        assert_eq!(m.unmask("IP_2,IP_1"), "10.0.0.2,10.0.0.1");
     }
 
     #[test]

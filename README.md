@@ -32,6 +32,7 @@ An open-source security operations platform written in Rust: a SIEM first, growi
 | `soc-sigma` | Sigma rules translated to checked SQL; logsource mappings and the bundled content pack |
 | `soc-cases` | Alert triage (status, assignee, disposition, notes) and cases with a timeline |
 | `soc-pipes` | Piped, Splunk-style search language compiled to checked SQL |
+| `soc-investigate` | AI investigation agent: read-only queries step by step, then a report |
 | `soc-notify` | `Notifier` trait; webhook (HMAC-signed) and email channels |
 | `soc-auth` | Local accounts: Argon2id passwords, TOTP MFA, recovery codes, sessions, roles |
 | `soc-secrets` | `Secrets` trait; master key and encrypted secret store (XChaCha20-Poly1305) |
@@ -197,6 +198,12 @@ Commands: `where <SQL expression>`, `eval name = <SQL expression>, ...`, `stats 
 
 A pipe compiles to one SQL statement that is checked like any other query (read-only, time range, row and time limits); **Compiled SQL** shows it, and **Edit as SQL** continues in SQL mode. Saving or adding to a dashboard stores the compiled SQL. API: `POST /api/v1/query/pipe` and `/api/v1/query/pipe/check` with `{ "pipe": "..." }`.
 
+### AI investigation
+
+With `[ai]` configured, alerts and cases have an **Investigate with AI** button (analysts and admins). The agent works like an analyst at the search page: it runs a read-only query (a pipe or SQL), reads up to 20 rows of the answer, decides what to look at next, and after at most `investigate_steps` queries (default 6) writes a report: what happened, a suggested verdict with confidence, findings and next steps, and every query it ran. The report is added as a note on the alert, or a comment on the case.
+
+It only reads and reports: queries go through the same checks as the search page, and the agent never changes a status, an assignee or a verdict — the analyst decides. With `mask_fields` on and an external provider, IPs, emails and account ids are replaced by placeholders that stay the same for the whole conversation; placeholders in the model's queries are put back before they run, and the report shows the real values. Each investigation is in the AI audit log. Set `investigate = false` under `[ai]` to turn the agent off. API: `POST /api/v1/alerts/fired/{id}/investigate`, `POST /api/v1/cases/{id}/investigate`.
+
 ### Phase 1 status
 
 | Item | Status |
@@ -229,7 +236,8 @@ A pipe compiles to one SQL statement that is checked like any other query (read-
 | Item | Status |
 |---|---|
 | Piped, Splunk-style search language (compiled to checked SQL) | Done |
-| AI investigation agent | Next |
+| AI investigation agent (read-only queries, masked, report as note or comment) | Done |
+| Basic SOAR | Next |
 
 ### Roadmap
 
@@ -272,6 +280,7 @@ Server crates: AGPL-3.0. `soc-schema` (the SDK contract): Apache-2.0. Add-ons fo
 | `soc-sigma` | 将 Sigma 规则转换为经检查的 SQL；日志源映射与内置规则包 |
 | `soc-cases` | 告警分诊（状态、负责人、处置结论、备注）与带时间线的案件 |
 | `soc-pipes` | Splunk 风格的管道搜索语言，编译为经检查的 SQL |
+| `soc-investigate` | AI 调查代理：逐步运行只读查询，然后给出报告 |
 | `soc-notify` | `Notifier` trait；Webhook（HMAC 签名）与邮件通道 |
 | `soc-auth` | 本地账号：Argon2id 密码、TOTP 多因素登录、恢复码、会话、角色 |
 | `soc-secrets` | `Secrets` trait；主密钥与加密密钥存储（XChaCha20-Poly1305） |
@@ -380,6 +389,12 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 管道会编译成一条 SQL 语句，并像其他查询一样经过检查（只读、时间范围、行数和时间限制）；**编译后的 SQL** 可查看该语句，**作为 SQL 编辑** 可切换到 SQL 模式继续编辑。保存搜索或添加到仪表盘时保存的是编译后的 SQL。API：`POST /api/v1/query/pipe` 和 `/api/v1/query/pipe/check`，请求体为 `{ "pipe": "..." }`。
 
+### AI 调查
+
+配置 `[ai]` 后，告警和案件会出现 **AI 调查** 按钮（分析员和管理员可用）。代理像分析员使用搜索页面一样工作：运行一条只读查询（管道或 SQL），读取最多 20 行结果，决定下一步查看什么；最多运行 `investigate_steps` 条查询（默认 6 条）后撰写报告：发生了什么、带置信度的建议结论、发现、下一步建议，以及它运行过的每条查询。报告会作为备注添加到告警上，或作为评论添加到案件中。
+
+代理只读取和报告：查询经过与搜索页面相同的检查，代理从不修改状态、负责人或处置结论——由分析员决定。开启 `mask_fields` 且使用外部模型时，IP、邮箱和账号 ID 会被替换为在整个对话中保持一致的占位符；模型查询中的占位符会在运行前还原，报告显示真实值。每次调查都记录在 AI 审计日志中。在 `[ai]` 中设置 `investigate = false` 可关闭代理。API 见英文部分。
+
 ### 第一阶段进度
 
 | 项目 | 状态 |
@@ -412,7 +427,8 @@ cargo run -p soc-server -- --config config/soc.example.toml
 | 项目 | 状态 |
 |---|---|
 | Splunk 风格的管道搜索语言（编译为经检查的 SQL） | 已完成 |
-| AI 调查代理 | 下一步 |
+| AI 调查代理（只读查询、脱敏、报告写入备注或评论） | 已完成 |
+| 基础 SOAR | 下一步 |
 
 ### 路线图
 
