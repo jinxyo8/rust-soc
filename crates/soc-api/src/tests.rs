@@ -1559,3 +1559,148 @@ async fn playbooks_run_only_after_an_analyst_approves() {
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn discover_searches_with_kql_and_filter_pills() {
+    let f = fixture(None).await;
+    let now = chrono::Utc::now();
+    let mut events = Vec::new();
+    for (i, (st, user, code)) in [
+        ("nginx:access", "", 404),
+        ("nginx:access", "", 200),
+        ("nginx:access", "", 404),
+        ("aws:cloudtrail", "root", 0),
+        ("aws:cloudtrail", "alice", 0),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut e = soc_schema::Event::new(now - chrono::Duration::minutes(i as i64 * 10), "t", st);
+        e.actor_user_name = (!user.is_empty()).then(|| user.to_string());
+        e.http_response_code = (*code > 0).then_some(*code);
+        e.message = Some(format!("event {i}"));
+        events.push(e);
+    }
+    f.store
+        .write(soc_schema::to_record_batch(&events).unwrap())
+        .await
+        .unwrap();
+    f.auth
+        .create_user("vic", None, soc_auth::Role::Viewer, PW)
+        .unwrap();
+    let vic = signed_in(&f, "vic").await;
+    let vic = Some(vic.as_str());
+    let range = |q: serde_json::Value| {
+        let mut b = json!({"from": (now - chrono::Duration::hours(2)).to_rfc3339(), "to": (now + chrono::Duration::minutes(1)).to_rfc3339()});
+        b.as_object_mut()
+            .unwrap()
+            .extend(q.as_object().unwrap().clone());
+        b
+    };
+
+    let (s, v) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/discover/search",
+        Some(range(
+            json!({"query": "sourcetype:nginx* and not status:200"}),
+        )),
+        vic,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["total"], 2);
+    assert_eq!(v["hits"]["rows"].as_array().unwrap().len(), 2);
+    let hist_total: i64 = v["histogram"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r[1].as_i64().unwrap())
+        .sum();
+    assert_eq!(hist_total, 2, "{}", v["histogram"]);
+    assert_eq!(v["interval"], "5 minutes", "about 60 steps over two hours");
+
+    // Pills: one positive, one negated, one off.
+    let pills = json!([
+        {"field": "source_type", "value": "aws:cloudtrail"},
+        {"field": "actor_user_name", "value": "root", "negate": true},
+        {"field": "http_response_code", "value": "404", "disabled": true}
+    ]);
+    let (_, v) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/discover/search",
+        Some(range(json!({"filters": pills}))),
+        vic,
+    )
+    .await;
+    assert_eq!(v["total"], 1, "{v}");
+
+    let (s, v) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/discover/values",
+        Some(range(json!({"field": "source_type"}))),
+        vic,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["present"], 5);
+    assert_eq!(v["values"][0], json!({"value": "nginx:access", "count": 3}));
+    let (_, v) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/discover/values",
+        Some(range(
+            json!({"field": "http_response_code", "query": "sourcetype:nginx*"}),
+        )),
+        vic,
+    )
+    .await;
+    assert_eq!(v["values"][0], json!({"value": "404", "count": 2}), "{v}");
+
+    // Errors are clear.
+    let (s, v) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/discover/search",
+        Some(range(json!({"query": "bogus:1"}))),
+        vic,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v["error"].as_str().unwrap().contains("unknown field"));
+    let (s, _) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/discover/values",
+        Some(range(json!({"field": "time"}))),
+        vic,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/discover/values",
+        Some(range(json!({"field": "nope"}))),
+        vic,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let long =
+        json!({"from": (now - chrono::Duration::days(60)).to_rfc3339(), "to": now.to_rfc3339()});
+    let (s, v) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/discover/search",
+        Some(long),
+        vic,
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::BAD_REQUEST,
+        "the range limit still applies: {v}"
+    );
+}
