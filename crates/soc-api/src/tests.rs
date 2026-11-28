@@ -1362,6 +1362,18 @@ async fn investigations_are_rate_limited_per_user() {
         .create_user("ann", None, soc_auth::Role::Analyst, PW)
         .unwrap();
     let ann = signed_in(&f, "ann").await;
+    // A bad id is a 404 and does not use up a run.
+    for _ in 0..3 {
+        let (s, _) = call(
+            &f.app,
+            Method::POST,
+            "/api/v1/alerts/fired/nope/investigate",
+            None,
+            Some(ann.as_str()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+    }
     // The default allows 20 per user per hour.
     for i in 0..20 {
         let (s, v) = call(

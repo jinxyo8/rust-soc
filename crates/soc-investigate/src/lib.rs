@@ -500,7 +500,7 @@ impl Investigator {
         for row in out.result.rows.iter().take(self.opts.sample_rows) {
             let cells: Vec<serde_json::Value> = keep
                 .iter()
-                .map(|i| match &row[*i] {
+                .map(|i| match row.get(*i).unwrap_or(&serde_json::Value::Null) {
                     serde_json::Value::String(t) if t.chars().count() > self.opts.max_cell => {
                         serde_json::Value::String(
                             t.chars().take(self.opts.max_cell).collect::<String>() + "…",
