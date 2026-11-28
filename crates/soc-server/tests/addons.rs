@@ -105,6 +105,9 @@ fn config_mistakes_are_named() {
         err("[[scripts]]\nname = \"bad\"\nsource = 'function parse(r) return {'")
             .contains("script bad")
     );
+    let with = |line: &str| s.replace("name = \"t\"", &format!("name = \"t\"\n{line}"));
+    assert!(err(&with("time_ms = 5000")).contains("time_ms must be 1 to 1000"));
+    assert!(err(&with("memory_mb = 0")).contains("memory_mb must be 1 to 256"));
     assert!(
         err(&format!(
             "{s}[[parsers]]\nname = \"p\"\nbase = \"json\"\ntransforms = [\"nope\"]"

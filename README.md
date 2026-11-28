@@ -273,8 +273,8 @@ Lua scripts parse log formats nothing else reads, and enrich, tag or drop events
 [[scripts]]
 name = "tag_admins"
 file = "content/scripts/tag_admins.lua"
-# time_ms = 100      # per call
-# memory_mb = 32     # per Lua state
+# time_ms = 100      # per call, at most 1000
+# memory_mb = 32     # per Lua state, at most 256
 
 [[parsers]]                     # cloudtrail, then the script, under a new name
 name = "cloudtrail_tagged"
@@ -286,7 +286,7 @@ name = "kv_auth"
 script = "kv_auth"              # a [[scripts]] entry that defines parse()
 ```
 
-Sources then use `parser = "cloudtrail_tagged"`. Try a parser on sample lines with `soc-server parser test cloudtrail_tagged samples.json --config soc.toml`. A record a script fails on (an error, too slow, too much memory) goes to the dead-letter queue. Running programs in other languages (Python first) as response steps is next. See ADR 0015.
+Sources then use `parser = "cloudtrail_tagged"`. Try a parser on sample lines with `soc-server parser test cloudtrail_tagged samples.json --config soc.toml`. A record a script fails on (an error, too slow, too much memory) goes to the dead-letter queue. Numbers pass through Lua's 64-bit floats: integers above 2^53 lose precision, so keep large IDs as strings. Running programs in other languages (Python first) as response steps is next. See ADR 0015.
 
 ### Phase 1 status
 
@@ -529,8 +529,8 @@ Lua 脚本可以解析其他解析器读不了的日志格式，也可以在任�
 [[scripts]]
 name = "tag_admins"
 file = "content/scripts/tag_admins.lua"
-# time_ms = 100      # 每次调用
-# memory_mb = 32     # 每个 Lua 状态
+# time_ms = 100      # 每次调用，最多 1000
+# memory_mb = 32     # 每个 Lua 状态，最多 256
 
 [[parsers]]                     # 先用 cloudtrail 解析，再执行脚本，注册为新名称
 name = "cloudtrail_tagged"
@@ -542,7 +542,7 @@ name = "kv_auth"
 script = "kv_auth"              # 定义了 parse() 的 [[scripts]] 条目
 ```
 
-数据源随后使用 `parser = "cloudtrail_tagged"`。可以用样例行测试解析器：`soc-server parser test cloudtrail_tagged samples.json --config soc.toml`。脚本处理失败的记录（出错、超时或内存超限）会进入死信队列。下一步是把其他语言（首先是 Python）编写的程序作为响应步骤运行。详见 ADR 0015。
+数据源随后使用 `parser = "cloudtrail_tagged"`。可以用样例行测试解析器：`soc-server parser test cloudtrail_tagged samples.json --config soc.toml`。脚本处理失败的记录（出错、超时或内存超限）会进入死信队列。数字会经过 Lua 的 64 位浮点数：大于 2^53 的整数会丢失精度，因此大 ID 应保存为字符串。下一步是把其他语言（首先是 Python）编写的程序作为响应步骤运行。详见 ADR 0015。
 
 ### 第一阶段进度
 

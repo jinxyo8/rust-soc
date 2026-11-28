@@ -156,8 +156,8 @@ create_key_file = true       # create the key file on first start / 首次启动
 # [[scripts]]
 # name = "tag_admins"
 # file = "content/scripts/tag_admins.lua"
-# time_ms = 100        # per call / 每次调用
-# memory_mb = 32       # per Lua state / 每个 Lua 状态
+# time_ms = 100        # per call, 1-1000 / 每次调用，1-1000
+# memory_mb = 32       # per Lua state, 1-256 / 每个 Lua 状态，1-256
 #
 # [[parsers]]          # a parser plus transforms / 解析器加转换
 # name = "cloudtrail_tagged"

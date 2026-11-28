@@ -10,9 +10,15 @@
 -- 表，否则为 nil。返回以事件表列名为键的表、表的列表，或返回 nil 丢弃该行。
 
 function parse(record, data)
+  -- Split on whitespace first: one pattern over the whole line would be
+  -- slow on a long run of letters with no "=".
+  -- 先按空白拆分：对整行直接匹配，遇到很长且没有 "=" 的字母串时会很慢。
   local fields = {}
-  for k, v in string.gmatch(record, "(%w+)=(%S+)") do
-    fields[k] = v
+  for tok in string.gmatch(record, "%S+") do
+    local k, v = string.match(tok, "^(%w+)=(.+)$")
+    if k then
+      fields[k] = v
+    end
   end
   if fields.action ~= "login" then
     return nil
