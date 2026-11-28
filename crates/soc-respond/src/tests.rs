@@ -723,6 +723,7 @@ async fn the_example_python_action_works() {
         vec!["10.0.0.5".into(), 2.into()],
         vec!["127.0.0.1".into(), 2.into()],
         vec!["198.51.100.7".into(), 2.into()],
+        vec!["100.64.1.1".into(), 2.into()],
         vec![],
     ];
     history.append(&e).unwrap();
@@ -731,7 +732,7 @@ async fn the_example_python_action_works() {
     assert_eq!(done.status, RunStatus::Done, "{:?}", done.results);
     assert_eq!(
         done.results[0].detail,
-        "dry run: would block 1.2.3.4, 2a00:1450::1; not blocked: 2001:db8::1 (private), 10.0.0.5 (private), 127.0.0.1 (loopback), 198.51.100.7 (allowed)"
+        "dry run: would block 1.2.3.4, 2a00:1450::1; not blocked: 2001:db8::1 (private), 10.0.0.5 (private), 127.0.0.1 (loopback), 198.51.100.7 (allowed), 100.64.1.1 (not global)"
     );
     // Live mode needs its secret; without it the program fails, and its
     // stderr is the detail.
@@ -802,4 +803,27 @@ async fn a_slow_run_is_returned_as_running_and_finishes_later() {
     }
     assert_eq!(now.status, RunStatus::Done, "{:?}", now.results);
     assert_eq!(now.results[0].detail, "finally");
+}
+
+/// Review of #38: a process left holding stdin, with more input than a pipe
+/// buffer, does not turn a finished step into a timeout.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_leftover_process_holding_stdin_does_not_stall_the_step() {
+    let big = "x".repeat(200 * 1024);
+    let (r, _) = with_programs(
+        serde_json::json!([{ "action": "run", "name": "hold", "params": { "big": big } }]),
+        serde_json::json!([{ "name": "hold",
+            "command": ["sh", "-c", "exec 3<&0; sleep 30 <&3 & echo started"], "timeout_secs": 10 }]),
+    );
+    let run = r.propose("a1", "ext", "ann").unwrap();
+    let started = std::time::Instant::now();
+    let done = r.approve(&run.id, "bo").await.unwrap();
+    assert_eq!(done.status, RunStatus::Done, "{:?}", done.results);
+    assert_eq!(done.results[0].detail, "started");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
 }

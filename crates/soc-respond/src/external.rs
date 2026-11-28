@@ -153,35 +153,34 @@ impl ExternalAction {
         let mut stderr = child.stderr.take().expect("piped stderr");
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let work = async {
-            // Output is read while the program runs. Its exit, not the end of
-            // its output, ends the step: a background process it left behind
-            // may hold the pipes open.
-            let mut reads = Box::pin(async {
+            // Input is written and output read while the program runs. Its
+            // exit, not the end of its input or output, ends the step: a
+            // process it left behind may hold the pipes open.
+            let mut io = Box::pin(async {
+                let write = async {
+                    // A program that does not read its input is fine.
+                    let _ = stdin.write_all(&body).await;
+                    drop(stdin);
+                };
                 tokio::join!(
+                    write,
                     read_capped(&mut stdout, &mut out),
                     read_capped(&mut stderr, &mut err)
                 )
             });
-            let mut exited = Box::pin(async {
-                // A program that does not read its input is fine.
-                let write = async {
-                    let _ = stdin.write_all(&body).await;
-                    drop(stdin);
-                };
-                tokio::join!(write, child.wait()).1
-            });
-            let mut reads_done = false;
+            let mut io_done = false;
             let status = loop {
                 tokio::select! {
-                    s = &mut exited => break s,
-                    _ = &mut reads, if !reads_done => reads_done = true,
+                    s = child.wait() => break s,
+                    _ = &mut io, if !io_done => io_done = true,
                 }
             };
             // Whatever it started and left behind goes with it, which also
-            // closes the pipes those processes held.
+            // closes the pipes those processes held. What is still being
+            // written or read after the grace period is dropped.
             kill_group(pid);
-            if !reads_done {
-                let _ = tokio::time::timeout(OUTPUT_GRACE, &mut reads).await;
+            if !io_done {
+                let _ = tokio::time::timeout(OUTPUT_GRACE, &mut io).await;
             }
             status
         };
