@@ -38,6 +38,7 @@
   button.secondary { background:transparent; color:var(--accent); }
   .row { display:flex; gap:8px; margin:8px 0; flex-wrap:wrap; }
   .row input { flex:1; min-width:200px; }
+  .row input[type=checkbox] { flex:none; min-width:0; }
   .muted { color:var(--muted); font-size:12px; }
   .err { color:var(--err); white-space:pre-wrap; }
   .table-wrap { overflow:auto; max-height:60vh; border:1px solid var(--line); border-radius:6px; margin-top:8px; }
@@ -65,6 +66,19 @@
   .timeline li { display:block; }
   pre.sql { white-space:pre-wrap; font-size:12px; background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:6px; max-height:140px; overflow:auto; }
   .wide { grid-template-columns: 1fr 380px; }
+  .panels { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:12px; margin-top:12px; align-items:start; }
+  @media (max-width: 900px) { .panels { grid-template-columns:1fr; } .panel { grid-column:auto !important; } }
+  .panel { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:10px 12px; min-width:0; }
+  .panel header { all:unset; display:flex; justify-content:space-between; align-items:center; gap:6px; font-weight:600; font-size:13px; }
+  .panel header button { padding:0 6px; }
+  .pbody { margin-top:6px; min-height:60px; }
+  .pbody svg { display:block; width:100%; height:auto; }
+  .pbody text { fill:var(--muted); font-size:11px; }
+  .pbody .table-wrap { max-height:320px; margin-top:0; }
+  .stat { font-size:34px; font-weight:600; padding:8px 0; }
+  .strip { display:flex; gap:16px; flex-wrap:wrap; align-items:center; font-size:13px; }
+  .strip b { font-size:18px; margin-right:4px; }
+  #dashview { display:block; }
   .detail li > span { display:flex; gap:4px; align-items:flex-start; white-space:nowrap; }
 </style>
 </head>
@@ -75,6 +89,7 @@
     <button data-view="app" class="on">Search / 搜索</button>
     <button data-view="alertsview">Alerts / 告警<span id="newcount" class="badge" hidden></span></button>
     <button data-view="casesview">Cases / 案件</button>
+    <button data-view="dashview">Dashboards / 仪表盘</button>
   </nav>
   <span id="who" hidden><span id="whoname" class="muted"></span><button id="logout" class="secondary">Sign out / 退出</button></span>
 </header>
@@ -128,6 +143,7 @@ LIMIT 100</textarea>
     <div class="row">
       <button id="run">Run / 执行</button>
       <button id="save" class="secondary">Save / 保存</button>
+      <button id="todash" class="secondary write">Add to dashboard / 添加到仪表盘</button>
       <span id="status" class="muted"></span>
     </div>
     <div id="error" class="err"></div>
@@ -170,6 +186,23 @@ LIMIT 100</textarea>
   </section>
   <aside class="detail" id="casedetail"><span class="muted">Pick a case / 选择一个案件</span></aside>
 </main>
+
+<main id="dashview" hidden>
+  <section>
+    <div class="row">
+      <select id="dashpick"></select>
+      <select id="dashrange"><option value="3600">Last hour / 最近 1 小时</option><option value="21600">Last 6 hours / 最近 6 小时</option><option value="86400" selected>Last 24 hours / 最近 24 小时</option><option value="604800">Last 7 days / 最近 7 天</option></select>
+      <label class="muted"><input type="checkbox" id="dashauto"> Refresh every minute / 每分钟刷新</label>
+      <button id="dashrefresh" class="secondary">Refresh / 刷新</button>
+      <button id="dashdelete" class="secondary write">Delete / 删除</button>
+    </div>
+    <div class="strip" id="strip"></div>
+    <div class="muted" id="dashdesc"></div>
+    <div class="err" id="dasherror"></div>
+    <div class="panels" id="panels"></div>
+    <div class="muted" style="margin-top:8px">Panel SQL can use $from, $to and $bucket (e.g. date_bin($bucket, time)); add panels from the search page. / 面板 SQL 可使用 $from、$to 和 $bucket（如 date_bin($bucket, time)）；在搜索页面添加面板。</div>
+  </section>
+</main>
 <script>
 const $ = (id) => document.getElementById(id);
 const show = (id, on) => { $(id).hidden = !on; };
@@ -189,7 +222,7 @@ async function api(method, path, body) {
 
 let principal = null;
 function screen(name) {
-  for (const id of ["login", "enroll", "app", "alertsview", "casesview"]) show(id, id === name);
+  for (const id of ["login", "enroll", "app", "alertsview", "casesview", "dashview"]) show(id, id === name);
   for (const b of document.querySelectorAll("nav button")) b.classList.toggle("on", b.dataset.view === name);
   if (name !== "login" && name !== "enroll") show("nav", true); else show("nav", false);
 }
@@ -476,7 +509,12 @@ const canWrite = () => principal && principal.role !== "viewer";
 const when = (t) => t ? new Date(t).toLocaleString() : "";
 
 for (const b of document.querySelectorAll("nav button")) {
-  b.onclick = () => { screen(b.dataset.view); if (b.dataset.view === "alertsview") loadQueue(); if (b.dataset.view === "casesview") loadCases(); };
+  b.onclick = () => {
+    screen(b.dataset.view);
+    if (b.dataset.view === "alertsview") loadQueue();
+    if (b.dataset.view === "casesview") loadCases();
+    if (b.dataset.view === "dashview") loadDashboards();
+  };
 }
 
 function btn(text, onclick, cls) {
@@ -669,6 +707,112 @@ async function showCase(id) {
     h("div", { class: "row" }, box).append(btn("Comment / 发表", () => ta.value.trim() && changeCase(id, "/comments", "POST", { text: ta.value })));
   }
 }
+
+// ---- Dashboards / 仪表盘 ----
+let dashboards = [], dashTimer = null, dashRun = 0, drawn = [];
+async function loadDashboards(keep) {
+  $("dasherror").textContent = "";
+  try { dashboards = await api("GET", "/dashboards"); } catch (e) { $("dasherror").textContent = e.message; return; }
+  const pick = $("dashpick"), want = keep || pick.value || (dashboards[0] && dashboards[0].id);
+  pick.replaceChildren(...dashboards.map((d) => { const o = h("option", { value: d.id }, null, d.name); return o; }));
+  if (dashboards.some((d) => d.id === want)) pick.value = want;
+  drawDashboard();
+}
+function currentDashboard() { return dashboards.find((d) => d.id === $("dashpick").value); }
+
+async function drawStrip() {
+  const box = $("strip"); box.replaceChildren();
+  try {
+    const s = await api("GET", "/alerts/summary");
+    const item = (n, label, onclick) => { const span = h("span", {}, box); h("b", {}, span, String(n)); h("a", {}, span, label).onclick = onclick; };
+    const toAlerts = () => { screen("alertsview"); $("fstatus").value = "new"; loadQueue(); };
+    item(s.new, "new alerts / 新告警", toAlerts);
+    for (const sv of ["critical", "high"]) if (s.new_by_severity[sv]) { const span = h("span", {}, box); span.append(sev(sv)); h("span", {}, span, " " + s.new_by_severity[sv]); }
+    item(s.acknowledged, "acknowledged / 已确认", () => { screen("alertsview"); $("fstatus").value = "acknowledged"; loadQueue(); });
+    item(s.open_cases, "open cases / 未关闭案件", () => { screen("casesview"); loadCases(); });
+  } catch (_) {}
+}
+
+function drawDashboard() {
+  const d = currentDashboard(), grid = $("panels");
+  grid.replaceChildren();
+  $("dashdesc").textContent = d ? (d.description || "") : "";
+  $("dashdelete").hidden = !d || d.builtin || !canWrite();
+  drawStrip();
+  if (!d) return;
+  const run = ++dashRun;
+  drawn = [];
+  const to = new Date(), from = new Date(to.getTime() - Number($("dashrange").value) * 1000);
+  d.panels.forEach((p, n) => {
+    const card = h("div", { class: "panel" }, grid);
+    card.style.gridColumn = "span " + (p.width || 1);
+    const head = h("header", {}, card); h("span", {}, head, p.title);
+    if (!d.builtin && canWrite()) head.append(btn("×", () => removePanel(d, n), "secondary"));
+    const body = h("div", { class: "pbody muted" }, card, "Loading… / 加载中…");
+    body.title = p.sql;
+    api("POST", "/dashboards/" + encodeURIComponent(d.id) + "/panels/" + n + "/run", { from: from.toISOString(), to: to.toISOString() })
+      .then((out) => { if (run === dashRun) { drawn.push([body, p, out]); drawPanel(body, p, out); } })
+      .catch((e) => { if (run === dashRun) { body.className = "pbody err"; body.textContent = e.message; } });
+  });
+}
+
+function drawPanel(body, p, out) {
+  body.className = "pbody"; body.replaceChildren();
+  if (!out.rows.length) { body.className = "pbody muted"; body.textContent = "No data / 无数据"; return; }
+  if (p.viz === "stat") { h("div", { class: "stat" }, body, String(out.rows[0][0] ?? "")); return; }
+  if (p.viz !== "table") {
+    const spec = chartSpec(out);
+    if (spec && (spec.type === "line" ? lineChart(body, out, spec) : barChart(body, out, spec))) return;
+    body.replaceChildren();
+  }
+  const w = h("div", { class: "table-wrap" }, body), t = h("table", {}, w);
+  const hr = h("tr", {}, t); for (const c of out.columns) h("th", {}, hr, c.name);
+  for (const r of out.rows.slice(0, 200)) { const tr = h("tr", {}, t); for (const v of r) h("td", {}, tr, v === null ? "" : String(v)); }
+}
+
+async function saveDashboard(d, panels) {
+  return api("PUT", "/dashboards/" + encodeURIComponent(d.id), { name: d.name, description: d.description, panels });
+}
+async function removePanel(d, n) {
+  if (!confirm("Remove this panel? / 移除此面板？")) return;
+  try { await saveDashboard(d, d.panels.filter((_, i) => i !== n)); loadDashboards(d.id); }
+  catch (e) { $("dasherror").textContent = e.message; }
+}
+$("dashpick").onchange = drawDashboard;
+$("dashrange").onchange = drawDashboard;
+$("dashrefresh").onclick = drawDashboard;
+$("dashauto").onchange = () => {
+  clearInterval(dashTimer);
+  if ($("dashauto").checked) dashTimer = setInterval(() => { if (!$("dashview").hidden) drawDashboard(); }, 60000);
+};
+$("dashdelete").onclick = async () => {
+  const d = currentDashboard();
+  if (!d || !confirm("Delete dashboard " + d.name + "? / 删除仪表盘？")) return;
+  try { await api("DELETE", "/dashboards/" + encodeURIComponent(d.id)); $("dashpick").value = ""; loadDashboards(); }
+  catch (e) { $("dasherror").textContent = e.message; }
+};
+// Redraw charts at the new width from the results already loaded.
+let resizeTimer = null;
+window.addEventListener("resize", () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => { if (!$("dashview").hidden) for (const [b, p, out] of drawn) drawPanel(b, p, out); }, 150);
+});
+
+$("todash").onclick = async () => {
+  showError();
+  try {
+    const mine = (await api("GET", "/dashboards")).filter((d) => !d.builtin);
+    const hint = mine.length ? " (" + mine.map((d) => d.name).join(", ") + ")" : "";
+    const name = (prompt("Dashboard (existing or new) / 仪表盘（已有或新建）" + hint, mine[0] ? mine[0].name : "") || "").trim();
+    if (!name) return;
+    const title = (prompt("Panel title / 面板标题") || "").trim();
+    if (!title) return;
+    const panel = { title, sql: $("sql").value };
+    const d = mine.find((x) => x.name === name);
+    const saved = d ? await saveDashboard(d, [...d.panels, panel]) : await api("POST", "/dashboards", { name, panels: [panel] });
+    $("status").textContent = "Added to " + saved.name + " / 已添加";
+  } catch (e) { showError(e); }
+};
 start();
 </script>
 </body>

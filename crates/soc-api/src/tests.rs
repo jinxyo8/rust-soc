@@ -48,13 +48,14 @@ struct Fixture {
     wal: soc_wal::Wal,
     auth: soc_auth::AuthService,
     history: soc_detect::AlertHistory,
+    store: Arc<LocalStore>,
 }
 
 async fn fixture(token: Option<&str>) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(LocalStore::new(dir.path().join("store")));
     store.init().await.unwrap();
-    let engine = QueryEngine::new(store, Default::default());
+    let engine = QueryEngine::new(store.clone(), Default::default());
     let mut channels = soc_notify::Channels::default();
     channels.insert(Arc::new(NullChannel));
     let alerts = soc_detect::AlertService::in_memory(engine.clone(), channels, Default::default());
@@ -90,6 +91,7 @@ async fn fixture(token: Option<&str>) -> Fixture {
         saved: SavedSearches::in_memory(),
         alerts,
         cases,
+        dashboards: dashboards::Dashboards::in_memory(),
         audit: AuditLog::disabled(),
         health: Arc::new(|| json!({"status": "ok"})),
         api_token: token.map(str::to_string),
@@ -105,6 +107,7 @@ async fn fixture(token: Option<&str>) -> Fixture {
         wal,
         auth,
         history,
+        store,
     }
 }
 
@@ -1008,4 +1011,141 @@ async fn triage_alerts_and_work_a_case() {
     assert_eq!(sum["open_cases"], 1);
     let (_, list) = call(&f.app, Method::GET, "/api/v1/cases?status=open", None, vic).await;
     assert_eq!(list.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn dashboards_run_panels_and_builtins_are_read_only() {
+    let f = fixture(None).await;
+    let now = chrono::Utc::now();
+    let mut events = Vec::new();
+    for i in 0..5 {
+        let mut e = soc_schema::Event::new(
+            now - chrono::Duration::minutes(i),
+            "t",
+            if i % 2 == 0 {
+                "aws:cloudtrail"
+            } else {
+                "nginx:access"
+            },
+        );
+        e.src_endpoint_ip = Some(format!("203.0.113.{}", i % 2));
+        e.actor_user_name = Some("alice".into());
+        e.api_operation = (i % 2 == 0).then(|| "ConsoleLogin".to_string());
+        e.http_response_code = (i % 2 == 1).then_some(404);
+        e.severity_id = if i == 0 { 5 } else { 1 };
+        events.push(e);
+    }
+    f.store
+        .write(soc_schema::to_record_batch(&events).unwrap())
+        .await
+        .unwrap();
+
+    let (s, list) = call(&f.app, Method::GET, "/api/v1/dashboards", None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    let overview = &list[0];
+    assert_eq!(overview["builtin"], true);
+    let range = json!({"from": (now - chrono::Duration::hours(1)).to_rfc3339(), "to": (now + chrono::Duration::minutes(1)).to_rfc3339()});
+    for (n, p) in overview["panels"].as_array().unwrap().iter().enumerate() {
+        let (s, out) = call(
+            &f.app,
+            Method::POST,
+            &format!("/api/v1/dashboards/overview/panels/{n}/run"),
+            Some(range.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{}: {out}", p["title"]);
+        assert!(
+            !out["rows"].as_array().unwrap().is_empty(),
+            "{} returned no rows",
+            p["title"]
+        );
+    }
+    let (_, out) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/dashboards/overview/panels/0/run",
+        Some(range.clone()),
+        None,
+    )
+    .await;
+    assert_eq!(out["rows"][0][0], json!(5));
+    let (s, _) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/dashboards/overview/panels/99/run",
+        Some(range.clone()),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = call(
+        &f.app,
+        Method::PUT,
+        "/api/v1/dashboards/overview",
+        Some(json!({"name": "x"})),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = call(
+        &f.app,
+        Method::DELETE,
+        "/api/v1/dashboards/overview",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // Panels are checked when saved.
+    let bad = json!({"name": "Mine", "panels": [{"title": "All", "sql": "SELECT * FROM events"}]});
+    let (s, v) = call(&f.app, Method::POST, "/api/v1/dashboards", Some(bad), None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(
+        v["error"].as_str().unwrap().contains("panel 1 (All)"),
+        "{v}"
+    );
+    let good = json!({"name": " Mine ", "panels": [{"title": "404s", "width": 2, "sql": "SELECT count(*) FROM events WHERE time >= $from AND time < $to AND http_response_code = 404"}]});
+    let (s, d) = call(&f.app, Method::POST, "/api/v1/dashboards", Some(good), None).await;
+    assert_eq!(s, StatusCode::CREATED, "{d}");
+    assert_eq!(d["name"], "Mine");
+    let id = d["id"].as_str().unwrap();
+    let (_, out) = call(
+        &f.app,
+        Method::POST,
+        &format!("/api/v1/dashboards/{id}/panels/0/run"),
+        Some(range.clone()),
+        None,
+    )
+    .await;
+    assert_eq!(out["rows"][0][0], json!(2), "{out}");
+    let (s, d) = call(
+        &f.app,
+        Method::PUT,
+        &format!("/api/v1/dashboards/{id}"),
+        Some(json!({"name": "Renamed", "panels": []})),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(d["name"], "Renamed");
+    let (s, _) = call(
+        &f.app,
+        Method::DELETE,
+        &format!("/api/v1/dashboards/{id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _) = call(
+        &f.app,
+        Method::GET,
+        &format!("/api/v1/dashboards/{id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
 }

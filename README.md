@@ -174,6 +174,12 @@ Select related alerts and choose **New case from selected** to start a case. A c
 
 Viewers can read everything; analysts and admins make changes. Assignees must be existing, enabled accounts. Every change is in the audit log. API: `GET /api/v1/alerts/fired`, `POST /api/v1/alerts/fired/{id}/triage`, `GET /api/v1/alerts/summary`, and `/api/v1/cases` (list, open, `PATCH`, `/comments`, `/alerts`); see `crates/soc-api/src/cases.rs`.
 
+### Dashboards
+
+The **Dashboards** page shows panels of checked SQL over a chosen time range (last hour to last 7 days), with a strip of new alerts and open cases on top. Panels draw a line chart, bar chart, single number or table depending on the result's shape (or as set). rust-soc ships a read-only **SOC overview**: event count, events by log type over time, top source IPs, users and cloud API calls, HTTP errors, events by severity, and the latest high-severity events.
+
+To make your own, write a query on the search page and choose **Add to dashboard**: give a dashboard name (an existing one or a new one) and a panel title. Panel SQL can use `$from` and `$to` (the chosen range) and `$bucket` (an interval for about 60 steps, as in `date_bin($bucket, time)`); the server fills them in and checks the query like any other. Dashboards are stored in `dashboards.json` in the data directory. API: `/api/v1/dashboards` (list, create, `PUT`, `DELETE`) and `POST /api/v1/dashboards/{id}/panels/{n}/run` with `{ "from", "to" }`.
+
 ### Phase 1 status
 
 | Item | Status |
@@ -199,7 +205,7 @@ Viewers can read everything; analysts and admins make changes. Assignees must be
 | Sigma engine (rules to checked SQL, managed alert rules) | Done |
 | Cloud content pack (AWS, GCP, M365, web), tested on sample logs | Done |
 | Alert triage and cases (queue, verdicts, notes, case timeline) | Done |
-| Dashboards | Next |
+| Dashboards (built-in SOC overview, panels from search) | Done |
 
 ### Roadmap
 
@@ -333,6 +339,12 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 查看者可以阅读全部内容；分析员和管理员可以修改。负责人必须是已存在且已启用的账号。所有修改都记录在审计日志中。API 见英文部分及 `crates/soc-api/src/cases.rs`。
 
+### 仪表盘
+
+**仪表盘**页面在所选时间范围内（最近 1 小时到最近 7 天）显示由经检查的 SQL 组成的面板，顶部显示新告警和未关闭案件的概况。面板根据结果的形状（或按设置）显示为折线图、柱状图、单个数值或表格。rust-soc 内置只读的**安全运营概览**：事件总数、按日志类型的事件趋势、来源 IP / 用户 / 云 API 调用排行、HTTP 错误、按级别的事件数，以及最新的高级别事件。
+
+自定义仪表盘：在搜索页面编写查询后点击**添加到仪表盘**，输入仪表盘名称（已有或新建）和面板标题。面板 SQL 可以使用 `$from` 和 `$to`（所选时间范围）以及 `$bucket`（约 60 个时间段的间隔，如 `date_bin($bucket, time)`）；服务端会填入这些值，并像其他查询一样进行检查。仪表盘保存在数据目录下的 `dashboards.json` 中。API 见英文部分。
+
 ### 第一阶段进度
 
 | 项目 | 状态 |
@@ -358,7 +370,7 @@ cargo run -p soc-server -- --config config/soc.example.toml
 | Sigma 引擎（规则转换为经检查的 SQL，作为受管告警规则运行） | 已完成 |
 | 云安全规则包（AWS、GCP、M365、Web），已用样例日志测试 | 已完成 |
 | 告警分诊与案件（队列、处置结论、备注、案件时间线） | 已完成 |
-| 仪表盘 | 下一步 |
+| 仪表盘（内置安全运营概览，从搜索页添加面板） | 已完成 |
 
 ### 路线图
 

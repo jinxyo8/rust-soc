@@ -333,6 +333,8 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         saved: SavedSearches::open(cfg.data_dir.join("saved_searches.json"))?,
         alerts,
         cases,
+        dashboards: soc_api::dashboards::Dashboards::open(cfg.data_dir.join("dashboards.json"))
+            .context("opening dashboards")?,
         audit,
         health,
         api_token,
