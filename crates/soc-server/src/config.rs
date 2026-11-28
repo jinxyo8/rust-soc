@@ -86,10 +86,10 @@ pub struct ScriptConfig {
     pub file: Option<PathBuf>,
     #[serde(default)]
     pub source: Option<String>,
-    /// Time for one call, in milliseconds.
+    /// Time for one call, in milliseconds (1 to 1000).
     #[serde(default = "default_script_time_ms")]
     pub time_ms: u64,
-    /// Memory for each of the script's Lua states, in MB.
+    /// Memory for each of the script's Lua states, in MB (1 to 256).
     #[serde(default = "default_script_memory_mb")]
     pub memory_mb: usize,
 }

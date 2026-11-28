@@ -71,6 +71,10 @@ fn build_store(cfg: &Config, secrets: &dyn Secrets) -> anyhow::Result<Arc<dyn St
     })
 }
 
+/// Upper limits for a script's `time_ms` and `memory_mb`.
+pub const MAX_SCRIPT_TIME_MS: u64 = 1000;
+pub const MAX_SCRIPT_MEMORY_MB: usize = 256;
+
 /// Source types and parsers: the built-ins plus the parsers and scripts in
 /// config.
 pub fn build_registry(cfg: &Config) -> anyhow::Result<SourceRegistry> {
@@ -88,10 +92,24 @@ pub fn build_registry(cfg: &Config) -> anyhow::Result<SourceRegistry> {
         };
     let mut scripts: HashMap<&str, Arc<Script>> = HashMap::new();
     for s in &cfg.scripts {
+        // A call runs on the source's task and holds a worker thread, so
+        // the limits are capped.
+        if !(1..=MAX_SCRIPT_TIME_MS).contains(&s.time_ms) {
+            anyhow::bail!(
+                "script {}: time_ms must be 1 to {MAX_SCRIPT_TIME_MS}",
+                s.name
+            );
+        }
+        if !(1..=MAX_SCRIPT_MEMORY_MB).contains(&s.memory_mb) {
+            anyhow::bail!(
+                "script {}: memory_mb must be 1 to {MAX_SCRIPT_MEMORY_MB}",
+                s.name
+            );
+        }
         let source = read("script", &s.name, &s.file, &s.source)?;
         let limits = Limits {
-            memory_bytes: s.memory_mb.max(1) << 20,
-            time: Duration::from_millis(s.time_ms.max(1)),
+            memory_bytes: s.memory_mb << 20,
+            time: Duration::from_millis(s.time_ms),
         };
         if scripts
             .insert(&s.name, Script::load(&s.name, &source, limits)?)

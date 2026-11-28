@@ -18,7 +18,9 @@ Status: accepted, 2026-11-28
 
 **How they plug in.** `[[scripts]]` loads a script. A `[[parsers]]` entry uses it as a parser (`script = "..."`), or names another parser (`base = "cloudtrail"`) and lists `transforms`. The result is an ordinary parser under its own name. Sources pick it with `parser = "..."` as before, so no source changes, and `soc-server parser test` works on it.
 
-**Sandbox and limits.** Scripts get Luau's safe libraries (`string`, `table`, `math`, `os.time`/`os.date`/`os.clock`, ...) plus `soc.json_decode`, `soc.json_encode` and `soc.log`. `require`, `load`, `loadstring`, `getfenv` and `setfenv` are removed. Each call has a time limit (`time_ms`, default 100 ms), enforced by Luau's interrupt. Each Lua state has a memory limit (`memory_mb`, default 32 MB). A script that fails, runs too long or uses too much memory fails that record, which goes to the dead-letter queue like any parse error; the state stays usable. A load error stops the server at start, with the script's name and line.
+**Sandbox and limits.** Scripts get Luau's safe libraries (`string`, `table`, `math`, `os.time`/`os.date`/`os.clock`, ...) plus `soc.json_decode`, `soc.json_encode` and `soc.log`. `require`, `load`, `loadstring`, `getfenv` and `setfenv` are removed. Each call has a time limit (`time_ms`, default 100 ms, at most 1,000), enforced by Luau's interrupt, which also fires inside library calls such as string matching. Each Lua state has a memory limit (`memory_mb`, default 32 MB, at most 256). Calls run on the source's task, so the caps keep one script from holding a worker thread for long. A script that fails, runs too long or uses too much memory fails that record, which goes to the dead-letter queue like any parse error; the state stays usable. A load error stops the server at start, with the script's name and line.
+
+**Numbers.** Lua has one number type, a 64-bit float. Every number in an event passes through it, including those in `unmapped`, even if the script does not touch them. Whole numbers come back as integers. Integers above 2^53 (9,007,199,254,740,992) lose precision, and a whole-valued float such as `2.0` comes back as `2`. Fields that hold large IDs should be strings.
 
 **Concurrency.** A script is loaded into one Lua state per CPU, up to 8, so several sources can call it at once. A call takes a free state. Globals a script changes are seen only in that state, so scripts should not count on state between calls.
 
@@ -40,7 +42,9 @@ Status: accepted, 2026-11-28
 
 **如何接入。** `[[scripts]]` 加载脚本。`[[parsers]]` 条目可以把脚本用作解析器（`script = "..."`），也可以指定另一个解析器（`base = "cloudtrail"`）并列出 `transforms`。结果是一个有自己名称的普通解析器。数据源照常用 `parser = "..."` 选择它，因此数据源无需任何改动，`soc-server parser test` 也可以直接测试它。
 
-**沙箱与限制。** 脚本可以使用 Luau 的安全库（`string`、`table`、`math`、`os.time`/`os.date`/`os.clock` 等），以及 `soc.json_decode`、`soc.json_encode` 和 `soc.log`。`require`、`load`、`loadstring`、`getfenv` 和 `setfenv` 已被移除。每次调用有时间限制（`time_ms`，默认 100 毫秒），通过 Luau 的中断机制执行。每个 Lua 状态有内存限制（`memory_mb`，默认 32 MB）。脚本出错、超时或超出内存时，该条记录失败并进入死信队列，与其他解析错误相同，Lua 状态仍可继续使用。加载出错时服务端启动失败，并给出脚本名称和行号。
+**沙箱与限制。** 脚本可以使用 Luau 的安全库（`string`、`table`、`math`、`os.time`/`os.date`/`os.clock` 等），以及 `soc.json_decode`、`soc.json_encode` 和 `soc.log`。`require`、`load`、`loadstring`、`getfenv` 和 `setfenv` 已被移除。每次调用有时间限制（`time_ms`，默认 100 毫秒，最多 1000），通过 Luau 的中断机制执行，字符串匹配等库函数内部也会触发。每个 Lua 状态有内存限制（`memory_mb`，默认 32 MB，最多 256）。调用在数据源的任务中执行，这些上限可以防止单个脚本长时间占用工作线程。脚本出错、超时或超出内存时，该条记录失败并进入死信队列，与其他解析错误相同，Lua 状态仍可继续使用。加载出错时服务端启动失败，并给出脚本名称和行号。
+
+**数字。** Lua 只有一种数字类型，即 64 位浮点数。事件中的每个数字都会经过它，包括 `unmapped` 中的数字，即使脚本没有用到。整数值会转换回整数。大于 2^53（9,007,199,254,740,992）的整数会丢失精度，`2.0` 这样的整数值浮点数会变成 `2`。存放大 ID 的字段应使用字符串。
 
 **并发。** 每个脚本按 CPU 数量加载到多个 Lua 状态中（最多 8 个），因此多个数据源可以同时调用。每次调用使用一个空闲的状态。脚本修改的全局变量只在该状态中可见，因此脚本不应依赖两次调用之间保留的状态。
 
