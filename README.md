@@ -239,7 +239,7 @@ SOC_WEB_TOKEN=... soc-agent check --config soc-agent.toml   # test address, sour
 SOC_WEB_TOKEN=... soc-agent --config soc-agent.toml
 ```
 
-Delivery is at least once: the server answers only after the events are in its write-ahead log, and the agent saves its position only after that answer, so a stopped server or network loses nothing (the agent retries with backoff up to a minute). Rotated files are read to the end before they are let go, files truncated in place are read again from the start, and new files matching a pattern are picked up. On its first start the agent sends only new lines unless `from_beginning = true`. Build it with `cargo build --release -p soc-agent`; `deploy/soc-agent.service` is a systemd unit that runs it as an unprivileged user.
+Delivery is at least once: the server answers only after the events are in its write-ahead log, and the agent saves its position only after that answer, so a stopped server or network loses nothing (the agent retries with backoff up to a minute). A file renamed by log rotation to a name that still matches (`access.log.1`) keeps its position, so nothing is sent twice; files that no longer match are read to the end before they are let go; compressed files and `exclude` patterns are skipped; files truncated in place are read again from the start; new files matching a pattern are picked up. If the server refuses one source (wrong token, unknown name), only that source pauses, with growing waits, and the others go on. The server address must be `https://` unless it is on the same host or `allow_insecure_http = true`. On its first start the agent sends only new lines unless `from_beginning = true`. Build it with `cargo build --release -p soc-agent`; `deploy/soc-agent.service` is a systemd unit that runs it as an unprivileged user.
 
 ### Phase 1 status
 
@@ -458,7 +458,7 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 `soc-agent` 是一个独立的小型程序，部署在需要采集日志的主机上（Linux 和 macOS）。它像 `tail -F` 一样跟踪文件，把新增的行分批发送到服务器的 HTTP 数据源，并记住每个文件读到的位置。每个 `[[inputs]]` 对应一个 HTTP 数据源，由该数据源的解析器（`nginx_access`、`syslog`、`json`、VRL 解析器等）解析这些行；示例见 `config/soc-agent.example.toml`。用 `soc-agent check` 可以测试地址、数据源名称和令牌。
 
-投递语义为至少一次：服务器在事件写入预写日志后才应答，代理收到应答后才保存位置，因此服务器或网络中断都不会丢数据（代理会重试，退避间隔最长一分钟）。轮转后的旧文件会读完再释放，原地截断的文件会从头重新读取，匹配通配符的新文件会被自动发现。首次启动时只发送新行，除非设置 `from_beginning = true`。用 `cargo build --release -p soc-agent` 构建；`deploy/soc-agent.service` 是一个以非特权用户运行它的 systemd 单元。
+投递语义为至少一次：服务器在事件写入预写日志后才应答，代理收到应答后才保存位置，因此服务器或网络中断都不会丢数据（代理会重试，退避间隔最长一分钟）。日志轮转后改名但仍匹配通配符的文件（如 `access.log.1`）会保留读取位置，因此不会重复发送；不再匹配的文件会读完再释放；压缩文件和 `exclude` 中的文件会被跳过；原地截断的文件会从头重新读取；匹配通配符的新文件会被自动发现。如果服务器拒绝某个数据源（令牌错误、名称不存在），只暂停该数据源（等待时间逐步增加），其他数据源照常工作。服务器地址必须使用 `https://`，除非在本机或设置了 `allow_insecure_http = true`。首次启动时只发送新行，除非设置 `from_beginning = true`。用 `cargo build --release -p soc-agent` 构建；`deploy/soc-agent.service` 是一个以非特权用户运行它的 systemd 单元。
 
 ### 第一阶段进度
 

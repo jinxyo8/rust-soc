@@ -94,14 +94,20 @@ fn sent(s: &Server) -> Vec<String> {
         .collect()
 }
 
-/// Polls until nothing is left to send.
+/// Polls until nothing is left to send (three quiet polls in a row).
 async fn drain(a: &mut Agent) {
-    for _ in 0..20 {
+    let mut quiet = 0;
+    for _ in 0..30 {
         if a.poll_once().await.unwrap() == 0 {
-            return;
+            quiet += 1;
+            if quiet == 3 {
+                return;
+            }
+        } else {
+            quiet = 0;
         }
     }
-    panic!("still sending after 20 polls");
+    panic!("still sending after 30 polls");
 }
 
 #[tokio::test]
@@ -255,4 +261,117 @@ fn example_config_parses() {
     let c = Config::from_toml(include_str!("../../../config/soc-agent.example.toml")).unwrap();
     assert_eq!(c.inputs.len(), 2);
     assert_eq!(c.inputs[0].source, "web");
+}
+
+/// The review's case: logrotate naming that still matches `access.log*`,
+/// twice, with compression. Every line is sent exactly once.
+#[tokio::test]
+async fn logrotate_naming_does_not_resend_rotated_files() {
+    let s = Server::default();
+    let url = start(s.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let log = d.join("access.log");
+    let mut a = Agent::new(config(&url, d, true)).unwrap();
+    append(&log, "l1\nl2\n");
+    drain(&mut a).await;
+    // Rotation 1: access.log -> access.log.1, a new access.log. A line
+    // written to the old file just before the rename is not lost either.
+    append(&log, "l3\n");
+    std::fs::rename(&log, d.join("access.log.1")).unwrap();
+    append(&log, "n1\n");
+    drain(&mut a).await;
+    // Rotation 2: .1 is compressed to .2.gz, access.log -> .1, new file.
+    std::fs::write(d.join("access.log.2.gz"), b"\x1f\x8b binary\n").unwrap();
+    std::fs::remove_file(d.join("access.log.1")).unwrap();
+    std::fs::rename(&log, d.join("access.log.1")).unwrap();
+    append(&log, "m1\n");
+    drain(&mut a).await;
+    drain(&mut a).await;
+    let web: Vec<String> = sent(&s)
+        .into_iter()
+        .filter(|l| l.starts_with("web:"))
+        .collect();
+    assert_eq!(web, ["web:l1", "web:l2", "web:l3", "web:n1", "web:m1"]);
+    // A restart remembers the rotated file too.
+    drop(a);
+    let mut a = Agent::new(config(&url, d, true)).unwrap();
+    drain(&mut a).await;
+    assert_eq!(
+        sent(&s).iter().filter(|l| l.starts_with("web:")).count(),
+        5,
+        "{:?}",
+        sent(&s)
+    );
+}
+
+/// The review's case: a refused input (wrong token) does not stop others.
+#[tokio::test]
+async fn a_refused_input_is_paused_and_others_go_on() {
+    let s = Server::default();
+    let url = start(s.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&url, dir.path(), true);
+    cfg.inputs[0].token_env = Some("SOC_AGENT_TEST_TOKEN_UNSET".into());
+    let mut a = Agent::new(cfg).unwrap();
+    append(&dir.path().join("access.log"), "w1\n");
+    append(&dir.path().join("auth.log"), "a1\n");
+    for _ in 0..3 {
+        assert!(
+            a.poll_once().await.is_ok(),
+            "a refused source is not a server outage"
+        );
+    }
+    append(&dir.path().join("auth.log"), "a2\n");
+    a.poll_once().await.unwrap();
+    assert_eq!(sent(&s), ["auth:a1", "auth:a2"]);
+    assert_eq!(
+        a.stats.send_errors, 1,
+        "paused after one 401, not retried every poll"
+    );
+}
+
+#[test]
+fn plain_http_is_only_for_this_host_unless_allowed() {
+    let cfg = |server: &str, allow: bool| {
+        Config::from_toml(&format!(
+            "server = \"{server}\"\nallow_insecure_http = {allow}\n[[inputs]]\nsource = \"a\"\npaths = [\"/x\"]"
+        ))
+    };
+    assert!(
+        cfg("http://soc.example.com", false)
+            .unwrap_err()
+            .to_string()
+            .contains("clear text")
+    );
+    assert!(cfg("http://soc.example.com:8080/", false).is_err());
+    assert!(cfg("http://soc.example.com", true).is_ok());
+    for ok in [
+        "http://127.0.0.1:8080",
+        "http://localhost",
+        "http://[::1]:80",
+        "https://soc.example.com",
+    ] {
+        assert!(cfg(ok, false).is_ok(), "{ok}");
+    }
+    assert!(Config::from_toml("server = \"https://x\"\n[[inputs]]\nsource = \"a\"\npaths = [\"/x\"]\nexclude = [\"[\"]").is_err());
+}
+
+#[tokio::test]
+async fn long_lines_are_cut_and_their_rest_skipped_and_excludes_apply() {
+    let s = Server::default();
+    let url = start(s.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&url, dir.path(), true);
+    cfg.max_line_bytes = 16;
+    cfg.max_bytes = 1024;
+    cfg.inputs[0].exclude = vec!["*.old".into()];
+    let mut a = Agent::new(cfg).unwrap();
+    append(
+        &dir.path().join("access.log"),
+        &format!("{}\nnext\n", "x".repeat(3000)),
+    );
+    append(&dir.path().join("access.log.old"), "excluded\n");
+    drain(&mut a).await;
+    assert_eq!(sent(&s), ["web:xxxxxxxxxxxxxxxx", "web:next"]);
 }

@@ -50,6 +50,10 @@ pub struct Config {
     pub max_line_bytes: usize,
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
+    /// Allow `http://` to a server that is not on this host. Tokens then
+    /// travel in clear text; use only on a network you trust.
+    #[serde(default)]
+    pub allow_insecure_http: bool,
     pub inputs: Vec<Input>,
 }
 
@@ -86,6 +90,30 @@ pub struct Input {
     /// Read files found at first start from the beginning instead of the end.
     #[serde(default)]
     pub from_beginning: bool,
+    /// Paths to leave out, as patterns on the full path or the file name
+    /// (`*.1`, `/var/log/nginx/error*`). Compressed files (`.gz`, `.bz2`,
+    /// `.xz`, `.zst`, `.zip`, `.lz4`) are always left out.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+}
+
+/// Rotated logs that were compressed are never followed.
+const COMPRESSED: &[&str] = &["gz", "bz2", "xz", "zst", "zip", "lz4"];
+
+impl Input {
+    fn excludes(&self, path: &std::path::Path) -> bool {
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| COMPRESSED.contains(&e.to_ascii_lowercase().as_str()))
+        {
+            return true;
+        }
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        self.exclude.iter().any(|p| {
+            glob::Pattern::new(p).is_ok_and(|pat| pat.matches_path(path) || pat.matches(name))
+        })
+    }
 }
 
 impl Config {
@@ -106,6 +134,24 @@ impl Config {
             c.server.starts_with("http://") || c.server.starts_with("https://"),
             "server must start with http:// or https://"
         );
+        for i in &c.inputs {
+            for p in &i.exclude {
+                glob::Pattern::new(p).map_err(|e| anyhow::anyhow!("exclude pattern `{p}`: {e}"))?;
+            }
+        }
+        if let Some(rest) = c.server.strip_prefix("http://") {
+            let host = rest.split(['/', '?']).next().unwrap_or("");
+            let host = host
+                .rsplit_once(':')
+                .filter(|(h, port)| !h.is_empty() && port.chars().all(|c| c.is_ascii_digit()))
+                .map_or(host, |(h, _)| h);
+            let local =
+                matches!(host, "localhost" | "127.0.0.1" | "[::1]") || host.starts_with("127.");
+            anyhow::ensure!(
+                local || c.allow_insecure_http,
+                "server uses http://, so source tokens would travel in clear text; use https://, or set allow_insecure_http = true on a network you trust"
+            );
+        }
         Ok(c)
     }
 }
@@ -142,6 +188,11 @@ struct Tracked {
     /// The bytes just before `read`. If they change, the file was truncated
     /// and written again, even when it grew past the old position.
     mark: Vec<u8>,
+    /// The rest of an over-long line is being skipped up to its newline.
+    skipping: bool,
+    /// When this file was first followed, in polls; breaks ties so a
+    /// rotated file's last lines go before the new file's.
+    since: u64,
 }
 
 /// Bytes kept to recognise the text before the read position.
@@ -188,8 +239,27 @@ pub struct Agent {
     /// Positions from the state file, for files not opened yet.
     saved: HashMap<FileId, Position>,
     first_start: bool,
+    /// Counts files as they are first followed.
+    opened: u64,
+    /// Inputs the server refused (4xx), paused until a time, with the
+    /// current wait.
+    paused: HashMap<usize, (std::time::Instant, Duration)>,
     pub stats: Stats,
 }
+
+/// Why a batch was not stored.
+#[derive(Debug, Clone)]
+struct SendError {
+    /// The server is unreachable or busy (connection error, 5xx, 429):
+    /// stop this poll and back off. Otherwise (other 4xx) only this input
+    /// is paused.
+    transient: bool,
+    message: String,
+}
+
+/// First and longest pause for an input the server refuses.
+const PAUSE_FIRST: Duration = Duration::from_secs(30);
+const PAUSE_MAX: Duration = Duration::from_secs(600);
 
 impl Agent {
     pub fn new(cfg: Config) -> anyhow::Result<Self> {
@@ -225,6 +295,8 @@ impl Agent {
             files: HashMap::new(),
             saved,
             first_start,
+            opened: 0,
+            paused: HashMap::new(),
             stats: Stats::default(),
         })
     }
@@ -242,34 +314,43 @@ impl Agent {
     pub async fn check(&self) -> Vec<(String, Result<(), String>)> {
         let mut out = Vec::new();
         for (i, input) in self.cfg.inputs.iter().enumerate() {
-            out.push((input.source.clone(), self.send(i, "").await));
+            out.push((
+                input.source.clone(),
+                self.send(i, "").await.map_err(|e| e.message),
+            ));
         }
         out
     }
 
-    async fn send(&self, input: usize, body: &str) -> Result<(), String> {
+    async fn send(&self, input: usize, body: &str) -> Result<(), SendError> {
         let mut req = self.http.post(self.url(input)).body(body.to_string());
         if let Some(t) = &self.tokens[input] {
             req = req.bearer_auth(t);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| format!("cannot reach the server: {e}"))?;
+        let resp = req.send().await.map_err(|e| SendError {
+            transient: true,
+            message: format!("cannot reach the server: {e}"),
+        })?;
         let status = resp.status();
         if status.is_success() {
             return Ok(());
         }
         let text = resp.text().await.unwrap_or_default();
-        Err(format!(
-            "server answered {status}: {}",
-            text.chars().take(300).collect::<String>()
-        ))
+        Err(SendError {
+            transient: status.is_server_error() || status.as_u16() == 429,
+            message: format!(
+                "server answered {status}: {}",
+                text.chars().take(300).collect::<String>()
+            ),
+        })
     }
 
-    /// Finds files for every input, opens new ones and marks rotated ones.
+    /// Finds files for every input and opens new ones. A file renamed to a
+    /// name that still matches (logrotate's `access.log.1`) is the same
+    /// file: it keeps its position. A file that no longer matches any
+    /// pattern is read to the end and then let go.
     fn discover(&mut self) {
-        let mut at_path: HashMap<PathBuf, FileId> = HashMap::new();
+        let mut seen: std::collections::HashSet<FileId> = std::collections::HashSet::new();
         for (idx, input) in self.cfg.inputs.iter().enumerate() {
             for pattern in &input.paths {
                 let paths: Vec<PathBuf> = match glob::glob(pattern) {
@@ -280,6 +361,9 @@ impl Agent {
                     }
                 };
                 for path in paths {
+                    if input.excludes(&path) {
+                        continue;
+                    }
                     let Ok(meta) = std::fs::metadata(&path) else {
                         continue;
                     };
@@ -287,8 +371,16 @@ impl Agent {
                         continue;
                     }
                     let id = (meta.dev(), meta.ino());
-                    at_path.insert(path.clone(), id);
-                    if self.files.contains_key(&id) {
+                    // Matched by two patterns or inputs: the first wins.
+                    if !seen.insert(id) {
+                        continue;
+                    }
+                    if let Some(t) = self.files.get_mut(&id) {
+                        if t.path != path {
+                            tracing::info!(from = %t.path.display(), to = %path.display(), "file renamed; still following it");
+                            t.path = path;
+                        }
+                        t.detached = false;
                         continue;
                     }
                     let Ok(file) = File::open(&path) else {
@@ -303,6 +395,7 @@ impl Agent {
                         None => 0,
                     };
                     tracing::info!(path = %path.display(), offset, "following file");
+                    self.opened += 1;
                     self.files.insert(
                         id,
                         Tracked {
@@ -313,15 +406,16 @@ impl Agent {
                             detached: false,
                             input: idx,
                             mark: Vec::new(),
+                            skipping: false,
+                            since: self.opened,
                         },
                     );
                 }
             }
         }
         for (id, t) in self.files.iter_mut() {
-            let here = at_path.get(&t.path) == Some(id);
-            if !here && !t.detached {
-                tracing::info!(path = %t.path.display(), "file rotated or removed; reading it to the end");
+            if !seen.contains(id) && !t.detached {
+                tracing::info!(path = %t.path.display(), "file removed or no longer matches; reading it to the end");
                 t.detached = true;
             }
         }
@@ -334,10 +428,29 @@ impl Agent {
         let mut batches: BTreeMap<usize, Batch> = BTreeMap::new();
         let max_line = self.cfg.max_line_bytes.max(1);
         let (max_lines, max_bytes) = (self.cfg.max_lines.max(1), self.cfg.max_bytes.max(1024));
-        let mut ids: Vec<FileId> = self.files.keys().copied().collect();
-        // Rotated files first, so lines go out in order.
-        ids.sort_by_key(|id| (!self.files[id].detached, self.files[id].path.clone()));
-        for id in ids {
+        let now = std::time::Instant::now();
+        let mut ids: Vec<(bool, std::time::SystemTime, u64, FileId)> = self
+            .files
+            .iter()
+            .filter(|(_, t)| {
+                self.paused
+                    .get(&t.input)
+                    .is_none_or(|(until, _)| now >= *until)
+            })
+            .map(|(id, t)| {
+                let mtime = t
+                    .file
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                (!t.detached, mtime, t.since, *id)
+            })
+            .collect();
+        // Let-go files first, then oldest first (by last write, then by
+        // when followed): a rotated file's last lines go before the new
+        // file's first.
+        ids.sort();
+        for (_, _, _, id) in ids {
             let t = self.files.get_mut(&id).expect("tracked");
             let b = batches.entry(t.input).or_default();
             if b.lines.len() >= max_lines || b.bytes >= max_bytes {
@@ -353,6 +466,7 @@ impl Agent {
                 t.committed = 0;
                 t.read = 0;
                 t.mark.clear();
+                t.skipping = false;
             }
             if len == t.read {
                 continue;
@@ -368,6 +482,16 @@ impl Agent {
             };
             buf.truncate(n);
             let mut consumed = 0usize;
+            if t.skipping {
+                // The rest of a line that was cut: drop it up to its newline.
+                match buf.iter().position(|c| *c == b'\n') {
+                    Some(nl) => {
+                        consumed = nl + 1;
+                        t.skipping = false;
+                    }
+                    None => consumed = n,
+                }
+            }
             while let Some(nl) = buf[consumed..].iter().position(|c| *c == b'\n') {
                 if b.lines.len() >= max_lines {
                     break;
@@ -384,12 +508,14 @@ impl Agent {
                 b.bytes += line.len() + 1;
                 b.lines.push(line);
             }
-            // A line longer than the whole read buffer: send its start.
-            if consumed == 0 && n == room && room >= max_line {
+            // A line longer than the whole read buffer: send its start and
+            // skip the rest up to its newline.
+            if consumed == 0 && n == room && room >= max_line && !t.skipping {
                 let line = String::from_utf8_lossy(&buf[..max_line.min(n)]).into_owned();
                 b.bytes += line.len() + 1;
                 b.lines.push(line);
                 consumed = n;
+                t.skipping = true;
             }
             // A rotated file is not written to any more: its last line may
             // have no newline.
@@ -421,17 +547,32 @@ impl Agent {
         batches
     }
 
-    /// One poll: discover, read, send, commit. Returns lines stored.
+    /// One poll: discover, read, send, commit. Returns lines stored. Fails
+    /// when the server could not be reached; an input the server refuses
+    /// (wrong token, unknown source) is paused on its own and the others go
+    /// on.
     pub async fn poll_once(&mut self) -> anyhow::Result<usize> {
         self.discover();
         let batches = self.collect();
         let mut stored = 0;
-        let mut failed = false;
+        let mut down = false;
         for (input, batch) in batches {
+            // Only skipped bytes (the rest of a long line): nothing to send.
+            if batch.lines.is_empty() {
+                for (id, upto) in &batch.upto {
+                    if let Some(t) = self.files.get_mut(id) {
+                        t.committed = *upto;
+                    }
+                }
+                continue;
+            }
             let mut body = batch.lines.join("\n");
             body.push('\n');
-            let result = if failed {
-                Err("an earlier batch failed".into())
+            let result = if down {
+                Err(SendError {
+                    transient: true,
+                    message: "the server is not reachable".into(),
+                })
             } else {
                 self.send(input, &body).await
             };
@@ -442,33 +583,68 @@ impl Agent {
                             t.committed = *upto;
                         }
                     }
+                    if self.paused.remove(&input).is_some() {
+                        tracing::info!(source = %self.cfg.inputs[input].source, "the server takes this source again");
+                    }
                     stored += batch.lines.len();
                     self.stats.lines_sent += batch.lines.len() as u64;
                     self.stats.batches_sent += 1;
                 }
                 Err(e) => {
-                    if !failed {
-                        tracing::warn!(source = %self.cfg.inputs[input].source, error = %e, "sending failed; will retry");
+                    let source = self.cfg.inputs[input].source.clone();
+                    if e.transient {
+                        if !down {
+                            tracing::warn!(%source, error = %e.message, "sending failed; will retry");
+                            self.stats.send_errors += 1;
+                        }
+                        down = true;
+                    } else {
+                        let wait = self
+                            .paused
+                            .get(&input)
+                            .map_or(PAUSE_FIRST, |(_, w)| (*w * 2).min(PAUSE_MAX));
+                        self.paused
+                            .insert(input, (std::time::Instant::now() + wait, wait));
                         self.stats.send_errors += 1;
+                        tracing::error!(%source, error = %e.message, retry_in_secs = wait.as_secs(),
+                            "the server refused this source; check its name and token. Other sources go on");
                     }
-                    failed = true;
                     // Read again from the last stored position next time.
                     for (id, _) in &batch.upto {
                         if let Some(t) = self.files.get_mut(id) {
                             t.read = t.committed;
                             t.mark.clear();
+                            t.skipping = false;
                         }
                     }
                 }
             }
         }
-        // Let go of rotated files that are done.
-        self.files.retain(|_, t| {
-            let len = t.file.metadata().map(|m| m.len()).unwrap_or(0);
-            !(t.detached && t.committed >= len)
-        });
+        // Let go of files that left every pattern once they are read; keep
+        // their position in case they come back.
+        let done: Vec<FileId> = self
+            .files
+            .iter()
+            .filter(|(_, t)| {
+                t.detached && t.committed >= t.file.metadata().map(|m| m.len()).unwrap_or(0)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in done {
+            if let Some(t) = self.files.remove(&id) {
+                self.saved.insert(
+                    id,
+                    Position {
+                        path: t.path,
+                        dev: id.0,
+                        ino: id.1,
+                        offset: t.committed,
+                    },
+                );
+            }
+        }
         self.save()?;
-        if failed {
+        if down {
             anyhow::bail!("sending failed");
         }
         Ok(stored)
