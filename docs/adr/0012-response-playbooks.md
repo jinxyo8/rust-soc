@@ -19,7 +19,7 @@ A playbook can carry a `when` filter: rule ids, a rule origin prefix such as `si
 - Cases are opened and commented on in the approver's name. A notification's description says which playbook sent it and who approved it.
 - If the server stops mid-run, the run is marked failed on the next start rather than run again, because some steps may already have happened.
 
-**Finishing what was approved.** The steps of an approved run execute in their own task, so a client that disconnects or a proxy that times out cannot cut a run off part-way. The audit record (who approved it, and each step's result) is written when the steps finish, not by the request. A run that is still executing is never pruned. If its record is missing when the steps finish, it is stored again rather than lost.
+**Finishing what was approved.** The steps of an approved run execute in their own task, so a client that disconnects or a proxy that times out cannot cut a run off part-way. The audit log gets two records: `response.approve` (who approved what, with the plan) when the decision is made, before any step runs, and `response.finished` (status and each step's result) when the steps finish, written even if storing the results fails. A crash between the two still leaves the decision on record. A run that is still executing is never pruned. If its record is missing when the steps finish, it is stored again rather than lost.
 
 **Proposals expire.** A run nobody decides on within 7 days is marked `expired`, with that reason, so a noisy rule cannot pile up pending runs without limit.
 
@@ -48,7 +48,7 @@ A playbook can carry a `when` filter: rule ids, a rule origin prefix such as `si
 - 案件以批准人的名义创建和评论；通知的描述会注明来自哪个剧本、由谁批准。
 - 如果服务器在运行过程中停止，下次启动时该运行会被标记为失败，而不会再次执行，因为部分步骤可能已经完成。
 
-**执行完已批准的运行。** 已批准运行的步骤在独立的任务中执行，因此客户端断开或代理超时都不会让运行中途停止。审计记录（批准人以及每一步的结果）在步骤完成时写入，而不是由请求写入。仍在执行的运行绝不会被清理；如果步骤完成时找不到其记录，会重新保存而不会丢失。
+**执行完已批准的运行。** 已批准运行的步骤在独立的任务中执行，因此客户端断开或代理超时都不会让运行中途停止。审计日志有两条记录：做出决定时、任何步骤执行之前写入 `response.approve`（谁批准了什么，以及执行计划）；步骤完成时写入 `response.finished`（状态和每一步的结果），即使保存结果失败也会写入。即使两者之间发生崩溃，批准决定也已留档。仍在执行的运行绝不会被清理；如果步骤完成时找不到其记录，会重新保存而不会丢失。
 
 **提议会过期。** 7 天内无人处理的运行会被标记为 `expired` 并注明原因，因此噪声较大的规则不会无限累积待批准的运行。
 

@@ -36,6 +36,9 @@ pub enum RespondError {
     Conflict(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    /// Something went wrong inside the responder, not with the request.
+    #[error("{0}")]
+    Internal(String),
 }
 
 pub type Result<T> = std::result::Result<T, RespondError>;
@@ -201,13 +204,15 @@ pub struct Responder {
     origins: OriginLookup,
     db: JsonFile<Db>,
     retry: RetryPolicy,
+    /// Called when a run is approved, before its steps run.
+    approved: RunHook,
     /// Called once when an approved run has finished, for the audit log.
-    finished: FinishedHook,
+    finished: RunHook,
     /// Pending runs older than this expire.
     pending_ttl: chrono::Duration,
 }
 
-type FinishedHook = Arc<dyn Fn(&Run) + Send + Sync>;
+type RunHook = Arc<dyn Fn(&Run) + Send + Sync>;
 
 /// Pending runs expire after this long by default.
 pub const DEFAULT_PENDING_DAYS: i64 = 7;
@@ -267,6 +272,7 @@ impl Responder {
             origins: Arc::new(|_| None),
             db,
             retry: RetryPolicy::default(),
+            approved: Arc::new(|_| {}),
             finished: Arc::new(|_| {}),
             pending_ttl: chrono::Duration::days(DEFAULT_PENDING_DAYS),
         })
@@ -278,6 +284,13 @@ impl Responder {
         f: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
     ) -> Self {
         self.origins = Arc::new(f);
+        self
+    }
+
+    /// Called when an analyst approves a run, before any step runs, so the
+    /// decision is on record even if the server stops part-way.
+    pub fn on_approved(mut self, f: impl Fn(&Run) + Send + Sync + 'static) -> Self {
+        self.approved = Arc::new(f);
         self
     }
 
@@ -513,13 +526,14 @@ impl Responder {
             r.decided = Some(Utc::now());
             Ok(r.clone())
         })??;
+        (self.approved)(&run);
         // The steps run in their own task, so they finish and are recorded
         // even if the caller (an HTTP request) goes away part-way.
         let me = self.clone();
         let by = by.to_string();
         tokio::spawn(async move { me.finish(run, &by).await })
             .await
-            .map_err(|e| RespondError::Invalid(format!("the response task stopped: {e}")))?
+            .map_err(|e| RespondError::Internal(format!("the response task stopped: {e}")))?
     }
 
     async fn finish(&self, run: Run, by: &str) -> Result<Run> {
@@ -534,21 +548,23 @@ impl Responder {
                 Ok(entry) => self.execute(p, &entry.alert, by).await,
             },
         };
-        let done = self.record(run, results)?;
+        let done = completed(run, results);
+        let stored = self.store(&done);
+        // The steps have run: audit them even if storing the results failed.
         (self.finished)(&done);
-        Ok(done)
+        stored.map(|_| done)
     }
 
     /// Stores a finished run's results. A run that is no longer in the list
     /// is put back rather than lost.
-    fn record(&self, mut run: Run, results: Vec<StepResult>) -> Result<Run> {
-        let ok = results.iter().all(|r| r.ok);
-        run.status = if ok {
-            RunStatus::Done
-        } else {
-            RunStatus::Failed
-        };
-        run.results = results;
+    #[cfg(test)]
+    fn record(&self, run: Run, results: Vec<StepResult>) -> Result<Run> {
+        let done = completed(run, results);
+        self.store(&done)?;
+        Ok(done)
+    }
+
+    fn store(&self, run: &Run) -> Result<()> {
         self.db.update(|db| {
             match db.runs.iter_mut().find(|r| r.id == run.id) {
                 Some(r) => {
@@ -559,7 +575,7 @@ impl Responder {
             }
             Ok::<_, RespondError>(())
         })??;
-        Ok(run)
+        Ok(())
     }
 
     /// Pending runs nobody decided on in time expire.
@@ -675,6 +691,17 @@ impl Responder {
             }
         }
     }
+}
+
+/// A run with its step results and final status.
+fn completed(mut run: Run, results: Vec<StepResult>) -> Run {
+    run.status = if results.iter().all(|r| r.ok) {
+        RunStatus::Done
+    } else {
+        RunStatus::Failed
+    };
+    run.results = results;
+    run
 }
 
 fn result(step: &str, ok: bool, detail: String) -> StepResult {

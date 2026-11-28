@@ -439,3 +439,76 @@ fn undecided_proposals_expire() {
     assert_eq!(got.reason.as_deref(), Some("not decided within 7 days"));
     assert_eq!(r.pending_count(), 0);
 }
+
+/// A channel whose send breaks the state file's next write, so the step
+/// succeeds and storing its result fails.
+struct BreaksStorage {
+    blocker: std::path::PathBuf,
+    rec: Arc<Recorder>,
+}
+
+#[async_trait]
+impl Notifier for BreaksStorage {
+    fn name(&self) -> &str {
+        "soc-webhook"
+    }
+    fn kind(&self) -> &'static str {
+        "webhook"
+    }
+    async fn send(&self, a: &Alert) -> std::result::Result<(), NotifyError> {
+        std::fs::create_dir_all(&self.blocker).unwrap();
+        self.rec.send(a).await
+    }
+}
+
+#[tokio::test]
+async fn approval_and_finish_are_both_audited_even_if_storing_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = AlertHistory::in_memory();
+    history
+        .append(&alert("a1", "Root", Severity::High, 0))
+        .unwrap();
+    let rec = Arc::new(Recorder::default());
+    let mut channels = Channels::default();
+    // The temp file's path becomes a directory, so the write fails.
+    channels.insert(Arc::new(BreaksStorage {
+        blocker: dir.path().join("responses.tmp"),
+        rec: rec.clone(),
+    }));
+    let log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let r = Responder::new(
+        playbooks(),
+        channels,
+        CaseService::in_memory(history.clone()),
+        history,
+        Some(dir.path()),
+    )
+    .unwrap()
+    .on_approved({
+        let log = log.clone();
+        move |run| {
+            log.lock().unwrap().push(format!(
+                "approved {:?} by {}",
+                run.status,
+                run.decided_by.as_deref().unwrap_or("")
+            ))
+        }
+    })
+    .on_finished({
+        let log = log.clone();
+        move |run| {
+            log.lock()
+                .unwrap()
+                .push(format!("finished {:?} {}", run.status, run.results.len()))
+        }
+    });
+    let run = r.propose("a1", "manual-notify", "ann").unwrap();
+    let out = r.approve(&run.id, "bo").await;
+    assert!(out.is_err(), "storing the result failed");
+    assert_eq!(rec.sent.lock().unwrap().len(), 1, "the step ran");
+    assert_eq!(
+        *log.lock().unwrap(),
+        ["approved Running by bo", "finished Done 1"],
+        "both on record, in order"
+    );
+}

@@ -28,7 +28,7 @@ impl From<RespondError> for ApiError {
             RespondError::Invalid(_) => StatusCode::BAD_REQUEST,
             RespondError::NotFound(_) => StatusCode::NOT_FOUND,
             RespondError::Conflict(_) => StatusCode::CONFLICT,
-            RespondError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            RespondError::Io(_) | RespondError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         ApiError(status, e.to_string())
     }
