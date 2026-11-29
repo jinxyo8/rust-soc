@@ -107,7 +107,10 @@ api DELETE "/alerts/rules/$rid" >/dev/null || true
 echo "case $case_id opened and closed"
 
 step "search page"
-curl -sf "$URL/" | grep -q "Source / 源代码" || fail "the search page did not load"
+# Read the whole page first: `curl | grep -q` fails under pipefail when grep
+# stops at the first match and curl cannot write the rest (exit 23).
+page=$(curl -sf "$URL/") || fail "the search page did not load"
+grep -q "Source / 源代码" <<<"$page" || fail "the search page has no source link"
 echo "loads"
 
 printf '\nSMOKE TEST PASSED / 冒烟测试通过 (%s)\n' "$RUN"
