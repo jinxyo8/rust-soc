@@ -28,6 +28,8 @@ encoding.codec = "json"
 framing.method = "newline_delimited"
 batch.max_events = 1000
 request.retry_attempts = 1000000
-# The source's token or the API token / 数据源令牌或 API 令牌
+# The HTTP source's own token (token_secret), so this host can only push.
+# The API token works too but has admin rights; keep it for quick tests.
+# HTTP 数据源自己的令牌（token_secret），这样该主机只能推送数据。API 令牌也可用，但拥有管理员权限，仅用于快速测试。
 auth.strategy = "bearer"
 auth.token = "${SOC_INGEST_TOKEN}"

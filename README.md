@@ -61,7 +61,7 @@ docker compose up -d
 open http://localhost:8080          # sign in, then set up multi-factor sign-in
 ```
 
-To check that an installation works end to end, run `scripts/smoke.sh` against it (it needs `curl`, `jq` and `python3`; the variables are at its top). It sends syslog and HTTP events, searches them with SQL, pipes and Discover, waits for an alert rule to fire, and opens and closes a case. CI runs it on every change against a freshly built server, and runs this Docker quick start the same way.
+To check that an installation works end to end, run `scripts/smoke.sh` against it (it needs `curl`, `jq` and `python3`; the variables are at its top). It sends syslog and HTTP events, searches them with SQL, pipes and Discover, waits for an alert rule to fire, and opens and closes a case. CI runs it on every change against a freshly built server, and runs this Docker quick start the same way when the Docker files change and once a week.
 
 Release builds: each [release](https://github.com/jinxyo8/rust-soc/releases) has archives of `soc-server` and `soc-agent` for Linux (x86_64, arm64), `soc-agent` for macOS (arm64), and a `SHA256SUMS` file. The container image is `ghcr.io/jinxyo8/rust-soc`. Changes between versions are in [CHANGELOG.md](CHANGELOG.md).
 
@@ -256,7 +256,7 @@ The query bar takes a KQL-style language: `field:value` (case-insensitive, `*` w
 
 ### Collection agent
 
-`soc-agent` is a small separate binary for the hosts whose logs you want (Linux and macOS). It follows files like `tail -F`, sends new lines in batches to the server's HTTP sources, and remembers how far it got in each file. Each `[[inputs]]` goes to one HTTP source, whose parser (`nginx_access`, `syslog`, `json`, a VRL parser, ...) reads the lines; see `config/soc-agent.example.toml`. HTTP sources take events only with a token: the source's own (`token_secret`) or the API token. A source without one accepts nothing unless the server is fully open (no users, no API token) or the source sets `allow_anonymous = true`.
+`soc-agent` is a small separate binary for the hosts whose logs you want (Linux and macOS). It follows files like `tail -F`, sends new lines in batches to the server's HTTP sources, and remembers how far it got in each file. Each `[[inputs]]` goes to one HTTP source, whose parser (`nginx_access`, `syslog`, `json`, a VRL parser, ...) reads the lines; see `config/soc-agent.example.toml`. HTTP sources take events only with a token: the source's own (`token_secret`) or the API token. Give agents and forwarders the source's own token, which can only push; the API token has admin rights on the whole API, so keep it for quick tests. A source without one accepts nothing unless the server is fully open (no users, no API token) or the source sets `allow_anonymous = true`.
 
 ```sh
 SOC_WEB_TOKEN=... soc-agent check --config soc-agent.toml   # test address, source names and tokens
@@ -402,7 +402,7 @@ docker compose up -d
 open http://localhost:8080          # 登录后设置多因素登录
 ```
 
-要检查一个部署能否端到端运行，可对其运行 `scripts/smoke.sh`（需要 `curl`、`jq` 和 `python3`；变量见脚本开头）。它会发送 syslog 和 HTTP 事件，用 SQL、管道和浏览页面搜索，等待告警规则触发，并创建和关闭一个案件。CI 在每次修改时都会对新构建的服务端运行它，并以同样方式运行本 Docker 快速开始流程。
+要检查一个部署能否端到端运行，可对其运行 `scripts/smoke.sh`（需要 `curl`、`jq` 和 `python3`；变量见脚本开头）。它会发送 syslog 和 HTTP 事件，用 SQL、管道和浏览页面搜索，等待告警规则触发，并创建和关闭一个案件。CI 在每次修改时都会对新构建的服务端运行它；Docker 相关文件变化时以及每周一次，还会以同样方式运行本 Docker 快速开始流程。
 
 发布版本：每个[发布](https://github.com/jinxyo8/rust-soc/releases)都包含 Linux（x86_64、arm64）的 `soc-server` 和 `soc-agent`、macOS（arm64）的 `soc-agent`，以及 `SHA256SUMS` 文件。容器镜像为 `ghcr.io/jinxyo8/rust-soc`。各版本的变化见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -520,7 +520,7 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 ### 采集代理
 
-`soc-agent` 是一个独立的小型程序，部署在需要采集日志的主机上（Linux 和 macOS）。它像 `tail -F` 一样跟踪文件，把新增的行分批发送到服务器的 HTTP 数据源，并记住每个文件读到的位置。每个 `[[inputs]]` 对应一个 HTTP 数据源，由该数据源的解析器（`nginx_access`、`syslog`、`json`、VRL 解析器等）解析这些行；示例见 `config/soc-agent.example.toml`。HTTP 数据源只接受带令牌的数据：数据源自己的令牌（`token_secret`）或 API 令牌。没有令牌的数据源不接受任何数据，除非服务器完全开放（无用户、无 API 令牌）或该数据源设置了 `allow_anonymous = true`。用 `soc-agent check` 可以测试地址、数据源名称和令牌。
+`soc-agent` 是一个独立的小型程序，部署在需要采集日志的主机上（Linux 和 macOS）。它像 `tail -F` 一样跟踪文件，把新增的行分批发送到服务器的 HTTP 数据源，并记住每个文件读到的位置。每个 `[[inputs]]` 对应一个 HTTP 数据源，由该数据源的解析器（`nginx_access`、`syslog`、`json`、VRL 解析器等）解析这些行；示例见 `config/soc-agent.example.toml`。HTTP 数据源只接受带令牌的数据：数据源自己的令牌（`token_secret`）或 API 令牌。请给采集代理和转发程序使用数据源自己的令牌，它只能推送数据；API 令牌对整个 API 拥有管理员权限，仅用于快速测试。没有令牌的数据源不接受任何数据，除非服务器完全开放（无用户、无 API 令牌）或该数据源设置了 `allow_anonymous = true`。用 `soc-agent check` 可以测试地址、数据源名称和令牌。
 
 投递语义为至少一次：服务器在事件写入预写日志后才应答，代理收到应答后才保存位置，因此服务器或网络中断都不会丢数据（代理会重试，退避间隔最长一分钟）。日志轮转后改名但仍匹配通配符的文件（如 `access.log.1`）会保留读取位置，因此不会重复发送；不再匹配的文件会读完再释放；压缩文件和 `exclude` 中的文件会被跳过；原地截断的文件会从头重新读取；匹配通配符的新文件会被自动发现。如果服务器拒绝某个数据源（令牌错误、名称不存在），只暂停该数据源（等待时间逐步增加），其他数据源照常工作。服务器地址必须使用 `https://`，除非在本机或设置了 `allow_insecure_http = true`。首次启动时只发送新行，除非设置 `from_beginning = true`。用 `cargo build --release -p soc-agent` 构建；`deploy/soc-agent.service` 是一个以非特权用户运行它的 systemd 单元。
 

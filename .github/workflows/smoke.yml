@@ -3,10 +3,23 @@
 # scripts/smoke.sh against it.
 # 按 README 的 Docker 快速开始实际运行一遍：构建镜像、创建第一个管理员、用 docker compose
 # 启动 GreptimeDB 和 rust-soc，然后对其运行 scripts/smoke.sh。
+# The image build takes about half an hour without a cache, and Actions
+# minutes count on a private repository, so it runs when the Docker files
+# change, once a week, and on demand. CI runs the same smoke test on every
+# change against a server built without Docker.
+# 无缓存时镜像构建约需半小时，私有仓库的 Actions 分钟数会被计费，因此只在 Docker 相关文件变化时、
+# 每周一次以及手动触发时运行。CI 会在每次修改时对不经 Docker 构建的服务端运行同样的冒烟测试。
 name: Docker smoke test
 on:
   push:
     branches: [main]
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - docker-compose.yml
+      - config/soc.docker.toml
+      - scripts/smoke.sh
+      - .github/workflows/smoke.yml
   pull_request:
     paths:
       - Dockerfile
@@ -15,6 +28,8 @@ on:
       - config/soc.docker.toml
       - scripts/smoke.sh
       - .github/workflows/smoke.yml
+  schedule:
+    - cron: "17 3 * * 1"   # Mondays 03:17 UTC
   workflow_dispatch:
 permissions:
   contents: read

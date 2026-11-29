@@ -52,11 +52,12 @@ protocol = "udp"
 name = "http_json"
 type = "http"            # POST /api/v1/ingest/http_json
 # Senders authenticate with Authorization: Bearer <token>: this source's own
-# token (token_secret names a stored secret) or the API token. Without either,
+# token (token_secret names a stored secret; give this to forwarders, as it
+# can only push) or the API token (admin rights; for quick tests). Without either,
 # nothing is accepted, unless the server is fully open (no users, no API
 # token) or allow_anonymous = true (only on a network you trust).
-# 发送方使用 Authorization: Bearer <令牌>：本数据源自己的令牌（token_secret 为已存储密钥的名称）
-# 或 API 令牌。两者都没有时不接受任何数据，除非服务器完全开放（无用户、无 API 令牌）
+# 发送方使用 Authorization: Bearer <令牌>：本数据源自己的令牌（token_secret 为已存储密钥的名称；
+# 应交给转发程序，它只能推送数据）或 API 令牌（拥有管理员权限，仅用于快速测试）。两者都没有时不接受任何数据，除非服务器完全开放（无用户、无 API 令牌）
 # 或设置 allow_anonymous = true（仅限可信网络）。
 # token_secret = "SOC_HTTP_JSON_TOKEN"
 # allow_anonymous = false
