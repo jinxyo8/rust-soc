@@ -482,6 +482,15 @@ fn status_is_the_http_code_only_with_a_number() {
     assert!(sql("status=Fail*").contains("lower(\"status\") LIKE"));
     assert!(sql("* | stats count by status").starts_with("SELECT \"status\", count(*)"));
     assert!(sql("* | stats count by status").ends_with("GROUP BY \"status\" ORDER BY \"status\""));
+    // The same rule in `where` (review of #43).
+    assert!(sql("* | where status>=400").contains("WHERE \"http_response_code\" >= 400"));
+    assert!(sql("* | where 500 <= status").contains("500 <= \"http_response_code\""));
+    assert!(sql("* | where status IN (404, 500)").contains("\"http_response_code\" IN (404, 500)"));
+    assert!(
+        sql("* | where status BETWEEN 400 AND 499")
+            .contains("\"http_response_code\" BETWEEN 400 AND 499")
+    );
+    assert!(sql("* | where status = 'Failure'").contains("WHERE \"status\" = 'Failure'"));
     let k = kql("status:Failure and status >= 500").unwrap();
     assert!(
         k.contains("lower(\"status\") = 'failure'") && k.contains("\"http_response_code\" >= 500"),

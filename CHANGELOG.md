@@ -6,36 +6,44 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 ## [0.1.0] - unreleased
 
-The first public release. / 首个公开版本。
+The first release. / 首个版本。
 
 ### Added
 
 - **Ingest and storage:** syslog (UDP/TCP), HTTP, object-storage (S3 / GCS, with SQS / Pub/Sub notifications) and Microsoft 365 (Office 365 Management Activity API) sources; VRL and built-in parsers; an OCSF-oriented event model; a write-ahead log with crash recovery; GreptimeDB and local Parquet storage.
 - **Search:** guarded read-only SQL, a piped Splunk-style language, a KQL-style Discover page with filters and a histogram, charts, saved searches, and AI ask mode (question to SQL, with field masking).
-- **Detection:** scheduled-query alert rules with signed webhook and email delivery; a Sigma engine with logsource mappings and a bundled cloud content pack (17 rules).
+- **Detection:** scheduled-query alert rules with signed webhook and email delivery; a Sigma engine with logsource mappings and two bundled content packs, tested on sample logs: cloud (17 rules: AWS CloudTrail, GCP audit, Microsoft 365, web access logs) and Linux (5 rules on syslog auth messages).
 - **Triage and response:** alert triage (status, assignee, disposition, notes), cases with a timeline, dashboards, an AI investigation agent that only reads and reports, and response playbooks that run only after an analyst approves.
 - **Collection agent:** `soc-agent` follows log files (rotation- and truncation-safe, at-least-once delivery) and sends them to HTTP sources.
 - **Add-ons:** Lua (Luau) scripts run inside the server in a sandbox, with a time and memory limit per call, as parsers or as transforms after any parser; external programs in any language (Python first) run as playbook steps after approval, with the alert on stdin, an empty environment apart from named secrets, and a timeout.
 - **Accounts and secrets:** local accounts with Argon2id passwords, TOTP multi-factor sign-in, recovery codes and roles; an encrypted secret store; an append-only audit log.
 - The search page links to this server's source code, as the AGPL asks of network services.
+- On start, the GreptimeDB store creates its database if missing and adds columns an older events table lacks; health reports `degraded`, with the reasons, while the store refuses writes or enabled rules fail.
+- `scripts/smoke.sh` checks a running installation end to end; CI runs it on every change and runs the Docker quick start the same way.
 - Release archives and the container image include `THIRD-PARTY-LICENSES.md`: the license notices of the Rust dependencies compiled into the binaries.
 
 ### Upgrade notes
 
 - Audit log, response playbooks: `response.approve` records the approval and its plan; the outcome of the steps (`status`, `results`) is in a separate `response.finished` record. Searches or exports that read step results from `response.approve` should read `response.finished` instead.
+- HTTP sources need a token: the source's own (`token_secret`) or the API token. Senders that pushed to a source without a token must now send the API token, unless the source sets `allow_anonymous = true`. A server with no users and no API token stays open.
+- Search: `status` compared with a number is the HTTP status code (`status>=400`, also in `| where`); otherwise it is the event's own `status` column (`status=Failure`, `stats by status`).
 
 ### 新增
 
 - **采集与存储：** syslog（UDP/TCP）、HTTP、对象存储（S3 / GCS，支持 SQS / Pub/Sub 通知）和 Microsoft 365（Office 365 管理活动 API）数据源；VRL 和内置解析器；面向 OCSF 的事件模型；可从崩溃中恢复的预写日志；GreptimeDB 和本地 Parquet 存储。
 - **搜索：** 受保护的只读 SQL、Splunk 风格的管道语言、带筛选器和直方图的 KQL 风格浏览页面、图表、已保存的搜索，以及 AI 提问模式（问题转 SQL，支持字段遮蔽）。
-- **检测：** 定时查询告警规则，支持签名 webhook 和邮件通知；Sigma 引擎，带日志源映射和内置的云安全规则包（17 条规则）。
+- **检测：** 定时查询告警规则，支持签名 webhook 和邮件通知；Sigma 引擎，带日志源映射和两个已用样例日志测试的内置规则包：云安全（17 条规则：AWS CloudTrail、GCP 审计日志、Microsoft 365、Web 访问日志）和 Linux（5 条基于 syslog 认证消息的规则）。
 - **分诊与响应：** 告警分诊（状态、负责人、处置结论、备注）、带时间线的案件、仪表盘、只读取和报告的 AI 调查代理，以及只有分析师批准后才执行的响应剧本。
 - **采集代理：** `soc-agent` 跟踪日志文件（能正确处理轮转和截断，至少一次投递），并发送到 HTTP 数据源。
 - **附加组件：** Lua（Luau）脚本在服务端内的沙箱中运行，每次调用有时间和内存限制，可用作解析器，或在任意解析器之后作为转换；任何语言（首先是 Python）编写的外部程序可在批准后作为剧本步骤运行，告警通过 stdin 传入，除指定密钥外环境变量为空，并有超时限制。
 - **账号与密钥：** 本地账号，支持 Argon2id 密码、TOTP 多因素登录、恢复码和角色；加密的密钥存储；只追加的审计日志。
 - 搜索页面带有指向本服务源代码的链接，这是 AGPL 对网络服务的要求。
+- 启动时，GreptimeDB 存储会在数据库不存在时创建它，并为旧版 events 表补上缺少的列；当存储拒绝写入或已启用的规则失败时，健康状态为 `degraded` 并给出原因。
+- `scripts/smoke.sh` 可端到端检查一个正在运行的部署；CI 在每次修改时运行它，并以同样方式运行 Docker 快速开始流程。
 - 发布包和容器镜像包含 `THIRD-PARTY-LICENSES.md`：编译进程序的 Rust 依赖的许可声明。
 
 ### 升级说明
 
 - 审计日志，响应剧本：`response.approve` 记录批准及执行计划；各步骤的结果（`status`、`results`）在单独的 `response.finished` 记录中。从 `response.approve` 读取步骤结果的搜索或导出应改为读取 `response.finished`。
+- HTTP 数据源需要令牌：数据源自己的令牌（`token_secret`）或 API 令牌。之前向没有令牌的数据源推送数据的发送方，现在必须发送 API 令牌，除非该数据源设置了 `allow_anonymous = true`。没有用户也没有 API 令牌的服务器保持开放。
+- 搜索：`status` 与数字比较时表示 HTTP 状态码（`status>=400`，`| where` 中也一样）；否则表示事件自身的 `status` 列（`status=Failure`、`stats by status`）。

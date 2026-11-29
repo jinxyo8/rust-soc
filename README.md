@@ -197,7 +197,7 @@ sourcetype=nginx:access status>=400 | top limit=5 src
 "failed password" earliest=-1h | timechart span=5m count by host
 ```
 
-Before the first `|`: `field=value` (case-insensitive; `*` wildcards; `field=*` means the field is present), `!=`, `<`, `>`, `<=`, `>=`, bare words and "quoted phrases" (full-text on the message), `AND`, `OR`, `NOT`, parentheses, and the time range with `earliest=-24h` / `latest=-1h` (`s`, `m`, `h`, `d`, `w`, `now` or an ISO timestamp; default the last 24 hours). Field names are the event columns, plus short names: `sourcetype`, `source`, `user`, `src`/`src_ip`, `dest`/`dest_ip`, `src_port`, `dest_port`, `host`, `status`, `uri`/`url`, `method`, `user_agent`, `_time`, `_raw`. `status` compared with a number is the HTTP status code (`status>=400`); otherwise it is the event's own status (`status=Failure`), as it is in `stats ... by status`.
+Before the first `|`: `field=value` (case-insensitive; `*` wildcards; `field=*` means the field is present), `!=`, `<`, `>`, `<=`, `>=`, bare words and "quoted phrases" (full-text on the message), `AND`, `OR`, `NOT`, parentheses, and the time range with `earliest=-24h` / `latest=-1h` (`s`, `m`, `h`, `d`, `w`, `now` or an ISO timestamp; default the last 24 hours). Field names are the event columns, plus short names: `sourcetype`, `source`, `user`, `src`/`src_ip`, `dest`/`dest_ip`, `src_port`, `dest_port`, `host`, `status`, `uri`/`url`, `method`, `user_agent`, `_time`, `_raw`. `status` compared with a number is the HTTP status code (`status>=400`, also in `| where`); otherwise it is the event's own status (`status=Failure`), as it is in `stats ... by status`.
 
 Commands: `where <SQL expression>`, `eval name = <SQL expression>, ...`, `stats count, count(f), dc(f), sum/avg/min/max(f) [as name] ... [by f, ...]`, `timechart [span=1h] <aggs> [by f]`, `top [limit=N] f`, `rare`, `sort [N] -f, +g`, `head [N]`, `fields [-] f, ...`, `table f, ...`, `rename f as g, ...`, `dedup [N] f, ...`. In `where` and `eval`, use event column names (`actor_user_name`, not `user`, which SQL reads as a keyword).
 
@@ -486,7 +486,7 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 除 SQL 外，搜索页面还提供 **Pipe（管道）** 模式，语法类似 Splunk 的 SPL（示例见英文部分）。
 
-第一个 `|` 之前：`field=value`（不区分大小写；支持 `*` 通配符；`field=*` 表示该字段存在）、`!=`、`<`、`>`、`<=`、`>=`、单词和 "带引号的短语"（对消息做全文搜索）、`AND`、`OR`、`NOT`、括号，以及用 `earliest=-24h` / `latest=-1h` 指定的时间范围（`s`、`m`、`h`、`d`、`w`、`now` 或 ISO 时间戳；默认最近 24 小时）。字段名为事件列名，另有简称：`sourcetype`、`source`、`user`、`src`/`src_ip`、`dest`/`dest_ip`、`src_port`、`dest_port`、`host`、`status`、`uri`/`url`、`method`、`user_agent`、`_time`、`_raw`。`status` 与数字比较时表示 HTTP 状态码（`status>=400`）；否则表示事件自身的状态（`status=Failure`），`stats ... by status` 中也是如此。
+第一个 `|` 之前：`field=value`（不区分大小写；支持 `*` 通配符；`field=*` 表示该字段存在）、`!=`、`<`、`>`、`<=`、`>=`、单词和 "带引号的短语"（对消息做全文搜索）、`AND`、`OR`、`NOT`、括号，以及用 `earliest=-24h` / `latest=-1h` 指定的时间范围（`s`、`m`、`h`、`d`、`w`、`now` 或 ISO 时间戳；默认最近 24 小时）。字段名为事件列名，另有简称：`sourcetype`、`source`、`user`、`src`/`src_ip`、`dest`/`dest_ip`、`src_port`、`dest_port`、`host`、`status`、`uri`/`url`、`method`、`user_agent`、`_time`、`_raw`。`status` 与数字比较时表示 HTTP 状态码（`status>=400`，`| where` 中也一样）；否则表示事件自身的状态（`status=Failure`），`stats ... by status` 中也是如此。
 
 命令：`where <SQL 表达式>`、`eval 名称 = <SQL 表达式>, ...`、`stats count, count(f), dc(f), sum/avg/min/max(f) [as 名称] ... [by f, ...]`、`timechart [span=1h] <聚合> [by f]`、`top [limit=N] f`、`rare`、`sort [N] -f, +g`、`head [N]`、`fields [-] f, ...`、`table f, ...`、`rename f as g, ...`、`dedup [N] f, ...`。在 `where` 和 `eval` 中请使用事件列名（如 `actor_user_name`，不要用 `user`，SQL 会将其识别为关键字）。
 
