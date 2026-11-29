@@ -4,7 +4,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。1.0 之前，次版本号的升级可能改变 API、配置或存储格式，这类变化会列在"升级说明"中。
 
-## [0.1.0] - 2026-11-29
+## [0.1.0] - unreleased
 
 The first public release. / 首个公开版本。
 
