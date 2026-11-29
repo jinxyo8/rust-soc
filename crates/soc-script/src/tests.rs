@@ -289,13 +289,29 @@ fn bundled_example_scripts_work() {
     assert_eq!(e.src_endpoint_ip.as_deref(), Some("203.0.113.7"));
     assert_eq!(e.time.to_rfc3339(), "2026-11-28T10:00:00+00:00");
     assert!(kv.parse("s", "action=logout user=root").unwrap().is_empty());
-    // Linear on long input: 64 KB of letters with no "=" is dropped within
-    // the 100 ms limit (it fails with "time limit" otherwise), and a long
-    // line still parses.
-    assert!(kv.parse("s", &"a".repeat(64 * 1024)).unwrap().is_empty());
+    // Linear on long input: 64 KB of letters with no "=" is dropped, and a
+    // long line still parses. The old single-pattern script took over 30 s
+    // on this (debug build) and the current one about 15 ms, so a 5 s limit
+    // catches a regression without depending on how busy the machine is.
+    let roomy = LuaParser::new(
+        Script::load(
+            "kv_auth",
+            include_str!("../../../content/scripts/kv_auth.lua"),
+            Limits {
+                time: Duration::from_secs(5),
+                ..Limits::default()
+            },
+        )
+        .unwrap(),
+        None,
+    )
+    .unwrap();
+    assert!(roomy.parse("s", &"a".repeat(64 * 1024)).unwrap().is_empty());
     let long = format!("{} action=login result=ok user=ann", "x".repeat(64 * 1024));
     assert_eq!(
-        kv.parse("s", &long).unwrap()[0].actor_user_name.as_deref(),
+        roomy.parse("s", &long).unwrap()[0]
+            .actor_user_name
+            .as_deref(),
         Some("ann")
     );
 
