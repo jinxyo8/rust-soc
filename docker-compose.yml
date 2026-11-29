@@ -8,6 +8,7 @@ services:
 
   soc:
     build: .
+    image: rust-soc:local
     depends_on:
       - greptimedb
     environment:
