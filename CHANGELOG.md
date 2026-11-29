@@ -4,7 +4,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。1.0 之前，次版本号的升级可能改变 API、配置或存储格式，这类变化会列在"升级说明"中。
 
-## [0.1.0] - unreleased
+## [0.1.0] - 2026-11-29
 
 The first release. / 首个版本。
 
@@ -47,3 +47,5 @@ The first release. / 首个版本。
 - 审计日志，响应剧本：`response.approve` 记录批准及执行计划；各步骤的结果（`status`、`results`）在单独的 `response.finished` 记录中。从 `response.approve` 读取步骤结果的搜索或导出应改为读取 `response.finished`。
 - HTTP 数据源需要令牌：数据源自己的令牌（`token_secret`）或 API 令牌。之前向没有令牌的数据源推送数据的发送方，现在必须发送 API 令牌，除非该数据源设置了 `allow_anonymous = true`。没有用户也没有 API 令牌的服务器保持开放。
 - 搜索：`status` 与数字比较时表示 HTTP 状态码（`status>=400`，`| where` 中也一样）；否则表示事件自身的 `status` 列（`status=Failure`、`stats by status`）。
+
+[0.1.0]: https://github.com/jinxyo8/rust-soc/releases/tag/v0.1.0
