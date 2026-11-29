@@ -254,7 +254,7 @@ The query bar takes a KQL-style language: `field:value` (case-insensitive, `*` w
 
 ### Collection agent
 
-`soc-agent` is a small separate binary for the hosts whose logs you want (Linux and macOS). It follows files like `tail -F`, sends new lines in batches to the server's HTTP sources, and remembers how far it got in each file. Each `[[inputs]]` goes to one HTTP source, whose parser (`nginx_access`, `syslog`, `json`, a VRL parser, ...) reads the lines; see `config/soc-agent.example.toml`.
+`soc-agent` is a small separate binary for the hosts whose logs you want (Linux and macOS). It follows files like `tail -F`, sends new lines in batches to the server's HTTP sources, and remembers how far it got in each file. Each `[[inputs]]` goes to one HTTP source, whose parser (`nginx_access`, `syslog`, `json`, a VRL parser, ...) reads the lines; see `config/soc-agent.example.toml`. HTTP sources take events only with a token: the source's own (`token_secret`) or the API token. A source without one accepts nothing unless the server is fully open (no users, no API token) or the source sets `allow_anonymous = true`.
 
 ```sh
 SOC_WEB_TOKEN=... soc-agent check --config soc-agent.toml   # test address, source names and tokens
@@ -515,7 +515,7 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 ### 采集代理
 
-`soc-agent` 是一个独立的小型程序，部署在需要采集日志的主机上（Linux 和 macOS）。它像 `tail -F` 一样跟踪文件，把新增的行分批发送到服务器的 HTTP 数据源，并记住每个文件读到的位置。每个 `[[inputs]]` 对应一个 HTTP 数据源，由该数据源的解析器（`nginx_access`、`syslog`、`json`、VRL 解析器等）解析这些行；示例见 `config/soc-agent.example.toml`。用 `soc-agent check` 可以测试地址、数据源名称和令牌。
+`soc-agent` 是一个独立的小型程序，部署在需要采集日志的主机上（Linux 和 macOS）。它像 `tail -F` 一样跟踪文件，把新增的行分批发送到服务器的 HTTP 数据源，并记住每个文件读到的位置。每个 `[[inputs]]` 对应一个 HTTP 数据源，由该数据源的解析器（`nginx_access`、`syslog`、`json`、VRL 解析器等）解析这些行；示例见 `config/soc-agent.example.toml`。HTTP 数据源只接受带令牌的数据：数据源自己的令牌（`token_secret`）或 API 令牌。没有令牌的数据源不接受任何数据，除非服务器完全开放（无用户、无 API 令牌）或该数据源设置了 `allow_anonymous = true`。用 `soc-agent check` 可以测试地址、数据源名称和令牌。
 
 投递语义为至少一次：服务器在事件写入预写日志后才应答，代理收到应答后才保存位置，因此服务器或网络中断都不会丢数据（代理会重试，退避间隔最长一分钟）。日志轮转后改名但仍匹配通配符的文件（如 `access.log.1`）会保留读取位置，因此不会重复发送；不再匹配的文件会读完再释放；压缩文件和 `exclude` 中的文件会被跳过；原地截断的文件会从头重新读取；匹配通配符的新文件会被自动发现。如果服务器拒绝某个数据源（令牌错误、名称不存在），只暂停该数据源（等待时间逐步增加），其他数据源照常工作。服务器地址必须使用 `https://`，除非在本机或设置了 `allow_insecure_http = true`。首次启动时只发送新行，除非设置 `from_beginning = true`。用 `cargo build --release -p soc-agent` 构建；`deploy/soc-agent.service` 是一个以非特权用户运行它的 systemd 单元。
 

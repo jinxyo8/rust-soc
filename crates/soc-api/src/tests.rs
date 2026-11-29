@@ -287,6 +287,45 @@ async fn ingest_reaches_the_wal() {
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
+/// Found in a first-run walkthrough: ingest took events from anyone.
+#[tokio::test]
+async fn ingest_needs_a_token_unless_the_server_is_open() {
+    let push = |f: &Fixture, bearer: Option<&str>| {
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/ingest/app");
+        if let Some(b) = bearer {
+            req = req.header("authorization", format!("Bearer {b}"));
+        }
+        let req = req.body(Body::from("{\"msg\":\"a\"}\n")).unwrap();
+        let app = f.app.clone();
+        async move {
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let body = to_bytes(resp.into_body(), 1 << 16).await.unwrap();
+            (status, String::from_utf8_lossy(&body).into_owned())
+        }
+    };
+    // With an API token, the source (which has none of its own) needs it.
+    let f = fixture(Some("secret")).await;
+    assert_eq!(push(&f, None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(push(&f, Some("guess")).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(push(&f, Some("secret")).await.0, StatusCode::OK);
+    assert_eq!(f.wal.last_seq(), 1);
+    // Users but no API token: refused, with what to set.
+    let f = fixture(None).await;
+    f.auth
+        .create_user("ann", None, soc_auth::Role::Admin, PW)
+        .unwrap();
+    let (s, body) = push(&f, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert!(
+        body.contains("token_secret") && body.contains("allow_anonymous"),
+        "{body}"
+    );
+    assert_eq!(f.wal.last_seq(), 0);
+}
+
 #[tokio::test]
 async fn serves_search_page() {
     let f = fixture(None).await;

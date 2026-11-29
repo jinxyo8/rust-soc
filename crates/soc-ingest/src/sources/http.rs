@@ -20,6 +20,9 @@ struct Options {
     /// Name of the secret holding the bearer token clients must send.
     #[serde(default)]
     token_secret: Option<String>,
+    /// Take events from anyone who can reach the API, without a token.
+    #[serde(default)]
+    allow_anonymous: bool,
 }
 
 fn default_parser() -> String {
@@ -65,16 +68,42 @@ pub struct HttpReceiver {
     name: String,
     parser: Arc<dyn Parser>,
     token: Option<String>,
+    allow_anonymous: bool,
     ctx: SourceContext,
 }
 
+/// Why a push was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// A token was needed and the one sent (if any) is wrong.
+    WrongToken,
+    /// The source has no token of its own and the server has none either, so
+    /// nothing would be accepted except anonymous pushes, which are off.
+    NoTokenConfigured,
+}
+
 impl HttpReceiver {
-    /// Checks the `Authorization: Bearer` token when one is configured.
-    pub fn authorize(&self, bearer: Option<&str>) -> bool {
-        match &self.token {
-            None => true,
-            Some(t) => bearer.is_some_and(|b| constant_time_eq(b.as_bytes(), t.as_bytes())),
+    /// Who may push. The source's own token (`token_secret`) or the server's
+    /// API token is accepted. A source without a token takes the API token,
+    /// or anyone when it sets `allow_anonymous` or when the whole server is
+    /// open (`open`: no users and no API token).
+    pub fn authorize(
+        &self,
+        bearer: Option<&str>,
+        api_token: Option<&str>,
+        open: bool,
+    ) -> std::result::Result<(), Refused> {
+        let is = |t: &str| bearer.is_some_and(|b| constant_time_eq(b.as_bytes(), t.as_bytes()));
+        if self.token.as_deref().is_some_and(is) || api_token.is_some_and(is) {
+            return Ok(());
         }
+        if self.token.is_none() && (self.allow_anonymous || open) {
+            return Ok(());
+        }
+        if self.token.is_none() && api_token.is_none() {
+            return Err(Refused::NoTokenConfigured);
+        }
+        Err(Refused::WrongToken)
     }
 
     /// Parses a body of newline-delimited records, or one JSON array of
@@ -131,6 +160,7 @@ pub struct HttpSource {
     name: String,
     parser: Arc<dyn Parser>,
     token_secret: Option<String>,
+    allow_anonymous: bool,
     receivers: HttpReceivers,
 }
 
@@ -143,6 +173,7 @@ pub(crate) fn build(cfg: &SourceConfig, env: &BuildEnv) -> Result<Arc<dyn Source
         name: cfg.name.clone(),
         parser,
         token_secret: o.token_secret,
+        allow_anonymous: o.allow_anonymous,
         receivers: env.http.clone(),
     }))
 }
@@ -164,6 +195,7 @@ impl Source for HttpSource {
             name: self.name.clone(),
             parser: self.parser.clone(),
             token,
+            allow_anonymous: self.allow_anonymous,
             ctx: ctx.clone(),
         }));
         ctx.shutdown.cancelled().await;
@@ -203,7 +235,11 @@ mod tests {
             }
             tokio::task::yield_now().await;
         };
-        assert!(r.authorize(None));
+        assert_eq!(
+            r.authorize(None, None, true),
+            Ok(()),
+            "an open server takes anything"
+        );
         let s = r
             .ingest("{\"msg\":\"a\"}\nnot json\n\n{\"msg\":\"b\"}\n")
             .await
@@ -221,6 +257,52 @@ mod tests {
         ctx.shutdown.cancel();
         h.await.unwrap().unwrap();
         assert!(receivers.get("app").is_none());
+    }
+
+    /// Found in a first-run walkthrough: a source without a token took
+    /// events from anyone, even on a server with users and an API token.
+    #[test]
+    fn who_may_push() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = Wal::open(
+            dir.path(),
+            WalOptions {
+                sync: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let r = |token: Option<&str>, allow_anonymous: bool| HttpReceiver {
+            name: "app".into(),
+            parser: Arc::new(crate::parsers::JsonParser),
+            token: token.map(str::to_string),
+            allow_anonymous,
+            ctx: SourceContext::for_test("app", wal.clone()),
+        };
+        use Refused::*;
+        // No token on the source: the API token, and only it.
+        let plain = r(None, false);
+        assert_eq!(plain.authorize(None, Some("api"), false), Err(WrongToken));
+        assert_eq!(
+            plain.authorize(Some("guess"), Some("api"), false),
+            Err(WrongToken)
+        );
+        assert_eq!(plain.authorize(Some("api"), Some("api"), false), Ok(()));
+        // Users but no API token: nothing can be sent until a token is set.
+        assert_eq!(
+            plain.authorize(Some("x"), None, false),
+            Err(NoTokenConfigured)
+        );
+        // Open server (no users, no API token): as before.
+        assert_eq!(plain.authorize(None, None, true), Ok(()));
+        // Opted in.
+        assert_eq!(r(None, true).authorize(None, Some("api"), false), Ok(()));
+        // A source token: it or the API token; never anonymous.
+        let locked = r(Some("src"), true);
+        assert_eq!(locked.authorize(Some("src"), None, false), Ok(()));
+        assert_eq!(locked.authorize(Some("api"), Some("api"), false), Ok(()));
+        assert_eq!(locked.authorize(None, Some("api"), true), Err(WrongToken));
+        assert_eq!(locked.authorize(Some("nope"), None, true), Err(WrongToken));
     }
 
     #[test]
