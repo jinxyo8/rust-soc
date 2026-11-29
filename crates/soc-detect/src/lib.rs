@@ -616,9 +616,11 @@ impl AlertService {
     /// Summary for the health page.
     pub fn health(&self) -> serde_json::Value {
         let views = self.list();
+        // A disabled rule does not run, so its last error never clears:
+        // only enabled rules count as failing.
         let failing: Vec<&str> = views
             .iter()
-            .filter(|v| v.state.last_error.is_some())
+            .filter(|v| v.rule.enabled && v.state.last_error.is_some())
             .map(|v| v.rule.name.as_str())
             .collect();
         serde_json::json!({

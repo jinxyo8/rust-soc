@@ -56,7 +56,7 @@ s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 for i in range(5):
     s.sendto(f"<38>1 {now} {run} sshd {100+i} - - Failed password for root from 198.51.100.{i+1} port 5{i}022 ssh2".encode(), (host, port))
-s.sendto(f"<38>1 {now} {run} sshd 200 - - Accepted publickey for root from 198.51.100.5 port 50999 ssh2".encode(), (host, port))
+s.sendto(f"<38>1 {now} {run} sshd 200 - - Accepted publickey for smoke from 198.51.100.5 port 50999 ssh2".encode(), (host, port))
 PY
 now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 r=$(api POST "/ingest/$HTTP_SOURCE" "$(printf '{"time":"%s","user":"%s","message":"smoke http 1"}\n{"time":"%s","user":"%s","message":"smoke http 2"}' "$now" "$RUN" "$now" "$RUN")")
@@ -75,7 +75,9 @@ r=$(sql "SELECT src_endpoint_ip, status FROM events WHERE time > now() - INTERVA
 [ "$(echo "$r" | jq '.rows | length')" = 5 ] || fail "SQL: $r"
 r=$(api POST /query/pipe "$(jq -n --arg p "host=$RUN earliest=-1h | stats count by src | sort -count" '{pipe: $p}')")
 [ "$(echo "$r" | jq '[.result.rows // .rows | .[] | .[1]] | add')" = 6 ] || fail "pipe: $r"
-from=$(date -u -d '-1 hour' +%Y-%m-%dT%H:%M:%SZ); to=$(date -u -d '+5 minutes' +%Y-%m-%dT%H:%M:%SZ)
+# python3 rather than `date -d`, which only GNU date has (not macOS).
+utc() { python3 -c "import datetime,sys;print((datetime.datetime.now(datetime.timezone.utc)+datetime.timedelta(seconds=int(sys.argv[1]))).strftime('%Y-%m-%dT%H:%M:%SZ'))" "$1"; }
+from=$(utc -3600); to=$(utc 300)
 r=$(api POST /discover/search "$(jq -n --arg q "device_hostname:$RUN" --arg f "$from" --arg t "$to" '{query: $q, from: $f, to: $t, limit: 10}')")
 [ "$(echo "$r" | jq -r .total)" = 6 ] || fail "Discover: $(echo "$r" | jq -c '{error, total}')"
 echo "SQL, pipes and Discover agree"

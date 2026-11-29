@@ -934,6 +934,27 @@ fn expr(st: &State, text: &str) -> Result<String> {
         }
         None => {}
     }
+    // `status` compared with numbers is the HTTP code, as before the first
+    // `|` (`| where status>=400`, `status IN (404, 500)`, `BETWEEN`).
+    let _ = visit_expressions_mut(&mut e, |x| {
+        match x {
+            Expr::BinaryOp { left, op, right } if is_comparison(op) => {
+                if is_number_literal(right) {
+                    status_to_http(left);
+                } else if is_number_literal(left) {
+                    status_to_http(right);
+                }
+            }
+            Expr::InList { expr, list, .. } if list.iter().all(is_number_literal) => {
+                status_to_http(expr)
+            }
+            Expr::Between {
+                expr, low, high, ..
+            } if is_number_literal(low) && is_number_literal(high) => status_to_http(expr),
+            _ => {}
+        }
+        ControlFlow::<()>::Continue(())
+    });
     let _ = visit_expressions_mut(&mut e, |x| {
         if let Expr::Identifier(id) = x {
             id.value = resolve(&id.value);
@@ -942,6 +963,30 @@ fn expr(st: &State, text: &str) -> Result<String> {
         ControlFlow::<()>::Continue(())
     });
     Ok(e.to_string())
+}
+
+fn is_comparison(op: &sqlparser::ast::BinaryOperator) -> bool {
+    use sqlparser::ast::BinaryOperator::*;
+    matches!(op, Eq | NotEq | Lt | LtEq | Gt | GtEq)
+}
+
+fn is_number_literal(e: &Expr) -> bool {
+    match e {
+        Expr::Value(v) => matches!(v.value, sqlparser::ast::Value::Number(..)),
+        Expr::UnaryOp { expr, .. } => is_number_literal(expr),
+        Expr::Nested(inner) => is_number_literal(inner),
+        _ => false,
+    }
+}
+
+/// An unquoted `status` becomes the HTTP status code column.
+fn status_to_http(e: &mut Expr) {
+    if let Expr::Identifier(id) = e
+        && id.quote_style.is_none()
+        && id.value.eq_ignore_ascii_case("status")
+    {
+        id.value = "http_response_code".into();
+    }
 }
 
 /// Splits on commas outside quotes and parentheses.

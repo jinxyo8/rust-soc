@@ -20,9 +20,14 @@ type = "syslog"
 listen = "0.0.0.0:5514"
 protocol = "udp"
 
-# Senders use the API token (SOC_API_TOKEN) as Authorization: Bearer, or set
-# token_secret for a token of this source's own.
-# 发送方使用 API 令牌（SOC_API_TOKEN）作为 Authorization: Bearer，或设置 token_secret 使用本数据源自己的令牌。
+# Senders send Authorization: Bearer <token>. Give forwarders a token of this
+# source's own: store one (soc-server secret set SOC_VECTOR_TOKEN) and add
+# token_secret = "SOC_VECTOR_TOKEN" below, so they can only push. The API
+# token (SOC_API_TOKEN) also works but has admin rights on the whole API; use
+# it only for quick tests.
+# 发送方发送 Authorization: Bearer <令牌>。请给转发程序使用本数据源自己的令牌：先存储一个
+# （soc-server secret set SOC_VECTOR_TOKEN），再在下面加上 token_secret = "SOC_VECTOR_TOKEN"，
+# 这样它们只能推送数据。API 令牌（SOC_API_TOKEN）也可用，但对整个 API 拥有管理员权限，仅用于快速测试。
 [[sources]]
 name = "vector"
 type = "http"

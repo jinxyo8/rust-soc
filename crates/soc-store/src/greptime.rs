@@ -127,6 +127,12 @@ impl GreptimeStore {
     }
 }
 
+/// GreptimeDB's answer when the database in the request does not exist.
+fn is_missing_database(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    e.contains("database not found") || e.contains("unknown database")
+}
+
 /// The SQL type of an event column.
 fn column_type(f: &soc_schema::FieldDef) -> &'static str {
     match (f.name, f.kind) {
@@ -247,11 +253,19 @@ impl Store for GreptimeStore {
                 "database name `{db}`: use letters, digits, `_` and `-`"
             )));
         }
-        if db != "public" {
-            self.sql_in("public", &format!("CREATE DATABASE IF NOT EXISTS \"{db}\""))
-                .await?;
+        // Create the database only when it is missing, so a start against
+        // one that exists never needs the right to create databases.
+        match self.sql(&create_table_sql()).await {
+            Err(StoreError::Query(e)) if db != "public" && is_missing_database(&e) => {
+                tracing::info!(database = %db, "creating the database");
+                self.sql_in("public", &format!("CREATE DATABASE IF NOT EXISTS \"{db}\""))
+                    .await?;
+                self.sql(&create_table_sql()).await?;
+            }
+            other => {
+                other?;
+            }
         }
-        self.sql(&create_table_sql()).await?;
         let desc = self.sql(&format!("DESC TABLE {EVENTS_TABLE}")).await?;
         let have: Vec<String> = desc
             .output
@@ -382,6 +396,13 @@ mod tests {
             })
             .collect();
         to_record_batch(&events).unwrap()
+    }
+
+    #[test]
+    fn missing_database_errors_are_recognised() {
+        assert!(is_missing_database("Database not found: soc_e2e"));
+        assert!(!is_missing_database("Table not found: events"));
+        assert!(!is_missing_database("permission denied"));
     }
 
     #[test]

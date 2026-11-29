@@ -185,6 +185,20 @@ async fn failed_run_retries_the_same_window() {
     assert!(s.svc.get(&r.id).unwrap().state.last_error.is_none());
 }
 
+/// Review of #43: health lists failing rules, but not one that was turned
+/// off, whose error never clears because it no longer runs.
+#[tokio::test]
+async fn health_counts_only_enabled_failing_rules() {
+    let s = setup();
+    let r = s.svc.create(input(WINDOWED)).await.unwrap();
+    *s.store.fail.lock().unwrap() = true;
+    s.svc.run_due(t("2026-11-27T03:00:00Z")).await;
+    assert_eq!(s.svc.health()["failing"], serde_json::json!([r.name]));
+    s.svc.set_enabled(&r.id, false).unwrap();
+    assert!(s.svc.get(&r.id).unwrap().state.last_error.is_some());
+    assert_eq!(s.svc.health()["failing"], serde_json::json!([]));
+}
+
 #[tokio::test]
 async fn fires_above_threshold_and_notifies() {
     let s = setup();
