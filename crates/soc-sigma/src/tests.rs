@@ -242,15 +242,20 @@ mod content_pack {
 
     #[test]
     fn every_file_in_content_is_bundled_and_translates() {
-        let mut files: Vec<String> = std::fs::read_dir(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../content/sigma/cloud"
-        ))
-        .unwrap()
-        .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .collect();
+        let mut files: Vec<String> = ["cloud", "linux"]
+            .iter()
+            .flat_map(|d| {
+                std::fs::read_dir(format!(
+                    "{}/../../content/sigma/{d}",
+                    env!("CARGO_MANIFEST_DIR")
+                ))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+            })
+            .collect();
         files.sort();
-        let bundled: Vec<String> = BUNDLED_RULES.iter().map(|(n, _)| n.to_string()).collect();
+        let mut bundled: Vec<String> = BUNDLED_RULES.iter().map(|(n, _)| n.to_string()).collect();
+        bundled.sort();
         assert_eq!(files, bundled, "add new rule files to BUNDLED_RULES");
         let (ok, bad) = load(
             BUNDLED_RULES
@@ -285,6 +290,7 @@ mod content_pack {
             ("gcp_audit", "gcp_audit.jsonl"),
             ("m365", "m365_audit.jsonl"),
             ("nginx_access", "nginx.log"),
+            ("syslog", "linux_auth.log"),
         ] {
             for line in read(file).lines().filter(|l| !l.is_empty()) {
                 events.extend(

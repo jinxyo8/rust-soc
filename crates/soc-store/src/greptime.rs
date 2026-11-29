@@ -95,11 +95,15 @@ impl GreptimeStore {
     }
 
     async fn sql(&self, sql: &str) -> Result<SqlResponse> {
+        self.sql_in(&self.cfg.database, sql).await
+    }
+
+    async fn sql_in(&self, db: &str, sql: &str) -> Result<SqlResponse> {
         let url = format!("{}/v1/sql", self.cfg.url.trim_end_matches('/'));
         let mut req = self
             .http
             .post(url)
-            .query(&[("db", self.cfg.database.as_str())])
+            .query(&[("db", db)])
             .form(&[("sql", sql)]);
         if let Some(user) = &self.cfg.username {
             req = req.basic_auth(user, self.cfg.password.as_ref());
@@ -123,17 +127,22 @@ impl GreptimeStore {
     }
 }
 
+/// The SQL type of an event column.
+fn column_type(f: &soc_schema::FieldDef) -> &'static str {
+    match (f.name, f.kind) {
+        ("src_endpoint_port" | "dst_endpoint_port", _) => "SMALLINT UNSIGNED",
+        (_, FieldKind::Timestamp) => "TIMESTAMP(3)",
+        (_, FieldKind::String) => "STRING",
+        (_, FieldKind::Int) => "INT",
+        (_, FieldKind::UInt) => "INT UNSIGNED",
+    }
+}
+
 /// The `CREATE TABLE` statement for the events table.
 pub fn create_table_sql() -> String {
     let mut cols = Vec::new();
     for f in FIELDS {
-        let ty = match (f.name, f.kind) {
-            ("src_endpoint_port" | "dst_endpoint_port", _) => "SMALLINT UNSIGNED",
-            (_, FieldKind::Timestamp) => "TIMESTAMP(3)",
-            (_, FieldKind::String) => "STRING",
-            (_, FieldKind::Int) => "INT",
-            (_, FieldKind::UInt) => "INT UNSIGNED",
-        };
+        let ty = column_type(f);
         // Quoted: `time` is a keyword next to `TIME INDEX`.
         let mut col = format!("  \"{}\" {}", f.name, ty);
         if f.name == "time" {
@@ -224,8 +233,71 @@ impl Store for GreptimeStore {
         "greptimedb"
     }
 
+    /// Creates the database (when it is not `public`) and the events table.
+    /// An events table made by an older version gets the columns it lacks;
+    /// one that cannot be upgraded stops the start with what to do.
     async fn init(&self) -> Result<()> {
+        let db = &self.cfg.database;
+        if !db
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            || db.is_empty()
+        {
+            return Err(StoreError::Schema(format!(
+                "database name `{db}`: use letters, digits, `_` and `-`"
+            )));
+        }
+        if db != "public" {
+            self.sql_in("public", &format!("CREATE DATABASE IF NOT EXISTS \"{db}\""))
+                .await?;
+        }
         self.sql(&create_table_sql()).await?;
+        let desc = self.sql(&format!("DESC TABLE {EVENTS_TABLE}")).await?;
+        let have: Vec<String> = desc
+            .output
+            .into_iter()
+            .find_map(|o| o.records)
+            .map(|r| {
+                r.rows
+                    .into_iter()
+                    .filter_map(|row| row.first().and_then(|v| v.as_str()).map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let missing: Vec<&soc_schema::FieldDef> = FIELDS
+            .iter()
+            .filter(|f| !have.iter().any(|h| h == f.name))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let required: Vec<&str> = missing
+            .iter()
+            .filter(|f| f.name == "time" || !f.nullable)
+            .map(|f| f.name)
+            .collect();
+        if !required.is_empty() {
+            return Err(StoreError::Schema(format!(
+                "the {EVENTS_TABLE} table in database `{db}` does not fit this version: it lacks the required columns {} (it has {}). \
+                 It was probably made by an older version. Set `database` under [store] to a new database, \
+                 or rename or drop that table",
+                required
+                    .iter()
+                    .map(|n| format!("`{n}`"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                have.join(", ")
+            )));
+        }
+        for f in missing {
+            tracing::info!(column = f.name, "adding a column the events table lacks");
+            self.sql(&format!(
+                "ALTER TABLE {EVENTS_TABLE} ADD COLUMN \"{}\" {}",
+                f.name,
+                column_type(f)
+            ))
+            .await?;
+        }
         Ok(())
     }
 
@@ -379,5 +451,71 @@ mod tests {
             .unwrap();
         assert!(r.rows[0][0].as_str().unwrap().ends_with('Z'));
         admin.sql(&format!("DROP DATABASE {db}")).await.unwrap();
+    }
+
+    /// Found in a first-run walkthrough: a database that does not exist yet,
+    /// and an events table left by an older version.
+    #[tokio::test]
+    async fn init_creates_the_database_and_checks_old_tables() {
+        let Ok(url) = std::env::var("SOC_GREPTIME_URL") else {
+            eprintln!("SOC_GREPTIME_URL not set; skipping");
+            return;
+        };
+        let store = |db: &str| {
+            GreptimeStore::new(GreptimeConfig {
+                url: url.clone(),
+                database: db.to_string(),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let admin = store("public");
+        // A database that does not exist yet is created.
+        let db = format!("soc_new_{}", std::process::id());
+        store(&db).init().await.unwrap();
+        store(&db).write(sample(1)).await.unwrap();
+
+        // A table missing a nullable column gets it back.
+        store(&db)
+            .sql("ALTER TABLE events DROP COLUMN \"action\"")
+            .await
+            .unwrap();
+        store(&db).init().await.unwrap();
+        let r = store(&db)
+            .query("SELECT \"action\" FROM events LIMIT 1", 10)
+            .await
+            .unwrap();
+        assert_eq!(r.columns[0].name, "action");
+        admin.sql(&format!("DROP DATABASE {db}")).await.unwrap();
+
+        // A table from an older schema stops the start with what to do.
+        let old = format!("soc_old_{}", std::process::id());
+        admin
+            .sql(&format!("CREATE DATABASE IF NOT EXISTS {old}"))
+            .await
+            .unwrap();
+        store(&old)
+            .sql("CREATE TABLE events (ts TIMESTAMP(3) NOT NULL TIME INDEX, log_source STRING, PRIMARY KEY (log_source))")
+            .await
+            .unwrap();
+        let e = store(&old).init().await.unwrap_err().to_string();
+        assert!(
+            e.contains("lacks the required columns")
+                && e.contains("`time`")
+                && e.contains("ts, log_source")
+                && e.contains("new database"),
+            "{e}"
+        );
+        admin.sql(&format!("DROP DATABASE {old}")).await.unwrap();
+
+        // Names that would need quoting are refused.
+        assert!(
+            store("a b")
+                .init()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("letters, digits")
+        );
     }
 }

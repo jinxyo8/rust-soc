@@ -222,12 +222,27 @@ impl State {
     }
 }
 
+/// A field name or short name to a column. A real column wins over a short
+/// name with the same spelling (`status`).
 fn resolve(name: &str) -> String {
+    if FIELDS.iter().any(|f| f.name == name) {
+        return name.to_string();
+    }
     ALIASES
         .iter()
         .find(|(a, _)| a.eq_ignore_ascii_case(name))
         .map(|(_, f)| f.to_string())
         .unwrap_or_else(|| name.to_string())
+}
+
+/// The column a comparison is on. `status` compared with a number is the
+/// HTTP status code, as in Splunk (`status>=400`); with anything else it is
+/// the event's own `status` (`status=Failure`).
+fn resolve_for(field: &str, value: &str) -> String {
+    if field.eq_ignore_ascii_case("status") && is_number(value) {
+        return "http_response_code".to_string();
+    }
+    resolve(field)
 }
 
 fn valid_name(name: &str) -> Result<()> {
@@ -615,7 +630,7 @@ impl SearchParser<'_> {
             "index" => return Ok(None),
             _ => {}
         }
-        let name = resolve(field);
+        let name = resolve_for(field, value);
         let Some(def) = FIELDS.iter().find(|f| f.name == name) else {
             return err(if self.kql {
                 format!("unknown field `{field}`; the field list shows the fields you can use")
@@ -799,7 +814,7 @@ pub fn filter_condition(kql: &str, filters: &[Filter], opts: &Options) -> Result
 
 /// `field` equals `value` exactly (case-insensitive for text); no wildcards.
 fn exact(field: &str, value: &str) -> Result<String> {
-    let name = resolve(field);
+    let name = resolve_for(field, value);
     let Some(def) = FIELDS.iter().find(|f| f.name == name) else {
         return err(format!("unknown field `{field}`"));
     };

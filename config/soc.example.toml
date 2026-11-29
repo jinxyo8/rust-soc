@@ -18,7 +18,7 @@ flush_interval_ms = 1000
 # "local" (Parquet on DataFusion) or "greptimedb"
 backend = "local"
 # url = "http://127.0.0.1:4000"
-# database = "public"
+# database = "public"   # created on first start if missing / 首次启动时若不存在会自动创建
 
 [query]
 max_rows = 10000

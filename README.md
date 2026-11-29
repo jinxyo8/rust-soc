@@ -152,7 +152,7 @@ curl -H "Authorization: Bearer $SOC_API_TOKEN" -H 'content-type: application/jso
 
 ### Detections (Sigma)
 
-[Sigma](https://sigmahq.io) rules run as alert rules. rust-soc ships a cloud content pack (`content/sigma/cloud`, 17 rules for AWS CloudTrail, GCP audit, Microsoft 365 and web access logs, tagged with MITRE ATT&CK); it is on by default. Add your own folders under `[detections]`:
+[Sigma](https://sigmahq.io) rules run as alert rules. rust-soc ships two content packs, tagged with MITRE ATT&CK and on by default: cloud (`content/sigma/cloud`, 17 rules for AWS CloudTrail, GCP audit, Microsoft 365 and web access logs) and Linux (`content/sigma/linux`, 5 rules on syslog auth messages: root SSH logins, new local users, users added to sudo/wheel/admin, sudo refusals, and sudo commands naming /etc/shadow). Add your own folders under `[detections]`:
 
 ```toml
 [detections]
@@ -197,7 +197,7 @@ sourcetype=nginx:access status>=400 | top limit=5 src
 "failed password" earliest=-1h | timechart span=5m count by host
 ```
 
-Before the first `|`: `field=value` (case-insensitive; `*` wildcards; `field=*` means the field is present), `!=`, `<`, `>`, `<=`, `>=`, bare words and "quoted phrases" (full-text on the message), `AND`, `OR`, `NOT`, parentheses, and the time range with `earliest=-24h` / `latest=-1h` (`s`, `m`, `h`, `d`, `w`, `now` or an ISO timestamp; default the last 24 hours). Field names are the event columns, plus short names: `sourcetype`, `source`, `user`, `src`/`src_ip`, `dest`/`dest_ip`, `src_port`, `dest_port`, `host`, `status`, `uri`/`url`, `method`, `user_agent`, `_time`, `_raw`.
+Before the first `|`: `field=value` (case-insensitive; `*` wildcards; `field=*` means the field is present), `!=`, `<`, `>`, `<=`, `>=`, bare words and "quoted phrases" (full-text on the message), `AND`, `OR`, `NOT`, parentheses, and the time range with `earliest=-24h` / `latest=-1h` (`s`, `m`, `h`, `d`, `w`, `now` or an ISO timestamp; default the last 24 hours). Field names are the event columns, plus short names: `sourcetype`, `source`, `user`, `src`/`src_ip`, `dest`/`dest_ip`, `src_port`, `dest_port`, `host`, `status`, `uri`/`url`, `method`, `user_agent`, `_time`, `_raw`. `status` compared with a number is the HTTP status code (`status>=400`); otherwise it is the event's own status (`status=Failure`), as it is in `stats ... by status`.
 
 Commands: `where <SQL expression>`, `eval name = <SQL expression>, ...`, `stats count, count(f), dc(f), sum/avg/min/max(f) [as name] ... [by f, ...]`, `timechart [span=1h] <aggs> [by f]`, `top [limit=N] f`, `rare`, `sort [N] -f, +g`, `head [N]`, `fields [-] f, ...`, `table f, ...`, `rename f as g, ...`, `dedup [N] f, ...`. In `where` and `eval`, use event column names (`actor_user_name`, not `user`, which SQL reads as a keyword).
 
@@ -312,6 +312,7 @@ Sources then use `parser = "cloudtrail_tagged"`. Try a parser on sample lines wi
 |---|---|
 | Sigma engine (rules to checked SQL, managed alert rules) | Done |
 | Cloud content pack (AWS, GCP, M365, web), tested on sample logs | Done |
+| Linux content pack (syslog auth), tested on sample logs | Done |
 | Alert triage and cases (queue, verdicts, notes, case timeline) | Done |
 | Dashboards (built-in SOC overview, panels from search) | Done |
 
@@ -457,7 +458,7 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 ### 检测规则（Sigma）
 
-[Sigma](https://sigmahq.io) 规则作为告警规则运行。rust-soc 内置一个云安全规则包（`content/sigma/cloud`，17 条规则，覆盖 AWS CloudTrail、GCP 审计日志、Microsoft 365 和 Web 访问日志，并标注 MITRE ATT&CK），默认启用。可在 `[detections]` 中添加自己的规则目录（配置示例见英文部分）。
+[Sigma](https://sigmahq.io) 规则作为告警规则运行。rust-soc 内置两个规则包，均标注 MITRE ATT&CK 并默认启用：云安全（`content/sigma/cloud`，17 条规则，覆盖 AWS CloudTrail、GCP 审计日志、Microsoft 365 和 Web 访问日志）和 Linux（`content/sigma/linux`，5 条基于 syslog 认证消息的规则：root 通过 SSH 登录、新建本地用户、用户被加入 sudo/wheel/admin 组、sudo 拒绝，以及在 sudo 命令中出现 /etc/shadow）。可在 `[detections]` 中添加自己的规则目录（配置示例见英文部分）。
 
 每次启动时，规则与文件保持一致：新增的添加、修改的更新、删除的移除。它们出现在 `GET /api/v1/alerts/rules` 中，带有 `origin`（如 `sigma:bundled/aws_root_account_usage.yml`）；通过 API 只能启用或停用，不能修改或删除，需要改动时请修改文件。健康检查页面会列出无法使用的文件及原因。
 
@@ -485,7 +486,7 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 除 SQL 外，搜索页面还提供 **Pipe（管道）** 模式，语法类似 Splunk 的 SPL（示例见英文部分）。
 
-第一个 `|` 之前：`field=value`（不区分大小写；支持 `*` 通配符；`field=*` 表示该字段存在）、`!=`、`<`、`>`、`<=`、`>=`、单词和 "带引号的短语"（对消息做全文搜索）、`AND`、`OR`、`NOT`、括号，以及用 `earliest=-24h` / `latest=-1h` 指定的时间范围（`s`、`m`、`h`、`d`、`w`、`now` 或 ISO 时间戳；默认最近 24 小时）。字段名为事件列名，另有简称：`sourcetype`、`source`、`user`、`src`/`src_ip`、`dest`/`dest_ip`、`src_port`、`dest_port`、`host`、`status`、`uri`/`url`、`method`、`user_agent`、`_time`、`_raw`。
+第一个 `|` 之前：`field=value`（不区分大小写；支持 `*` 通配符；`field=*` 表示该字段存在）、`!=`、`<`、`>`、`<=`、`>=`、单词和 "带引号的短语"（对消息做全文搜索）、`AND`、`OR`、`NOT`、括号，以及用 `earliest=-24h` / `latest=-1h` 指定的时间范围（`s`、`m`、`h`、`d`、`w`、`now` 或 ISO 时间戳；默认最近 24 小时）。字段名为事件列名，另有简称：`sourcetype`、`source`、`user`、`src`/`src_ip`、`dest`/`dest_ip`、`src_port`、`dest_port`、`host`、`status`、`uri`/`url`、`method`、`user_agent`、`_time`、`_raw`。`status` 与数字比较时表示 HTTP 状态码（`status>=400`）；否则表示事件自身的状态（`status=Failure`），`stats ... by status` 中也是如此。
 
 命令：`where <SQL 表达式>`、`eval 名称 = <SQL 表达式>, ...`、`stats count, count(f), dc(f), sum/avg/min/max(f) [as 名称] ... [by f, ...]`、`timechart [span=1h] <聚合> [by f]`、`top [limit=N] f`、`rare`、`sort [N] -f, +g`、`head [N]`、`fields [-] f, ...`、`table f, ...`、`rename f as g, ...`、`dedup [N] f, ...`。在 `where` 和 `eval` 中请使用事件列名（如 `actor_user_name`，不要用 `user`，SQL 会将其识别为关键字）。
 
@@ -568,6 +569,7 @@ script = "kv_auth"              # 定义了 parse() 的 [[scripts]] 条目
 |---|---|
 | Sigma 引擎（规则转换为经检查的 SQL，作为受管告警规则运行） | 已完成 |
 | 云安全规则包（AWS、GCP、M365、Web），已用样例日志测试 | 已完成 |
+| Linux 规则包（syslog 认证日志），已用样例日志测试 | 已完成 |
 | 告警分诊与案件（队列、处置结论、备注、案件时间线） | 已完成 |
 | 仪表盘（内置安全运营概览，从搜索页添加面板） | 已完成 |
 

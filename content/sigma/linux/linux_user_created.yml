@@ -1,0 +1,19 @@
+title: Local User Account Created
+id: ab38a719-da79-5edf-af3b-5fbf2cbd2c23
+status: experimental
+description: A local account was created with useradd or adduser. Attackers add accounts to keep access to a host.
+author: rust-soc
+date: 2026-11-29
+tags:
+  - attack.persistence
+  - attack.t1136.001
+logsource:
+  product: linux
+  service: auth
+detection:
+  keywords:
+    - 'new user: name='
+  condition: keywords
+falsepositives:
+  - Planned account creation, provisioning tools
+level: medium

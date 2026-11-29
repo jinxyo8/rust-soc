@@ -1,0 +1,21 @@
+title: SSH Login as Root
+id: 8c127ff7-182f-590d-970a-d524eb26dfed
+status: experimental
+description: Someone signed in over SSH directly as root. Admins should sign in as themselves and use sudo, so each action has a name on it.
+author: rust-soc
+date: 2026-11-29
+tags:
+  - attack.initial_access
+  - attack.t1078.003
+logsource:
+  product: linux
+  service: auth
+detection:
+  keywords:
+    - 'Accepted password for root '
+    - 'Accepted publickey for root '
+    - 'Accepted keyboard-interactive/pam for root '
+  condition: keywords
+falsepositives:
+  - Hosts where root login is the agreed way in (consoles, some appliances)
+level: high

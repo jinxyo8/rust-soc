@@ -1,6 +1,6 @@
 services:
   greptimedb:
-    image: greptime/greptimedb:latest
+    image: greptime/greptimedb:v1.3.1   # the version CI tests against / CI 测试所用的版本
     command: standalone start --http-addr 0.0.0.0:4000 --rpc-bind-addr 0.0.0.0:4001 --mysql-addr 0.0.0.0:4002 --postgres-addr 0.0.0.0:4003
     volumes:
       - greptime-data:/greptimedb_data

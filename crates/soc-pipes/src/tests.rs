@@ -71,7 +71,7 @@ fn search_terms_compile_to_predicates() {
 #[test]
 fn errors_are_clear() {
     assert!(fails("bogus=1").contains("unknown field `bogus`"));
-    assert!(fails("status=abc").contains("is a number"));
+    assert!(fails("dest_port=abc").contains("is a number"));
     assert!(fails("earliest=yesterday").contains("not a time"));
     assert!(fails("* | frobnicate").contains("unknown command `frobnicate`"));
     assert!(fails("* | stats sum").contains("needs a field"));
@@ -327,7 +327,10 @@ fn review_follow_ups() {
     assert!(fails("* | where s1.x = 1").contains("unknown field `s1.x`"));
     // Numbers must look like numbers.
     for v in ["inf", "NaN", "1e5x", "-", "."] {
-        assert!(fails(&format!("status={v}")).contains("is a number"), "{v}");
+        assert!(
+            fails(&format!("dest_port={v}")).contains("is a number"),
+            "{v}"
+        );
     }
     assert!(sql("status=-1").contains("\"http_response_code\" = -1"));
     assert!(sql("status>=4.5").contains(">= 4.5"));
@@ -467,4 +470,21 @@ fn kql_explains_colons_and_refuses_time_pills() {
         .unwrap_err()
         .0;
     assert!(e.contains("set the time range"), "{e}");
+}
+
+/// Found in a first-run walkthrough: `status=Failure` (the column shown in
+/// results) was refused because `status` meant the HTTP code.
+#[test]
+fn status_is_the_http_code_only_with_a_number() {
+    assert!(sql("status=Failure").contains("lower(\"status\") = 'failure'"));
+    assert!(sql("status=404").contains("\"http_response_code\" = 404"));
+    assert!(sql("status>=400").contains("\"http_response_code\" >= 400"));
+    assert!(sql("status=Fail*").contains("lower(\"status\") LIKE"));
+    assert!(sql("* | stats count by status").starts_with("SELECT \"status\", count(*)"));
+    assert!(sql("* | stats count by status").ends_with("GROUP BY \"status\" ORDER BY \"status\""));
+    let k = kql("status:Failure and status >= 500").unwrap();
+    assert!(
+        k.contains("lower(\"status\") = 'failure'") && k.contains("\"http_response_code\" >= 500"),
+        "{k}"
+    );
 }
