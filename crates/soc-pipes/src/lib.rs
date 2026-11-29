@@ -904,6 +904,44 @@ fn expr(st: &State, text: &str) -> Result<String> {
             parser.peek_token().token
         ));
     }
+    // `status` compared with numbers is the HTTP code, as before the first
+    // `|` (`| where status>=400`, `status IN (404, 500)`, `BETWEEN`).
+    // After `stats` or `fields` the HTTP code may be gone: say so rather
+    // than let the database answer "No field named".
+    let has_http = st.has("http_response_code");
+    let mut missing_http = false;
+    let mut to_http = |x: &mut Expr| {
+        if is_plain_status(x) {
+            if has_http {
+                *x = Expr::Identifier(Ident::new("http_response_code"));
+            } else {
+                missing_http = true;
+            }
+        }
+    };
+    let _ = visit_expressions_mut(&mut e, |x| {
+        match x {
+            Expr::BinaryOp { left, op, right } if is_comparison(op) => {
+                if is_number_literal(right) {
+                    to_http(left);
+                } else if is_number_literal(left) {
+                    to_http(right);
+                }
+            }
+            Expr::InList { expr, list, .. } if list.iter().all(is_number_literal) => to_http(expr),
+            Expr::Between {
+                expr, low, high, ..
+            } if is_number_literal(low) && is_number_literal(high) => to_http(expr),
+            _ => {}
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    if missing_http {
+        return err(
+            "`status` compared with a number is the HTTP status code, which this stage no longer has; \
+             keep it, e.g. `stats count by http_response_code | where http_response_code >= 400`",
+        );
+    }
     let mut unknown = None;
     let _ = visit_expressions(&e, |x| {
         if let Expr::Identifier(Ident { value, .. }) = x
@@ -934,27 +972,6 @@ fn expr(st: &State, text: &str) -> Result<String> {
         }
         None => {}
     }
-    // `status` compared with numbers is the HTTP code, as before the first
-    // `|` (`| where status>=400`, `status IN (404, 500)`, `BETWEEN`).
-    let _ = visit_expressions_mut(&mut e, |x| {
-        match x {
-            Expr::BinaryOp { left, op, right } if is_comparison(op) => {
-                if is_number_literal(right) {
-                    status_to_http(left);
-                } else if is_number_literal(left) {
-                    status_to_http(right);
-                }
-            }
-            Expr::InList { expr, list, .. } if list.iter().all(is_number_literal) => {
-                status_to_http(expr)
-            }
-            Expr::Between {
-                expr, low, high, ..
-            } if is_number_literal(low) && is_number_literal(high) => status_to_http(expr),
-            _ => {}
-        }
-        ControlFlow::<()>::Continue(())
-    });
     let _ = visit_expressions_mut(&mut e, |x| {
         if let Expr::Identifier(id) = x {
             id.value = resolve(&id.value);
@@ -979,14 +996,9 @@ fn is_number_literal(e: &Expr) -> bool {
     }
 }
 
-/// An unquoted `status` becomes the HTTP status code column.
-fn status_to_http(e: &mut Expr) {
-    if let Expr::Identifier(id) = e
-        && id.quote_style.is_none()
-        && id.value.eq_ignore_ascii_case("status")
-    {
-        id.value = "http_response_code".into();
-    }
+/// An unquoted `status`, which a number comparison reads as the HTTP code.
+fn is_plain_status(e: &Expr) -> bool {
+    matches!(e, Expr::Identifier(id) if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("status"))
 }
 
 /// Splits on commas outside quotes and parentheses.

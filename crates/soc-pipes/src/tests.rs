@@ -491,6 +491,20 @@ fn status_is_the_http_code_only_with_a_number() {
             .contains("\"http_response_code\" BETWEEN 400 AND 499")
     );
     assert!(sql("* | where status = 'Failure'").contains("WHERE \"status\" = 'Failure'"));
+    // Review of #46: after stats the HTTP code is gone; say what to do.
+    let e = fails("* | stats count by status | where status >= 400");
+    assert!(
+        e.contains("no longer has") && e.contains("by http_response_code"),
+        "{e}"
+    );
+    assert!(
+        sql("* | stats count by http_response_code | where status >= 400")
+            .contains(") AS s2 WHERE \"http_response_code\" >= 400")
+    );
+    assert!(
+        sql("* | stats count by status | where status = 'Failure'")
+            .contains("WHERE \"status\" = 'Failure'")
+    );
     let k = kql("status:Failure and status >= 500").unwrap();
     assert!(
         k.contains("lower(\"status\") = 'failure'") && k.contains("\"http_response_code\" >= 500"),
