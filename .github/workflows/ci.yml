@@ -24,6 +24,23 @@ jobs:
       - run: cargo test --workspace
         env:
           SOC_GREPTIME_URL: http://127.0.0.1:4000
+      # The first run a new user goes through, against the server just built:
+      # see scripts/smoke.sh. The Docker quick start is checked in smoke.yml.
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          cargo build -p soc-server
+          d=$(mktemp -d)
+          curl -sf "http://127.0.0.1:4000/v1/sql?db=public" --data-urlencode "sql=CREATE DATABASE IF NOT EXISTS smoke"
+          sed -e "s#/var/lib/soc#$d/data#" -e 's#0.0.0.0:8080#127.0.0.1:8080#' -e 's#0.0.0.0:5514#127.0.0.1:5514#' \
+              -e 's#^url = "http://greptimedb:4000"#url = "http://127.0.0.1:4000"\ndatabase = "smoke"#' \
+              config/soc.docker.toml > "$d/soc.toml"
+          export SOC_API_TOKEN=$(openssl rand -hex 16) SOC_ADMIN_PASSWORD=$(openssl rand -hex 12)
+          echo "::add-mask::$SOC_API_TOKEN"; echo "::add-mask::$SOC_ADMIN_PASSWORD"
+          target/debug/soc-server create-admin admin --config "$d/soc.toml"
+          target/debug/soc-server --config "$d/soc.toml" > "$d/server.log" 2>&1 &
+          SOC_URL=http://127.0.0.1:8080 SOC_SYSLOG=127.0.0.1:5514 SOC_ADMIN=admin scripts/smoke.sh \
+            || { echo "--- server log"; tail -n 100 "$d/server.log"; exit 1; }
   licenses:
     runs-on: ubuntu-latest
     steps:
