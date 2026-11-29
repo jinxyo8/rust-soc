@@ -48,6 +48,10 @@ pub struct PipelineMetrics {
     pub batches_written: AtomicU64,
     pub decode_errors: AtomicU64,
     pub store_errors: AtomicU64,
+    /// The last write failed and is being retried.
+    pub store_failing: std::sync::atomic::AtomicBool,
+    /// The last write error, for the health page.
+    pub last_store_error: std::sync::Mutex<Option<String>>,
 }
 
 /// The WAL-to-store pipeline.
@@ -159,9 +163,16 @@ impl Pipeline {
             let mut backoff = Duration::from_millis(200);
             loop {
                 match self.store.write(batch.clone()).await {
-                    Ok(()) => break,
+                    Ok(()) => {
+                        self.metrics.store_failing.store(false, Ordering::Relaxed);
+                        break;
+                    }
                     Err(e) => {
                         self.metrics.store_errors.fetch_add(1, Ordering::Relaxed);
+                        self.metrics.store_failing.store(true, Ordering::Relaxed);
+                        if let Ok(mut last) = self.metrics.last_store_error.lock() {
+                            *last = Some(e.to_string().chars().take(500).collect());
+                        }
                         tracing::warn!(error = %e, retry_in = ?backoff, "store write failed");
                         // On shutdown, stop retrying; the WAL replays on restart.
                         tokio::select! {
@@ -296,11 +307,17 @@ mod tests {
         let store = Arc::new(FakeStore::default());
         store.fail.store(3, Ordering::SeqCst);
         let p = Pipeline::new(wal.clone(), store.clone(), opts());
+        let metrics = p.metrics();
         let stop = CancellationToken::new();
         let h = tokio::spawn(p.run(stop.clone()));
         wal.append(&events(2)).unwrap();
+        // While writes fail, health can say so, with the error.
+        wait_until(|| metrics.store_failing.load(Ordering::Relaxed)).await;
+        assert!(metrics.last_store_error.lock().unwrap().is_some());
         wait_until(|| wal.committed() == 2).await;
         assert_eq!(store.rows.lock().unwrap().as_slice(), &[2]);
+        assert!(!metrics.store_failing.load(Ordering::Relaxed), "recovered");
+        assert_eq!(metrics.store_errors.load(Ordering::Relaxed), 3);
         stop.cancel();
         h.await.unwrap();
     }

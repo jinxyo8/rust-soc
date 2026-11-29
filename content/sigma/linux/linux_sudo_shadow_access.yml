@@ -1,0 +1,22 @@
+title: Password Hashes Read with Sudo
+id: aaeb7928-0f1d-5267-9897-b7098696fd53
+status: experimental
+description: A command run with sudo named /etc/shadow or /etc/gshadow, the files that hold password hashes. Reading them is a step towards cracking passwords.
+author: rust-soc
+date: 2026-11-29
+tags:
+  - attack.credential_access
+  - attack.t1003.008
+logsource:
+  product: linux
+  service: auth
+detection:
+  sudo:
+    - 'COMMAND='
+  shadow:
+    - '/etc/shadow'
+    - '/etc/gshadow'
+  condition: sudo and shadow
+falsepositives:
+  - Administrators checking password ageing by hand
+level: high

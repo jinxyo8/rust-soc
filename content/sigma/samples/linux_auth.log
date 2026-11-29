@@ -1,0 +1,10 @@
+<38>1 2026-11-26T09:00:00Z web01 sshd 1001 - - Accepted publickey for alice from 198.51.100.4 port 40022 ssh2: ED25519 SHA256:aaaa
+<38>1 2026-11-26T09:01:00Z web01 sshd 1002 - - Failed password for alice from 198.51.100.4 port 40030 ssh2
+<38>1 2026-11-26T09:02:00Z web01 sshd 1003 - - Failed password for root from 203.0.113.9 port 51022 ssh2
+<86>1 2026-11-26T09:03:00Z web01 sudo - - - alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/bin/apt update
+<86>1 2026-11-26T09:04:00Z web01 CRON 1004 - - pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
+<38>1 2026-11-26T10:00:05Z web01 sshd 1005 - - Accepted publickey for root from 203.0.113.9 port 51030 ssh2: ED25519 SHA256:bbbb
+<86>1 2026-11-26T10:01:00Z web01 sudo - - - bob : 3 incorrect password attempts ; TTY=pts/1 ; PWD=/home/bob ; USER=root ; COMMAND=/bin/bash
+<86>1 2026-11-26T10:02:00Z web01 sudo - - - alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/bin/cat /etc/shadow
+<86>1 2026-11-26T10:03:00Z web01 useradd 1006 - - new user: name=backdoor, UID=1002, GID=1002, home=/home/backdoor, shell=/bin/bash, from=/dev/pts/0
+<86>1 2026-11-26T10:03:01Z web01 usermod 1007 - - add 'backdoor' to group 'sudo'

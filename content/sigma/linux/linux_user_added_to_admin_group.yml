@@ -1,0 +1,24 @@
+title: User Added to an Admin Group
+id: 4a175d4b-5a40-53b8-b843-73091f77f9a5
+status: experimental
+description: A user was added to sudo, wheel or admin, which gives full control of the host.
+author: rust-soc
+date: 2026-11-29
+tags:
+  - attack.privilege_escalation
+  - attack.t1098
+logsource:
+  product: linux
+  service: auth
+detection:
+  keywords:
+    - "to group 'sudo'"
+    - "to group 'wheel'"
+    - "to group 'admin'"
+    - 'to group sudo'
+    - 'to group wheel'
+    - 'to group admin'
+  condition: keywords
+falsepositives:
+  - Onboarding a new administrator
+level: high

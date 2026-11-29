@@ -624,6 +624,26 @@ fn glob(pattern: &str, name: &str) -> bool {
 /// Rules shipped with the platform: (file name, YAML).
 pub static BUNDLED_RULES: &[(&str, &str)] = &[
     (
+        "linux_ssh_root_login.yml",
+        include_str!("../../../content/sigma/linux/linux_ssh_root_login.yml"),
+    ),
+    (
+        "linux_user_created.yml",
+        include_str!("../../../content/sigma/linux/linux_user_created.yml"),
+    ),
+    (
+        "linux_user_added_to_admin_group.yml",
+        include_str!("../../../content/sigma/linux/linux_user_added_to_admin_group.yml"),
+    ),
+    (
+        "linux_sudo_failed.yml",
+        include_str!("../../../content/sigma/linux/linux_sudo_failed.yml"),
+    ),
+    (
+        "linux_sudo_shadow_access.yml",
+        include_str!("../../../content/sigma/linux/linux_sudo_shadow_access.yml"),
+    ),
+    (
         "aws_access_key_created.yml",
         include_str!("../../../content/sigma/cloud/aws_access_key_created.yml"),
     ),

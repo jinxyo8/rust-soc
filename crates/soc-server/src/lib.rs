@@ -401,8 +401,21 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
                     )
                 })
                 .collect();
+            // Anything that loses or stops work makes the status `degraded`,
+            // with the reasons, so a monitor watching `status` notices.
+            let alerts_health = alerts.health();
+            let store_failing = pm.store_failing.load(Ordering::Relaxed);
+            let mut problems: Vec<String> = Vec::new();
+            if store_failing {
+                problems.push("the store refuses writes; events wait in the WAL".into());
+            }
+            let failing_rules = alerts_health["failing"].as_array().map_or(0, |a| a.len());
+            if failing_rules > 0 {
+                problems.push(format!("{failing_rules} alert rule(s) failing"));
+            }
             json!({
-                "status": "ok",
+                "status": if problems.is_empty() { "ok" } else { "degraded" },
+                "problems": problems,
                 "store": store_name,
                 "wal": { "next_seq": w.next_seq, "committed": w.committed, "segments": w.segments,
                          "backlog": w.next_seq.saturating_sub(w.committed + 1) },
@@ -410,11 +423,13 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
                     "events_written": pm.events_written.load(Ordering::Relaxed),
                     "batches_written": pm.batches_written.load(Ordering::Relaxed),
                     "store_errors": pm.store_errors.load(Ordering::Relaxed),
+                    "store_failing": store_failing,
+                    "last_store_error": pm.last_store_error.lock().ok().and_then(|l| l.clone()),
                     "decode_errors": pm.decode_errors.load(Ordering::Relaxed),
                 },
                 "dead_letter": dl.count(),
                 "sources": sources,
-                "alerts": alerts.health(),
+                "alerts": alerts_health,
                 "detections": detections,
             })
         })

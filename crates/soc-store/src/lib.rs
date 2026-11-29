@@ -34,6 +34,10 @@ pub enum StoreError {
     Write(String),
     #[error("backend unavailable: {0}")]
     Unavailable(String),
+    /// The stored data does not fit this version and cannot be upgraded in
+    /// place.
+    #[error("{0}")]
+    Schema(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }

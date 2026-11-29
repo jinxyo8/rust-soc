@@ -1,0 +1,20 @@
+title: Sudo Refused
+id: ef0917e4-f57a-5059-99e5-dcb13122d83a
+status: experimental
+description: sudo refused a user, after wrong passwords or because the user is not allowed to use it. Repeated refusals can mean someone is trying to get root.
+author: rust-soc
+date: 2026-11-29
+tags:
+  - attack.privilege_escalation
+  - attack.t1548.003
+logsource:
+  product: linux
+  service: auth
+detection:
+  keywords:
+    - 'incorrect password attempt'
+    - 'user NOT in sudoers'
+  condition: keywords
+falsepositives:
+  - Mistyped passwords
+level: medium
