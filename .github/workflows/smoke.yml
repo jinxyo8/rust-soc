@@ -1,0 +1,49 @@
+# The README's Docker quick start, run for real: build the image, create the
+# first admin, start GreptimeDB and rust-soc with docker compose, then run
+# scripts/smoke.sh against it.
+# 按 README 的 Docker 快速开始实际运行一遍：构建镜像、创建第一个管理员、用 docker compose
+# 启动 GreptimeDB 和 rust-soc，然后对其运行 scripts/smoke.sh。
+name: Docker smoke test
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - docker-compose.yml
+      - config/soc.docker.toml
+      - scripts/smoke.sh
+      - .github/workflows/smoke.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  quick-start:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Secrets for this run only
+        run: |
+          t=$(openssl rand -hex 16); p=$(openssl rand -hex 12)
+          echo "::add-mask::$t"; echo "::add-mask::$p"
+          echo "SOC_API_TOKEN=$t" >> "$GITHUB_ENV"; echo "SOC_ADMIN_PASSWORD=$p" >> "$GITHUB_ENV"
+      - name: Build
+        run: docker compose build
+      - name: Create the first admin
+        run: docker compose run --rm -e SOC_ADMIN_PASSWORD soc create-admin admin
+      - name: Start
+        run: docker compose up -d
+      - name: Smoke test
+        env:
+          SOC_URL: http://127.0.0.1:8080
+          SOC_SYSLOG: 127.0.0.1:5514
+          SOC_ADMIN: admin
+        run: scripts/smoke.sh
+      - name: Logs
+        if: failure()
+        run: docker compose logs --tail 200
+      - name: Stop
+        if: always()
+        run: docker compose down -v
