@@ -28,3 +28,6 @@ encoding.codec = "json"
 framing.method = "newline_delimited"
 batch.max_events = 1000
 request.retry_attempts = 1000000
+# The source's token or the API token / 数据源令牌或 API 令牌
+auth.strategy = "bearer"
+auth.token = "${SOC_INGEST_TOKEN}"

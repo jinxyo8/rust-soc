@@ -20,6 +20,9 @@ type = "syslog"
 listen = "0.0.0.0:5514"
 protocol = "udp"
 
+# Senders use the API token (SOC_API_TOKEN) as Authorization: Bearer, or set
+# token_secret for a token of this source's own.
+# 发送方使用 API 令牌（SOC_API_TOKEN）作为 Authorization: Bearer，或设置 token_secret 使用本数据源自己的令牌。
 [[sources]]
 name = "vector"
 type = "http"

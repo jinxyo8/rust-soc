@@ -355,11 +355,24 @@ async fn ingest(
             format!("no HTTP source named {source}"),
         ));
     };
-    if !r.authorize(bearer(&headers)) {
-        return Err(ApiError(
-            StatusCode::UNAUTHORIZED,
-            "missing or wrong source token".into(),
-        ));
+    // The whole server is open only with no users and no API token.
+    let open = s.api_token.is_none() && !s.auth.has_users();
+    match r.authorize(bearer(&headers), s.api_token.as_deref(), open) {
+        Ok(()) => {}
+        Err(soc_ingest::sources::http::Refused::WrongToken) => {
+            return Err(ApiError(
+                StatusCode::UNAUTHORIZED,
+                "missing or wrong token: send the source's token or the API token as Authorization: Bearer".into(),
+            ));
+        }
+        Err(soc_ingest::sources::http::Refused::NoTokenConfigured) => {
+            return Err(ApiError(
+                StatusCode::UNAUTHORIZED,
+                format!(
+                    "source {source} has no token: set token_secret on it, set the API token, or allow_anonymous = true"
+                ),
+            ));
+        }
     }
     // The reply is sent only after the WAL stored the events.
     let summary = r
