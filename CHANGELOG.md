@@ -4,7 +4,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。1.0 之前，次版本号的升级可能改变 API、配置或存储格式，这类变化会列在"升级说明"中。
 
-## [Unreleased]
+## [0.2.0] - 2026-11-30
+
+Settings on the web and an arm64 container image. / 网页设置和 arm64 容器镜像。
 
 ### Added
 
@@ -19,6 +21,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 - **AI 密钥：** 通过密钥 API 或设置页面修改的密钥现在立即生效；其他密钥仍需重启。
 - **Layout:** the menu wraps and the Alerts, Cases and Settings pages stack into one column on narrow screens.
 - **布局：** 窄屏上菜单会换行，告警、案件和设置页面改为单列显示。
+
+### Upgrade notes
+
+- Nothing to change: `[ai]` and every other config key read as before. The first time an admin saves AI settings on the web, `settings.json` is created in the data directory, and those settings replace `[ai]` until **Use the config file** is chosen. Back it up with the rest of the data directory.
+
+### 升级说明
+
+- 无需修改：`[ai]` 和其他配置项照常读取。管理员第一次在网页上保存 AI 设置时，会在数据目录中创建 `settings.json`，这些设置会替代 `[ai]`，直到选择 **改用配置文件**。请与数据目录的其他内容一起备份它。
 
 ## [0.1.0] - 2026-11-29
 
@@ -64,4 +74,5 @@ The first release. / 首个版本。
 - HTTP 数据源需要令牌：数据源自己的令牌（`token_secret`）或 API 令牌。之前向没有令牌的数据源推送数据的发送方，现在必须发送 API 令牌，除非该数据源设置了 `allow_anonymous = true`。没有用户也没有 API 令牌的服务器保持开放。
 - 搜索：`status` 与数字比较时表示 HTTP 状态码（`status>=400`，`| where` 中也一样）；否则表示事件自身的 `status` 列（`status=Failure`、`stats by status`）。
 
+[0.2.0]: https://github.com/jinxyo8/rust-soc/releases/tag/v0.2.0
 [0.1.0]: https://github.com/jinxyo8/rust-soc/releases/tag/v0.1.0
