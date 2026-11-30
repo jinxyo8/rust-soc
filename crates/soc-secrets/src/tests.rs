@@ -78,7 +78,14 @@ fn set_replaces_keeps_created_and_delete_removes() {
     assert_eq!(s.get("a").as_deref(), Some("two"));
     assert_eq!(s.list()[0].created, created);
     assert_eq!(s.list()[0].updated, second);
-    assert_ne!(first, second, "each write gets its own time");
+    assert!(second > first, "each write gets a later time");
+    let times: Vec<_> = (0..50)
+        .map(|i| s.set("a", &format!("v{i}")).unwrap())
+        .collect();
+    assert!(
+        times.windows(2).all(|w| w[1] > w[0]),
+        "even writes within one clock tick get increasing times"
+    );
     assert!(s.delete("a").unwrap());
     assert!(!s.delete("a").unwrap());
     assert!(s.set("bad name", "x").is_err());

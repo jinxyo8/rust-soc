@@ -310,7 +310,14 @@ impl SecretStore {
         }
         let mut g = self.entries.write().expect("secrets lock");
         let mut next = g.clone();
-        let now = Utc::now();
+        // Each write to a secret gets a later time than the one before, even
+        // on a clock that does not advance between them, so a caller holding
+        // the time of one write can tell it from any later one.
+        let prev = next.get(name).map(|e| e.updated);
+        let now = match prev {
+            Some(p) if Utc::now() <= p => p + chrono::Duration::nanoseconds(1),
+            _ => Utc::now(),
+        };
         let created = next.get(name).map(|e| e.created).unwrap_or(now);
         next.insert(
             name.to_string(),
