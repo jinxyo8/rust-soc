@@ -1,0 +1,539 @@
+//! Settings an admin changes in the web UI, under `/api/v1/settings`.
+//! Today this is the AI provider; the rest of the config stays in the file.
+//!
+//! | Method | Path | Purpose |
+//! |---|---|---|
+//! | GET | `/settings/ai` | Settings in use, where they come from, and whether the key is set |
+//! | PUT | `/settings/ai` | Save settings, and optionally the API key; applied at once |
+//! | DELETE | `/settings/ai` | Go back to `[ai]` in the config file |
+//! | POST | `/settings/ai/test` | Send a short request to the provider |
+//!
+//! Saved settings go to `settings.json` in the data directory and take the
+//! place of `[ai]` in the config file until they are reset. The key goes to
+//! the encrypted secret store under the config's `api_key_env` name, which
+//! cannot be changed here. A stored key is only sent to the address it was
+//! given for: an address set here that differs from the config file's gets
+//! the key only after the key is entered again with it. So an admin, who can
+//! never read a secret, cannot send one to a server of their choice.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use soc_ai::{AiAudit, AskMode, AskOptions, LlmProvider, OpenAiCompatible, OpenAiConfig};
+use soc_auth::Principal;
+use soc_investigate::Investigator;
+use soc_secrets::{SecretStore, Secrets};
+
+use crate::{ApiError, AppState};
+
+/// The AI provider: `[ai]` in the config file, or the same fields saved on the web.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiSettings {
+    /// OpenAI-compatible endpoint, for example `https://api.deepseek.com/v1`.
+    pub base_url: String,
+    pub model: String,
+    /// Name of the secret (or environment variable) that holds the key.
+    #[serde(default = "default_key_env")]
+    pub api_key_env: String,
+    #[serde(default = "yes")]
+    pub mask_fields: bool,
+    /// Set false for a model on your own network (Ollama, vLLM).
+    #[serde(default = "yes")]
+    pub external: bool,
+    #[serde(default = "default_timeout")]
+    pub timeout_secs: u64,
+    /// Allow the AI investigation agent on alerts and cases.
+    #[serde(default = "yes")]
+    pub investigate: bool,
+    /// Queries one investigation may run.
+    #[serde(default = "default_steps")]
+    pub investigate_steps: usize,
+    /// Investigations running at once, across all users.
+    #[serde(default = "default_concurrent")]
+    pub investigate_concurrent: usize,
+    /// Investigations one user may start per hour.
+    #[serde(default = "default_per_user_hour")]
+    pub investigate_per_user_hour: usize,
+}
+
+fn yes() -> bool {
+    true
+}
+fn default_key_env() -> String {
+    "SOC_AI_API_KEY".into()
+}
+fn default_timeout() -> u64 {
+    60
+}
+fn default_steps() -> usize {
+    6
+}
+fn default_concurrent() -> usize {
+    2
+}
+fn default_per_user_hour() -> usize {
+    20
+}
+
+/// `scheme://host[:port]` of an http(s) URL, lowercased; `None` if it is not one.
+pub fn origin(url: &str) -> Option<String> {
+    let lower = url.trim().to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://")
+        .map(|r| ("https", r))
+        .or_else(|| lower.strip_prefix("http://").map(|r| ("http", r)))?;
+    let authority = rest.1.split(['/', '?', '#']).next().unwrap_or("");
+    let ok = !authority.is_empty()
+        && !authority.contains('@')
+        && authority
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-.:[]_".contains(c));
+    ok.then(|| format!("{}://{}", rest.0, authority))
+}
+
+/// Errors here are messages for the log or the admin.
+pub type SettingsResult<T> = std::result::Result<T, String>;
+
+/// What the web saved, in `settings.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Stored {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ai: Option<AiOverride>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AiOverride {
+    /// False turns AI off even if the config file sets `[ai]`.
+    enabled: bool,
+    settings: AiSettings,
+    /// Origin the stored key was entered for on the web.
+    key_origin: Option<String>,
+    updated_by: String,
+    updated_at: String,
+}
+
+#[derive(Clone, Default)]
+struct Built {
+    provider: Option<Arc<dyn LlmProvider>>,
+    ask: Option<Arc<AskMode>>,
+    investigator: Option<Arc<Investigator>>,
+}
+
+struct Live {
+    stored: Option<AiOverride>,
+    built: Built,
+}
+
+/// The AI provider in use. Handlers take a snapshot of it per request, so a
+/// change applies to the next request and never cuts off one in flight.
+#[derive(Clone)]
+pub struct AiRuntime {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    file: Option<AiSettings>,
+    path: Option<PathBuf>,
+    /// `None` for [`AiRuntime::fixed`], which cannot be changed.
+    secrets: Option<SecretStore>,
+    audit: Arc<dyn AiAudit>,
+    live: RwLock<Live>,
+    write: Mutex<()>,
+}
+
+impl AiRuntime {
+    /// Reads `path` (if it exists) and builds the provider from it, or from
+    /// `file` (the config file's `[ai]`) when nothing was saved on the web.
+    pub fn open(
+        file: Option<AiSettings>,
+        path: Option<PathBuf>,
+        secrets: SecretStore,
+        audit: Arc<dyn AiAudit>,
+    ) -> SettingsResult<Self> {
+        let stored: Stored = match &path {
+            Some(p) => match std::fs::read(p) {
+                Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", p.display()))?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Stored::default(),
+                Err(e) => return Err(format!("{}: {e}", p.display())),
+            },
+            None => Stored::default(),
+        };
+        let inner = Inner {
+            file,
+            path,
+            secrets: Some(secrets),
+            audit,
+            live: RwLock::new(Live {
+                stored: stored.ai,
+                built: Built::default(),
+            }),
+            write: Mutex::new(()),
+        };
+        let rt = Self {
+            inner: Arc::new(inner),
+        };
+        rt.reload()?;
+        Ok(rt)
+    }
+
+    /// A provider that settings cannot change (tests, embedding).
+    pub fn fixed(ask: Option<Arc<AskMode>>, investigator: Option<Arc<Investigator>>) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                file: None,
+                path: None,
+                secrets: None,
+                audit: Arc::new(soc_ai::NoAudit),
+                live: RwLock::new(Live {
+                    stored: None,
+                    built: Built {
+                        provider: None,
+                        ask,
+                        investigator,
+                    },
+                }),
+                write: Mutex::new(()),
+            }),
+        }
+    }
+
+    pub fn ask(&self) -> Option<Arc<AskMode>> {
+        self.live().built.ask.clone()
+    }
+
+    pub fn investigator(&self) -> Option<Arc<Investigator>> {
+        self.live().built.investigator.clone()
+    }
+
+    fn provider(&self) -> Option<Arc<dyn LlmProvider>> {
+        self.live().built.provider.clone()
+    }
+
+    fn live(&self) -> std::sync::RwLockReadGuard<'_, Live> {
+        self.inner.live.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Name of the secret that holds the key. Only the config file sets it.
+    pub fn key_env(&self) -> String {
+        self.inner
+            .file
+            .as_ref()
+            .map(|f| f.api_key_env.clone())
+            .unwrap_or_else(default_key_env)
+    }
+
+    /// Settings in use and where they come from.
+    fn effective(&self, stored: Option<&AiOverride>) -> (&'static str, Option<AiSettings>) {
+        match stored {
+            Some(o) if o.enabled => ("web", Some(o.settings.clone())),
+            Some(_) => ("web", None),
+            None if self.inner.file.is_some() => ("file", self.inner.file.clone()),
+            None => ("none", None),
+        }
+    }
+
+    /// Whether the stored key may go to the address in use.
+    fn key_allowed(&self, stored: Option<&AiOverride>) -> bool {
+        let Some(o) = stored else { return true };
+        let Some(to) = origin(&o.settings.base_url) else {
+            return false;
+        };
+        o.key_origin.as_deref() == Some(to.as_str())
+            || self
+                .inner
+                .file
+                .as_ref()
+                .and_then(|f| origin(&f.base_url))
+                .as_deref()
+                == Some(to.as_str())
+    }
+
+    fn key(&self) -> Option<String> {
+        let s = self.inner.secrets.as_ref()?;
+        s.get(&self.key_env()).filter(|k| !k.is_empty())
+    }
+
+    /// Builds the provider again from what is saved and the current key, for
+    /// example after the key changed in the secret store.
+    pub fn reload(&self) -> SettingsResult<()> {
+        if self.inner.secrets.is_none() {
+            return Ok(());
+        }
+        let _w = self.inner.write.lock().unwrap_or_else(|e| e.into_inner());
+        let stored = self.live().stored.clone();
+        let built = self.build(stored.as_ref())?;
+        self.inner
+            .live
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .built = built;
+        Ok(())
+    }
+
+    fn build(&self, stored: Option<&AiOverride>) -> SettingsResult<Built> {
+        let (_, Some(ai)) = self.effective(stored) else {
+            return Ok(Built::default());
+        };
+        let key = self.key().filter(|_| self.key_allowed(stored));
+        if key.is_none() && ai.external {
+            tracing::warn!(env = %ai.api_key_env, "AI key not set or not given for this address; the provider may refuse requests");
+        }
+        let provider = OpenAiCompatible::new(OpenAiConfig {
+            base_url: ai.base_url.clone(),
+            model: ai.model.clone(),
+            api_key: key,
+            timeout: Duration::from_secs(ai.timeout_secs),
+            external: ai.external,
+        })
+        .map_err(|e| e.to_string())?;
+        let provider: Arc<dyn LlmProvider> = Arc::new(provider);
+        let audit = self.inner.audit.clone();
+        let investigator = ai.investigate.then(|| {
+            Arc::new(Investigator::new(
+                provider.clone(),
+                audit.clone(),
+                soc_investigate::Options {
+                    max_steps: ai.investigate_steps.clamp(1, 20),
+                    mask_fields: ai.mask_fields,
+                    max_concurrent: ai.investigate_concurrent.max(1),
+                    per_user_per_hour: ai.investigate_per_user_hour.max(1),
+                    ..Default::default()
+                },
+            ))
+        });
+        let ask = Arc::new(AskMode::new(
+            provider.clone(),
+            audit,
+            AskOptions {
+                mask_fields: ai.mask_fields,
+                ..Default::default()
+            },
+        ));
+        Ok(Built {
+            provider: Some(provider),
+            ask: Some(ask),
+            investigator,
+        })
+    }
+
+    fn status(&self) -> Value {
+        let live = self.live();
+        let stored = live.stored.as_ref();
+        let (source, settings) = self.effective(stored);
+        let has_key = self.key().is_some();
+        let key = match (has_key, self.key_allowed(stored)) {
+            (false, _) => "missing",
+            (true, true) => "set",
+            (true, false) => "withheld",
+        };
+        json!({
+            "editable": self.inner.secrets.is_some(),
+            "source": source,
+            "enabled": settings.is_some(),
+            "settings": settings.or_else(|| stored.map(|o| o.settings.clone())),
+            "file": self.inner.file,
+            "api_key_env": self.key_env(),
+            "key": key,
+            "updated_by": stored.map(|o| o.updated_by.clone()),
+            "updated_at": stored.map(|o| o.updated_at.clone()),
+        })
+    }
+
+    fn save(&self, stored: Option<AiOverride>) -> SettingsResult<()> {
+        let built = self.build(stored.as_ref())?;
+        if let Some(p) = &self.inner.path {
+            let body = serde_json::to_vec_pretty(&Stored { ai: stored.clone() })
+                .expect("settings serialize");
+            soc_secrets::write_private(p, &body).map_err(|e| format!("{}: {e}", p.display()))?;
+        }
+        let mut live = self.inner.live.write().unwrap_or_else(|e| e.into_inner());
+        live.stored = stored;
+        live.built = built;
+        Ok(())
+    }
+}
+
+pub(crate) fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/settings/ai", get(get_ai).put(put_ai).delete(reset_ai))
+        .route("/settings/ai/test", post(test_ai))
+}
+
+async fn get_ai(State(s): State<AppState>) -> Json<Value> {
+    Json(s.ai.status())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AiUpdate {
+    enabled: bool,
+    settings: AiSettings,
+    /// New key; leave out or empty to keep the stored one.
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+fn bad(msg: impl Into<String>) -> ApiError {
+    ApiError(StatusCode::BAD_REQUEST, msg.into())
+}
+
+fn check(a: &AiSettings, key_env: &str) -> Result<(), ApiError> {
+    if a.api_key_env != key_env {
+        return Err(bad(format!(
+            "api_key_env can only be changed in the config file; it is `{key_env}`"
+        )));
+    }
+    if a.base_url.len() > 500 || a.base_url.trim() != a.base_url || origin(&a.base_url).is_none() {
+        return Err(bad(
+            "base_url must be an http:// or https:// address, such as https://api.deepseek.com/v1",
+        ));
+    }
+    let model = a.model.trim();
+    if model.is_empty() || model.len() > 200 || model.chars().any(char::is_control) {
+        return Err(bad("model must be 1 to 200 characters"));
+    }
+    let ranges = [
+        ("timeout_secs", a.timeout_secs as usize, 1, 600),
+        ("investigate_steps", a.investigate_steps, 1, 20),
+        ("investigate_concurrent", a.investigate_concurrent, 1, 16),
+        (
+            "investigate_per_user_hour",
+            a.investigate_per_user_hour,
+            1,
+            1000,
+        ),
+    ];
+    for (name, v, lo, hi) in ranges {
+        if !(lo..=hi).contains(&v) {
+            return Err(bad(format!("{name} must be {lo} to {hi}")));
+        }
+    }
+    Ok(())
+}
+
+async fn put_ai(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Json(mut b): Json<AiUpdate>,
+) -> Result<Json<Value>, ApiError> {
+    let rt = &s.ai;
+    let Some(secrets) = rt.inner.secrets.clone() else {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "settings cannot be changed on this server".into(),
+        ));
+    };
+    let key_env = rt.key_env();
+    check(&b.settings, &key_env)?;
+    b.settings.model = b.settings.model.trim().to_string();
+    let key = b
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty());
+    if let Some(k) = key
+        && (k.len() > 4096 || k.chars().any(char::is_control))
+    {
+        return Err(bad("api_key must be one line of at most 4096 characters"));
+    }
+    let to = origin(&b.settings.base_url);
+    let previous = rt.live().stored.clone();
+    let key_origin = match key {
+        Some(_) => to.clone(),
+        None => previous.as_ref().and_then(|o| o.key_origin.clone()),
+    };
+    if let Some(k) = key {
+        secrets.set(&key_env, k)?;
+    }
+    let stored = AiOverride {
+        enabled: b.enabled,
+        settings: b.settings.clone(),
+        key_origin,
+        updated_by: p.username.clone(),
+        updated_at: chrono::Utc::now().to_rfc3339(),
+    };
+    {
+        let _w = rt.inner.write.lock().unwrap_or_else(|e| e.into_inner());
+        rt.save(Some(stored))
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    }
+    s.audit.record(
+        "settings.ai.update",
+        Some(&p.username),
+        json!({
+            "enabled": b.enabled,
+            "base_url": b.settings.base_url,
+            "model": b.settings.model,
+            "mask_fields": b.settings.mask_fields,
+            "external": b.settings.external,
+            "investigate": b.settings.investigate,
+            "key_changed": key.is_some(),
+        }),
+    );
+    Ok(Json(rt.status()))
+}
+
+async fn reset_ai(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+) -> Result<Json<Value>, ApiError> {
+    let rt = &s.ai;
+    if rt.inner.secrets.is_none() {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "settings cannot be changed on this server".into(),
+        ));
+    }
+    {
+        let _w = rt.inner.write.lock().unwrap_or_else(|e| e.into_inner());
+        rt.save(None)
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    }
+    s.audit
+        .record("settings.ai.reset", Some(&p.username), json!({}));
+    Ok(Json(rt.status()))
+}
+
+/// Sends one short message with no event data and reports the reply.
+async fn test_ai(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+) -> Result<Json<Value>, ApiError> {
+    let Some(provider) = s.ai.provider() else {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            "AI is off; save settings first".into(),
+        ));
+    };
+    let prompt = soc_ai::Prompt {
+        messages: vec![soc_ai::Message {
+            role: soc_ai::Role::User,
+            content: "Reply with the single word OK.".into(),
+        }],
+        temperature: 0.0,
+    };
+    let started = Instant::now();
+    let out = provider.complete(prompt).await;
+    let ms = started.elapsed().as_millis() as u64;
+    s.audit.record(
+        "settings.ai.test",
+        Some(&p.username),
+        json!({ "provider": provider.name(), "ok": out.is_ok() }),
+    );
+    Ok(Json(match out {
+        Ok(reply) => json!({
+            "ok": true,
+            "ms": ms,
+            "reply": reply.chars().take(200).collect::<String>(),
+        }),
+        Err(e) => json!({ "ok": false, "ms": ms, "error": e.to_string() }),
+    }))
+}

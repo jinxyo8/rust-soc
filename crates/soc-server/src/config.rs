@@ -422,51 +422,8 @@ fn default_timeout() -> u64 {
     30
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AiConfig {
-    pub base_url: String,
-    pub model: String,
-    #[serde(default = "default_ai_key_env")]
-    pub api_key_env: String,
-    #[serde(default = "yes")]
-    pub mask_fields: bool,
-    /// Set false for a model on your own network (Ollama, vLLM).
-    #[serde(default = "yes")]
-    pub external: bool,
-    #[serde(default = "default_ai_timeout")]
-    pub timeout_secs: u64,
-    /// Allow the AI investigation agent on alerts and cases.
-    #[serde(default = "yes")]
-    pub investigate: bool,
-    /// Queries one investigation may run.
-    #[serde(default = "default_investigate_steps")]
-    pub investigate_steps: usize,
-    /// Investigations running at once, across all users.
-    #[serde(default = "default_investigate_concurrent")]
-    pub investigate_concurrent: usize,
-    /// Investigations one user may start per hour.
-    #[serde(default = "default_investigate_per_user_hour")]
-    pub investigate_per_user_hour: usize,
-}
-
-fn default_investigate_concurrent() -> usize {
-    2
-}
-fn default_investigate_per_user_hour() -> usize {
-    20
-}
-
-fn default_investigate_steps() -> usize {
-    6
-}
-
-fn default_ai_key_env() -> String {
-    "SOC_AI_API_KEY".into()
-}
-fn default_ai_timeout() -> u64 {
-    60
-}
+/// `[ai]`: the same fields an admin can change on the web.
+pub use soc_api::settings::AiSettings as AiConfig;
 
 impl Config {
     pub fn from_toml(text: &str) -> anyhow::Result<Self> {

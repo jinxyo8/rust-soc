@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
 use serde_json::{Value, json};
-use soc_ai::{AskOptions, LlmProvider, NoAudit, Prompt};
+use soc_ai::{AskMode, AskOptions, LlmProvider, NoAudit, Prompt};
 use soc_ingest::{Source, SourceContext, SourceRegistry};
 use soc_store::Store;
 use soc_store::local::LocalStore;
@@ -76,6 +76,14 @@ struct Fixture {
 }
 
 async fn fixture(token: Option<&str>) -> Fixture {
+    fixture_with(token, None).await
+}
+
+/// `ai`: a runtime and the secret store it reads, in place of the fixed test models.
+async fn fixture_with(
+    token: Option<&str>,
+    ai: Option<(settings::AiRuntime, soc_secrets::SecretStore)>,
+) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(LocalStore::new(dir.path().join("store")));
     store.init().await.unwrap();
@@ -118,18 +126,29 @@ async fn fixture(token: Option<&str>) -> Fixture {
         None,
     )
     .unwrap();
+    let (ai_runtime, secrets) = match ai {
+        Some((rt, store)) => (Some(rt), store),
+        None => (
+            None,
+            soc_secrets::SecretStore::in_memory(Arc::new(soc_secrets::Cipher::from_key([3; 32]))),
+        ),
+    };
     let state = AppState {
         engine,
-        ask: Some(Arc::new(AskMode::new(
-            Arc::new(FixedLlm),
-            Arc::new(NoAudit),
-            AskOptions::default(),
-        ))),
-        investigator: Some(Arc::new(soc_investigate::Investigator::new(
-            Arc::new(AgentLlm),
-            Arc::new(NoAudit),
-            Default::default(),
-        ))),
+        ai: ai_runtime.unwrap_or_else(|| {
+            settings::AiRuntime::fixed(
+                Some(Arc::new(AskMode::new(
+                    Arc::new(FixedLlm),
+                    Arc::new(NoAudit),
+                    AskOptions::default(),
+                ))),
+                Some(Arc::new(soc_investigate::Investigator::new(
+                    Arc::new(AgentLlm),
+                    Arc::new(NoAudit),
+                    Default::default(),
+                ))),
+            )
+        }),
         http_sources: receivers,
         saved: SavedSearches::in_memory(),
         alerts,
@@ -141,9 +160,7 @@ async fn fixture(token: Option<&str>) -> Fixture {
         api_token: token.map(str::to_string),
         auth: auth.clone(),
         cookie_secure: false,
-        secrets: soc_secrets::SecretStore::in_memory(Arc::new(soc_secrets::Cipher::from_key(
-            [3; 32],
-        ))),
+        secrets,
     };
     Fixture {
         app: router(state),
@@ -1745,4 +1762,261 @@ async fn discover_searches_with_kql_and_filter_pills() {
         StatusCode::BAD_REQUEST,
         "the range limit still applies: {v}"
     );
+}
+
+/// Per request: the Authorization header and the model asked for.
+type Seen = Arc<std::sync::Mutex<Vec<(Option<String>, String)>>>;
+
+/// An OpenAI-compatible endpoint that answers "OK" and records, per request,
+/// the Authorization header and the model asked for.
+async fn mock_llm() -> (String, Seen) {
+    let seen: Seen = Arc::default();
+    let log = seen.clone();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |h: axum::http::HeaderMap, Json(b): Json<Value>| {
+            let log = log.clone();
+            async move {
+                let auth = h
+                    .get("authorization")
+                    .map(|v| v.to_str().unwrap().to_string());
+                log.lock()
+                    .unwrap()
+                    .push((auth, b["model"].as_str().unwrap_or("").to_string()));
+                Json(json!({"choices": [{"message": {"content": "OK"}}]}))
+            }
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    (format!("http://{addr}/v1"), seen)
+}
+
+fn ai_body(base_url: &str, model: &str, extra: Value) -> Value {
+    let mut b = json!({
+        "enabled": true,
+        "settings": { "base_url": base_url, "model": model },
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        b[k] = v.clone();
+    }
+    b
+}
+
+#[tokio::test]
+async fn ai_settings_change_on_the_web_and_keep_the_key_to_its_address() {
+    let (a, seen_a) = mock_llm().await;
+    let (b, seen_b) = mock_llm().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let store =
+        soc_secrets::SecretStore::in_memory(Arc::new(soc_secrets::Cipher::from_key([3; 32])));
+    store.set("SOC_AI_API_KEY", "k-file").unwrap();
+    let file: settings::AiSettings =
+        serde_json::from_value(json!({"base_url": a, "model": "m1"})).unwrap();
+    let open = || {
+        settings::AiRuntime::open(
+            Some(file.clone()),
+            Some(path.clone()),
+            store.clone(),
+            Arc::new(NoAudit),
+        )
+        .unwrap()
+    };
+    let f = fixture_with(Some("t"), Some((open(), store.clone()))).await;
+    let t = Some("t");
+    let last = |seen: &Seen| seen.lock().unwrap().last().cloned().unwrap();
+
+    // From the config file; the key goes to the file's address.
+    let (st, v) = call(&f.app, Method::GET, "/api/v1/settings/ai", None, t).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        (v["source"].as_str(), v["key"].as_str()),
+        (Some("file"), Some("set"))
+    );
+    let (_, v) = call(&f.app, Method::POST, "/api/v1/settings/ai/test", None, t).await;
+    assert_eq!(
+        (v["ok"].as_bool(), v["reply"].as_str()),
+        (Some(true), Some("OK")),
+        "{v}"
+    );
+    assert_eq!(last(&seen_a), (Some("Bearer k-file".into()), "m1".into()));
+
+    // Another model at the same address keeps the key.
+    let (st, v) = call(
+        &f.app,
+        Method::PUT,
+        "/api/v1/settings/ai",
+        Some(ai_body(&a, " m2 ", json!({}))),
+        t,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(
+        (v["source"].as_str(), v["key"].as_str()),
+        (Some("web"), Some("set"))
+    );
+    call(&f.app, Method::POST, "/api/v1/settings/ai/test", None, t).await;
+    assert_eq!(last(&seen_a), (Some("Bearer k-file".into()), "m2".into()));
+
+    // A new address does not get the stored key until it is entered again.
+    let (_, v) = call(
+        &f.app,
+        Method::PUT,
+        "/api/v1/settings/ai",
+        Some(ai_body(&b, "m3", json!({}))),
+        t,
+    )
+    .await;
+    assert_eq!(v["key"], "withheld");
+    call(&f.app, Method::POST, "/api/v1/settings/ai/test", None, t).await;
+    assert_eq!(last(&seen_b), (None, "m3".into()));
+    let (_, v) = call(
+        &f.app,
+        Method::PUT,
+        "/api/v1/settings/ai",
+        Some(ai_body(&b, "m3", json!({"api_key": "k-b"}))),
+        t,
+    )
+    .await;
+    assert_eq!(v["key"], "set");
+    call(&f.app, Method::POST, "/api/v1/settings/ai/test", None, t).await;
+    assert_eq!(last(&seen_b), (Some("Bearer k-b".into()), "m3".into()));
+    assert_eq!(
+        store.get_stored("SOC_AI_API_KEY").unwrap().as_deref(),
+        Some("k-b")
+    );
+    let (_, v) = call(&f.app, Method::GET, "/api/v1/settings/ai", None, t).await;
+    assert!(
+        !v.to_string().contains("k-b"),
+        "the key is never returned: {v}"
+    );
+
+    // Ask mode uses the new provider at once.
+    let before = seen_b.lock().unwrap().len();
+    let (st, _) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/ask",
+        Some(json!({"question": "x"})),
+        t,
+    )
+    .await;
+    assert_ne!(st, StatusCode::NOT_IMPLEMENTED);
+    assert!(
+        seen_b.lock().unwrap().len() > before,
+        "ask went to the new provider"
+    );
+
+    // Mistakes are refused and change nothing.
+    for (body, msg) in [
+        (ai_body("ftp://x", "m", json!({})), "base_url"),
+        (ai_body(&b, "", json!({})), "model"),
+        (
+            json!({"enabled": true, "settings": {"base_url": b, "model": "m", "api_key_env": "SOC_SMTP_PASSWORD"}}),
+            "api_key_env",
+        ),
+        (
+            json!({"enabled": true, "settings": {"base_url": b, "model": "m", "timeout_secs": 0}}),
+            "timeout_secs",
+        ),
+        (ai_body(&b, "m", json!({"api_key": "a\nb"})), "api_key"),
+    ] {
+        let (st, v) = call(&f.app, Method::PUT, "/api/v1/settings/ai", Some(body), t).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v["error"].as_str().unwrap().contains(msg), "{v}");
+    }
+
+    // Saved settings survive a restart.
+    let again = open();
+    assert!(again.ask().is_some());
+    let s: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(s["ai"]["settings"]["model"], "m3");
+    assert!(
+        !s.to_string().contains("k-b"),
+        "the key stays in the secret store"
+    );
+
+    // Off on the web turns AI off.
+    let (_, v) = call(
+        &f.app,
+        Method::PUT,
+        "/api/v1/settings/ai",
+        Some(json!({"enabled": false, "settings": {"base_url": b, "model": "m3"}})),
+        t,
+    )
+    .await;
+    assert_eq!(v["enabled"], false);
+    let (_, v) = call(&f.app, Method::GET, "/api/v1/catalog", None, t).await;
+    assert_eq!(v["ai_enabled"], false);
+    let (st, _) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/ask",
+        Some(json!({"question": "x"})),
+        t,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_IMPLEMENTED);
+
+    // Reset goes back to the file, and a key changed in the secret store applies at once.
+    let (_, v) = call(&f.app, Method::DELETE, "/api/v1/settings/ai", None, t).await;
+    assert_eq!(
+        (v["source"].as_str(), v["enabled"].as_bool()),
+        (Some("file"), Some(true))
+    );
+    let (st, _) = call(
+        &f.app,
+        Method::PUT,
+        "/api/v1/secrets/SOC_AI_API_KEY",
+        Some(json!({"value": "k-new"})),
+        t,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    call(&f.app, Method::POST, "/api/v1/settings/ai/test", None, t).await;
+    assert_eq!(last(&seen_a), (Some("Bearer k-new".into()), "m1".into()));
+}
+
+#[tokio::test]
+async fn ai_settings_need_an_admin_and_a_changeable_runtime() {
+    let f = fixture(Some("t")).await;
+    let (st, v) = call(
+        &f.app,
+        Method::PUT,
+        "/api/v1/settings/ai",
+        Some(ai_body("https://x.example/v1", "m", json!({}))),
+        Some("t"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    let (st, _) = call(&f.app, Method::GET, "/api/v1/settings/ai", None, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+}
+
+#[test]
+fn origins() {
+    use settings::origin;
+    assert_eq!(
+        origin("https://API.DeepSeek.com/v1").as_deref(),
+        Some("https://api.deepseek.com")
+    );
+    assert_eq!(
+        origin("http://127.0.0.1:11434/v1").as_deref(),
+        Some("http://127.0.0.1:11434")
+    );
+    assert_eq!(
+        origin("http://[::1]:8000").as_deref(),
+        Some("http://[::1]:8000")
+    );
+    for bad in [
+        "ftp://x",
+        "https://",
+        "https://user@evil.example/v1",
+        "api.deepseek.com",
+        "https://a b",
+    ] {
+        assert_eq!(origin(bad), None, "{bad}");
+    }
 }

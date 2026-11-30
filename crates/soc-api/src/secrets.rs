@@ -10,7 +10,8 @@
 //! `password_env`, `secret_env`, `api_key_env`, `token_env`). Stored secrets
 //! take precedence over environment variables of the same name. Most modules
 //! read secrets at startup, so restart after a change; the M365 source reads
-//! its secret at each sign-in. Changes are audited by name, never value.
+//! its secret at each sign-in, and the AI key applies at once. Changes are
+//! audited by name, never value.
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -56,6 +57,7 @@ async fn set(
     Json(b): Json<SetBody>,
 ) -> Result<StatusCode, ApiError> {
     s.secrets.set(&name, &b.value)?;
+    reload_ai(&s, &name);
     s.audit
         .record("secret.set", Some(&p.username), json!({ "name": name }));
     Ok(StatusCode::NO_CONTENT)
@@ -72,7 +74,17 @@ async fn remove(
             format!("no stored secret named {name}"),
         ));
     }
+    reload_ai(&s, &name);
     s.audit
         .record("secret.delete", Some(&p.username), json!({ "name": name }));
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The AI key is read when the provider is built, so build it again.
+fn reload_ai(s: &AppState, name: &str) {
+    if name == s.ai.key_env()
+        && let Err(e) = s.ai.reload()
+    {
+        tracing::error!(error = %e, "rebuilding the AI provider after a key change");
+    }
 }
