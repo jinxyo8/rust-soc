@@ -11,10 +11,12 @@
 //! Saved settings go to `settings.json` in the data directory and take the
 //! place of `[ai]` in the config file until they are reset. The key goes to
 //! the encrypted secret store under the config's `api_key_env` name, which
-//! cannot be changed here. A stored key is only sent to the address it was
-//! given for: an address set here that differs from the config file's gets
-//! the key only after the key is entered again with it. So an admin, who can
-//! never read a secret, cannot send one to a server of their choice.
+//! cannot be changed here. The key goes to the config file's address
+//! whatever its source. An address set here gets only the key entered with it
+//! on this page, while that stored key is unchanged: not a key from the
+//! environment, and not one replaced or removed since through `/secrets` or
+//! the CLI. So an admin, who can never read a secret, cannot send one to a
+//! server of their choice.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
@@ -114,8 +116,12 @@ struct AiOverride {
     /// False turns AI off even if the config file sets `[ai]`.
     enabled: bool,
     settings: AiSettings,
-    /// Origin the stored key was entered for on the web.
+    /// Origin the key was entered for on the web.
     key_origin: Option<String>,
+    /// When that key was stored (the secret's `updated` time). Any later
+    /// change to the secret gives it a new time, so the key no longer matches.
+    #[serde(default)]
+    key_stamp: Option<String>,
     updated_by: String,
     updated_at: String,
 }
@@ -240,20 +246,37 @@ impl AiRuntime {
         }
     }
 
-    /// Whether the stored key may go to the address in use.
+    /// Whether the key may go to the address in use: the config file's
+    /// address always; an address set on the web only with the key entered
+    /// there, still stored unchanged.
     fn key_allowed(&self, stored: Option<&AiOverride>) -> bool {
         let Some(o) = stored else { return true };
         let Some(to) = origin(&o.settings.base_url) else {
             return false;
         };
+        let file_origin = self.inner.file.as_ref().and_then(|f| origin(&f.base_url));
+        if file_origin.as_deref() == Some(to.as_str()) {
+            return true;
+        }
         o.key_origin.as_deref() == Some(to.as_str())
-            || self
-                .inner
-                .file
-                .as_ref()
-                .and_then(|f| origin(&f.base_url))
-                .as_deref()
-                == Some(to.as_str())
+            && o.key_stamp.is_some()
+            && o.key_stamp == self.key_stamp()
+    }
+
+    /// The stored key's `updated` time; `None` when no key is stored (an
+    /// environment variable has no time, so it never matches).
+    fn key_stamp(&self) -> Option<String> {
+        let name = self.key_env();
+        self.inner
+            .secrets
+            .as_ref()?
+            .list()
+            .into_iter()
+            .find(|i| i.name == name)
+            .map(|i| {
+                i.updated
+                    .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+            })
     }
 
     fn key(&self) -> Option<String> {
@@ -446,17 +469,21 @@ async fn put_ai(
     }
     let to = origin(&b.settings.base_url);
     let previous = rt.live().stored.clone();
-    let key_origin = match key {
-        Some(_) => to.clone(),
-        None => previous.as_ref().and_then(|o| o.key_origin.clone()),
+    let (key_origin, key_stamp) = match key {
+        Some(k) => {
+            secrets.set(&key_env, k)?;
+            (to.clone(), rt.key_stamp())
+        }
+        None => previous
+            .as_ref()
+            .map(|o| (o.key_origin.clone(), o.key_stamp.clone()))
+            .unwrap_or_default(),
     };
-    if let Some(k) = key {
-        secrets.set(&key_env, k)?;
-    }
     let stored = AiOverride {
         enabled: b.enabled,
         settings: b.settings.clone(),
         key_origin,
+        key_stamp,
         updated_by: p.username.clone(),
         updated_at: chrono::Utc::now().to_rfc3339(),
     };

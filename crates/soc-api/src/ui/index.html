@@ -683,7 +683,7 @@ function fillAi(s) {
   $("aikeystate").textContent = {
     set: "A key is stored as " + s.api_key_env + ". / 已存储密钥 " + s.api_key_env + "。",
     missing: "No key is stored. A model on your own network may not need one. / 尚未存储密钥。你网络内的模型可能不需要。",
-    withheld: "The stored key was not entered for this address, so it is not sent. Enter the key again to use it here. / 存储的密钥不是为这个地址输入的，因此不会发送。如要在这里使用，请重新输入密钥。",
+    withheld: "The key in use was not entered on this page for this address, or was changed elsewhere since, so it is not sent. Enter the key here again to use it. / 当前的密钥不是在本页面为这个地址输入的，或之后在别处被修改过，因此不会发送。如要在这里使用，请在此重新输入密钥。",
   }[s.key] || "";
   show("aireset", s.source === "web");
   for (const el of $("aiform").elements) el.disabled = !s.editable;

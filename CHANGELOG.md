@@ -10,8 +10,8 @@ Settings on the web and an arm64 container image. / 网页设置和 arm64 容器
 
 ### Added
 
-- **Settings page for admins:** set the AI provider (address, model, API key, masking, the investigation agent and its limits) and test it, and manage stored secrets, in the web UI. AI changes apply at once, without a restart. A stored key is only sent to the address it was entered for. API: `/api/v1/settings/ai`. See ADR 0017.
-- **管理员设置页面：** 在网页界面中设置 AI 服务商（地址、模型、API 密钥、脱敏、调查代理及其限制）并测试，以及管理存储的密钥。AI 修改立即生效，无需重启。存储的密钥只会发送到输入它时的地址。API：`/api/v1/settings/ai`。见 ADR 0017。
+- **Settings page for admins:** set the AI provider (address, model, API key, masking, the investigation agent and its limits) and test it, and manage stored secrets, in the web UI. AI changes apply at once, without a restart. An address set on the page only gets the key entered with it there, unchanged since; a key from the environment or stored elsewhere only goes to the config file's address. API: `/api/v1/settings/ai`. See ADR 0017.
+- **管理员设置页面：** 在网页界面中设置 AI 服务商（地址、模型、API 密钥、脱敏、调查代理及其限制）并测试，以及管理存储的密钥。AI 修改立即生效，无需重启。在页面上设置的地址只会得到在那里和它一起输入且之后未被修改的密钥；来自环境变量或在别处存储的密钥只会发送到配置文件中的地址。API：`/api/v1/settings/ai`。见 ADR 0017。
 
 ### Changed
 

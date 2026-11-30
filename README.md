@@ -209,7 +209,7 @@ A pipe compiles to one SQL statement that is checked like any other query (read-
 
 Admins see a **Settings** page in the web UI:
 
-- **AI provider:** address (any OpenAI-compatible API: DeepSeek, OpenAI, a proxy API, vLLM, Ollama), model, API key, masking, the investigation agent and its limits, and a button that sends a test message. Saving applies at once, with no restart, and replaces `[ai]` from the config file until you choose **Use the config file**. Settings are kept in `settings.json` in the data directory; the key goes to the encrypted secret store under `api_key_env` (default `SOC_AI_API_KEY`), which only the config file can rename. A stored key is only sent to the address it was entered for: after changing the address to another host, enter the key again. Every change and test is in the audit log.
+- **AI provider:** address (any OpenAI-compatible API: DeepSeek, OpenAI, a proxy API, vLLM, Ollama), model, API key, masking, the investigation agent and its limits, and a button that sends a test message. Saving applies at once, with no restart, and replaces `[ai]` from the config file until you choose **Use the config file**. Settings are kept in `settings.json` in the data directory; the key goes to the encrypted secret store under `api_key_env` (default `SOC_AI_API_KEY`), which only the config file can rename. The key always goes to the config file's address. An address set here only gets the key entered with it on this page, and only until that key is changed or removed elsewhere; a key from the environment never goes there. After changing the address to another host, enter the key again. Every change and test is in the audit log.
 - **Secrets:** list, add, replace and delete stored secrets. Values are never shown.
 
 Sources, parsers, detections and notification channels are still set in the config file.
@@ -517,7 +517,7 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 管理员在网页界面中可以看到 **设置** 页面：
 
-- **AI 服务商：** 地址（任何兼容 OpenAI 的 API：DeepSeek、OpenAI、代理 API、vLLM、Ollama）、模型、API 密钥、脱敏、调查代理及其限制，以及发送测试消息的按钮。保存后立即生效，无需重启，并会替代配置文件中的 `[ai]`，直到选择 **改用配置文件**。设置保存在数据目录的 `settings.json` 中；密钥以 `api_key_env`（默认 `SOC_AI_API_KEY`）为名存入加密密钥存储，这个名称只能在配置文件中修改。存储的密钥只会发送到输入它时的地址：把地址改到其他主机后，需要重新输入密钥。每次修改和测试都会记录在审计日志中。
+- **AI 服务商：** 地址（任何兼容 OpenAI 的 API：DeepSeek、OpenAI、代理 API、vLLM、Ollama）、模型、API 密钥、脱敏、调查代理及其限制，以及发送测试消息的按钮。保存后立即生效，无需重启，并会替代配置文件中的 `[ai]`，直到选择 **改用配置文件**。设置保存在数据目录的 `settings.json` 中；密钥以 `api_key_env`（默认 `SOC_AI_API_KEY`）为名存入加密密钥存储，这个名称只能在配置文件中修改。密钥总会发送到配置文件中的地址。在这里设置的地址只会得到在本页面和它一起输入的密钥，并且只在该密钥未在别处被修改或删除时有效；环境变量中的密钥永远不会发送到那里。把地址改到其他主机后，需要重新输入密钥。每次修改和测试都会记录在审计日志中。
 - **密钥：** 列出、添加、替换和删除存储的密钥。值永不显示。
 
 数据源、解析器、检测规则和通知渠道仍在配置文件中设置。API 见英文部分。详见 ADR 0017。
