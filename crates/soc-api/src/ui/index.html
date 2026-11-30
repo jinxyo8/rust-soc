@@ -299,7 +299,7 @@ LIMIT 100</textarea>
   </section>
   <aside class="detail">
     <h3>Secrets / 密钥</h3>
-    <div class="muted">Stored encrypted; values are never shown. Config refers to them by name. Most are read at startup, so restart after a change; the AI key applies at once. / 加密存储，值永不显示。配置按名称引用。大多数在启动时读取，修改后需重启；AI 密钥立即生效。</div>
+    <div class="muted">Stored encrypted; values are never shown. Config refers to them by name (password_env, secret_env, ...). Most are read at startup, so restart after a change. The AI key does not go here: enter it in the API key field on the left. / 加密存储，值永不显示。配置按名称引用（password_env、secret_env 等）。大多数在启动时读取，修改后需重启。AI 密钥不在这里设置：请填写在左侧的 API 密钥字段中。</div>
     <ul id="secretlist"></ul>
     <form id="secretform" autocomplete="off">
       <label class="f">Name / 名称<input id="secretname" placeholder="SOC_SMTP_PASSWORD" pattern="[A-Za-z_][A-Za-z0-9_]*" required></label>
@@ -654,7 +654,7 @@ for (const b of document.querySelectorAll("nav button")) {
 }
 
 // Settings (admin). / 设置（管理员）。
-let aiKeyEnv = "SOC_AI_API_KEY";
+let aiKeyEnv = "SOC_AI_API_KEY", aiDirty = false;
 function say(id, text, ok) { const e = $(id); e.className = ok ? "ok" : "err"; e.textContent = text || ""; }
 async function loadSettings() {
   say("aimsg", ""); say("secretmsg", "");
@@ -668,6 +668,10 @@ function fillAi(s) {
   $("aiurl").value = a.base_url || "";
   $("aimodel").value = a.model || "";
   $("aikey").value = "";
+  $("aikey").placeholder = s.key === "set"
+    ? "Leave empty to keep the stored key / 留空则保留已存储的密钥"
+    : "Paste your API key here / 在此粘贴你的 API 密钥";
+  aiDirty = false;
   $("aiexternal").checked = a.external ?? true;
   $("aimask").checked = a.mask_fields ?? true;
   $("aiinvestigate").checked = a.investigate ?? true;
@@ -688,6 +692,7 @@ function fillAi(s) {
   show("aireset", s.source === "web");
   for (const el of $("aiform").elements) el.disabled = !s.editable;
 }
+$("aiform").oninput = () => { aiDirty = true; };
 $("aiform").onsubmit = async (e) => {
   e.preventDefault(); say("aimsg", "");
   const body = { enabled: $("aienabled").checked, settings: {
@@ -704,6 +709,7 @@ $("aiform").onsubmit = async (e) => {
   } catch (err) { say("aimsg", err.message); }
 };
 $("aitest").onclick = async () => {
+  if (aiDirty) { say("aimsg", "You have changes that are not saved. Press Save first: Test checks the saved settings. / 有尚未保存的修改。请先点击保存：测试检查的是已保存的设置。"); return; }
   say("aimsg", "Testing... / 测试中...", true);
   try {
     const r = await api("POST", "/settings/ai/test");

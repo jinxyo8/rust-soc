@@ -4,6 +4,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。1.0 之前，次版本号的升级可能改变 API、配置或存储格式，这类变化会列在"升级说明"中。
 
+## [Unreleased]
+
+### Fixed
+
+- **Settings page:** **Test** no longer runs on saved settings while the form has unsaved changes; it asks you to save first. The API key field says to paste the key there when none is stored, and the Secrets list says the AI key does not go there.
+- **设置页面：** 表单有未保存的修改时，**测试** 不再检查已保存的设置，而是提示先保存。未存储密钥时，API 密钥字段会提示在此粘贴密钥；密钥列表会说明 AI 密钥不在那里设置。
+
 ## [0.2.0] - 2026-11-30
 
 Settings on the web and an arm64 container image. / 网页设置和 arm64 容器镜像。
