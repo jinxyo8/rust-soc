@@ -12,7 +12,6 @@ use std::time::Duration;
 
 use anyhow::Context;
 use serde_json::json;
-use soc_ai::{AskMode, AskOptions, OpenAiCompatible, OpenAiConfig};
 use soc_api::{AppState, AuditLog, SavedSearches};
 use soc_ingest::{
     Checkpoints, DeadLetter, EventSink, SourceContext, SourceMetrics, SourceRegistry,
@@ -311,47 +310,14 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         },
     );
     let audit = AuditLog::new(cfg.data_dir.join("audit.jsonl"));
-    let (ask, investigator) = match &cfg.ai {
-        Some(ai) => {
-            let key = secrets.get(&ai.api_key_env).filter(|k| !k.is_empty());
-            if key.is_none() && ai.external {
-                tracing::warn!(env = %ai.api_key_env, "AI key not set; ask mode may be refused by the provider");
-            }
-            let provider = OpenAiCompatible::new(OpenAiConfig {
-                base_url: ai.base_url.clone(),
-                model: ai.model.clone(),
-                api_key: key,
-                timeout: Duration::from_secs(ai.timeout_secs),
-                external: ai.external,
-            })?;
-            let provider: Arc<dyn soc_ai::LlmProvider> = Arc::new(provider);
-            let investigator = ai.investigate.then(|| {
-                Arc::new(soc_investigate::Investigator::new(
-                    provider.clone(),
-                    Arc::new(audit.clone()),
-                    soc_investigate::Options {
-                        max_steps: ai.investigate_steps.clamp(1, 20),
-                        mask_fields: ai.mask_fields,
-                        max_concurrent: ai.investigate_concurrent.max(1),
-                        per_user_per_hour: ai.investigate_per_user_hour.max(1),
-                        ..Default::default()
-                    },
-                ))
-            });
-            (
-                Some(Arc::new(AskMode::new(
-                    provider,
-                    Arc::new(audit.clone()),
-                    AskOptions {
-                        mask_fields: ai.mask_fields,
-                        ..Default::default()
-                    },
-                ))),
-                investigator,
-            )
-        }
-        None => (None, None),
-    };
+    // Settings saved on the web take the place of [ai] until reset.
+    let ai = soc_api::settings::AiRuntime::open(
+        cfg.ai.clone(),
+        Some(cfg.data_dir.join("settings.json")),
+        secrets.as_ref().clone(),
+        Arc::new(audit.clone()),
+    )
+    .map_err(|e| anyhow::anyhow!("AI settings: {e}"))?;
 
     // Alerts.
     let channels = soc_notify::Channels::build(&cfg.notify, secrets.as_ref())
@@ -494,8 +460,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
     }
     let state = AppState {
         engine,
-        ask,
-        investigator,
+        ai,
         http_sources: registry.http_receivers(),
         saved: SavedSearches::open(cfg.data_dir.join("saved_searches.json"))?,
         alerts,

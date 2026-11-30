@@ -50,7 +50,7 @@
   ul { list-style:none; padding:0; margin:0; }
   li { padding:6px 0; border-bottom:1px solid var(--line); display:flex; justify-content:space-between; gap:6px; }
   li a { color:var(--accent); cursor:pointer; overflow:hidden; text-overflow:ellipsis; }
-  nav { display:flex; gap:4px; }
+  nav { display:flex; gap:4px; flex-wrap:wrap; }
   nav button { background:transparent; color:var(--muted); border-color:transparent; }
   nav button.on { color:var(--accent); border-color:var(--line); background:var(--card); }
   .badge { display:inline-block; min-width:18px; padding:0 5px; border-radius:9px; background:var(--err); color:#fff; font-size:11px; text-align:center; margin-left:4px; }
@@ -70,6 +70,7 @@
   .timeline li div:last-child { white-space:pre-wrap; overflow-wrap:anywhere; }
   pre.sql { white-space:pre-wrap; font-size:12px; background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:6px; max-height:140px; overflow:auto; }
   .wide { grid-template-columns: 1fr 380px; }
+  @media (max-width: 800px) { .wide { grid-template-columns: 1fr; } }
   .panels { display:grid; grid-template-columns:repeat(3, minmax(0, 1fr)); gap:12px; margin-top:12px; align-items:start; }
   @media (max-width: 900px) { .panels { grid-template-columns:1fr; } .panel { grid-column:auto !important; } }
   .panel { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:10px 12px; min-width:0; }
@@ -104,6 +105,14 @@
   .doc .kv span:nth-child(odd) { color:inherit; }
   .doc .kv span:nth-child(3n+2) { color:var(--muted); }
   .detail li > span { display:flex; gap:4px; align-items:flex-start; white-space:nowrap; }
+  .settings h3 { font-size:15px; margin:0 0 4px; }
+  .settings label.f { display:block; margin:10px 0 0; }
+  .settings label.f input { display:block; width:100%; margin-top:2px; }
+  .settings label.c { display:flex; gap:6px; align-items:flex-start; margin:8px 0 0; }
+  .settings label.c input { margin-top:3px; }
+  .settings .nums { display:grid; grid-template-columns:repeat(auto-fill, minmax(170px, 1fr)); gap:0 12px; }
+  .settings details { margin-top:10px; }
+  .ok { color:var(--c3); white-space:pre-wrap; }
 </style>
 </head>
 <body>
@@ -115,6 +124,7 @@
     <button data-view="casesview">Cases / 案件</button>
     <button data-view="dashview">Dashboards / 仪表盘</button>
     <button data-view="discoverview">Discover / 浏览</button>
+    <button data-view="settingsview" id="navsettings" hidden>Settings / 设置</button>
   </nav>
   <span id="who" hidden><span id="whoname" class="muted"></span><button id="logout" class="secondary">Sign out / 退出</button></span>
   <a id="source" class="muted" href="__SOURCE_URL__" target="_blank" rel="noopener" title="AGPL-3.0: the source of this server / 本服务的源代码">Source / 源代码 (v__VERSION__)</a>
@@ -255,6 +265,50 @@ LIMIT 100</textarea>
     <div class="table-wrap"><table id="dhits"></table></div>
   </section>
 </main>
+<main id="settingsview" class="wide settings" hidden>
+  <section>
+    <h3>AI provider / AI 服务商</h3>
+    <div class="muted">For ask mode in Search and the investigation agent on alerts and cases. Changes apply at once, without a restart. / 用于搜索的提问模式以及告警和案件的调查代理。修改立即生效，无需重启。</div>
+    <div class="muted" id="aisource"></div>
+    <form id="aiform" autocomplete="off">
+      <label class="c"><input type="checkbox" id="aienabled"> <span>AI on / 开启 AI</span></label>
+      <label class="f">Address (OpenAI-compatible) / 地址（兼容 OpenAI）<input id="aiurl" placeholder="https://api.deepseek.com/v1" required></label>
+      <div class="muted">DeepSeek, OpenAI, a proxy API, or your own vLLM or Ollama (e.g. http://10.0.0.5:11434/v1). / DeepSeek、OpenAI、代理 API，或自建的 vLLM、Ollama（如 http://10.0.0.5:11434/v1）。</div>
+      <label class="f">Model / 模型<input id="aimodel" placeholder="deepseek-chat" required></label>
+      <label class="f">API key / API 密钥<input id="aikey" type="password" autocomplete="new-password" placeholder="Leave empty to keep the stored key / 留空则保留已存储的密钥"></label>
+      <div class="muted" id="aikeystate"></div>
+      <label class="c"><input type="checkbox" id="aiexternal"> <span>The provider is outside your network. Masking applies only then. / 服务商在你的网络之外。只有这种情况才会隐藏字段。</span></label>
+      <label class="c"><input type="checkbox" id="aimask"> <span>Mask IP addresses, email addresses and 12-digit account IDs before sending. User names, host names, URLs and message text are sent as they are. / 发送前隐藏 IP、邮箱和 12 位账号 ID。用户名、主机名、URL 和消息文本会原样发送。</span></label>
+      <label class="c"><input type="checkbox" id="aiinvestigate"> <span>AI investigation agent on alerts and cases / 告警和案件的 AI 调查代理</span></label>
+      <details>
+        <summary class="muted">Limits / 限制</summary>
+        <div class="nums">
+          <label class="f">Timeout (seconds) / 超时（秒）<input id="aitimeout" type="number" min="1" max="600"></label>
+          <label class="f">Queries per investigation / 每次调查的查询数<input id="aisteps" type="number" min="1" max="20"></label>
+          <label class="f">Investigations at once / 同时调查数<input id="aiconcurrent" type="number" min="1" max="16"></label>
+          <label class="f">Investigations per user per hour / 每用户每小时调查数<input id="aiperhour" type="number" min="1" max="1000"></label>
+        </div>
+      </details>
+      <div class="row">
+        <button id="aisave">Save / 保存</button>
+        <button type="button" id="aitest" class="secondary">Test saved settings / 测试已保存的设置</button>
+        <button type="button" id="aireset" class="secondary">Use the config file / 改用配置文件</button>
+      </div>
+    </form>
+    <div id="aimsg"></div>
+  </section>
+  <aside class="detail">
+    <h3>Secrets / 密钥</h3>
+    <div class="muted">Stored encrypted; values are never shown. Config refers to them by name. Most are read at startup, so restart after a change; the AI key applies at once. / 加密存储，值永不显示。配置按名称引用。大多数在启动时读取，修改后需重启；AI 密钥立即生效。</div>
+    <ul id="secretlist"></ul>
+    <form id="secretform" autocomplete="off">
+      <label class="f">Name / 名称<input id="secretname" placeholder="SOC_SMTP_PASSWORD" pattern="[A-Za-z_][A-Za-z0-9_]*" required></label>
+      <label class="f">Value / 值<input id="secretvalue" type="password" autocomplete="new-password" required></label>
+      <div class="row"><button>Save secret / 保存密钥</button></div>
+    </form>
+    <div id="secretmsg"></div>
+  </aside>
+</main>
 <script>
 const $ = (id) => document.getElementById(id);
 const show = (id, on) => { $(id).hidden = !on; };
@@ -274,7 +328,7 @@ async function api(method, path, body) {
 
 let principal = null, canInvestigate = false, playbookList = [];
 function screen(name) {
-  for (const id of ["login", "enroll", "app", "alertsview", "casesview", "dashview", "discoverview"]) show(id, id === name);
+  for (const id of ["login", "enroll", "app", "alertsview", "casesview", "dashview", "discoverview", "settingsview"]) show(id, id === name);
   for (const b of document.querySelectorAll("nav button")) b.classList.toggle("on", b.dataset.view === name);
   if (name !== "login" && name !== "enroll") show("nav", true); else show("nav", false);
 }
@@ -330,6 +384,7 @@ async function start() {
   show("who", me.principal.user_id !== "open");
   show("nav", true);
   for (const b of document.querySelectorAll(".write")) b.hidden = principal.role === "viewer";
+  show("navsettings", principal.role === "admin");
   screen("app");
   loadSaved();
   loadSummary();
@@ -594,8 +649,99 @@ for (const b of document.querySelectorAll("nav button")) {
     if (b.dataset.view === "casesview") loadCases();
     if (b.dataset.view === "dashview") loadDashboards();
     if (b.dataset.view === "discoverview") openDiscover();
+    if (b.dataset.view === "settingsview") loadSettings();
   };
 }
+
+// Settings (admin). / 设置（管理员）。
+let aiKeyEnv = "SOC_AI_API_KEY";
+function say(id, text, ok) { const e = $(id); e.className = ok ? "ok" : "err"; e.textContent = text || ""; }
+async function loadSettings() {
+  say("aimsg", ""); say("secretmsg", "");
+  try { fillAi(await api("GET", "/settings/ai")); } catch (e) { say("aimsg", e.message); }
+  loadSecrets();
+}
+function fillAi(s) {
+  const a = s.settings || s.file || {};
+  aiKeyEnv = s.api_key_env;
+  $("aienabled").checked = !!s.enabled;
+  $("aiurl").value = a.base_url || "";
+  $("aimodel").value = a.model || "";
+  $("aikey").value = "";
+  $("aiexternal").checked = a.external ?? true;
+  $("aimask").checked = a.mask_fields ?? true;
+  $("aiinvestigate").checked = a.investigate ?? true;
+  $("aitimeout").value = a.timeout_secs ?? 60;
+  $("aisteps").value = a.investigate_steps ?? 6;
+  $("aiconcurrent").value = a.investigate_concurrent ?? 2;
+  $("aiperhour").value = a.investigate_per_user_hour ?? 20;
+  $("aisource").textContent = {
+    file: "In use: [ai] in the config file. Saving here replaces it until you switch back. / 当前使用配置文件中的 [ai]。在这里保存会替代它，直到改回配置文件。",
+    web: "In use: saved here by " + s.updated_by + " at " + when(s.updated_at) + ". / 当前使用由 " + s.updated_by + " 于 " + when(s.updated_at) + " 在此保存的设置。",
+    none: "AI is not set up yet. / 尚未设置 AI。",
+  }[s.source] || "";
+  $("aikeystate").textContent = {
+    set: "A key is stored as " + s.api_key_env + ". / 已存储密钥 " + s.api_key_env + "。",
+    missing: "No key is stored. A model on your own network may not need one. / 尚未存储密钥。你网络内的模型可能不需要。",
+    withheld: "The stored key was not entered for this address, so it is not sent. Enter the key again to use it here. / 存储的密钥不是为这个地址输入的，因此不会发送。如要在这里使用，请重新输入密钥。",
+  }[s.key] || "";
+  show("aireset", s.source === "web");
+  for (const el of $("aiform").elements) el.disabled = !s.editable;
+}
+$("aiform").onsubmit = async (e) => {
+  e.preventDefault(); say("aimsg", "");
+  const body = { enabled: $("aienabled").checked, settings: {
+    base_url: $("aiurl").value.trim(), model: $("aimodel").value.trim(), api_key_env: aiKeyEnv,
+    external: $("aiexternal").checked, mask_fields: $("aimask").checked, investigate: $("aiinvestigate").checked,
+    timeout_secs: +$("aitimeout").value, investigate_steps: +$("aisteps").value,
+    investigate_concurrent: +$("aiconcurrent").value, investigate_per_user_hour: +$("aiperhour").value,
+  } };
+  if ($("aikey").value.trim()) body.api_key = $("aikey").value.trim();
+  try {
+    fillAi(await api("PUT", "/settings/ai", body));
+    say("aimsg", "Saved and in use. / 已保存并生效。", true);
+    api("GET", "/catalog").then((c) => { canInvestigate = !!c.investigate_enabled; }).catch(() => {});
+  } catch (err) { say("aimsg", err.message); }
+};
+$("aitest").onclick = async () => {
+  say("aimsg", "Testing... / 测试中...", true);
+  try {
+    const r = await api("POST", "/settings/ai/test");
+    if (r.ok) say("aimsg", "Connected in " + r.ms + " ms. Reply: " + r.reply + " / 连接成功，用时 " + r.ms + " 毫秒。", true);
+    else say("aimsg", "Failed / 失败: " + r.error);
+  } catch (err) { say("aimsg", err.message); }
+};
+$("aireset").onclick = async () => {
+  if (!confirm("Stop using the settings saved here and go back to [ai] in the config file? The stored key is kept. / 停止使用在此保存的设置，改回配置文件中的 [ai]？已存储的密钥会保留。")) return;
+  try { fillAi(await api("DELETE", "/settings/ai")); say("aimsg", "Using the config file. / 已改用配置文件。", true); }
+  catch (err) { say("aimsg", err.message); }
+};
+async function loadSecrets() {
+  try {
+    const list = await api("GET", "/secrets");
+    $("secretlist").replaceChildren(...(list.length ? list.map((x) => {
+      const li = document.createElement("li");
+      const name = Object.assign(document.createElement("span"), { textContent: x.name, title: "Updated / 更新于 " + when(x.updated) });
+      li.append(name, btn("Delete / 删除", async () => {
+        if (!confirm("Delete the secret " + x.name + "? / 删除密钥 " + x.name + "？")) return;
+        try { await api("DELETE", "/secrets/" + encodeURIComponent(x.name)); say("secretmsg", "Deleted " + x.name + ". / 已删除。", true); loadSecrets(); }
+        catch (err) { say("secretmsg", err.message); }
+      }, "secondary"));
+      return li;
+    }) : [Object.assign(document.createElement("li"), { className: "muted", textContent: "No stored secrets. / 没有已存储的密钥。" })]));
+  } catch (err) { say("secretmsg", err.message); }
+}
+$("secretform").onsubmit = async (e) => {
+  e.preventDefault();
+  const name = $("secretname").value.trim();
+  try {
+    await api("PUT", "/secrets/" + encodeURIComponent(name), { value: $("secretvalue").value });
+    $("secretvalue").value = "";
+    say("secretmsg", "Saved " + name + ". / 已保存。", true);
+    loadSecrets();
+    if (name === aiKeyEnv) fillAi(await api("GET", "/settings/ai"));
+  } catch (err) { say("secretmsg", err.message); }
+};
 
 function btn(text, onclick, cls) {
   const b = document.createElement("button"); b.textContent = text; b.onclick = onclick; if (cls) b.className = cls; return b;

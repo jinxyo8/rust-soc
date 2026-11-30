@@ -187,10 +187,10 @@ async fn change_alerts(
 }
 
 fn investigator(s: &AppState) -> Result<std::sync::Arc<soc_investigate::Investigator>, ApiError> {
-    s.investigator.clone().ok_or_else(|| {
+    s.ai.investigator().ok_or_else(|| {
         ApiError(
             StatusCode::SERVICE_UNAVAILABLE,
-            "AI investigation is not configured; set [ai] in the config".into(),
+            "AI investigation is not configured; an admin can set it up under Settings".into(),
         )
     })
 }

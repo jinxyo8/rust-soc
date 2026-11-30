@@ -21,6 +21,7 @@
 //!
 //! | * | `/api/v1/auth/...`, `/api/v1/users/...` | Sign-in, MFA, sessions, users; see [`auth`] |
 //! | * | `/api/v1/secrets/...` | Encrypted secrets, admin only, values never returned; see [`secrets`] |
+//! | * | `/api/v1/settings/...` | Settings changed on the web (the AI provider), admin only; see [`settings`] |
 //!
 //! Every route except `health`, `ingest` (per-source tokens) and sign-in needs
 //! a session (cookie or bearer) or the API token. Roles:
@@ -28,7 +29,7 @@
 //! - **viewer**: search, catalog, saved searches, alert rules, history, triage and cases (read);
 //! - **analyst**: also AI ask, save or delete searches, create and change alert rules,
 //!   triage alerts and work on cases;
-//! - **admin**: also manage users and secrets.
+//! - **admin**: also manage users, secrets and settings.
 
 pub mod alerts;
 pub mod audit;
@@ -39,6 +40,7 @@ pub mod discover;
 pub mod responses;
 pub mod saved;
 pub mod secrets;
+pub mod settings;
 
 use std::sync::Arc;
 
@@ -50,7 +52,7 @@ use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use soc_ai::{AiError, AskMode};
+use soc_ai::AiError;
 use soc_auth::{AuthService, Principal, Role};
 use soc_ingest::sources::http::HttpReceivers;
 use soc_query::{QueryEngine, QueryError};
@@ -65,9 +67,8 @@ pub type HealthFn = Arc<dyn Fn() -> Value + Send + Sync>;
 #[derive(Clone)]
 pub struct AppState {
     pub engine: QueryEngine,
-    pub ask: Option<Arc<AskMode>>,
-    /// The AI investigation agent; `None` when AI is off.
-    pub investigator: Option<Arc<soc_investigate::Investigator>>,
+    /// AI ask mode and investigation agent; an admin can change them on the web.
+    pub ai: settings::AiRuntime,
     pub http_sources: HttpReceivers,
     pub saved: SavedSearches,
     pub alerts: soc_detect::AlertService,
@@ -140,6 +141,7 @@ pub fn router(state: AppState) -> Router {
         .route_layer(role(Role::Analyst));
     let admin = auth::admin_routes()
         .merge(secrets::routes())
+        .merge(settings::routes())
         .route_layer(role(Role::Admin));
     // Role layers run inside authentication, which sets the principal.
     let protected = auth::self_routes()
@@ -199,8 +201,8 @@ async fn catalog(State(s): State<AppState>) -> Json<Value> {
         "tables": [{ "name": soc_schema::EVENTS_TABLE, "fields": s.engine.catalog().fields() }],
         "functions": s.engine.catalog().functions(),
         "pipe_commands": soc_pipes::COMMANDS.iter().map(|(usage, what)| json!({ "usage": usage, "description": what })).collect::<Vec<_>>(),
-        "ai_enabled": s.ask.is_some(),
-        "investigate_enabled": s.investigator.is_some(),
+        "ai_enabled": s.ai.ask().is_some(),
+        "investigate_enabled": s.ai.investigator().is_some(),
     }))
 }
 
@@ -271,7 +273,7 @@ async fn ask(
     Extension(p): Extension<Principal>,
     Json(b): Json<AskBody>,
 ) -> ApiResult<Value> {
-    let Some(ask) = &s.ask else {
+    let Some(ask) = s.ai.ask() else {
         return Err(ApiError(
             StatusCode::NOT_IMPLEMENTED,
             "no AI model is configured; use the SQL editor".into(),

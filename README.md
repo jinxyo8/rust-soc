@@ -83,7 +83,7 @@ soc-server secret list                          # names only
 soc-server secret delete SOC_M365_CLIENT_SECRET
 ```
 
-Run these with the server stopped, or use the admin API (`GET /api/v1/secrets`, `PUT/DELETE /api/v1/secrets/{name}`), which never returns values. Restart after a change; the M365 source picks up its secret at the next sign-in.
+Run these with the server stopped, or use **Settings** in the web UI (admins) or the admin API (`GET /api/v1/secrets`, `PUT/DELETE /api/v1/secrets/{name}`), which never return values. Restart after a change; the M365 source picks up its secret at the next sign-in, and the AI key applies at once.
 
 The **master key** encrypts the store and users' TOTP secrets. It comes from `SOC_MASTER_KEY` (64 hex characters or base64, e.g. `openssl rand -hex 32`) or else from `master.key`, which is created in the data directory on first start. Keep the key apart from the data and back it up: without it, stored secrets and MFA cannot be read. A wrong key stops startup with a clear error.
 
@@ -204,6 +204,17 @@ Before the first `|`: `field=value` (case-insensitive; `*` wildcards; `field=*` 
 Commands: `where <SQL expression>`, `eval name = <SQL expression>, ...`, `stats count, count(f), dc(f), sum/avg/min/max(f) [as name] ... [by f, ...]`, `timechart [span=1h] <aggs> [by f]`, `top [limit=N] f`, `rare`, `sort [N] -f, +g`, `head [N]`, `fields [-] f, ...`, `table f, ...`, `rename f as g, ...`, `dedup [N] f, ...`. In `where` and `eval`, use event column names (`actor_user_name`, not `user`, which SQL reads as a keyword).
 
 A pipe compiles to one SQL statement that is checked like any other query (read-only, time range, row and time limits); **Compiled SQL** shows it, and **Edit as SQL** continues in SQL mode. Saving or adding to a dashboard stores the compiled SQL. API: `POST /api/v1/query/pipe` and `/api/v1/query/pipe/check` with `{ "pipe": "..." }`.
+
+### Settings on the web
+
+Admins see a **Settings** page in the web UI:
+
+- **AI provider:** address (any OpenAI-compatible API: DeepSeek, OpenAI, a proxy API, vLLM, Ollama), model, API key, masking, the investigation agent and its limits, and a button that sends a test message. Saving applies at once, with no restart, and replaces `[ai]` from the config file until you choose **Use the config file**. Settings are kept in `settings.json` in the data directory; the key goes to the encrypted secret store under `api_key_env` (default `SOC_AI_API_KEY`), which only the config file can rename. A stored key is only sent to the address it was entered for: after changing the address to another host, enter the key again. Every change and test is in the audit log.
+- **Secrets:** list, add, replace and delete stored secrets. Values are never shown.
+
+Sources, parsers, detections and notification channels are still set in the config file.
+
+API: `GET/PUT/DELETE /api/v1/settings/ai`, `POST /api/v1/settings/ai/test` (admin). See ADR 0017.
 
 ### AI investigation
 
@@ -501,6 +512,15 @@ cargo run -p soc-server -- --config config/soc.example.toml
 配置 `[ai]` 后，告警和案件会出现 **AI 调查** 按钮（分析员和管理员可用）。代理像分析员使用搜索页面一样工作：运行一条只读查询（管道或 SQL），读取最多 20 行结果，决定下一步查看什么；最多运行 `investigate_steps` 条查询（默认 6 条）后撰写报告：发生了什么、带置信度的建议结论、发现、下一步建议，以及它运行过的每条查询。报告会作为备注添加到告警上，或作为评论添加到案件中。
 
 代理只读取和报告：查询经过与搜索页面相同的检查，代理从不修改状态、负责人或处置结论——由分析员决定。开启 `mask_fields` 且使用外部模型时，IP、邮箱和账号 ID 会被替换为在整个对话中保持一致的占位符；模型查询中的占位符会在运行前还原，报告显示真实值。脱敏只覆盖 IP、邮箱和 12 位账号 ID：用户名、主机名、URL 和消息文本会原样发送，因此请使用你信任的模型提供方，或使用部署在自己网络中的模型（`external = false`）。每次发送给模型的结果都有上限（20 行、12 000 个字符，且不含 `raw_data` 和 `unmapped`，除非单独查询它们）；同时最多运行 `investigate_concurrent` 个调查（默认 2 个），每个用户每小时最多 `investigate_per_user_hour` 个（默认 20 个），超出时 API 返回 429。每次调查都记录在 AI 审计日志中。在 `[ai]` 中设置 `investigate = false` 可关闭代理。API 见英文部分。
+
+### 网页设置
+
+管理员在网页界面中可以看到 **设置** 页面：
+
+- **AI 服务商：** 地址（任何兼容 OpenAI 的 API：DeepSeek、OpenAI、代理 API、vLLM、Ollama）、模型、API 密钥、脱敏、调查代理及其限制，以及发送测试消息的按钮。保存后立即生效，无需重启，并会替代配置文件中的 `[ai]`，直到选择 **改用配置文件**。设置保存在数据目录的 `settings.json` 中；密钥以 `api_key_env`（默认 `SOC_AI_API_KEY`）为名存入加密密钥存储，这个名称只能在配置文件中修改。存储的密钥只会发送到输入它时的地址：把地址改到其他主机后，需要重新输入密钥。每次修改和测试都会记录在审计日志中。
+- **密钥：** 列出、添加、替换和删除存储的密钥。值永不显示。
+
+数据源、解析器、检测规则和通知渠道仍在配置文件中设置。API 见英文部分。详见 ADR 0017。
 
 ### 响应剧本
 

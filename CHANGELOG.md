@@ -6,10 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 ## [Unreleased]
 
+### Added
+
+- **Settings page for admins:** set the AI provider (address, model, API key, masking, the investigation agent and its limits) and test it, and manage stored secrets, in the web UI. AI changes apply at once, without a restart. A stored key is only sent to the address it was entered for. API: `/api/v1/settings/ai`. See ADR 0017.
+- **管理员设置页面：** 在网页界面中设置 AI 服务商（地址、模型、API 密钥、脱敏、调查代理及其限制）并测试，以及管理存储的密钥。AI 修改立即生效，无需重启。存储的密钥只会发送到输入它时的地址。API：`/api/v1/settings/ai`。见 ADR 0017。
+
 ### Changed
 
 - **Container image:** published for arm64 Linux as well as x86_64, each built natively. The Release workflow can also be run by hand on an existing tag, to rebuild and push that version's image without changing its release.
 - **容器镜像：** 除 x86_64 外，也发布 arm64 Linux 版本，各自在本平台上原生构建。也可以对已有标签手动运行 Release 工作流，重新构建并推送该版本的镜像，而不改动其发布。
+- **AI key:** a key changed through the secrets API or the Settings page now applies at once; other secrets still need a restart.
+- **AI 密钥：** 通过密钥 API 或设置页面修改的密钥现在立即生效；其他密钥仍需重启。
+- **Layout:** the menu wraps and the Alerts, Cases and Settings pages stack into one column on narrow screens.
+- **布局：** 窄屏上菜单会换行，告警、案件和设置页面改为单列显示。
 
 ## [0.1.0] - 2026-11-29
 
