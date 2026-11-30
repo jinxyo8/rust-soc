@@ -25,7 +25,10 @@ pub struct OpenAiCompatible {
 
 impl OpenAiCompatible {
     pub fn new(cfg: OpenAiConfig) -> Result<Self> {
+        // Proxies and gateways behind a CDN often refuse requests with no
+        // User-Agent, which reqwest does not send by default.
         let http = reqwest::Client::builder()
+            .user_agent(concat!("rust-soc/", env!("CARGO_PKG_VERSION")))
             .timeout(cfg.timeout)
             .build()
             .map_err(|e| AiError::Provider(e.to_string()))?;
@@ -53,7 +56,25 @@ struct Choice {
 
 #[derive(Deserialize)]
 struct ChoiceMessage {
-    content: Option<String>,
+    /// A string, or (from some proxies) a list of parts such as
+    /// `{"type": "text", "text": "..."}`.
+    content: Option<serde_json::Value>,
+}
+
+/// The reply's text: a string as is, or the text parts of a list joined.
+fn content_text(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Array(parts) => {
+            let text: String = parts
+                .iter()
+                .filter_map(|p| p.as_str().or_else(|| p.get("text")?.as_str()))
+                .collect();
+            Some(text)
+        }
+        _ => None,
+    }
+    .filter(|t| !t.trim().is_empty())
 }
 
 #[async_trait]
@@ -93,15 +114,22 @@ impl LlmProvider for OpenAiCompatible {
                 text.chars().take(300).collect::<String>()
             )));
         }
-        let parsed: ChatResponse = resp
-            .json()
+        let text = resp
+            .text()
             .await
             .map_err(|e| AiError::Provider(format!("bad response: {e}")))?;
+        let start = || text.chars().take(300).collect::<String>();
+        let parsed: ChatResponse = serde_json::from_str(&text).map_err(|e| {
+            AiError::Provider(format!(
+                "not an OpenAI-compatible chat response ({e}): {}",
+                start()
+            ))
+        })?;
         parsed
             .choices
             .into_iter()
             .next()
-            .and_then(|c| c.message.content)
-            .ok_or_else(|| AiError::Provider("empty response".into()))
+            .and_then(|c| c.message.content.as_ref().and_then(content_text))
+            .ok_or_else(|| AiError::Provider(format!("no text in the response: {}", start())))
     }
 }

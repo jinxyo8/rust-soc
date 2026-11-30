@@ -10,6 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 - **Settings page:** **Test** no longer runs on saved settings while the form has unsaved changes; it asks you to save first. The API key field says to paste the key there when none is stored, and the Secrets list says the AI key does not go there.
 - **设置页面：** 表单有未保存的修改时，**测试** 不再检查已保存的设置，而是提示先保存。未存储密钥时，API 密钥字段会提示在此粘贴密钥；密钥列表会说明 AI 密钥不在那里设置。
+- **AI providers behind a proxy or CDN:** requests now send a `User-Agent` (`rust-soc/<version>`); many gateways refused them without one, while the same key and model worked with curl. A reply whose text comes as a list of parts is accepted, and an unexpected response (an HTML page, say) is quoted in the error.
+- **代理或 CDN 后面的 AI 服务商：** 请求现在会发送 `User-Agent`（`rust-soc/<版本>`）；许多网关会拒绝没有它的请求，而同样的密钥和模型用 curl 却可以。回复文本以多段列表形式返回时也能接受；收到意外的响应（例如 HTML 页面）时，错误信息会引用它的开头。
 
 ## [0.2.0] - 2026-11-30
 

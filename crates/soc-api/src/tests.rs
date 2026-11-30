@@ -2118,3 +2118,63 @@ async fn ai_key_from_elsewhere_never_goes_to_an_address_set_on_the_web() {
     // SAFETY: as above.
     unsafe { std::env::remove_var(ENV) };
 }
+
+/// A proxy that, like many behind a CDN, refuses requests without a
+/// User-Agent, and answers with the reply as a list of parts; and one that
+/// answers with an HTML page.
+#[tokio::test]
+async fn ai_client_works_with_strict_proxies_and_says_what_came_back() {
+    let app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            axum::routing::post(|h: axum::http::HeaderMap| async move {
+                let ua = h
+                    .get("user-agent")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if !ua.starts_with("rust-soc/") {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(json!({"error": "no user agent"})),
+                    );
+                }
+                (
+                    StatusCode::OK,
+                    Json(json!({"choices": [{"message": {"content": [
+                        {"type": "text", "text": "O"}, {"type": "text", "text": "K"}
+                    ]}}]})),
+                )
+            }),
+        )
+        .route(
+            "/html/chat/completions",
+            axum::routing::post(|| async { axum::response::Html("<html>Just a moment...</html>") }),
+        );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    for (path, want) in [("v1", "OK"), ("html", "Just a moment")] {
+        let store =
+            soc_secrets::SecretStore::in_memory(Arc::new(soc_secrets::Cipher::from_key([3; 32])));
+        let file: settings::AiSettings = serde_json::from_value(
+            json!({"base_url": format!("http://{addr}/{path}"), "model": "m", "external": false}),
+        )
+        .unwrap();
+        let rt =
+            settings::AiRuntime::open(Some(file), None, store.clone(), Arc::new(NoAudit)).unwrap();
+        let f = fixture_with(Some("t"), Some((rt, store))).await;
+        let (_, v) = call(
+            &f.app,
+            Method::POST,
+            "/api/v1/settings/ai/test",
+            None,
+            Some("t"),
+        )
+        .await;
+        let text = v["reply"]
+            .as_str()
+            .or(v["error"].as_str())
+            .unwrap_or_default();
+        assert!(text.contains(want), "{path}: {v}");
+    }
+}

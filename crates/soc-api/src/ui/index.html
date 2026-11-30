@@ -299,7 +299,7 @@ LIMIT 100</textarea>
   </section>
   <aside class="detail">
     <h3>Secrets / 密钥</h3>
-    <div class="muted">Stored encrypted; values are never shown. Config refers to them by name (password_env, secret_env, ...). Most are read at startup, so restart after a change. The AI key does not go here: enter it in the API key field on the left. / 加密存储，值永不显示。配置按名称引用（password_env、secret_env 等）。大多数在启动时读取，修改后需重启。AI 密钥不在这里设置：请填写在左侧的 API 密钥字段中。</div>
+    <div class="muted">Stored encrypted; values are never shown. Config refers to them by name (password_env, secret_env, ...). Most are read at startup, so restart after a change. The AI key does not go here: enter it in the API key field of the AI provider form. / 加密存储，值永不显示。配置按名称引用（password_env、secret_env 等）。大多数在启动时读取，修改后需重启。AI 密钥不在这里设置：请填写在 AI 服务商表单的 API 密钥字段中。</div>
     <ul id="secretlist"></ul>
     <form id="secretform" autocomplete="off">
       <label class="f">Name / 名称<input id="secretname" placeholder="SOC_SMTP_PASSWORD" pattern="[A-Za-z_][A-Za-z0-9_]*" required></label>
