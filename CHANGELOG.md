@@ -4,6 +4,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。1.0 之前，次版本号的升级可能改变 API、配置或存储格式，这类变化会列在"升级说明"中。
 
+## [Unreleased]
+
+### Changed
+
+- **Container image:** published for arm64 Linux as well as x86_64, each built natively. The Release workflow can also be run by hand on an existing tag, to rebuild and push that version's image without changing its release.
+- **容器镜像：** 除 x86_64 外，也发布 arm64 Linux 版本，各自在本平台上原生构建。也可以对已有标签手动运行 Release 工作流，重新构建并推送该版本的镜像，而不改动其发布。
+
 ## [0.1.0] - 2026-11-29
 
 The first release. / 首个版本。

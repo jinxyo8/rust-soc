@@ -63,7 +63,7 @@ open http://localhost:8080          # sign in, then set up multi-factor sign-in
 
 To check that an installation works end to end, run `scripts/smoke.sh` against it (it needs `curl`, `jq` and `python3`; the variables are at its top). It sends syslog and HTTP events, searches them with SQL, pipes and Discover, waits for an alert rule to fire, and opens and closes a case. CI runs it on every change against a freshly built server, and runs this Docker quick start the same way when the Docker files change and once a week.
 
-Release builds: each [release](https://github.com/jinxyo8/rust-soc/releases) has archives of `soc-server` and `soc-agent` for Linux (x86_64, arm64), `soc-agent` for macOS (arm64), and a `SHA256SUMS` file. The container image is `ghcr.io/jinxyo8/rust-soc`. Changes between versions are in [CHANGELOG.md](CHANGELOG.md).
+Release builds: each [release](https://github.com/jinxyo8/rust-soc/releases) has archives of `soc-server` and `soc-agent` for Linux (x86_64, arm64), `soc-agent` for macOS (arm64), and a `SHA256SUMS` file. The container image is `ghcr.io/jinxyo8/rust-soc`, for Linux on x86_64 and arm64 (such as AWS Graviton or Oracle Ampere A1); Docker picks the right one. Changes between versions are in [CHANGELOG.md](CHANGELOG.md).
 
 ### Accounts and sign-in
 
@@ -404,7 +404,7 @@ open http://localhost:8080          # 登录后设置多因素登录
 
 要检查一个部署能否端到端运行，可对其运行 `scripts/smoke.sh`（需要 `curl`、`jq` 和 `python3`；变量见脚本开头）。它会发送 syslog 和 HTTP 事件，用 SQL、管道和浏览页面搜索，等待告警规则触发，并创建和关闭一个案件。CI 在每次修改时都会对新构建的服务端运行它；Docker 相关文件变化时以及每周一次，还会以同样方式运行本 Docker 快速开始流程。
 
-发布版本：每个[发布](https://github.com/jinxyo8/rust-soc/releases)都包含 Linux（x86_64、arm64）的 `soc-server` 和 `soc-agent`、macOS（arm64）的 `soc-agent`，以及 `SHA256SUMS` 文件。容器镜像为 `ghcr.io/jinxyo8/rust-soc`。各版本的变化见 [CHANGELOG.md](CHANGELOG.md)。
+发布版本：每个[发布](https://github.com/jinxyo8/rust-soc/releases)都包含 Linux（x86_64、arm64）的 `soc-server` 和 `soc-agent`、macOS（arm64）的 `soc-agent`，以及 `SHA256SUMS` 文件。容器镜像为 `ghcr.io/jinxyo8/rust-soc`，支持 x86_64 和 arm64 的 Linux（如 AWS Graviton 或 Oracle Ampere A1），Docker 会自动选择合适的版本。各版本的变化见 [CHANGELOG.md](CHANGELOG.md)。
 
 ### 账号与登录
 
