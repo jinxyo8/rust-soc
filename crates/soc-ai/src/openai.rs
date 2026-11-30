@@ -66,9 +66,16 @@ fn content_text(v: &serde_json::Value) -> Option<String> {
     match v {
         serde_json::Value::String(s) => Some(s.clone()),
         serde_json::Value::Array(parts) => {
+            // Only text parts: a reasoning or tool part may also carry a
+            // `text` field, and it is not the answer.
             let text: String = parts
                 .iter()
-                .filter_map(|p| p.as_str().or_else(|| p.get("text")?.as_str()))
+                .filter_map(|p| {
+                    p.as_str().or_else(|| {
+                        let kind = p.get("type").and_then(|t| t.as_str());
+                        matches!(kind, None | Some("text")).then(|| p.get("text")?.as_str())?
+                    })
+                })
                 .collect();
             Some(text)
         }

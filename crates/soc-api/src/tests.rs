@@ -2141,7 +2141,8 @@ async fn ai_client_works_with_strict_proxies_and_says_what_came_back() {
                 (
                     StatusCode::OK,
                     Json(json!({"choices": [{"message": {"content": [
-                        {"type": "text", "text": "O"}, {"type": "text", "text": "K"}
+                        {"type": "reasoning", "text": "thinking... "},
+                        {"type": "text", "text": "O"}, {"text": "K"}
                     ]}}]})),
                 )
             }),
@@ -2176,5 +2177,9 @@ async fn ai_client_works_with_strict_proxies_and_says_what_came_back() {
             .or(v["error"].as_str())
             .unwrap_or_default();
         assert!(text.contains(want), "{path}: {v}");
+        assert!(
+            !text.contains("thinking"),
+            "a reasoning part is not the reply: {v}"
+        );
     }
 }
