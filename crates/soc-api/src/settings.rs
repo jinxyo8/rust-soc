@@ -182,8 +182,11 @@ impl AiRuntime {
         if let Some(f) = &file
             && has_endpoint_path(&f.base_url)
         {
+            // Only the origin: an address may carry credentials (user:token@host).
             tracing::warn!(
-                base_url = %f.base_url,
+                origin = origin(&f.base_url)
+                    .as_deref()
+                    .unwrap_or("(not an http(s) address)"),
                 "[ai] base_url ends in /chat/completions; rust-soc adds that path, so requests will fail. Leave it out (e.g. https://api.example.com/v1)"
             );
         }

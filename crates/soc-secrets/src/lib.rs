@@ -314,9 +314,10 @@ impl SecretStore {
         // on a clock that does not advance between them, so a caller holding
         // the time of one write can tell it from any later one.
         let prev = next.get(name).map(|e| e.updated);
+        let clock = Utc::now();
         let now = match prev {
-            Some(p) if Utc::now() <= p => p + chrono::Duration::nanoseconds(1),
-            _ => Utc::now(),
+            Some(p) if clock <= p => p + chrono::Duration::nanoseconds(1),
+            _ => clock,
         };
         let created = next.get(name).map(|e| e.created).unwrap_or(now);
         next.insert(
