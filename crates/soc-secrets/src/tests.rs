@@ -71,11 +71,14 @@ fn store_persists_encrypted_and_private() {
 #[test]
 fn set_replaces_keeps_created_and_delete_removes() {
     let s = SecretStore::in_memory(cipher(1));
-    s.set("a", "one").unwrap();
+    let first = s.set("a", "one").unwrap();
     let created = s.list()[0].created;
-    s.set("a", "two").unwrap();
+    assert_eq!(s.list()[0].updated, first, "set returns the time it stored");
+    let second = s.set("a", "two").unwrap();
     assert_eq!(s.get("a").as_deref(), Some("two"));
     assert_eq!(s.list()[0].created, created);
+    assert_eq!(s.list()[0].updated, second);
+    assert_ne!(first, second, "each write gets its own time");
     assert!(s.delete("a").unwrap());
     assert!(!s.delete("a").unwrap());
     assert!(s.set("bad name", "x").is_err());
