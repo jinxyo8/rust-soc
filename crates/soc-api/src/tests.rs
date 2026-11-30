@@ -1914,6 +1914,10 @@ async fn ai_settings_change_on_the_web_and_keep_the_key_to_its_address() {
         (ai_body("ftp://x", "m", json!({})), "base_url"),
         (ai_body(&b, "", json!({})), "model"),
         (
+            ai_body(&format!("{b}/chat/completions/"), "m", json!({})),
+            "leave out /chat/completions",
+        ),
+        (
             json!({"enabled": true, "settings": {"base_url": b, "model": "m", "api_key_env": "SOC_SMTP_PASSWORD"}}),
             "api_key_env",
         ),
@@ -2142,7 +2146,7 @@ async fn ai_client_works_with_strict_proxies_and_says_what_came_back() {
                     StatusCode::OK,
                     Json(json!({"choices": [{"message": {"content": [
                         {"type": "reasoning", "text": "thinking... "},
-                        {"type": "text", "text": "O"}, {"text": "K"}
+                        {"type": "text", "text": "O"}, {"type": "output_text", "text": "K"}, {"text": ""}
                     ]}}]})),
                 )
             }),

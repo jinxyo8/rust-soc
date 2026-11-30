@@ -421,6 +421,15 @@ fn check(a: &AiSettings, key_env: &str) -> Result<(), ApiError> {
             "base_url must be an http:// or https:// address, such as https://api.deepseek.com/v1",
         ));
     }
+    if a.base_url
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+        .ends_with("/chat/completions")
+    {
+        return Err(bad(
+            "base_url is the API's base address: leave out /chat/completions, which rust-soc adds (e.g. https://api.example.com/v1)",
+        ));
+    }
     let model = a.model.trim();
     if model.is_empty() || model.len() > 200 || model.chars().any(char::is_control) {
         return Err(bad("model must be 1 to 200 characters"));
