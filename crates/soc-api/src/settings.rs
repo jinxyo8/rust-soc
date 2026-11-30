@@ -101,6 +101,11 @@ pub fn origin(url: &str) -> Option<String> {
     ok.then(|| format!("{}://{}", rest.0, authority))
 }
 
+/// A secret's `updated` time as stored in `settings.json`.
+fn stamp(t: chrono::DateTime<chrono::Utc>) -> String {
+    t.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+}
+
 /// Errors here are messages for the log or the admin.
 pub type SettingsResult<T> = std::result::Result<T, String>;
 
@@ -273,10 +278,7 @@ impl AiRuntime {
             .list()
             .into_iter()
             .find(|i| i.name == name)
-            .map(|i| {
-                i.updated
-                    .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
-            })
+            .map(|i| stamp(i.updated))
     }
 
     fn key(&self) -> Option<String> {
@@ -468,12 +470,14 @@ async fn put_ai(
         return Err(bad("api_key must be one line of at most 4096 characters"));
     }
     let to = origin(&b.settings.base_url);
+    // One save at a time, from reading the previous settings to storing the
+    // new ones, so two saves cannot interleave.
+    let _w = rt.inner.write.lock().unwrap_or_else(|e| e.into_inner());
     let previous = rt.live().stored.clone();
     let (key_origin, key_stamp) = match key {
-        Some(k) => {
-            secrets.set(&key_env, k)?;
-            (to.clone(), rt.key_stamp())
-        }
+        // The time of this write, not a later read: a key replaced through
+        // `/secrets` right after it has another time and is not bound here.
+        Some(k) => (to.clone(), Some(stamp(secrets.set(&key_env, k)?))),
         None => previous
             .as_ref()
             .map(|o| (o.key_origin.clone(), o.key_stamp.clone()))
@@ -487,11 +491,9 @@ async fn put_ai(
         updated_by: p.username.clone(),
         updated_at: chrono::Utc::now().to_rfc3339(),
     };
-    {
-        let _w = rt.inner.write.lock().unwrap_or_else(|e| e.into_inner());
-        rt.save(Some(stored))
-            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    }
+    rt.save(Some(stored))
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    drop(_w);
     s.audit.record(
         "settings.ai.update",
         Some(&p.username),

@@ -301,8 +301,9 @@ impl SecretStore {
         Ok(())
     }
 
-    /// Adds or replaces a secret.
-    pub fn set(&self, name: &str, value: &str) -> Result<()> {
+    /// Adds or replaces a secret; returns the `updated` time it stored, so a
+    /// caller can tell this write from any later one.
+    pub fn set(&self, name: &str, value: &str) -> Result<DateTime<Utc>> {
         check_name(name)?;
         if value.is_empty() {
             return Err(SecretError::Invalid("the value is empty".into()));
@@ -321,7 +322,7 @@ impl SecretStore {
         );
         self.persist(&next)?;
         *g = next;
-        Ok(())
+        Ok(now)
     }
 
     /// Removes a secret; returns whether it existed.
