@@ -2000,6 +2000,25 @@ async fn ai_settings_need_an_admin_and_a_changeable_runtime() {
 }
 
 #[test]
+fn endpoint_path_in_an_address_is_spotted() {
+    use settings::has_endpoint_path;
+    for yes in [
+        "https://a.example/v1/chat/completions",
+        "https://a.example/v1/Chat/Completions/",
+        " https://a.example/chat/completions ",
+    ] {
+        assert!(has_endpoint_path(yes), "{yes}");
+    }
+    for no in [
+        "https://a.example/v1",
+        "https://a.example/v1/",
+        "https://a.example/chat",
+    ] {
+        assert!(!has_endpoint_path(no), "{no}");
+    }
+}
+
+#[test]
 fn origins() {
     use settings::origin;
     assert_eq!(
@@ -2146,7 +2165,7 @@ async fn ai_client_works_with_strict_proxies_and_says_what_came_back() {
                     StatusCode::OK,
                     Json(json!({"choices": [{"message": {"content": [
                         {"type": "reasoning", "text": "thinking... "},
-                        {"type": "text", "text": "O"}, {"type": "output_text", "text": "K"}, {"text": ""}
+                        {"type": "text", "text": "O"}, {"type": "output_text", "text": "K"}, {"text": "!"}
                     ]}}]})),
                 )
             }),
@@ -2158,7 +2177,7 @@ async fn ai_client_works_with_strict_proxies_and_says_what_came_back() {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-    for (path, want) in [("v1", "OK"), ("html", "Just a moment")] {
+    for (path, want) in [("v1", "OK!"), ("html", "Just a moment")] {
         let store =
             soc_secrets::SecretStore::in_memory(Arc::new(soc_secrets::Cipher::from_key([3; 32])));
         let file: settings::AiSettings = serde_json::from_value(
