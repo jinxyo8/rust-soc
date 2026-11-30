@@ -15,7 +15,7 @@ Status: accepted, 2026-11-30
 **The key.**
 - It goes to the encrypted secret store under the config's `api_key_env` name (default `SOC_AI_API_KEY`). The web cannot change that name: otherwise an admin could point it at another secret, such as the SMTP password, and send it to a provider.
 - The key is write-only. The API reports `set`, `missing` or `withheld`, never the value.
-- **A stored key is only sent to the address it was entered for.** An admin cannot read secrets, and without this rule they could still get one by pointing the address at their own server. The server records the origin (`scheme://host:port`) that the key was entered with. It sends the key only to that origin, or to the origin in the config file's `[ai]`, which the operator set together with the key. After the address moves to another host, the page says the key is withheld until it is entered again.
+- **An address set on the web gets only the key entered with it there.** An admin cannot read secrets, and without this rule they could still get one by pointing the address at their own server. The key goes to the origin (`scheme://host:port`) in the config file's `[ai]` whatever its source, since the operator set that address and the key together. For any other origin, the server records the origin the key was entered with on the page, and the stored secret's `updated` time at that moment. It sends the key there only while both still match: the same origin, and the same stored key, unchanged. A key from the environment has no stored time, and any later write to the secret (through `/secrets`, the Secrets list or the CLI) gives it a new one, so neither follows. A first version keyed only on the origin let an admin save their own address with a throwaway key and then delete it, so the environment's key went there; or have a key replaced later go there. After the address moves, or the key changes elsewhere, the page says the key is withheld until it is entered again with the address.
 
 **Checks.** The address must be `http://` or `https://`, with no user name in it. The model is 1 to 200 characters. Limits are bounded: timeout 1 to 600 s, 1 to 20 queries per investigation, 1 to 16 at once, 1 to 1,000 per user per hour. The key is one line of at most 4,096 characters. Every change, reset and test goes to the audit log with the fields changed and whether the key changed, never the key. The test sends one fixed message ("Reply with the single word OK.") and no event data.
 
@@ -34,7 +34,7 @@ Status: accepted, 2026-11-30
 **密钥。**
 - 密钥以配置中 `api_key_env` 的名称（默认 `SOC_AI_API_KEY`）存入加密密钥存储。网页上不能修改这个名称：否则管理员可以把它指向另一个密钥（例如 SMTP 密码），再发送给服务商。
 - 密钥只能写入。API 只报告 `set`、`missing` 或 `withheld`，从不返回值。
-- **存储的密钥只会发送到输入它时的地址。** 管理员无法读取密钥；如果没有这条规则，他们仍可以把地址指向自己的服务器来获取密钥。服务端会记录输入密钥时的来源（`scheme://host:port`），只把密钥发送到这个来源，或者配置文件 `[ai]` 中的来源（运维人员是和密钥一起设置它的）。地址改到其他主机后，页面会提示密钥被暂扣，直到重新输入。
+- **在网页上设置的地址只会得到在那里和它一起输入的密钥。** 管理员无法读取密钥；如果没有这条规则，他们仍可以把地址指向自己的服务器来获取密钥。无论密钥来自哪里，都会发送到配置文件 `[ai]` 中的来源（`scheme://host:port`），因为运维人员是同时设置这个地址和密钥的。对于其他来源，服务端会记录在页面上输入密钥时的来源，以及当时存储的密钥的 `updated` 时间。只有两者都仍然匹配时才发送密钥：来源相同，且存储的密钥未被修改。环境变量中的密钥没有存储时间；之后对该密钥的任何写入（通过 `/secrets`、密钥列表或命令行）都会产生新的时间，因此两者都不会被发送。第一版只按来源判断，管理员可以用一个临时密钥保存自己的地址，然后删除它，使环境变量中的密钥被发送过去；或者让之后替换的密钥被发送过去。地址改变后，或者密钥在别处被修改后，页面会提示密钥被暂扣，直到和该地址一起重新输入。
 
 **检查。** 地址必须是 `http://` 或 `https://`，且不能包含用户名。模型为 1 到 200 个字符。各项限制都有范围：超时 1 到 600 秒，每次调查 1 到 20 条查询，同时 1 到 16 个，每用户每小时 1 到 1000 个。密钥为一行，最多 4096 个字符。每次修改、恢复和测试都会写入审计日志，包括修改了哪些字段以及密钥是否修改，但从不包含密钥本身。测试只发送一条固定消息（"Reply with the single word OK."），不含任何事件数据。
 

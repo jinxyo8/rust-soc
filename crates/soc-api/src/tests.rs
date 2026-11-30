@@ -2020,3 +2020,101 @@ fn origins() {
         assert_eq!(origin(bad), None, "{bad}");
     }
 }
+
+/// The two ways the review found to send a key to an address set on the web,
+/// and a key changed through the CLI: none of them may reach that address.
+#[tokio::test]
+async fn ai_key_from_elsewhere_never_goes_to_an_address_set_on_the_web() {
+    // A name of its own, so setting it does not touch other tests.
+    const ENV: &str = "SOC_TEST_AI_KEY_ORIGIN";
+    // SAFETY: only this test reads or writes this variable.
+    unsafe { std::env::set_var(ENV, "k-env") };
+    let (a, seen_a) = mock_llm().await;
+    let (b, seen_b) = mock_llm().await;
+    let store =
+        soc_secrets::SecretStore::in_memory(Arc::new(soc_secrets::Cipher::from_key([3; 32])));
+    let file: settings::AiSettings =
+        serde_json::from_value(json!({"base_url": a, "model": "m", "api_key_env": ENV})).unwrap();
+    let rt = settings::AiRuntime::open(Some(file), None, store.clone(), Arc::new(NoAudit)).unwrap();
+    let f = fixture_with(Some("t"), Some((rt.clone(), store.clone()))).await;
+    let t = Some("t");
+    let last = |seen: &Seen| seen.lock().unwrap().last().cloned().unwrap().0;
+    let test = || call(&f.app, Method::POST, "/api/v1/settings/ai/test", None, t);
+    let body = |key: Option<&str>| {
+        let mut v =
+            json!({"enabled": true, "settings": {"base_url": b, "model": "m", "api_key_env": ENV}});
+        if let Some(k) = key {
+            v["api_key"] = json!(k);
+        }
+        v
+    };
+
+    // The environment's key goes to the config file's address.
+    test().await;
+    assert_eq!(last(&seen_a).as_deref(), Some("Bearer k-env"));
+
+    // 1. Another address with a throwaway key, then the stored key deleted:
+    // the environment's key must not follow.
+    let (st, v) = call(
+        &f.app,
+        Method::PUT,
+        "/api/v1/settings/ai",
+        Some(body(Some("throwaway"))),
+        t,
+    )
+    .await;
+    assert_eq!(
+        (st, v["key"].as_str()),
+        (StatusCode::OK, Some("set")),
+        "{v}"
+    );
+    test().await;
+    assert_eq!(last(&seen_b).as_deref(), Some("Bearer throwaway"));
+    let (st, _) = call(
+        &f.app,
+        Method::DELETE,
+        &format!("/api/v1/secrets/{ENV}"),
+        None,
+        t,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    let (_, v) = call(&f.app, Method::GET, "/api/v1/settings/ai", None, t).await;
+    assert_eq!(v["key"], "withheld");
+    test().await;
+    assert_eq!(last(&seen_b), None, "the environment's key stays home");
+
+    // 2. A key stored later through /secrets is not the one entered for this address.
+    let (st, _) = call(
+        &f.app,
+        Method::PUT,
+        &format!("/api/v1/secrets/{ENV}"),
+        Some(json!({"value": "k-later"})),
+        t,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+    test().await;
+    assert_eq!(last(&seen_b), None, "a key replaced later stays home");
+
+    // 3. Nor is a key changed in the store directly, as the CLI does.
+    store.set(ENV, "k-cli").unwrap();
+    rt.reload().unwrap();
+    test().await;
+    assert_eq!(last(&seen_b), None, "a key set with the CLI stays home");
+
+    // Entering the key on the page for this address sends it again.
+    let (_, v) = call(
+        &f.app,
+        Method::PUT,
+        "/api/v1/settings/ai",
+        Some(body(Some("k-b"))),
+        t,
+    )
+    .await;
+    assert_eq!(v["key"], "set");
+    test().await;
+    assert_eq!(last(&seen_b).as_deref(), Some("Bearer k-b"));
+    // SAFETY: as above.
+    unsafe { std::env::remove_var(ENV) };
+}
