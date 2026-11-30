@@ -106,6 +106,16 @@ fn stamp(t: chrono::DateTime<chrono::Utc>) -> String {
     t.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
 }
 
+/// Whether an address already ends in `/chat/completions`, which the client
+/// appends itself, so requests would go to that path twice.
+pub fn has_endpoint_path(base_url: &str) -> bool {
+    base_url
+        .trim()
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+        .ends_with("/chat/completions")
+}
+
 /// Errors here are messages for the log or the admin.
 pub type SettingsResult<T> = std::result::Result<T, String>;
 
@@ -169,6 +179,14 @@ impl AiRuntime {
         secrets: SecretStore,
         audit: Arc<dyn AiAudit>,
     ) -> SettingsResult<Self> {
+        if let Some(f) = &file
+            && has_endpoint_path(&f.base_url)
+        {
+            tracing::warn!(
+                base_url = %f.base_url,
+                "[ai] base_url ends in /chat/completions; rust-soc adds that path, so requests will fail. Leave it out (e.g. https://api.example.com/v1)"
+            );
+        }
         let stored: Stored = match &path {
             Some(p) => match std::fs::read(p) {
                 Ok(b) => serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", p.display()))?,
@@ -421,11 +439,7 @@ fn check(a: &AiSettings, key_env: &str) -> Result<(), ApiError> {
             "base_url must be an http:// or https:// address, such as https://api.deepseek.com/v1",
         ));
     }
-    if a.base_url
-        .trim_end_matches('/')
-        .to_ascii_lowercase()
-        .ends_with("/chat/completions")
-    {
+    if has_endpoint_path(&a.base_url) {
         return Err(bad(
             "base_url is the API's base address: leave out /chat/completions, which rust-soc adds (e.g. https://api.example.com/v1)",
         ));
