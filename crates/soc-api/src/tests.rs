@@ -2225,12 +2225,18 @@ struct Triage {
     triage: autotriage::AutoTriage,
     history: soc_detect::AlertHistory,
     cases: soc_cases::CaseService,
+    agent: Arc<soc_investigate::Investigator>,
     /// Severity investigated automatically; `None` is off.
     level: Arc<std::sync::Mutex<Option<(soc_notify::Severity, usize)>>>,
     _dir: tempfile::TempDir,
 }
 
 async fn triage_fixture() -> Triage {
+    triage_fixture_at(None).await
+}
+
+/// With `history`, the alert history is kept in that file.
+async fn triage_fixture_at(history: Option<std::path::PathBuf>) -> Triage {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(LocalStore::new(dir.path().join("store")));
     store.init().await.unwrap();
@@ -2241,7 +2247,10 @@ async fn triage_fixture() -> Triage {
         .await
         .unwrap();
     let engine = QueryEngine::new(store, Default::default());
-    let history = soc_detect::AlertHistory::in_memory();
+    let history = match history {
+        Some(path) => soc_detect::AlertHistory::open(path),
+        None => soc_detect::AlertHistory::in_memory(),
+    };
     let cases = soc_cases::CaseService::in_memory(history.clone());
     let agent = Arc::new(soc_investigate::Investigator::new(
         Arc::new(AgentLlm),
@@ -2252,6 +2261,7 @@ async fn triage_fixture() -> Triage {
     let triage = autotriage::AutoTriage::new(
         {
             let level = level.clone();
+            let agent = agent.clone();
             move || {
                 level.lock().unwrap().map(|(min_severity, per_hour)| {
                     (
@@ -2273,9 +2283,39 @@ async fn triage_fixture() -> Triage {
         triage,
         history,
         cases,
+        agent,
         level,
         _dir: dir,
     }
+}
+
+#[tokio::test]
+async fn auto_triage_keeps_an_alert_it_could_not_read() {
+    use soc_notify::Severity::*;
+    // The history file is in a folder that goes missing for a moment.
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = tmp.path().join("alerts");
+    let away = tmp.path().join("away");
+    std::fs::create_dir(&folder).unwrap();
+    let t = triage_fixture_at(Some(folder.join("history.jsonl"))).await;
+    let stop = tokio_util::sync::CancellationToken::new();
+    *t.level.lock().unwrap() = Some((High, 10));
+    t.history.append(&fired_at("a", "r1", High, 1)).unwrap();
+    // An analyst holds a slot, so the first check only queues the alert.
+    let held = t.agent.admit("ann").unwrap();
+    assert!(!t.triage.tick(&stop).await);
+    drop(held);
+    // The history cannot be read (its folder is a file now): the alert
+    // waits instead of being dropped.
+    std::fs::rename(&folder, &away).unwrap();
+    std::fs::write(&folder, "").unwrap();
+    assert!(t.cases.alert("a").is_err());
+    assert!(!t.triage.tick(&stop).await);
+    // Readable again: it is investigated.
+    std::fs::remove_file(&folder).unwrap();
+    std::fs::rename(&away, &folder).unwrap();
+    assert!(t.triage.tick(&stop).await);
+    assert_eq!(notes_of(&t.cases, "a").len(), 1);
 }
 
 fn notes_of(cases: &soc_cases::CaseService, id: &str) -> Vec<soc_cases::Note> {
@@ -2506,4 +2546,64 @@ async fn auto_investigate_is_set_with_the_other_ai_settings() {
         .await;
         assert_eq!(st, want, "{v}");
     }
+}
+
+#[tokio::test]
+async fn the_settings_file_leaves_out_automatic_triage_while_it_is_off() {
+    // 0.2.x refuses fields it does not know, so an install that never turned
+    // automatic triage on can still go back to it.
+    let (b, _) = mock_llm().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    let store =
+        soc_secrets::SecretStore::in_memory(Arc::new(soc_secrets::Cipher::from_key([3; 32])));
+    let rt = settings::AiRuntime::open(None, Some(path.clone()), store.clone(), Arc::new(NoAudit))
+        .unwrap();
+    let f = fixture_with(Some("t"), Some((rt, store.clone()))).await;
+    let (st, v) = call(
+        &f.app,
+        Method::PUT,
+        "/api/v1/settings/ai",
+        Some(ai_body(
+            &b,
+            "m",
+            json!({"settings": {"base_url": b, "model": "m", "external": false}}),
+        )),
+        Some("t"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        saved.contains("\"model\"") && !saved.contains("auto_investigate"),
+        "{saved}"
+    );
+    // The API still shows them.
+    assert_eq!(v["settings"]["auto_investigate"], "off");
+    assert_eq!(v["settings"]["auto_investigate_per_hour"], 10);
+    // Once on, it is saved, and read back after a restart.
+    let (st, v) = call(
+        &f.app,
+        Method::PUT,
+        "/api/v1/settings/ai",
+        Some(ai_body(
+            &b,
+            "m",
+            json!({"settings": {"base_url": b, "model": "m", "external": false,
+                                "auto_investigate": "high"}}),
+        )),
+        Some("t"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        saved.contains("\"auto_investigate\": \"high\"")
+            && !saved.contains("auto_investigate_per_hour"),
+        "{saved}"
+    );
+    let again = settings::AiRuntime::open(None, Some(path), store, Arc::new(NoAudit)).unwrap();
+    let (_, auto) = again.auto_triage().expect("on after a restart");
+    assert_eq!(auto.min_severity, soc_notify::Severity::High);
+    assert_eq!(auto.per_hour, 10);
 }

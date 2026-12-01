@@ -514,10 +514,21 @@ impl Investigator {
                             }
                             text
                         }
-                        Err(e) => format!(
-                            "Query {} failed: {e}\nFix it or try another query.",
-                            steps.len() + 1
-                        ),
+                        // An engine error can quote a value from the logs (a
+                        // failed cast names the string), so it is data too.
+                        // The query itself is the model's, not scanned.
+                        Err(e) => {
+                            for q in guard::scan([e.replace(query.as_str(), " ").as_str()]) {
+                                if suspected.len() < 5 && !suspected.contains(&q) {
+                                    suspected.push(q);
+                                }
+                            }
+                            format!(
+                                "Query {} failed:\n{}\nFix it or try another query.",
+                                steps.len() + 1,
+                                fence.wrap(e)
+                            )
+                        }
                     };
                     steps.push(step);
                     let left = self.opts.max_steps.saturating_sub(steps.len());
