@@ -4,7 +4,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。1.0 之前，次版本号的升级可能改变 API、配置或存储格式，这类变化会列在"升级说明"中。
 
-## [Unreleased]
+## [0.3.1] - 2026-12-01
+
+A redesigned web UI, and CSV exports that no longer turn log text into spreadsheet formulas. / 重新设计的 Web 界面，CSV 导出不再把日志文本变成电子表格公式。
 
 ### Changed
 
@@ -130,6 +132,7 @@ The first release. / 首个版本。
 - HTTP 数据源需要令牌：数据源自己的令牌（`token_secret`）或 API 令牌。之前向没有令牌的数据源推送数据的发送方，现在必须发送 API 令牌，除非该数据源设置了 `allow_anonymous = true`。没有用户也没有 API 令牌的服务器保持开放。
 - 搜索：`status` 与数字比较时表示 HTTP 状态码（`status>=400`，`| where` 中也一样）；否则表示事件自身的 `status` 列（`status=Failure`、`stats by status`）。
 
+[0.3.1]: https://github.com/jinxyo8/rust-soc/releases/tag/v0.3.1
 [0.3.0]: https://github.com/jinxyo8/rust-soc/releases/tag/v0.3.0
 [0.2.1]: https://github.com/jinxyo8/rust-soc/releases/tag/v0.2.1
 [0.2.0]: https://github.com/jinxyo8/rust-soc/releases/tag/v0.2.0
