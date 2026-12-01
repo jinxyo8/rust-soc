@@ -1,0 +1,12 @@
+title: Password login succeeded
+id: 7d0c4f0e-5a41-4b8e-9f0a-000000000006
+status: experimental
+logsource:
+  product: pilot
+  service: app_audit
+detection:
+  selection:
+    event: auth.login
+    outcome: success
+  condition: selection
+level: informational

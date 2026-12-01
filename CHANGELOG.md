@@ -13,6 +13,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 - **Sigma rule `web_prompt_injection.yml`** in the cloud pack: text written to instruct an AI ("ignore previous instructions", chat-template tokens, "Note to AI") in a web request's URL or user agent.
 - **云安全规则包新增 Sigma 规则 `web_prompt_injection.yml`：** Web 请求的 URL 或 User-Agent 中出现试图向 AI 下达指令的文字（"ignore previous instructions"、聊天模板标记、"Note to AI"）。
 
+- **Admin-access pilot on mock data** (`content/pilot/admin-access/`): 11 labelled, fully synthetic scenarios (6 attacks, 5 benign cases such as office NAT, mobile networks, SSO retries, automation and WAF false blocks) in AWS WAF, Cloud Armor, nginx JSON and app audit formats, with a replay test that writes `REPORT.md`: which stages rust-soc sees, which alerts it raises, and that it cannot yet answer "did this account reach the admin backend?" because Sigma correlation rules are not supported.
+- **基于模拟数据的管理后台访问试点**（`content/pilot/admin-access/`）：11 个已标注、完全虚构的情境（6 个攻击、5 个正常情况，如办公室 NAT、移动网络、SSO 重试、自动化任务和 WAF 误拦），格式为 AWS WAF、Cloud Armor、nginx JSON 和应用审计日志；重播测试生成 `REPORT.md`，说明 rust-soc 看得到哪些阶段、发出哪些告警，以及由于尚不支持 Sigma 关联规则，目前还无法回答"这个账号是否真的进入了管理后台？"。
+
 ### Fixed
 
 - **A batch that failed to store at shutdown can no longer be skipped.** If the store was failing when the server shut down, the shutdown drain could store the next batch and commit the WAL past the failed one, so those events were neither stored nor replayed. The pipeline now stops at the first batch it could not store and leaves it, and everything after it, in the WAL to replay in order on the next start. A batch that cannot be built is now retried like a failed write instead of being skipped by the next commit.

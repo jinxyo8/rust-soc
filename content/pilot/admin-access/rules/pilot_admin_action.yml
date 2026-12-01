@@ -1,0 +1,15 @@
+title: Sensitive action in the admin backend
+id: 7d0c4f0e-5a41-4b8e-9f0a-000000000004
+status: experimental
+description: >
+  Every successful admin action. On its own this is a log of normal work
+  (informational); the correlation rules decide when it matters.
+logsource:
+  product: pilot
+  service: app_audit
+detection:
+  selection:
+    event: admin.action
+    outcome: success
+  condition: selection
+level: informational
