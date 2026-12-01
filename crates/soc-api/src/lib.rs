@@ -34,6 +34,7 @@
 pub mod alerts;
 pub mod audit;
 pub mod auth;
+pub mod autotriage;
 pub mod cases;
 pub mod dashboards;
 pub mod discover;

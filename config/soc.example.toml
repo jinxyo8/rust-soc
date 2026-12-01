@@ -38,6 +38,13 @@ investigate = true
 investigate_steps = 6
 investigate_concurrent = 2      # at once, all users / 同时运行数（所有用户）
 investigate_per_user_hour = 20  # per user per hour / 每用户每小时
+# Investigate new alerts automatically as they fire, from this severity up:
+# "off" (default), "critical", "high", "medium", "low" or "info". Reports
+# become notes by "AI triage". Each run sends log data to the provider.
+# 自动调查新告警（触发时），从该级别起："off"（默认）、"critical"、"high"、
+# "medium"、"low" 或 "info"。报告以"AI triage"的名义写入备注。每次调查都会把日志数据发送给服务商。
+# auto_investigate = "high"
+# auto_investigate_per_hour = 10  # all rules together / 所有规则合计
 # mask_fields hides IPs, emails and 12-digit account ids only; user names,
 # host names, URLs and message text are sent as they are.
 # mask_fields 只隐藏 IP、邮箱和 12 位账号 ID；用户名、主机名、URL 和消息文本会原样发送。

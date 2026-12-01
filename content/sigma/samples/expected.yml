@@ -18,6 +18,7 @@ m365_admin_role_assigned.yml: 1
 web_scanner_user_agent.yml: 1
 web_sensitive_file_probe.yml: 1
 web_path_traversal.yml: 2
+web_prompt_injection.yml: 2
 linux_ssh_root_login.yml: 1
 linux_user_created.yml: 1
 linux_user_added_to_admin_group.yml: 1

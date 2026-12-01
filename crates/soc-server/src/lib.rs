@@ -458,6 +458,24 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
             shutdown.clone(),
         ));
     }
+    // Automatic AI triage; it does nothing until `auto_investigate` is set,
+    // and follows the AI settings as they change on the web.
+    if cfg.alerts.enabled {
+        let triage = soc_api::autotriage::AutoTriage::new(
+            {
+                let ai = ai.clone();
+                move || ai.auto_triage()
+            },
+            cases.clone(),
+            alerts.history().clone(),
+            engine.clone(),
+            audit.clone(),
+        );
+        tasks.spawn(triage.run(
+            Duration::from_secs(cfg.alerts.tick_secs.max(1)),
+            shutdown.clone(),
+        ));
+    }
     let state = AppState {
         engine,
         ai,

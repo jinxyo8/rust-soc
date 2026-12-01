@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 use soc_ai::{AiAudit, AskMode, AskOptions, LlmProvider, OpenAiCompatible, OpenAiConfig};
 use soc_auth::Principal;
 use soc_investigate::Investigator;
+use soc_notify::Severity;
 use soc_secrets::{SecretStore, Secrets};
 
 use crate::{ApiError, AppState};
@@ -64,10 +65,57 @@ pub struct AiSettings {
     /// Investigations one user may start per hour.
     #[serde(default = "default_per_user_hour")]
     pub investigate_per_user_hour: usize,
+    /// Investigate new alerts automatically, from this severity up (`high`
+    /// means high and critical). Off by default: each run is paid for on a
+    /// paid API and sends log data to the provider.
+    #[serde(default)]
+    pub auto_investigate: AutoInvestigate,
+    /// Automatic investigations per hour, all rules together.
+    #[serde(default = "default_auto_per_hour")]
+    pub auto_investigate_per_hour: usize,
+}
+
+/// Which new alerts the investigation agent looks at on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AutoInvestigate {
+    #[default]
+    Off,
+    Critical,
+    High,
+    Medium,
+    Low,
+    Info,
+}
+
+impl AutoInvestigate {
+    /// The lowest severity investigated, or `None` when off.
+    pub fn min_severity(self) -> Option<Severity> {
+        match self {
+            AutoInvestigate::Off => None,
+            AutoInvestigate::Critical => Some(Severity::Critical),
+            AutoInvestigate::High => Some(Severity::High),
+            AutoInvestigate::Medium => Some(Severity::Medium),
+            AutoInvestigate::Low => Some(Severity::Low),
+            AutoInvestigate::Info => Some(Severity::Info),
+        }
+    }
+}
+
+/// Automatic investigation in effect: see [`crate::autotriage`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AutoSettings {
+    /// Alerts of this severity and above.
+    pub min_severity: Severity,
+    /// Runs per hour, all rules together.
+    pub per_hour: usize,
 }
 
 fn yes() -> bool {
     true
+}
+fn default_auto_per_hour() -> usize {
+    10
 }
 fn default_key_env() -> String {
     "SOC_AI_API_KEY".into()
@@ -146,6 +194,8 @@ struct Built {
     provider: Option<Arc<dyn LlmProvider>>,
     ask: Option<Arc<AskMode>>,
     investigator: Option<Arc<Investigator>>,
+    /// Set when the investigator is, and automatic investigation is on.
+    auto: Option<AutoSettings>,
 }
 
 struct Live {
@@ -230,6 +280,7 @@ impl AiRuntime {
                         provider: None,
                         ask,
                         investigator,
+                        auto: None,
                     },
                 }),
                 write: Mutex::new(()),
@@ -243,6 +294,13 @@ impl AiRuntime {
 
     pub fn investigator(&self) -> Option<Arc<Investigator>> {
         self.live().built.investigator.clone()
+    }
+
+    /// The investigator and how it runs on its own, when automatic
+    /// investigation is on.
+    pub fn auto_triage(&self) -> Option<(Arc<Investigator>, AutoSettings)> {
+        let live = self.live();
+        Some((live.built.investigator.clone()?, live.built.auto?))
     }
 
     fn provider(&self) -> Option<Arc<dyn LlmProvider>> {
@@ -363,10 +421,19 @@ impl AiRuntime {
                 ..Default::default()
             },
         ));
+        let auto = ai
+            .auto_investigate
+            .min_severity()
+            .filter(|_| investigator.is_some())
+            .map(|min_severity| AutoSettings {
+                min_severity,
+                per_hour: ai.auto_investigate_per_hour.max(1),
+            });
         Ok(Built {
             provider: Some(provider),
             ask: Some(ask),
             investigator,
+            auto,
         })
     }
 
@@ -461,6 +528,12 @@ fn check(a: &AiSettings, key_env: &str) -> Result<(), ApiError> {
             1,
             1000,
         ),
+        (
+            "auto_investigate_per_hour",
+            a.auto_investigate_per_hour,
+            1,
+            1000,
+        ),
     ];
     for (name, v, lo, hi) in ranges {
         if !(lo..=hi).contains(&v) {
@@ -530,6 +603,7 @@ async fn put_ai(
             "mask_fields": b.settings.mask_fields,
             "external": b.settings.external,
             "investigate": b.settings.investigate,
+            "auto_investigate": b.settings.auto_investigate,
             "key_changed": key.is_some(),
         }),
     );

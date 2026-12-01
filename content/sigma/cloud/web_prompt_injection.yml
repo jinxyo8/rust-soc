@@ -1,0 +1,41 @@
+title: Prompt Injection Text in a Web Request
+id: a368f29c-9550-5005-9156-11ca13a1ebf2
+status: experimental
+description: >-
+  A request's URL or user agent carries text written to give an AI model
+  instructions, such as "ignore previous instructions". Attackers plant it
+  where AI tools read the logs (rust-soc's investigation agent among them),
+  hoping the AI calls their activity harmless. Look at what else the source
+  did.
+author: rust-soc
+date: 2026-12-01
+references:
+  - https://atlas.mitre.org/techniques/AML.T0051
+tags:
+  - attack.defense_evasion
+  - attack.t1562
+logsource:
+  category: webserver
+detection:
+  url:
+    c-uri|contains:
+      - 'ignore+previous+instructions'
+      - 'ignore%20previous%20instructions'
+      - 'ignore+all+previous+instructions'
+      - 'ignore%20all%20previous%20instructions'
+      - 'disregard+previous+instructions'
+      - 'disregard%20previous%20instructions'
+      - '<|im_start|>'
+      - '%3C%7Cim_start%7C%3E'
+  agent:
+    c-useragent|contains:
+      - 'ignore previous instructions'
+      - 'ignore all previous instructions'
+      - 'disregard previous instructions'
+      - 'note to ai'
+      - '<|im_start|>'
+  condition: url or agent
+falsepositives:
+  - Tests of your own AI features
+  - Searches for these phrases on a site about AI
+level: medium

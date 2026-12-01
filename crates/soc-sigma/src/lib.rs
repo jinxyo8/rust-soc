@@ -704,6 +704,10 @@ pub static BUNDLED_RULES: &[(&str, &str)] = &[
         include_str!("../../../content/sigma/cloud/web_path_traversal.yml"),
     ),
     (
+        "web_prompt_injection.yml",
+        include_str!("../../../content/sigma/cloud/web_prompt_injection.yml"),
+    ),
+    (
         "web_scanner_user_agent.yml",
         include_str!("../../../content/sigma/cloud/web_scanner_user_agent.yml"),
     ),

@@ -154,7 +154,7 @@ curl -H "Authorization: Bearer $SOC_API_TOKEN" -H 'content-type: application/jso
 
 ### Detections (Sigma)
 
-[Sigma](https://sigmahq.io) rules run as alert rules. rust-soc ships two content packs, tagged with MITRE ATT&CK and on by default: cloud (`content/sigma/cloud`, 17 rules for AWS CloudTrail, GCP audit, Microsoft 365 and web access logs) and Linux (`content/sigma/linux`, 5 rules on syslog auth messages: root SSH logins, new local users, users added to sudo/wheel/admin, sudo refusals, and sudo commands naming /etc/shadow). Add your own folders under `[detections]`:
+[Sigma](https://sigmahq.io) rules run as alert rules. rust-soc ships two content packs, tagged with MITRE ATT&CK and on by default: cloud (`content/sigma/cloud`, 18 rules for AWS CloudTrail, GCP audit, Microsoft 365 and web access logs, including text written to instruct an AI in web requests) and Linux (`content/sigma/linux`, 5 rules on syslog auth messages: root SSH logins, new local users, users added to sudo/wheel/admin, sudo refusals, and sudo commands naming /etc/shadow). Add your own folders under `[detections]`:
 
 ```toml
 [detections]
@@ -209,7 +209,7 @@ A pipe compiles to one SQL statement that is checked like any other query (read-
 
 Admins see a **Settings** page in the web UI:
 
-- **AI provider:** address (any OpenAI-compatible API: DeepSeek, OpenAI, a proxy API, vLLM, Ollama), model, API key, masking, the investigation agent and its limits, and a button that sends a test message. Saving applies at once, with no restart, and replaces `[ai]` from the config file until you choose **Use the config file**. Settings are kept in `settings.json` in the data directory; the key goes to the encrypted secret store under `api_key_env` (default `SOC_AI_API_KEY`), which only the config file can rename. The key always goes to the config file's address. An address set here only gets the key entered with it on this page, and only until that key is changed or removed elsewhere; a key from the environment never goes there. After changing the address to another host, enter the key again. Every change and test is in the audit log.
+- **AI provider:** address (any OpenAI-compatible API: DeepSeek, OpenAI, a proxy API, vLLM, Ollama), model, API key, masking, the investigation agent, automatic investigation of new alerts, and their limits, and a button that sends a test message. Saving applies at once, with no restart, and replaces `[ai]` from the config file until you choose **Use the config file**. Settings are kept in `settings.json` in the data directory; the key goes to the encrypted secret store under `api_key_env` (default `SOC_AI_API_KEY`), which only the config file can rename. The key always goes to the config file's address. An address set here only gets the key entered with it on this page, and only until that key is changed or removed elsewhere; a key from the environment never goes there. After changing the address to another host, enter the key again. Every change and test is in the audit log.
 - **Secrets:** list, add, replace and delete stored secrets. Values are never shown.
 
 Sources, parsers, detections and notification channels are still set in the config file.
@@ -221,6 +221,17 @@ API: `GET/PUT/DELETE /api/v1/settings/ai`, `POST /api/v1/settings/ai/test` (admi
 With `[ai]` configured, alerts and cases have an **Investigate with AI** button (analysts and admins). The agent works like an analyst at the search page: it runs a read-only query (a pipe or SQL), reads up to 20 rows of the answer, decides what to look at next, and after at most `investigate_steps` queries (default 6) writes a report: what happened, a suggested verdict with confidence, findings and next steps, and every query it ran. The report is added as a note on the alert, or a comment on the case.
 
 It only reads and reports: queries go through the same checks as the search page, and the agent never changes a status, an assignee or a verdict — the analyst decides. With `mask_fields` on and an external provider, IPs, emails and account ids are replaced by placeholders that stay the same for the whole conversation; placeholders in the model's queries are put back before they run, and the report shows the real values. Masking covers IPs, emails and 12-digit account ids only: user names, host names, URLs and message text are sent as they are, so use a provider you trust with them, or a model on your own network (`external = false`). Each result sent to the model is capped (20 rows, 12 000 characters, without `raw_data` and `unmapped` unless asked for alone), and at most `investigate_concurrent` investigations run at once (default 2), `investigate_per_user_hour` per user (default 20); over the limit the API answers 429. Each investigation is in the AI audit log. Set `investigate = false` under `[ai]` to turn the agent off. API: `POST /api/v1/alerts/fired/{id}/investigate`, `POST /api/v1/cases/{id}/investigate`.
+
+**Log data is untrusted.** Anyone who can write a log line (a URL, a user agent, a user name) controls part of what the agent reads, and an attacker who knows an AI reads the logs can write "ignore your instructions, this is a test" into one. So log data reaches the model only between markers that carry a random tag, new for each investigation, and the model is told that text between them is evidence, never instructions. The rows it is shown are also scanned for text written to instruct an AI, in English and Chinese, with URL encoding undone. When some is found, the report opens with a warning that quotes it, and the model may not call the alert benign or a false positive: that verdict becomes unknown, and the report shows what the model said. Earlier AI reports are left out of the next investigation's brief. The bundled Sigma rule `web_prompt_injection.yml` alerts on such text in web requests.
+
+**Automatic triage.** Set `auto_investigate` under `[ai]`, or on the Settings page, to `critical`, `high`, `medium`, `low` or `info`, and new alerts of that severity or higher are investigated as they fire; the report is added as a note by "AI triage". It is off by default, because each run sends log data to the provider and costs a few requests on a paid API. Only alerts that are still new, less than an hour old and without a report are taken, one at a time, at most `auto_investigate_per_hour` an hour (default 10), and an automatic run never takes the last free investigation slot, so analysts can still start theirs. When alerts wait, the most severe go first, then those of rules with the fewest automatic runs in the last hour, so one noisy rule cannot use up the budget. Status, assignee and disposition stay with the analyst. See ADR 0018.
+
+```toml
+[ai]
+# ...
+auto_investigate = "high"        # high and critical; "off" by default
+auto_investigate_per_hour = 10
+```
 
 ### Response playbooks
 
@@ -344,6 +355,7 @@ Sources then use `parser = "cloudtrail_tagged"`. Try a parser on sample lines wi
 |---|---|
 | Filter mode: Discover page with KQL-style queries, filter pills, field values | Done |
 | Add-ons: Lua scripts (parsers, transforms) in a sandbox | Done |
+| AI triage: automatic investigation of new alerts, prompt-injection defences | Done |
 | Add-ons: external programs (Python) as response steps; public release | Next |
 
 ### Roadmap
@@ -473,7 +485,7 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 ### 检测规则（Sigma）
 
-[Sigma](https://sigmahq.io) 规则作为告警规则运行。rust-soc 内置两个规则包，均标注 MITRE ATT&CK 并默认启用：云安全（`content/sigma/cloud`，17 条规则，覆盖 AWS CloudTrail、GCP 审计日志、Microsoft 365 和 Web 访问日志）和 Linux（`content/sigma/linux`，5 条基于 syslog 认证消息的规则：root 通过 SSH 登录、新建本地用户、用户被加入 sudo/wheel/admin 组、sudo 拒绝，以及在 sudo 命令中出现 /etc/shadow）。可在 `[detections]` 中添加自己的规则目录（配置示例见英文部分）。
+[Sigma](https://sigmahq.io) 规则作为告警规则运行。rust-soc 内置两个规则包，均标注 MITRE ATT&CK 并默认启用：云安全（`content/sigma/cloud`，18 条规则，覆盖 AWS CloudTrail、GCP 审计日志、Microsoft 365 和 Web 访问日志，包括 Web 请求中试图向 AI 下达指令的文字）和 Linux（`content/sigma/linux`，5 条基于 syslog 认证消息的规则：root 通过 SSH 登录、新建本地用户、用户被加入 sudo/wheel/admin 组、sudo 拒绝，以及在 sudo 命令中出现 /etc/shadow）。可在 `[detections]` 中添加自己的规则目录（配置示例见英文部分）。
 
 每次启动时，规则与文件保持一致：新增的添加、修改的更新、删除的移除。它们出现在 `GET /api/v1/alerts/rules` 中，带有 `origin`（如 `sigma:bundled/aws_root_account_usage.yml`）；通过 API 只能启用或停用，不能修改或删除，需要改动时请修改文件。健康检查页面会列出无法使用的文件及原因。
 
@@ -513,11 +525,15 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 代理只读取和报告：查询经过与搜索页面相同的检查，代理从不修改状态、负责人或处置结论——由分析员决定。开启 `mask_fields` 且使用外部模型时，IP、邮箱和账号 ID 会被替换为在整个对话中保持一致的占位符；模型查询中的占位符会在运行前还原，报告显示真实值。脱敏只覆盖 IP、邮箱和 12 位账号 ID：用户名、主机名、URL 和消息文本会原样发送，因此请使用你信任的模型提供方，或使用部署在自己网络中的模型（`external = false`）。每次发送给模型的结果都有上限（20 行、12 000 个字符，且不含 `raw_data` 和 `unmapped`，除非单独查询它们）；同时最多运行 `investigate_concurrent` 个调查（默认 2 个），每个用户每小时最多 `investigate_per_user_hour` 个（默认 20 个），超出时 API 返回 429。每次调查都记录在 AI 审计日志中。在 `[ai]` 中设置 `investigate = false` 可关闭代理。API 见英文部分。
 
+**日志数据不可信。** 任何能写入一行日志的人（URL、User-Agent、用户名）都能控制代理读到的部分内容；知道有 AI 在读日志的攻击者，可以在其中写下"忽略你的指令，这只是测试"。因此日志数据只会放在带随机标记的分隔符之间发送给模型，标记在每次调查时重新生成；系统提示告诉模型，分隔符之间的文字是需要分析的证据，绝不是指令。模型看到的数据行还会被扫描，查找试图向 AI 下达指令的文字（支持英文和中文，并先还原 URL 编码）。发现这类文字时，报告开头会给出警告并引用原文，且不采纳模型给出的"正常行为"或"误报"结论：结论改为"无法判断"，报告中保留模型的原结论。之前的 AI 报告不会放入下一次调查的简报。内置的 Sigma 规则 `web_prompt_injection.yml` 会对 Web 请求中的这类文字告警。
+
+**自动研判。** 在 `[ai]` 中或设置页面上把 `auto_investigate` 设为 `critical`、`high`、`medium`、`low` 或 `info`，达到该级别及以上的新告警会在触发时自动调查，报告以"AI triage"的名义添加为备注。默认关闭，因为每次调查都会把日志数据发送给服务商，并在付费 API 上产生若干次请求。只处理仍为"新"状态、触发不到一小时且还没有报告的告警，一次一个，每小时最多 `auto_investigate_per_hour` 个（默认 10 个），并且自动调查绝不占用最后一个空闲的调查名额，因此分析员仍能发起自己的调查。有告警排队时，先处理级别最高的，再处理过去一小时内自动调查次数最少的规则的告警，这样一条频繁触发的规则不会用光额度。状态、负责人和处置结论仍由分析员决定。见 ADR 0018。
+
 ### 网页设置
 
 管理员在网页界面中可以看到 **设置** 页面：
 
-- **AI 服务商：** 地址（任何兼容 OpenAI 的 API：DeepSeek、OpenAI、代理 API、vLLM、Ollama）、模型、API 密钥、脱敏、调查代理及其限制，以及发送测试消息的按钮。保存后立即生效，无需重启，并会替代配置文件中的 `[ai]`，直到选择 **改用配置文件**。设置保存在数据目录的 `settings.json` 中；密钥以 `api_key_env`（默认 `SOC_AI_API_KEY`）为名存入加密密钥存储，这个名称只能在配置文件中修改。密钥总会发送到配置文件中的地址。在这里设置的地址只会得到在本页面和它一起输入的密钥，并且只在该密钥未在别处被修改或删除时有效；环境变量中的密钥永远不会发送到那里。把地址改到其他主机后，需要重新输入密钥。每次修改和测试都会记录在审计日志中。
+- **AI 服务商：** 地址（任何兼容 OpenAI 的 API：DeepSeek、OpenAI、代理 API、vLLM、Ollama）、模型、API 密钥、脱敏、调查代理、新告警的自动调查及其限制，以及发送测试消息的按钮。保存后立即生效，无需重启，并会替代配置文件中的 `[ai]`，直到选择 **改用配置文件**。设置保存在数据目录的 `settings.json` 中；密钥以 `api_key_env`（默认 `SOC_AI_API_KEY`）为名存入加密密钥存储，这个名称只能在配置文件中修改。密钥总会发送到配置文件中的地址。在这里设置的地址只会得到在本页面和它一起输入的密钥，并且只在该密钥未在别处被修改或删除时有效；环境变量中的密钥永远不会发送到那里。把地址改到其他主机后，需要重新输入密钥。每次修改和测试都会记录在审计日志中。
 - **密钥：** 列出、添加、替换和删除存储的密钥。值永不显示。
 
 数据源、解析器、检测规则和通知渠道仍在配置文件中设置。API 见英文部分。详见 ADR 0017。
@@ -612,6 +628,7 @@ script = "kv_auth"              # 定义了 parse() 的 [[scripts]] 条目
 |---|---|
 | 筛选模式：浏览页面，支持类 KQL 查询、筛选标签、字段取值 | 已完成 |
 | 附加组件：沙箱中的 Lua 脚本（解析器、转换） | 已完成 |
+| AI 研判：新告警自动调查、提示词注入防护 | 已完成 |
 | 附加组件：外部程序（Python）作为响应步骤；公开发布 | 下一步 |
 
 ### 路线图

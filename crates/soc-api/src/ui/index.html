@@ -108,6 +108,7 @@
   .settings h3 { font-size:15px; margin:0 0 4px; }
   .settings label.f { display:block; margin:10px 0 0; }
   .settings label.f input { display:block; width:100%; margin-top:2px; }
+  .settings label.f select { display:block; margin-top:2px; }
   .settings label.c { display:flex; gap:6px; align-items:flex-start; margin:8px 0 0; }
   .settings label.c input { margin-top:3px; }
   .settings .nums { display:grid; grid-template-columns:repeat(auto-fill, minmax(170px, 1fr)); gap:0 12px; }
@@ -280,6 +281,15 @@ LIMIT 100</textarea>
       <label class="c"><input type="checkbox" id="aiexternal"> <span>The provider is outside your network. Masking applies only then. / 服务商在你的网络之外。只有这种情况才会隐藏字段。</span></label>
       <label class="c"><input type="checkbox" id="aimask"> <span>Mask IP addresses, email addresses and 12-digit account IDs before sending. User names, host names, URLs and message text are sent as they are. / 发送前隐藏 IP、邮箱和 12 位账号 ID。用户名、主机名、URL 和消息文本会原样发送。</span></label>
       <label class="c"><input type="checkbox" id="aiinvestigate"> <span>AI investigation agent on alerts and cases / 告警和案件的 AI 调查代理</span></label>
+      <label class="f">Investigate new alerts automatically / 自动调查新告警<select id="aiauto">
+        <option value="off">Off / 关闭</option>
+        <option value="critical">Critical / 严重</option>
+        <option value="high">High and critical / 高危及严重</option>
+        <option value="medium">Medium and above / 中危及以上</option>
+        <option value="low">Low and above / 低危及以上</option>
+        <option value="info">All alerts / 全部告警</option>
+      </select></label>
+      <div class="muted">New alerts at this level get a read-only AI investigation as they fire; the report is added as a note by "AI triage", and nothing else changes. Each run sends log data to the provider and costs a few requests on a paid API. / 达到此级别的新告警在触发时会自动进行只读的 AI 调查，报告以"AI triage"的名义添加为备注，其他内容不变。每次调查都会把日志数据发送给服务商，并在付费 API 上产生若干次请求。</div>
       <details>
         <summary class="muted">Limits / 限制</summary>
         <div class="nums">
@@ -287,6 +297,7 @@ LIMIT 100</textarea>
           <label class="f">Queries per investigation / 每次调查的查询数<input id="aisteps" type="number" min="1" max="20"></label>
           <label class="f">Investigations at once / 同时调查数<input id="aiconcurrent" type="number" min="1" max="16"></label>
           <label class="f">Investigations per user per hour / 每用户每小时调查数<input id="aiperhour" type="number" min="1" max="1000"></label>
+          <label class="f">Automatic investigations per hour / 每小时自动调查数<input id="aiautohour" type="number" min="1" max="1000"></label>
         </div>
       </details>
       <div class="row">
@@ -679,6 +690,8 @@ function fillAi(s) {
   $("aisteps").value = a.investigate_steps ?? 6;
   $("aiconcurrent").value = a.investigate_concurrent ?? 2;
   $("aiperhour").value = a.investigate_per_user_hour ?? 20;
+  $("aiauto").value = a.auto_investigate ?? "off";
+  $("aiautohour").value = a.auto_investigate_per_hour ?? 10;
   $("aisource").textContent = {
     file: "In use: [ai] in the config file. Saving here replaces it until you switch back. / 当前使用配置文件中的 [ai]。在这里保存会替代它，直到改回配置文件。",
     web: "In use: saved here by " + s.updated_by + " at " + when(s.updated_at) + ". / 当前使用由 " + s.updated_by + " 于 " + when(s.updated_at) + " 在此保存的设置。",
@@ -700,6 +713,7 @@ $("aiform").onsubmit = async (e) => {
     external: $("aiexternal").checked, mask_fields: $("aimask").checked, investigate: $("aiinvestigate").checked,
     timeout_secs: +$("aitimeout").value, investigate_steps: +$("aisteps").value,
     investigate_concurrent: +$("aiconcurrent").value, investigate_per_user_hour: +$("aiperhour").value,
+    auto_investigate: $("aiauto").value, auto_investigate_per_hour: +$("aiautohour").value,
   } };
   if ($("aikey").value.trim()) body.api_key = $("aikey").value.trim();
   try {
