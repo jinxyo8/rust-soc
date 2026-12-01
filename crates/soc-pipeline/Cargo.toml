@@ -17,6 +17,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+arrow.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 tempfile.workspace = true

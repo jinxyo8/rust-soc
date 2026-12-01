@@ -85,24 +85,30 @@ impl Pipeline {
     }
 
     /// Runs until `shutdown` is cancelled, then flushes what it has read.
+    ///
+    /// The WAL checkpoint only ever covers a contiguous prefix of stored
+    /// records: once a batch ends without being stored, the pipeline stops
+    /// reading, so no later commit can acknowledge it. It stays in the WAL
+    /// and replays on the next start.
     pub async fn run(self, shutdown: CancellationToken) {
         let mut reader = self.wal.reader();
         tracing::info!(from = reader.position(), "pipeline started");
-        loop {
+        'run: loop {
             let records = self.collect(&mut reader, &shutdown).await;
-            if !records.is_empty() {
-                self.flush(records, &shutdown).await;
+            if !records.is_empty() && self.flush(records, &shutdown).await == Flush::Stopped {
+                break;
             }
             if shutdown.is_cancelled() {
                 // Drain what is already durable, then stop.
-                let rest = reader.next_batch(self.opts.batch_size).unwrap_or_default();
-                if rest.is_empty() {
-                    break;
+                loop {
+                    let rest = reader.next_batch(self.opts.batch_size).unwrap_or_default();
+                    if rest.is_empty() || self.flush(rest, &shutdown).await == Flush::Stopped {
+                        break 'run;
+                    }
                 }
-                self.flush(rest, &shutdown).await;
             }
         }
-        tracing::info!("pipeline stopped");
+        tracing::info!(committed = self.wal.committed(), "pipeline stopped");
     }
 
     /// Reads up to one batch, waiting at most `flush_interval` for it to fill.
@@ -133,7 +139,10 @@ impl Pipeline {
         }
     }
 
-    async fn flush(&self, records: Vec<(u64, Vec<u8>)>, shutdown: &CancellationToken) {
+    /// Stores one batch and commits it. Retries with backoff until the store
+    /// confirms, so it returns [`Flush::Stopped`] only on shutdown; the
+    /// caller must then not read or commit anything after this batch.
+    async fn flush(&self, records: Vec<(u64, Vec<u8>)>, shutdown: &CancellationToken) -> Flush {
         let last_seq = records.last().map(|(s, _)| *s).unwrap_or(0);
         let mut events = Vec::with_capacity(records.len());
         for (seq, payload) in &records {
@@ -153,16 +162,15 @@ impl Pipeline {
             }
         }
         if !events.is_empty() {
-            let batch = match to_record_batch(&events) {
-                Ok(b) => b,
-                Err(e) => {
-                    tracing::error!(error = %e, "could not build batch; records stay in the WAL");
-                    return;
-                }
-            };
             let mut backoff = Duration::from_millis(200);
             loop {
-                match self.store.write(batch.clone()).await {
+                // A batch that cannot be built is held and retried like a
+                // failed write, never skipped: it stays in the WAL.
+                let result = match to_record_batch(&events) {
+                    Ok(batch) => self.store.write(batch).await.map_err(|e| e.to_string()),
+                    Err(e) => Err(format!("could not build batch: {e}")),
+                };
+                match result {
                     Ok(()) => {
                         self.metrics.store_failing.store(false, Ordering::Relaxed);
                         break;
@@ -171,13 +179,20 @@ impl Pipeline {
                         self.metrics.store_errors.fetch_add(1, Ordering::Relaxed);
                         self.metrics.store_failing.store(true, Ordering::Relaxed);
                         if let Ok(mut last) = self.metrics.last_store_error.lock() {
-                            *last = Some(e.to_string().chars().take(500).collect());
+                            *last = Some(e.chars().take(500).collect());
                         }
                         tracing::warn!(error = %e, retry_in = ?backoff, "store write failed");
                         // On shutdown, stop retrying; the WAL replays on restart.
                         tokio::select! {
                             _ = tokio::time::sleep(backoff) => {}
-                            _ = shutdown.cancelled() => return,
+                            _ = shutdown.cancelled() => {
+                                tracing::warn!(
+                                    from = records.first().map(|(s, _)| *s),
+                                    to = last_seq,
+                                    "batch not stored before shutdown; it replays on restart"
+                                );
+                                return Flush::Stopped;
+                            }
                         }
                         backoff = (backoff * 2).min(self.opts.max_backoff);
                     }
@@ -189,9 +204,22 @@ impl Pipeline {
             self.metrics.batches_written.fetch_add(1, Ordering::Relaxed);
         }
         if let Err(e) = self.wal.commit(last_seq) {
+            // The data is stored, so a later commit covers these records.
             tracing::error!(error = %e, "WAL commit failed; records will replay");
         }
+        Flush::Committed
     }
+}
+
+/// How [`Pipeline::flush`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flush {
+    /// The store accepted the batch (or it held only undecodable records)
+    /// and the WAL was asked to commit it.
+    Committed,
+    /// Shutdown came before the store accepted the batch. Nothing was
+    /// committed and nothing after it may be.
+    Stopped,
 }
 
 #[cfg(test)]
@@ -320,6 +348,158 @@ mod tests {
         assert_eq!(metrics.store_errors.load(Ordering::Relaxed), 3);
         stop.cancel();
         h.await.unwrap();
+    }
+
+    /// A store that records event uids and fails every write holding a
+    /// uid in `fail_uids`. The first failed write is reported on `failed`.
+    struct UidStore {
+        fail_uids: Mutex<Vec<String>>,
+        stored: Mutex<Vec<String>>,
+        failed: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    }
+
+    impl UidStore {
+        fn new(fail: &[&str]) -> (Arc<Self>, tokio::sync::oneshot::Receiver<()>) {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let store = Arc::new(Self {
+                fail_uids: Mutex::new(fail.iter().map(|s| s.to_string()).collect()),
+                stored: Mutex::default(),
+                failed: Mutex::new(Some(tx)),
+            });
+            (store, rx)
+        }
+    }
+
+    #[async_trait]
+    impl Store for UidStore {
+        fn name(&self) -> &'static str {
+            "uids"
+        }
+        async fn init(&self) -> soc_store::Result<()> {
+            Ok(())
+        }
+        async fn write(&self, batch: soc_store::RecordBatch) -> soc_store::Result<()> {
+            let col = batch.column_by_name("uid").expect("uid column");
+            let uids: Vec<String> = (0..batch.num_rows())
+                .map(|i| arrow::util::display::array_value_to_string(col, i).unwrap())
+                .collect();
+            let fail = self.fail_uids.lock().unwrap();
+            if uids.iter().any(|u| fail.contains(u)) {
+                if let Some(tx) = self.failed.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                return Err(StoreError::Write("down".into()));
+            }
+            self.stored.lock().unwrap().extend(uids);
+            Ok(())
+        }
+        async fn query(&self, _: &str, _: usize) -> soc_store::Result<QueryResult> {
+            Ok(QueryResult::default())
+        }
+        async fn health(&self) -> soc_store::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Events with the given stable uids.
+    fn events_with_uids(uids: &[&str]) -> Vec<Vec<u8>> {
+        uids.iter()
+            .map(|u| {
+                let mut e = Event::new(Utc::now(), "t", "syslog");
+                e.uid = u.to_string();
+                encode_event(&e)
+            })
+            .collect()
+    }
+
+    fn open_wal(dir: &std::path::Path) -> Wal {
+        Wal::open(
+            dir,
+            WalOptions {
+                sync: false,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
+    fn opts_batch(batch_size: usize) -> PipelineOptions {
+        PipelineOptions {
+            batch_size,
+            // Long enough that only shutdown ends the first retry wait.
+            flush_interval: Duration::from_millis(50),
+            max_backoff: Duration::from_secs(60),
+        }
+    }
+
+    /// Regression: a batch whose write was still failing at shutdown must
+    /// not be acknowledged by the commit of a later batch that the
+    /// shutdown drain wrote successfully.
+    #[tokio::test]
+    async fn failed_batch_at_shutdown_is_not_committed_past() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let wal = open_wal(dir.path());
+            wal.append(&events_with_uids(&["1", "2", "3", "4"]))
+                .unwrap();
+            // Writes holding event 1 fail; the batch [3, 4] would succeed.
+            let (store, failed) = UidStore::new(&["1"]);
+            let p = Pipeline::new(wal.clone(), store.clone(), opts_batch(2));
+            let stop = CancellationToken::new();
+            let h = tokio::spawn(p.run(stop.clone()));
+            // Shut down while the first batch waits for its retry.
+            failed.await.unwrap();
+            stop.cancel();
+            h.await.unwrap();
+            assert_eq!(wal.committed(), 0, "checkpoint must not move");
+            assert!(
+                store.stored.lock().unwrap().is_empty(),
+                "nothing after the failed batch is written before it"
+            );
+        }
+        // Every record is still pending, in order.
+        let wal = open_wal(dir.path());
+        assert_eq!(wal.committed(), 0);
+        let replay: Vec<String> = wal
+            .reader()
+            .next_batch(10)
+            .unwrap()
+            .iter()
+            .map(|(_, p)| decode_event(p).unwrap().uid)
+            .collect();
+        assert_eq!(replay, ["1", "2", "3", "4"]);
+        // A healthy restart stores each event once and commits all four.
+        let (store, _) = UidStore::new(&[]);
+        let p = Pipeline::new(wal.clone(), store.clone(), opts_batch(2));
+        let stop = CancellationToken::new();
+        let h = tokio::spawn(p.run(stop.clone()));
+        wait_until(|| wal.committed() == 4).await;
+        stop.cancel();
+        h.await.unwrap();
+        assert_eq!(
+            store.stored.lock().unwrap().as_slice(),
+            ["1", "2", "3", "4"]
+        );
+        assert_eq!(wal.committed(), 4);
+    }
+
+    /// Shutdown with a healthy store drains everything already in the WAL.
+    #[tokio::test]
+    async fn shutdown_drains_healthy_backlog() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = open_wal(dir.path());
+        wal.append(&events_with_uids(&["1", "2", "3", "4", "5"]))
+            .unwrap();
+        let (store, _) = UidStore::new(&[]);
+        let p = Pipeline::new(wal.clone(), store.clone(), opts_batch(2));
+        let stop = CancellationToken::new();
+        stop.cancel();
+        p.run(stop).await;
+        assert_eq!(wal.committed(), 5);
+        assert_eq!(
+            store.stored.lock().unwrap().as_slice(),
+            ["1", "2", "3", "4", "5"]
+        );
     }
 
     #[tokio::test]
