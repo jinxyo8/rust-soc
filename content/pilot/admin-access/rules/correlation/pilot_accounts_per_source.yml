@@ -1,0 +1,14 @@
+title: One source tries many accounts
+id: 7d0c4f0e-5a41-4b8e-9f0a-000000000101
+status: experimental
+correlation:
+  type: value_count
+  rules:
+    - 7d0c4f0e-5a41-4b8e-9f0a-000000000005
+  group-by:
+    - src_ip
+  timespan: 15m
+  condition:
+    field: user
+    gte: 10
+level: high
