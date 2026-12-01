@@ -4471,6 +4471,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-util",
  "tower",
  "tracing",
  "uuid",
@@ -4564,6 +4565,8 @@ version = "0.2.1"
 dependencies = [
  "async-trait",
  "chrono",
+ "getrandom 0.4.3",
+ "regex",
  "serde",
  "serde_json",
  "soc-ai",

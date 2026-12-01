@@ -225,7 +225,8 @@ async fn investigate_alert(
     s.audit.record(
         "alert.investigate",
         Some(&p.username),
-        json!({ "id": id, "steps": inv.steps.len(), "verdict": inv.verdict, "finished": inv.finished }),
+        json!({ "id": id, "steps": inv.steps.len(), "verdict": inv.verdict, "finished": inv.finished,
+                "suspected_injection": inv.suspected_injection.len() }),
     );
     Ok(Json(json!({ "investigation": inv, "alert": item })))
 }
@@ -282,7 +283,8 @@ async fn investigate_case(
     s.audit.record(
         "case.investigate",
         Some(&p.username),
-        json!({ "id": id, "steps": inv.steps.len(), "verdict": inv.verdict, "finished": inv.finished }),
+        json!({ "id": id, "steps": inv.steps.len(), "verdict": inv.verdict, "finished": inv.finished,
+                "suspected_injection": inv.suspected_injection.len() }),
     );
     Ok(Json(json!({ "investigation": inv, "case": case })))
 }
