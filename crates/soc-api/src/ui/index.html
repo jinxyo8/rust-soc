@@ -1087,7 +1087,10 @@ async function copyText(text, label) {
 // ---- Theme / 主题 ----
 const THEMES = ["auto", "light", "dark"];
 const THEME_LABELS = { auto: "◐ Auto", light: "☀ Light", dark: "☾ Dark" };
-let theme = localStorage.getItem("soc_theme") || "auto";
+// Storage can throw in locked-down browsers; the page must still work. / 受限浏览器中存储可能抛出异常，页面仍需正常工作。
+function loadPref(k, d) { try { return localStorage.getItem(k) || d; } catch (_) { return d; } }
+function savePref(k, v) { try { localStorage.setItem(k, v); } catch (_) {} }
+let theme = loadPref("soc_theme", "auto");
 if (!THEMES.includes(theme)) theme = "auto";
 function applyTheme() {
   if (theme === "auto") document.documentElement.removeAttribute("data-theme");
@@ -1103,7 +1106,7 @@ function applyTheme() {
 }
 $("themebtn").onclick = () => {
   theme = THEMES[(THEMES.indexOf(theme) + 1) % THEMES.length];
-  localStorage.setItem("soc_theme", theme);
+  savePref("soc_theme", theme);
   applyTheme();
 };
 
@@ -1282,7 +1285,8 @@ function parseHash() {
   const raw = (location.hash || "").replace(/^#/, "");
   if (!raw) return { view: "app", subId: null };
   const [seg, ...rest] = raw.split("/");
-  const subId = rest.length ? decodeURIComponent(rest.join("/")) : null;
+  let subId = null;
+  if (rest.length) { try { subId = decodeURIComponent(rest.join("/")); } catch (_) { subId = null; } }
   if (seg === "health") return { view: "healthview", subId: null };
   const b = [...document.querySelectorAll("nav button")].find((x) => x.dataset.hash === seg);
   return { view: b ? b.dataset.view : "app", subId };
@@ -1683,7 +1687,11 @@ function downloadBlob(name, mime, text) {
 function exportCsv() {
   if (!lastOut) return;
   const esc = (v) => {
-    const s = v === null || v === undefined ? "" : (typeof v === "object" ? JSON.stringify(v) : String(v));
+    let s = v === null || v === undefined ? "" : (typeof v === "object" ? JSON.stringify(v) : String(v));
+    // Log text is attacker-controlled: a cell starting with = + - @ (or a tab or CR)
+    // would run as a formula in a spreadsheet, so prefix it with ' (numbers stay as they are).
+    // 日志文本可能来自攻击者：以 = + - @（或制表符、回车）开头的单元格会被电子表格当作公式执行，因此加上 ' 前缀（数字不变）。
+    if (typeof v === "string" && /^[=+\-@\t\r]/.test(s)) s = "'" + s;
     return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
   };
   const lines = [lastOut.columns.map((c) => esc(c.name)).join(",")];
@@ -1769,11 +1777,11 @@ const PALETTE = ["--c1", "--c2", "--c3", "--c4", "--c5", "--c6"];
 const color = (i) => `var(${PALETTE[i % PALETTE.length]})`;
 const isNum = (v) => typeof v === "number" && isFinite(v);
 const ISO = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/;
-let chartTz = localStorage.getItem("soc_tz") || "utc";
+let chartTz = loadPref("soc_tz", "utc");
 $("charttz").textContent = "TZ: " + (chartTz === "local" ? "Local" : "UTC");
 $("charttz").onclick = () => {
   chartTz = chartTz === "utc" ? "local" : "utc";
-  localStorage.setItem("soc_tz", chartTz);
+  savePref("soc_tz", chartTz);
   $("charttz").textContent = "TZ: " + (chartTz === "local" ? "Local" : "UTC");
   if (lastOut && !$("chart").hidden) drawChart(lastOut);
   if (!$("discoverview").hidden && lastDiscHist) {

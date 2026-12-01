@@ -4,6 +4,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。1.0 之前，次版本号的升级可能改变 API、配置或存储格式，这类变化会列在"升级说明"中。
 
+## [Unreleased]
+
+### Changed
+
+- **New web UI layout:** top navigation, light and dark themes, links to each view and item (`#alerts/<id>`, `#rules/<id>`, ...), and new pages for alert rules (create, edit, test, enable, delete), users (create, edit, password, MFA reset, delete), system health and a dashboard editor (new, clone, edit, move and remove panels). Still one HTML file with no external scripts or fonts.
+- **全新的 Web 界面布局：** 顶部导航、浅色和深色主题、可直接链接到各页面和条目（`#alerts/<id>`、`#rules/<id>` 等），并新增告警规则页面（新建、编辑、测试、启用、删除）、用户管理（新建、编辑、密码、重置 MFA、删除）、系统健康页面和仪表盘编辑器（新建、复制、编辑、移动和删除面板）。仍为单个 HTML 文件，不加载外部脚本或字体。
+
+### Security
+
+- **CSV export no longer writes log text as spreadsheet formulas.** A text cell starting with `=`, `+`, `-`, `@`, a tab or a carriage return is prefixed with `'`, so a value such as `=HYPERLINK(...)` from a log cannot run when the file is opened in Excel, LibreOffice or Google Sheets. Numbers are unchanged.
+- **CSV 导出不再把日志文本写成电子表格公式。** 以 `=`、`+`、`-`、`@`、制表符或回车开头的文本单元格会加上 `'` 前缀，因此日志中的 `=HYPERLINK(...)` 等内容在 Excel、LibreOffice 或 Google 表格中打开时不会执行。数字不变。
+
 ## [0.3.0] - 2026-12-01
 
 Automatic AI triage with defences against prompt injection from log data, a WAL fix for shutdown while storage is failing, and a mock-data pilot. / AI 自动研判及针对日志数据提示注入的防护、存储报错时关机的 WAL 修复，以及基于模拟数据的试点。
