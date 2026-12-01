@@ -163,12 +163,24 @@ impl Pipeline {
         }
         if !events.is_empty() {
             let mut backoff = Duration::from_millis(200);
+            // Built once and reused across write retries (cloning shares the
+            // column buffers).
+            let mut built: Option<soc_store::RecordBatch> = None;
             loop {
                 // A batch that cannot be built is held and retried like a
                 // failed write, never skipped: it stays in the WAL.
-                let result = match to_record_batch(&events) {
-                    Ok(batch) => self.store.write(batch).await.map_err(|e| e.to_string()),
-                    Err(e) => Err(format!("could not build batch: {e}")),
+                let batch = match &built {
+                    Some(b) => Ok(b.clone()),
+                    None => {
+                        to_record_batch(&events).map_err(|e| format!("could not build batch: {e}"))
+                    }
+                };
+                let result = match batch {
+                    Ok(b) => {
+                        built = Some(b.clone());
+                        self.store.write(b).await.map_err(|e| e.to_string())
+                    }
+                    Err(e) => Err(e),
                 };
                 match result {
                     Ok(()) => {
@@ -481,6 +493,49 @@ mod tests {
             ["1", "2", "3", "4"]
         );
         assert_eq!(wal.committed(), 4);
+    }
+
+    /// Regression: the same holds when the failing batch is a later one
+    /// that the shutdown drain reads: the checkpoint stays at the end of the
+    /// last stored batch and everything after it replays in order.
+    #[tokio::test]
+    async fn failed_drain_batch_keeps_checkpoint_at_last_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let wal = open_wal(dir.path());
+            wal.append(&events_with_uids(&["1", "2", "3", "4", "5", "6"]))
+                .unwrap();
+            // [1, 2] is stored, [3, 4] fails, [5, 6] would succeed.
+            let (store, _) = UidStore::new(&["3"]);
+            let p = Pipeline::new(wal.clone(), store.clone(), opts_batch(2));
+            let stop = CancellationToken::new();
+            // Shutdown is already requested, so [3, 4] fails in the drain.
+            stop.cancel();
+            p.run(stop).await;
+            assert_eq!(wal.committed(), 2, "checkpoint stays after [1, 2]");
+            assert_eq!(store.stored.lock().unwrap().as_slice(), ["1", "2"]);
+        }
+        let wal = open_wal(dir.path());
+        assert_eq!(wal.committed(), 2);
+        let replay: Vec<String> = wal
+            .reader()
+            .next_batch(10)
+            .unwrap()
+            .iter()
+            .map(|(_, p)| decode_event(p).unwrap().uid)
+            .collect();
+        assert_eq!(replay, ["3", "4", "5", "6"]);
+        let (store, _) = UidStore::new(&[]);
+        let p = Pipeline::new(wal.clone(), store.clone(), opts_batch(2));
+        let stop = CancellationToken::new();
+        let h = tokio::spawn(p.run(stop.clone()));
+        wait_until(|| wal.committed() == 6).await;
+        stop.cancel();
+        h.await.unwrap();
+        assert_eq!(
+            store.stored.lock().unwrap().as_slice(),
+            ["3", "4", "5", "6"]
+        );
     }
 
     /// Shutdown with a healthy store drains everything already in the WAL.
