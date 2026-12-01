@@ -1,0 +1,18 @@
+title: Login followed by a sensitive admin action
+id: 7d0c4f0e-5a41-4b8e-9f0a-000000000103
+status: experimental
+description: >
+  The pilot question, as far as Sigma correlation can say it: a successful
+  login and then a successful admin action by the same account within an
+  hour. Escalation should also require a counting signal (rules 101 or 102)
+  on the source or the account, which keys on a different field; joining
+  those is work for a native correlation engine.
+correlation:
+  type: temporal_ordered
+  rules:
+    - 7d0c4f0e-5a41-4b8e-9f0a-000000000006
+    - 7d0c4f0e-5a41-4b8e-9f0a-000000000004
+  group-by:
+    - user
+  timespan: 1h
+level: critical

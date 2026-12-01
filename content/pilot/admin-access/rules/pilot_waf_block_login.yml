@@ -1,0 +1,14 @@
+title: AWS WAF blocked a request to the login or admin paths
+id: 7d0c4f0e-5a41-4b8e-9f0a-000000000002
+status: experimental
+logsource:
+  product: aws
+  service: waf
+detection:
+  selection:
+    action: BLOCK
+    httpRequest.uri|startswith:
+      - /login
+      - /admin
+  condition: selection
+level: medium

@@ -1,0 +1,14 @@
+title: MFA push denied by the account owner
+id: 7d0c4f0e-5a41-4b8e-9f0a-000000000001
+status: experimental
+description: The owner refused an MFA push, a sign of push fatigue after a stolen password.
+logsource:
+  product: pilot
+  service: app_audit
+detection:
+  selection:
+    event: auth.mfa
+    outcome: failure
+    reason: push_denied
+  condition: selection
+level: medium
