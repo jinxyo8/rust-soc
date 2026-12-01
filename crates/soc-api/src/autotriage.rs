@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde_json::json;
-use soc_cases::{AlertStatus, CaseService, TriageUpdate};
+use soc_cases::{AlertStatus, CaseError, CaseService, TriageUpdate};
 use soc_detect::{AlertHistory, HistoryPos};
 use soc_investigate::{Busy, Investigator};
 use soc_notify::Severity;
@@ -125,10 +125,23 @@ impl AutoTriage {
         while let Some(w) = self.next() {
             let me = self.clone();
             let id = w.id.clone();
-            let item = match tokio::task::spawn_blocking(move || me.cases.alert(&id)).await {
+            let read = tokio::task::spawn_blocking(move || me.cases.alert(&id)).await;
+            let item = match read {
                 Ok(Ok(item)) => item,
                 // Gone from the history; nothing to do.
-                _ => continue,
+                Ok(Err(CaseError::NotFound(_))) => continue,
+                // Could not read it now (a passing I/O error): it waits for
+                // the next check, until it is too old.
+                Ok(Err(e)) => {
+                    tracing::warn!(alert = %w.id, error = %e, "automatic AI triage: reading the alert");
+                    self.state.lock().expect("triage lock").waiting.push(w);
+                    return false;
+                }
+                Err(e) => {
+                    tracing::warn!(alert = %w.id, error = %e, "automatic AI triage: reading the alert stopped");
+                    self.state.lock().expect("triage lock").waiting.push(w);
+                    return false;
+                }
             };
             let reported = item
                 .triage

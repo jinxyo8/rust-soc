@@ -463,14 +463,37 @@ impl AiRuntime {
     fn save(&self, stored: Option<AiOverride>) -> SettingsResult<()> {
         let built = self.build(stored.as_ref())?;
         if let Some(p) = &self.inner.path {
-            let body = serde_json::to_vec_pretty(&Stored { ai: stored.clone() })
-                .expect("settings serialize");
+            let mut body =
+                serde_json::to_value(Stored { ai: stored.clone() }).expect("settings serialize");
+            leave_out_defaults(&mut body);
+            let body = serde_json::to_vec_pretty(&body).expect("settings serialize");
             soc_secrets::write_private(p, &body).map_err(|e| format!("{}: {e}", p.display()))?;
         }
         let mut live = self.inner.live.write().unwrap_or_else(|e| e.into_inner());
         live.stored = stored;
         live.built = built;
         Ok(())
+    }
+}
+
+/// Leaves settings added after 0.2 out of `settings.json` while they hold
+/// their defaults. 0.2.x refuses fields it does not know, so an install that
+/// never turned automatic triage on can still go back to it.
+fn leave_out_defaults(body: &mut Value) {
+    let Some(s) = body
+        .pointer_mut("/ai/settings")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    let defaults = [
+        ("auto_investigate", json!(AutoInvestigate::Off)),
+        ("auto_investigate_per_hour", json!(default_auto_per_hour())),
+    ];
+    for (key, default) in defaults {
+        if s.get(key) == Some(&default) {
+            s.remove(key);
+        }
     }
 }
 
