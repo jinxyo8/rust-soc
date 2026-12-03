@@ -50,10 +50,12 @@ fn may_be_hex(key: &str) -> bool {
             | "data"
             | "old-data"
             | "new-data"
-    ) || is_arg(key)
+    )
 }
 
-/// `a0`, `a1`, ... in EXECVE records (and `a1[0]` for long arguments).
+/// `a0`, `a1`, ... (and `a1[0]` for long arguments). In EXECVE records they
+/// are the arguments, quoted or hex; in SYSCALL records they are register
+/// values, always hex, and must not be decoded as text.
 fn is_arg(key: &str) -> bool {
     key.strip_prefix('a')
         .map(|r| r.split('[').next().unwrap_or(""))
@@ -92,8 +94,9 @@ impl Record {
     }
 }
 
-/// Splits `key=value key="quoted value" msg='inner k=v'` pairs.
-fn pairs(s: &str, out: &mut Vec<(String, String)>) {
+/// Splits `key=value key="quoted value" msg='inner k=v'` pairs. `args`
+/// says whether `aN` values are arguments (EXECVE) that may be hex text.
+fn pairs(s: &str, args: bool, out: &mut Vec<(String, String)>) {
     let b = s.as_bytes();
     let mut i = 0;
     while i < b.len() {
@@ -125,11 +128,13 @@ fn pairs(s: &str, out: &mut Vec<(String, String)>) {
         };
         if key == "msg" && quoted == Some(b'\'') {
             // USER_* records: msg='op=PAM:authentication acct="root" ... res=failed'
-            pairs(value, out);
+            pairs(value, args, out);
             continue;
         }
         let value = match quoted {
-            None if may_be_hex(key) => unhex(value).unwrap_or_else(|| value.to_string()),
+            None if may_be_hex(key) || (args && is_arg(key)) => {
+                unhex(value).unwrap_or_else(|| value.to_string())
+            }
             _ => value.to_string(),
         };
         out.push((key.to_string(), value));
@@ -141,6 +146,9 @@ fn stamp(s: &str) -> Option<(DateTime<Utc>, u64)> {
     let inner = s.strip_prefix("audit(")?.split(')').next()?;
     let (ts, serial) = inner.split_once(':')?;
     let (secs, frac) = ts.split_once('.').unwrap_or((ts, "0"));
+    if !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let ms: u32 = format!("{frac:0<3}")[..3].parse().ok()?;
     let t = DateTime::from_timestamp(secs.parse().ok()?, ms * 1_000_000)?;
     Some((t, serial.parse().ok()?))
@@ -176,11 +184,17 @@ fn record(text: &str) -> Result<Record, ParseError> {
         }
         _ => after,
     };
-    pairs(body, &mut r.fields);
+    pairs(body, r.kind == "EXECVE", &mut r.fields);
+    if r.kind == "SYSCALL" {
+        // Register values a0-a3 would hide the EXECVE arguments.
+        for (k, _) in r.fields.iter_mut().filter(|(k, _)| is_arg(k)) {
+            *k = format!("syscall_{k}");
+        }
+    }
     if let Some(e) = enriched {
         // Enriched names: UID="www-data" AUID="alice" SYSCALL=execve ...
         let mut extra = Vec::new();
-        pairs(e, &mut extra);
+        pairs(e, false, &mut extra);
         r.fields.extend(extra);
     }
     Ok(r)
@@ -337,12 +351,16 @@ fn event(
     }
     e.product_name = Some("auditd".into());
     e.product_vendor_name = Some("Linux".into());
-    e.device_hostname = records
-        .iter()
-        .find_map(|r| r.node.clone())
-        .or(host)
-        .or_else(|| first("hostname").filter(|h| *h != "?").map(str::to_string));
-    e.api_operation = Some(main.kind.clone());
+    // The `hostname=` field of USER_* records is the remote end, not this
+    // host; it stays in raw_data only.
+    e.device_hostname = records.iter().find_map(|r| r.node.clone()).or(host);
+    // A command is an EXECVE event, as Sigma's auditd rules expect.
+    let kind = if execve.is_some() {
+        "EXECVE"
+    } else {
+        main.kind.as_str()
+    };
+    e.api_operation = Some(kind.to_string());
     // Enriched names first (UID="www-data"), then the account in USER_* records.
     let user = first("UID").or_else(|| first("acct")).map(str::to_string);
     e.actor_user_uid = first("uid").map(str::to_string);
@@ -365,12 +383,16 @@ fn event(
     // Every field by its audit name (first record wins), then the Sigma
     // process_creation names.
     let mut obj = Map::new();
-    obj.insert("type".into(), main.kind.clone().into());
+    obj.insert("type".into(), kind.into());
     obj.insert("records".into(), kinds.into());
     if let Some(s) = records.iter().find_map(|r| r.serial) {
         obj.insert("serial".into(), s.into());
     }
-    for r in records {
+    // EXECVE first, so its arguments win.
+    for r in execve
+        .into_iter()
+        .chain(records.iter().filter(|r| r.kind != "EXECVE"))
+    {
         for (k, v) in &r.fields {
             obj.entry(k.clone()).or_insert_with(|| v.clone().into());
         }
@@ -462,7 +484,7 @@ mod tests {
         assert_eq!(e.actor_user_name.as_deref(), Some("www-data"));
         assert_eq!(e.actor_user_uid.as_deref(), Some("33"));
         assert_eq!(e.status.as_deref(), Some("Success"));
-        assert_eq!(e.api_operation.as_deref(), Some("SYSCALL"));
+        assert_eq!(e.api_operation.as_deref(), Some("EXECVE"));
         let r = raw(&e);
         assert_eq!(r["Image"], "/usr/bin/dash");
         assert_eq!(r["User"], "www-data");
@@ -514,6 +536,46 @@ mod tests {
         assert_eq!(v.len(), 2);
         assert_eq!(v[0].message.as_deref(), Some("python3 helloworld"));
         assert_eq!(v[1].message.as_deref(), Some("id"));
+    }
+
+    #[test]
+    fn syscall_registers_do_not_hide_execve_arguments() {
+        // Real SYSCALL records carry a0-a3 as hex register values.
+        let line = [
+            "type=SYSCALL msg=audit(1796180521.101:9920): arch=c000003e syscall=59 success=yes exit=0 a0=55d0c2f0a8b0 a1=55d0c2f0a900 a2=55d0c2f0a920 a3=8 items=2 ppid=812 pid=4242 uid=33 comm=\"sh\" exe=\"/usr/bin/dash\" key=\"rust-soc-exec\"",
+            "type=EXECVE msg=audit(1796180521.101:9920): argc=3 a0=\"sh\" a1=\"-c\" a2=\"base64 -d\"",
+        ]
+        .join("\u{1e}");
+        let e = one(&line);
+        let r = raw(&e);
+        assert_eq!(r["type"], "EXECVE");
+        assert_eq!(r["a0"], "sh");
+        assert_eq!(r["a1"], "-c");
+        assert_eq!(r["a2"], "base64 -d");
+        assert!(r.get("a3").is_none());
+        assert_eq!(r["syscall_a0"], "55d0c2f0a8b0");
+        assert_eq!(r["syscall_a3"], "8");
+        assert_eq!(e.message.as_deref(), Some("sh -c base64 -d"));
+    }
+
+    #[test]
+    fn remote_hostname_is_not_the_device() {
+        let e = one(
+            r#"type=USER_LOGIN msg=audit(1796180600.000:78): pid=900 uid=0 auid=1000 ses=3 msg='op=login acct="alice" exe="/usr/sbin/sshd" hostname=attacker.example addr=203.0.113.9 terminal=ssh res=success'"#,
+        );
+        assert_eq!(e.device_hostname, None);
+        assert_eq!(raw(&e)["hostname"], "attacker.example");
+        assert_eq!(e.src_endpoint_ip.as_deref(), Some("203.0.113.9"));
+    }
+
+    #[test]
+    fn non_ascii_timestamp_is_an_error_not_a_panic() {
+        assert!(stamp("audit(1.\u{e9}\u{e9}:1)").is_none());
+        // The record still parses, without a time from the stamp.
+        let v = AuditdParser
+            .parse("audit", "type=X msg=audit(1.\u{e9}\u{e9}:1): a=b")
+            .unwrap();
+        assert_eq!(v.len(), 1);
     }
 
     #[test]

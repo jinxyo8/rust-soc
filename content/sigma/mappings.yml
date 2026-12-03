@@ -78,7 +78,8 @@ sources:
     json: true
     fields:
       uid: actor_user_uid
-      hostname: device_hostname
+      # `hostname` stays the audit field (the remote end in USER_* records).
+      ComputerName: device_hostname
 
   - product: linux
     category: process_creation
