@@ -2,7 +2,7 @@ use anyhow::Context;
 use soc_server::{Config, start};
 use tracing_subscriber::EnvFilter;
 
-const USAGE: &str = "usage:\n  soc-server [--config <path>]\n  soc-server create-admin <username> [--config <path>]\n  soc-server secret set <name> | list | delete <name> [--config <path>]\n  soc-server parser test <name> [file] [--config <path>]\n  soc-server sigma test <file>... [--config <path>]\n\n\
+const USAGE: &str = "usage:\n  soc-server [--config <path>]\n  soc-server create-admin <username> [--config <path>]\n  soc-server secret set <name> | list | delete <name> [--config <path>]\n  soc-server parser test <name> [file] [--config <path>]\n  soc-server sigma test <file>... [--config <path>]\n  soc-server mcp tools <server> [--config <path>]\n  soc-server mcp call <server> <tool> [<arguments as JSON>] [--config <path>]\n\n\
 Starts rust-soc. Without --config, ./soc.toml is used if it exists, \
 otherwise built-in defaults (local store, API on 127.0.0.1:8080, no sources).\n\n\
 create-admin adds an admin account and exits. The password is read from \
@@ -13,6 +13,10 @@ parser test runs a parser (built-in or from [[parsers]]) on each line of \
 the file, or of standard input, and prints the events as JSON.\n\n\
 sigma test translates Sigma rule files with the configured mappings and \
 prints the alert SQL each would run, or why it cannot be used.\n\n\
+mcp tools connects to an MCP server from [[mcp.servers]] and prints its \
+tools, their arguments and whether rust-soc would call them. mcp call \
+calls one of the server's listed `tools` and prints the result, to see \
+its shape before writing a source.\n\n\
 Run create-admin and secret while the server is stopped.";
 
 /// One-shot commands that edit stored state and exit.
@@ -23,6 +27,8 @@ enum Command {
     SecretDelete(String),
     ParserTest(String, Option<String>),
     SigmaTest(Vec<String>),
+    McpTools(String),
+    McpCall(String, String, Option<String>),
 }
 
 #[tokio::main]
@@ -96,6 +102,31 @@ async fn main() -> anyhow::Result<()> {
                 anyhow::ensure!(!files.is_empty(), "sigma test needs at least one rule file");
                 command = Some(Command::SigmaTest(files));
             }
+            "mcp" => {
+                let usage =
+                    "usage: mcp tools <server> | mcp call <server> <tool> [<arguments as JSON>]";
+                command = Some(match args.next().as_deref() {
+                    Some("tools") => Command::McpTools(args.next().context(usage)?),
+                    Some("call") => {
+                        let server = args.next().context(usage)?;
+                        let tool = args.next().context(usage)?;
+                        let mut rest: Vec<String> = args.by_ref().collect();
+                        let json =
+                            (!rest.is_empty() && !rest[0].starts_with('-')).then(|| rest.remove(0));
+                        let mut it = rest.into_iter();
+                        while let Some(a) = it.next() {
+                            match a.as_str() {
+                                "--config" | "-c" => {
+                                    path = Some(it.next().context("--config needs a path")?)
+                                }
+                                other => anyhow::bail!("unknown argument {other}\n\n{USAGE}"),
+                            }
+                        }
+                        Command::McpCall(server, tool, json)
+                    }
+                    _ => anyhow::bail!("{usage}"),
+                });
+            }
             other => anyhow::bail!("unknown argument {other}\n\n{USAGE}"),
         }
     }
@@ -139,6 +170,10 @@ async fn main() -> anyhow::Result<()> {
         }
         Some(Command::ParserTest(name, file)) => return parser_test(&cfg, &name, file.as_deref()),
         Some(Command::SigmaTest(files)) => return sigma_test(&cfg, &files),
+        Some(Command::McpTools(name)) => return mcp_tools(&cfg, &name).await,
+        Some(Command::McpCall(server, tool, json)) => {
+            return mcp_call(&cfg, &server, &tool, json.as_deref()).await;
+        }
         None => {}
     }
 
@@ -150,6 +185,62 @@ async fn main() -> anyhow::Result<()> {
         stop.cancel();
     });
     server.wait().await;
+    Ok(())
+}
+
+/// Calls one listed tool of an MCP server and prints what it returned.
+async fn mcp_call(cfg: &Config, name: &str, tool: &str, json: Option<&str>) -> anyhow::Result<()> {
+    let args = match json {
+        Some(j) => match serde_json::from_str(j).context("the arguments are not JSON")? {
+            serde_json::Value::Object(m) => m,
+            _ => anyhow::bail!("the arguments must be a JSON object"),
+        },
+        None => Default::default(),
+    };
+    let secrets = std::sync::Arc::new(soc_server::open_secrets(cfg)?);
+    let servers = soc_mcp::Servers::new(&cfg.mcp, secrets)?;
+    let server = servers
+        .get(name)
+        .with_context(|| format!("no [[mcp.servers]] entry named {name}"))?;
+    let r = server.call(tool, args).await?;
+    if r.is_error {
+        println!("# the tool reported an error");
+    }
+    match r.json() {
+        Some(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default()),
+        None => println!("{}", r.text),
+    }
+    Ok(())
+}
+
+/// Prints an MCP server's tools, so the arguments of a source or of
+/// `allow_args` can be written, and says which ones rust-soc would call.
+async fn mcp_tools(cfg: &Config, name: &str) -> anyhow::Result<()> {
+    let secrets = std::sync::Arc::new(soc_server::open_secrets(cfg)?);
+    let servers = soc_mcp::Servers::new(&cfg.mcp, secrets)?;
+    let server = servers
+        .get(name)
+        .with_context(|| format!("no [[mcp.servers]] entry named {name}"))?;
+    let listed = &server.config().tools;
+    for t in server.list_all().await? {
+        let status = if !listed.contains(&t.name) {
+            "not in `tools`".to_string()
+        } else if let Some(why) = t.refusal(server.config().trust_unannotated) {
+            format!("refused: {why}")
+        } else if server.config().agent_tools.contains(&t.name) {
+            "callable by sources and AI investigators".to_string()
+        } else {
+            "callable by sources".to_string()
+        };
+        println!("# {} ({status})", t.name);
+        if !t.description.is_empty() {
+            println!("{}", t.description.trim());
+        }
+        println!(
+            "{}\n",
+            serde_json::to_string_pretty(&t.input_schema).unwrap_or_default()
+        );
+    }
     Ok(())
 }
 

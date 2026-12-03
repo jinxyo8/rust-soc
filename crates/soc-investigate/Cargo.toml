@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 soc-ai.workspace = true
+async-trait.workspace = true
 soc-notify.workspace = true
 soc-pipes.workspace = true
 soc-query.workspace = true
@@ -21,7 +22,6 @@ serde_json.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 soc-schema.workspace = true
 soc-store.workspace = true
 tempfile.workspace = true

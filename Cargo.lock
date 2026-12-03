@@ -4557,6 +4557,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "soc-mcp",
  "soc-schema",
  "soc-secrets",
  "soc-wal",
@@ -4590,6 +4591,22 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "soc-mcp"
+version = "0.3.1"
+dependencies = [
+ "axum",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "soc-secrets",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "url",
 ]
 
 [[package]]
@@ -4729,6 +4746,7 @@ name = "soc-server"
 version = "0.3.1"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "chrono",
  "regex",
@@ -4742,6 +4760,7 @@ dependencies = [
  "soc-detect",
  "soc-ingest",
  "soc-investigate",
+ "soc-mcp",
  "soc-notify",
  "soc-pipeline",
  "soc-query",

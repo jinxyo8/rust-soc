@@ -38,6 +38,10 @@ pub struct Config {
     /// AI threat hunts (`[[hunting.hunts]]`); leads go to the alert queue.
     #[serde(default)]
     pub hunting: soc_api::hunting::HuntingConfig,
+    /// MCP servers of cloud providers (`[[mcp.servers]]`): `mcp` sources
+    /// poll their tools, and AI investigators may call their `agent_tools`.
+    #[serde(default)]
+    pub mcp: soc_mcp::McpConfig,
     /// Alert channels (`[[notify]]`); rules refer to them by name.
     #[serde(default)]
     pub notify: Vec<soc_notify::ChannelConfig>,

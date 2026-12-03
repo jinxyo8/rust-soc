@@ -119,7 +119,7 @@ For keyword search in `message` and `raw_data`, use `matches_term(message, 'fail
 
 ### Parsers
 
-Built-in parsers: `json`, `syslog`, `auditd` (Linux audit records, see [Commands on Linux hosts](#commands-on-linux-hosts-auditd)), `aws_vpcflow`, `zeek`, `netfilter`, `pgaudit` and `mysql_audit` (see [Network and database logs](#network-and-database-logs)), `cloudtrail`, `aws_waf`, `gcp_audit`, `gcp_cloud_armor`, `m365`, and `nginx_access` (nginx "combined" access logs, written in VRL: `content/parsers/nginx_access.vrl`).
+Built-in parsers (CloudTrail and Cloud Logging records can also come from the providers' MCP servers, see [Cloud data through MCP servers](#cloud-data-through-mcp-servers)): `json`, `syslog`, `auditd` (Linux audit records, see [Commands on Linux hosts](#commands-on-linux-hosts-auditd)), `aws_vpcflow`, `zeek`, `netfilter`, `pgaudit` and `mysql_audit` (see [Network and database logs](#network-and-database-logs)), `cloudtrail`, `aws_waf`, `gcp_audit`, `gcp_cloud_armor`, `m365`, and `nginx_access` (nginx "combined" access logs, written in VRL: `content/parsers/nginx_access.vrl`).
 
 New log formats are VRL programs ([Vector Remap Language](https://vrl.dev)), added in config without code:
 
@@ -374,6 +374,57 @@ Five more parsers read what the network and the databases know. None adds column
 - **MySQL / Percona** (`parser = "mysql_audit"`, `mysql:audit`). Percona Server's `audit_log` plugin in JSON format (`audit_log_format = JSON`, records under `audit_record`). MySQL Enterprise Audit's JSON is a different shape and is not read yet. Queries are Datastore Activity (`status` 0 is `Success`); `Connect` and `Quit` records are logons and logoffs.
 
 Sigma rules for both databases use `logsource: {category: database}` and the same field names: `user`, `client`, `database`, `command`, `statement`, `class`; PostgreSQL adds `object_type`, `object_name`, `parameter`. Bundled rules: DNS lookups of exfiltration services, internal web uploads, `COPY ... PROGRAM`, server file access functions, and privilege changes, plus the VPC flow scan correlation (50 rejected flows from one address in a minute; its base rule, every rejected flow, does not alert on its own).
+
+#### Cloud data through MCP servers
+
+Cloud providers publish Model Context Protocol (MCP) servers for their logs: Google's remote Cloud Logging server (`https://logging.googleapis.com/mcp`, tool `list_log_entries`) and the AWS Labs CloudTrail server (`uvx awslabs.cloudtrail-mcp-server@latest`, tools such as `lookup_events`). rust-soc's own MCP client reads them as a log source and, if you allow it, lets the AI investigators look things up there during an investigation. It only lists and calls tools: it offers the server nothing back (no sampling, no elicitation, no roots). It speaks MCP `2026-07-28` and the older `2025-11-25`, `2025-06-18` and `2025-03-26`.
+
+```toml
+# Google Cloud Logging (remote, Streamable HTTP)
+[[mcp.servers]]
+name = "gcp"
+url = "https://logging.googleapis.com/mcp"
+token_command = ["gcloud", "auth", "print-access-token", "--impersonate-service-account=soc-reader@my-project.iam.gserviceaccount.com"]
+tools = ["list_log_entries"]                 # the only tools ever called, by exact name
+agent_tools = ["list_log_entries"]           # the ones AI investigators may call (optional)
+agent_calls_per_hour = 60
+[mcp.servers.fixed_args.list_log_entries]
+resourceNames = ["projects/my-project"]      # investigators read this project only
+[mcp.servers.allow_args.list_log_entries]
+filter = '[^\n]{1,2000}'                     # string arguments must match in full
+
+# AWS CloudTrail (a program rust-soc starts, stdio)
+[[mcp.servers]]
+name = "aws"
+command = "uvx"
+args = ["awslabs.cloudtrail-mcp-server@latest"]
+env = { AWS_PROFILE = "soc-readonly", AWS_REGION = "us-east-1", FASTMCP_LOG_LEVEL = "ERROR" }
+# env_secrets = { AWS_ACCESS_KEY_ID = "aws_ro_key_id", AWS_SECRET_ACCESS_KEY = "aws_ro_secret" }
+tools = ["lookup_events"]
+trust_unannotated = true                     # only if the server does not mark its tools read-only
+
+[[sources]]
+name = "gcp-audit"
+type = "mcp"
+server = "gcp"
+tool = "list_log_entries"
+parser = "gcp_audit"
+records = "/entries"                         # JSON pointers into the tool's result
+id = "/insertId"
+next_token = "/nextPageToken"
+next_token_arg = "pageToken"
+[sources.arguments]
+resourceNames = ["projects/my-project"]
+filter = 'logName:"cloudaudit.googleapis.com" AND timestamp>="{from}" AND timestamp<"{to}"'
+orderBy = "timestamp asc"
+pageSize = 500
+```
+
+**Read-only.** The account the server signs in with is the real limit; make it read-only. On Google Cloud: a service account with `roles/logging.viewer` (and `roles/logging.privateLogViewer` for Data Access audit logs) and `roles/mcp.toolUser`; Google's guide lists `roles/logging.admin` for these tools, so grant more only if a call is refused. On AWS: `SecurityAudit`, or a policy with `cloudtrail:LookupEvents` (plus `cloudtrail:StartQuery`, `DescribeQuery`, `GetQueryResults`, `ListEventDataStores`, `GetEventDataStore` for CloudTrail Lake). On top of that, rust-soc calls only the tools named in `tools`, refuses a tool that says it changes things (`readOnlyHint: false` or `destructiveHint: true`) and one that does not say `readOnlyHint: true` unless the server has `trust_unannotated = true`. A program it starts gets `PATH`, `HOME`, `env` and `env_secrets` only, never rust-soc's environment. An HTTP token comes from `token_secret` (a stored secret) or `token_command` (run without a shell every `token_refresh_minutes`, 30, and after a 401); redirects are not followed, and `http://` is allowed only to this machine.
+
+**The source** calls the tool once per time window and page: `{from}` and `{to}` in `arguments` become RFC 3339 times (`{from_epoch}` and `{to_epoch}` seconds), `records` points at the array of records, `record` at the record within each item when it is nested (a string holding JSON, as CloudTrail's `CloudTrailEvent`, is taken as it is), `id` at a unique id, and `next_token`/`next_token_arg` follow pages. Each poll (`poll_interval_secs`, 300) reads from the last position minus `overlap_minutes` (15) up to now minus `lag_minutes` (5), in windows of `window_minutes` (60), and a window with more than `max_pages` (50) pages is halved. Records already stored are skipped by `id`, and the position moves only after the events are in the WAL. The CloudTrail server does not document the shape of its results; run `soc-server mcp tools aws`, then `soc-server mcp call aws lookup_events '{...}'` to see one result, before writing `records` and `record` for it.
+
+**AI investigators** see the `agent_tools` as `<server>.<tool>` with the description and arguments the server gives, and may call one in place of a query. `fixed_args` are set over what the model sends, `allow_args` patterns must match, only declared arguments pass, and `agent_calls_per_hour` caps the calls. Results are treated like log rows: shown as data, masked for external providers, scanned for text written to instruct an AI, and never citable, so verdicts still rest on stored events. `soc-server mcp tools <server>` prints a server's tools and arguments and whether rust-soc would call each; `soc-server mcp call <server> <tool> '<JSON>'` calls one of its `tools` and prints the result. See ADR 0025.
 
 ### Add-ons: Lua scripts
 
@@ -687,6 +738,16 @@ Web shell、持久化和資料外洩都是以指令執行，網站和登入記�
 - **MySQL / Percona**（`parser = "mysql_audit"`，`mysql:audit`）。Percona Server `audit_log` 外掛的 JSON 格式（`audit_log_format = JSON`，記錄位於 `audit_record` 下）。MySQL Enterprise Audit 的 JSON 結構不同，目前尚不支援。查詢屬於 Datastore Activity（`status` 為 0 即 `Success`）；`Connect` 和 `Quit` 記錄是登入和登出。
 
 兩種資料庫的 Sigma 規則都使用 `logsource: {category: database}` 和相同的欄位名稱：`user`、`client`、`database`、`command`、`statement`、`class`；PostgreSQL 另有 `object_type`、`object_name`、`parameter`。內建規則：查詢外洩服務的 DNS、內網網頁上傳、`COPY ... PROGRAM`、讀寫伺服器檔案的函式、權限變更，以及 VPC 流量掃描關聯規則（同一位址一分鐘內 50 筆被拒絕的流量；其基礎規則「每筆被拒絕的流量」本身不告警）。
+
+#### 透過 MCP 伺服器取得雲端資料
+
+雲端服務商為其日誌發布了 Model Context Protocol（MCP）伺服器：Google 的遠端 Cloud Logging 伺服器（`https://logging.googleapis.com/mcp`，工具 `list_log_entries`），以及 AWS Labs 的 CloudTrail 伺服器（`uvx awslabs.cloudtrail-mcp-server@latest`，工具如 `lookup_events`）。rust-soc 自己的 MCP 用戶端把它們當作日誌來源讀取，並可（經你允許）讓 AI 調查者在調查時到那裡查詢。它只列出和呼叫工具，不向伺服器提供任何能力（沒有 sampling、elicitation、roots）。支援 MCP `2026-07-28`，以及較舊的 `2025-11-25`、`2025-06-18`、`2025-03-26`。設定範例見英文部分：`[[mcp.servers]]` 用 `url`（遠端，`token_secret` 或 `token_command` 提供權杖）或 `command`（rust-soc 啟動的程式，`env`、`env_secrets` 提供環境變數），`tools` 列出唯一會被呼叫的工具，`agent_tools` 列出 AI 調查者可呼叫的工具；`[[sources]]` 的 `type = "mcp"` 指定 `server`、`tool`、`parser`，以及指向結果的 JSON pointer（`records`、`record`、`id`、`next_token`）。
+
+**唯讀。** 伺服器所用的帳號才是真正的限制，請設為唯讀。Google Cloud：具備 `roles/logging.viewer`（讀取資料存取稽核日誌另需 `roles/logging.privateLogViewer`）與 `roles/mcp.toolUser` 的服務帳號；Google 的說明為這些工具列出 `roles/logging.admin`，只有在呼叫被拒時才授予更多。AWS：`SecurityAudit`，或含 `cloudtrail:LookupEvents` 的政策（CloudTrail Lake 另需 `cloudtrail:StartQuery`、`DescribeQuery`、`GetQueryResults`、`ListEventDataStores`、`GetEventDataStore`）。此外，rust-soc 只呼叫 `tools` 中列出的工具，拒絕表示會變更資料的工具（`readOnlyHint: false` 或 `destructiveHint: true`），也拒絕未標明 `readOnlyHint: true` 的工具，除非該伺服器設定 `trust_unannotated = true`。它啟動的程式只取得 `PATH`、`HOME`、`env` 與 `env_secrets`，絕不繼承 rust-soc 的環境變數。HTTP 權杖來自 `token_secret`（已儲存的密鑰）或 `token_command`（不經 shell 執行，每 `token_refresh_minutes`（30）分鐘及收到 401 後重新執行）；不跟隨重新導向，`http://` 只允許連到本機。
+
+**來源** 依時間視窗與分頁呼叫工具：`arguments` 中的 `{from}`、`{to}` 會換成 RFC 3339 時間（`{from_epoch}`、`{to_epoch}` 為秒數），`records` 指向記錄陣列，`record` 指向每個項目中的記錄（若為巢狀；內含 JSON 的字串，例如 CloudTrail 的 `CloudTrailEvent`，會直接採用），`id` 指向唯一 ID，`next_token`／`next_token_arg` 用來翻頁。每次輪詢（`poll_interval_secs`，300）從上次位置減去 `overlap_minutes`（15）讀到現在減去 `lag_minutes`（5），以 `window_minutes`（60）為視窗；超過 `max_pages`（50）頁的視窗會對半切分。已儲存的記錄依 `id` 略過，事件寫入 WAL 後才移動位置。CloudTrail 伺服器未說明其結果的結構；為它撰寫 `records` 與 `record` 之前，請先執行 `soc-server mcp tools aws`，再以 `soc-server mcp call aws lookup_events '{...}'` 查看一筆結果。
+
+**AI 調查者** 以 `<伺服器>.<工具>` 的名稱看到 `agent_tools`，附上伺服器提供的說明與參數，可用它取代一次查詢。`fixed_args` 會覆蓋模型送出的值，`allow_args` 的樣式必須符合，只接受宣告過的參數，`agent_calls_per_hour` 限制呼叫次數。結果與日誌資料列同等看待：以資料形式顯示、對外部 AI 服務遮罩、掃描是否有試圖向 AI 下指令的文字，而且不能被引用，因此結論仍以已儲存的事件為依據。`soc-server mcp tools <伺服器>` 會印出伺服器的工具與參數，以及 rust-soc 是否會呼叫每個工具；`soc-server mcp call <伺服器> <工具> '<JSON>'` 會呼叫其 `tools` 之一並印出結果。詳見 ADR 0025。
 
 ### 附加组件：Lua 脚本
 

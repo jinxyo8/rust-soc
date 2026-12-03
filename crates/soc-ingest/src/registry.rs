@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use crate::parsers::ParserRegistry;
 use crate::sources::http::HttpReceivers;
-use crate::sources::{http, m365, object_store, syslog};
+use crate::sources::{http, m365, mcp, object_store, syslog};
 use crate::{IngestError, Result, Source};
 
 /// One `[[sources]]` entry. Fields other than `name` and `type` belong to
@@ -41,6 +41,8 @@ impl SourceConfig {
 pub struct BuildEnv {
     pub parsers: ParserRegistry,
     pub http: HttpReceivers,
+    /// MCP servers (`[[mcp.servers]]`) that `mcp` sources poll.
+    pub mcp: soc_mcp::Servers,
 }
 
 type Builder = fn(&SourceConfig, &BuildEnv) -> Result<Arc<dyn Source>>;
@@ -59,12 +61,14 @@ impl SourceRegistry {
             env: BuildEnv {
                 parsers: ParserRegistry::with_builtins(),
                 http: HttpReceivers::default(),
+                mcp: soc_mcp::Servers::default(),
             },
         };
         r.register("syslog", syslog::build);
         r.register("http", http::build);
         r.register("object_store", object_store::build);
         r.register("m365", m365::build);
+        r.register("mcp", mcp::build);
         r
     }
 
@@ -83,9 +87,19 @@ impl SourceRegistry {
         &mut self.env.parsers
     }
 
+    /// The MCP servers `mcp` sources may poll.
+    pub fn set_mcp(&mut self, servers: soc_mcp::Servers) {
+        self.env.mcp = servers;
+    }
+
     /// Receivers for HTTP push sources, used by the REST API.
     pub fn http_receivers(&self) -> HttpReceivers {
         self.env.http.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn env_for_test(&self) -> &BuildEnv {
+        &self.env
     }
 
     pub fn build(&self, cfg: &SourceConfig) -> Result<Arc<dyn Source>> {

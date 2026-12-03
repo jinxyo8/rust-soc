@@ -12,6 +12,7 @@ publish.workspace = true
 soc-schema.workspace = true
 soc-wal.workspace = true
 soc-secrets.workspace = true
+soc-mcp.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 chrono.workspace = true
