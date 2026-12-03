@@ -240,5 +240,23 @@ async fn a_decoy_key_in_any_event_alerts() {
         .await
         .unwrap();
     assert!(r.status().is_client_error(), "{}", r.status());
+    // Nor switched off: a silenced decoy looks just like quiet.
+    let r = http
+        .post(format!(
+            "{base}/alerts/rules/{}/disable",
+            key["id"].as_str().unwrap()
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_client_error(), "{}", r.status());
     server.stop().await;
+
+    // A decoy naming a channel that does not exist stops the server.
+    let bad = decoys.replacen("[decoys]\n", "[decoys]\nchannels = [\"nowhere\"]\n", 1);
+    let e = start(config(dir.path(), bucket.path(), &bad))
+        .await
+        .err()
+        .expect("refused");
+    assert!(format!("{e:#}").contains("nowhere"), "{e:#}");
 }

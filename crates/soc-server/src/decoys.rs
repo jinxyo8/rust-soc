@@ -13,7 +13,7 @@ use serde::Deserialize;
 use soc_detect::ManagedRule;
 use soc_notify::Severity;
 
-use crate::detections::detection_sql;
+use crate::detections::COLUMNS;
 
 /// Every decoy rule's origin starts with this.
 pub const ORIGIN_PREFIX: &str = "decoy:";
@@ -33,7 +33,9 @@ pub struct DecoysConfig {
     pub severity: Severity,
     #[serde(default = "default_interval")]
     pub interval_secs: u64,
-    /// After firing, a rule holds back further notices this long.
+    /// After firing, a rule holds back further alerts this long (0: never).
+    /// Alerts held back are not written to the history, so keep it 0
+    /// unless a decoy is noisy.
     #[serde(default = "default_throttle")]
     pub throttle_secs: u64,
     /// The decoys (`[[decoys.items]]`).
@@ -62,7 +64,9 @@ fn default_interval() -> u64 {
 }
 
 fn default_throttle() -> u64 {
-    300
+    // Every touch is written to the alert history: a second host touching
+    // a decoy a minute after the first must not be folded away.
+    0
 }
 
 /// One decoy.
@@ -120,10 +124,25 @@ pub fn condition(d: &Decoy) -> anyhow::Result<String> {
             d.name
         );
     }
+    // `$window_start` in a value would be filled in by the scheduler.
+    if v.contains('$') {
+        bail!("decoy {}: a value may not contain $", d.name);
+    }
     let low = v.to_lowercase();
+    // In JSON records a value is stored escaped (`C:\\x` as `C:\\\\x`).
+    let json = serde_json::to_string(&low).expect("a string serializes");
+    let json = &json[1..json.len() - 1];
     let anywhere = |cols: &[&str]| {
+        let mut forms = vec![low.as_str()];
+        if json != low {
+            forms.push(json);
+        }
         cols.iter()
-            .map(|c| format!("lower({c}) LIKE {} ESCAPE '\\'", contains(&low)))
+            .flat_map(|c| {
+                forms
+                    .iter()
+                    .map(move |f| format!("lower({c}) LIKE {} ESCAPE '\\'", contains(f)))
+            })
             .collect::<Vec<_>>()
             .join(" OR ")
     };
@@ -141,10 +160,37 @@ pub fn condition(d: &Decoy) -> anyhow::Result<String> {
             let ip: IpAddr = v
                 .parse()
                 .with_context(|| format!("decoy {}: {v} is not an IP address", d.name))?;
-            let ip = lit(&ip.to_string());
-            format!("src_endpoint_ip = {ip} OR dst_endpoint_ip = {ip}")
+            // Logs spell an IPv6 address in several ways.
+            let mut forms = vec![ip.to_string()];
+            if let IpAddr::V6(v6) = ip {
+                let seg = v6.segments();
+                forms.push(
+                    seg.iter()
+                        .map(|s| format!("{s:04x}"))
+                        .collect::<Vec<_>>()
+                        .join(":"),
+                );
+                forms.push(
+                    seg.iter()
+                        .map(|s| format!("{s:x}"))
+                        .collect::<Vec<_>>()
+                        .join(":"),
+                );
+            }
+            forms.dedup();
+            let list = forms.iter().map(|f| lit(f)).collect::<Vec<_>>().join(", ");
+            format!("lower(src_endpoint_ip) IN ({list}) OR lower(dst_endpoint_ip) IN ({list})")
         }
-        DecoyKind::User => format!("lower(actor_user_name) = {}", lit(&low)),
+        // The event's user, or the account an audit record names
+        // (`acct`, the target of a login attempt).
+        DecoyKind::User => {
+            let acct = serde_json::to_string(&low).expect("a string serializes");
+            format!(
+                "lower(actor_user_name) = {} OR lower(raw_data) LIKE {} ESCAPE '\\'",
+                lit(&low),
+                contains(&format!("\"acct\":{acct}"))
+            )
+        }
         DecoyKind::Host => {
             if !low
                 .chars()
@@ -153,10 +199,18 @@ pub fn condition(d: &Decoy) -> anyhow::Result<String> {
             {
                 bail!("decoy {}: {v} is not a host or DNS name", d.name);
             }
+            // Whole labels only: `vault-old.corp.example` is not part of
+            // `vault-old.corp.example.test` or `old-vault-old.corp.example`.
+            let re = format!(
+                "(^|[^a-z0-9_.-]){}\\.?($|[^a-z0-9_.-]|\\.[^a-z0-9_-])",
+                low.replace('.', "\\.")
+            );
             format!(
-                "lower(device_hostname) = {} OR {}",
+                "lower(device_hostname) = {} OR lower(device_hostname) = {} \
+                 OR regexp_like(lower(raw_data), {re}) OR regexp_like(lower(http_request_url), {re})",
                 lit(&low),
-                anywhere(&["raw_data", "http_request_url"])
+                lit(&format!("{low}.")),
+                re = lit(&re),
             )
         }
     })
@@ -165,7 +219,13 @@ pub fn condition(d: &Decoy) -> anyhow::Result<String> {
 /// The alert rules for `cfg`. `default_channels` are `[detections]`'s.
 /// A bad decoy is an error: a decoy that silently never fires is worse
 /// than a server that does not start.
-pub fn rules(cfg: &DecoysConfig, default_channels: &[String]) -> anyhow::Result<Vec<ManagedRule>> {
+/// `max_range_days` is the query time limit: each run looks that far back
+/// by event time, so the rule passes the query checks whatever the limit.
+pub fn rules(
+    cfg: &DecoysConfig,
+    default_channels: &[String],
+    max_range_days: u64,
+) -> anyhow::Result<Vec<ManagedRule>> {
     if cfg.items.len() > MAX_DECOYS {
         bail!("at most {MAX_DECOYS} decoys");
     }
@@ -180,7 +240,16 @@ pub fn rules(cfg: &DecoysConfig, default_channels: &[String]) -> anyhow::Result<
         if !names.insert(name.to_lowercase()) {
             bail!("two decoys are named {name}");
         }
-        if !values.insert((d.kind, d.value.trim().to_lowercase())) {
+        let key = match d.kind {
+            DecoyKind::Ip => d
+                .value
+                .trim()
+                .parse::<IpAddr>()
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|_| d.value.trim().to_lowercase()),
+            _ => d.value.trim().to_lowercase(),
+        };
+        if !values.insert((d.kind, key)) {
             bail!("decoy {name} repeats another decoy's value");
         }
         let cond = condition(d)?;
@@ -204,7 +273,11 @@ pub fn rules(cfg: &DecoysConfig, default_channels: &[String]) -> anyhow::Result<
             origin,
             name: format!("Decoy touched / 誘餌被觸碰: {name}"),
             description: Some(description),
-            sql: detection_sql(&cond),
+            sql: format!(
+                "SELECT {COLUMNS} FROM events WHERE time > now() - INTERVAL '{days} days' \
+                 AND received_time >= $window_start AND received_time < $window_end AND ({cond})",
+                days = max_range_days.max(1),
+            ),
             severity: cfg.severity,
             interval_secs: cfg.interval_secs,
             channels: if cfg.channels.is_empty() {
@@ -244,14 +317,71 @@ mod tests {
         let c = condition(&d("i", DecoyKind::Ip, " 10.0.9.9 ")).unwrap();
         assert_eq!(
             c,
-            "src_endpoint_ip = '10.0.9.9' OR dst_endpoint_ip = '10.0.9.9'"
+            "lower(src_endpoint_ip) IN ('10.0.9.9') OR lower(dst_endpoint_ip) IN ('10.0.9.9')"
+        );
+        // Every spelling of an IPv6 address.
+        let c = condition(&d("i6", DecoyKind::Ip, "2001:DB8::9")).unwrap();
+        assert!(
+            c.contains("'2001:db8::9'")
+                && c.contains("'2001:0db8:0000:0000:0000:0000:0000:0009'")
+                && c.contains("'2001:db8:0:0:0:0:0:9'"),
+            "{c}"
         );
         let c = condition(&d("u", DecoyKind::User, "Svc_Backup")).unwrap();
-        assert_eq!(c, "lower(actor_user_name) = 'svc_backup'");
+        assert!(
+            c.starts_with("lower(actor_user_name) = 'svc_backup' OR "),
+            "{c}"
+        );
+        assert!(c.contains(r#"'%"acct":"svc\_backup"%'"#), "{c}");
         let c = condition(&d("h", DecoyKind::Host, "Vault-Old.corp.example")).unwrap();
         assert!(
             c.starts_with("lower(device_hostname) = 'vault-old.corp.example' OR "),
             "{c}"
+        );
+    }
+
+    #[test]
+    fn host_decoys_match_whole_names_only() {
+        let c = condition(&d("h", DecoyKind::Host, "vault-old.corp.example")).unwrap();
+        // The pattern inside regexp_like(lower(raw_data), '...').
+        let start = c.find("regexp_like(lower(raw_data), '").unwrap() + 30;
+        let end = start + c[start..].find("')").unwrap();
+        let re = regex::Regex::new(&c[start..end].replace("''", "'")).unwrap();
+        for (text, want) in [
+            (r#"{"query":"vault-old.corp.example"}"#, true),
+            (r#"{"query":"vault-old.corp.example."}"#, true),
+            ("get https://vault-old.corp.example/x", true),
+            (r#"{"query":"vault-old.corp.example.test"}"#, false),
+            (r#"{"query":"old-vault-old.corp.example"}"#, false),
+            (r#"{"query":"vault-old.corp.examples"}"#, false),
+        ] {
+            assert_eq!(re.is_match(text), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn json_escaped_and_dollar_values() {
+        let c = condition(&d("p", DecoyKind::Text, r"C:\Backup\keys.txt")).unwrap();
+        // As written, and as a JSON record stores it.
+        assert!(c.contains(r"'%c:\\backup\\keys.txt%'"), "{c}");
+        assert!(c.contains(r"'%c:\\\\backup\\\\keys.txt%'"), "{c}");
+        let e = condition(&d("w", DecoyKind::User, "$window_start"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("may not contain $"), "{e}");
+        // Two spellings of one address are one decoy.
+        let cfg = DecoysConfig {
+            items: vec![
+                d("a", DecoyKind::Ip, "2001:db8::9"),
+                d("b", DecoyKind::Ip, "2001:0db8:0:0::9"),
+            ],
+            ..Default::default()
+        };
+        assert!(
+            rules(&cfg, &[], 30)
+                .unwrap_err()
+                .to_string()
+                .contains("repeats")
         );
     }
 
@@ -288,7 +418,7 @@ mod tests {
                 "repeats",
             ),
         ] {
-            let e = rules(&cfg(items), &[]).unwrap_err().to_string();
+            let e = rules(&cfg(items), &[], 30).unwrap_err().to_string();
             assert!(e.contains(want), "{e}");
         }
     }
@@ -302,8 +432,8 @@ mod tests {
             }],
             ..Default::default()
         };
-        let a = rules(&cfg, &["oncall".into()]).unwrap();
-        let b = rules(&cfg, &["oncall".into()]).unwrap();
+        let a = rules(&cfg, &["oncall".into()], 30).unwrap();
+        let b = rules(&cfg, &["oncall".into()], 30).unwrap();
         assert_eq!(a[0].id, b[0].id);
         assert_eq!(a[0].origin, "decoy:aws key");
         assert_eq!(a[0].channels, vec!["oncall"]);

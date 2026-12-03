@@ -59,6 +59,9 @@ use guard::Fence;
 #[cfg(test)]
 mod tests;
 
+/// Queries one investigation may run at most.
+pub const MAX_STEPS: usize = 20;
+
 /// How every report starts, so reports can be told apart from analysts' notes.
 pub const REPORT_TITLE: &str = "AI investigation / AI 调查";
 
@@ -682,7 +685,9 @@ impl Investigator {
         engine: &QueryEngine,
         user: Option<&str>,
     ) -> Investigation {
-        let max_steps = max_steps.unwrap_or(self.opts.max_steps).max(1);
+        // At most 20 queries, whatever the caller asked: each is a model
+        // request.
+        let max_steps = max_steps.unwrap_or(self.opts.max_steps).clamp(1, MAX_STEPS);
         let started = Utc::now();
         // Event ids the model was shown: the only ones it may cite.
         let mut shown_ids: BTreeSet<String> = brief.event_ids.iter().cloned().collect();
@@ -932,7 +937,12 @@ impl Investigator {
             })
             .collect();
         let mut unsupported_dismissal = false;
-        if verdict.dismisses() && !checked.iter().any(|f| f.backs_dismissal()) {
+        // A hunter's "benign" dismisses nothing (there is no alert), so it
+        // keeps its verdict: it searched and found none of it.
+        if verdict.dismisses()
+            && specialist != Specialist::Hunter
+            && !checked.iter().any(|f| f.backs_dismissal())
+        {
             model_verdict = Some(verdict);
             verdict = Verdict::Unknown;
             confidence = Confidence::Low;

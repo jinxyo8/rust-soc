@@ -603,15 +603,38 @@ async fn sync_decoys(
     cfg: &Config,
     alerts: &soc_detect::AlertService,
 ) -> anyhow::Result<serde_json::Value> {
-    let rules =
-        decoys::rules(&cfg.decoys, &cfg.detections.channels).context("checking [decoys]")?;
+    let rules = decoys::rules(
+        &cfg.decoys,
+        &cfg.detections.channels,
+        cfg.query.max_range_days,
+    )
+    .context("checking [decoys]")?;
+    // Every decoy is checked before anything changes: a sync that skipped
+    // one would remove its rule and run state, and a fixed config would
+    // start it afresh, missing what happened in between.
+    for r in &rules {
+        if let Err(e) = alerts.check_managed(r).await {
+            anyhow::bail!("checking [decoys]: {}: {e}", r.origin);
+        }
+    }
     let count = rules.len();
+    let ids: Vec<String> = rules.iter().map(|r| r.id.clone()).collect();
     let report = alerts
         .sync_managed(decoys::ORIGIN_PREFIX, rules)
         .await
         .context("adding decoy rules")?;
     if let Some((origin, e)) = report.failed.first() {
         anyhow::bail!("decoy rule {origin}: {e}");
+    }
+    // Decoys are always on; one switched off by an earlier version is
+    // switched back on.
+    for id in &ids {
+        if alerts.get(id).is_ok_and(|v| !v.rule.enabled) {
+            alerts
+                .set_enabled(id, true)
+                .context("switching a decoy back on")?;
+            tracing::warn!(rule = %id, "a decoy rule was off; decoys are removed in [decoys], so it is on again");
+        }
     }
     if count > 0 || report.removed > 0 {
         tracing::info!(

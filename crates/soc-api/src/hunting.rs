@@ -55,13 +55,19 @@ pub const MAX_LEAD_EVENTS: usize = 20;
 const PAST_LEADS: usize = 200;
 
 pub const MAX_HUNTS: usize = 100;
+/// Queries one hunt may run at most, as for an investigation.
+pub const MAX_STEPS: usize = soc_investigate::MAX_STEPS;
+/// After a run that did not finish (the provider was down), a scheduled
+/// hunt is tried again this soon rather than a whole interval later.
+const RETRY_AFTER: TimeDelta = TimeDelta::hours(1);
 const MAX_HYPOTHESIS: usize = 2_000;
 const MAX_EVERY_HOURS: u64 = 24 * 7;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HuntingConfig {
-    /// Scheduled runs an hour at most, all hunts together.
+    /// Scheduled runs an hour at most, all hunts together; 0 runs hunts
+    /// only when an analyst asks.
     #[serde(default = "default_per_hour")]
     pub per_hour: usize,
     /// Queries a hunt may run; default: the investigator's.
@@ -118,6 +124,11 @@ fn default_severity() -> Severity {
 impl HuntingConfig {
     /// Checks the hunts; `max_lookback_hours` is the query time limit.
     pub fn check(&self, max_lookback_hours: u64) -> Result<(), String> {
+        if let Some(n) = self.steps
+            && !(1..=MAX_STEPS).contains(&n)
+        {
+            return Err(format!("hunting.steps must be 1 to {MAX_STEPS}"));
+        }
         if self.hunts.len() > MAX_HUNTS {
             return Err(format!("at most {MAX_HUNTS} hunts"));
         }
@@ -168,6 +179,11 @@ pub struct HuntRun {
     pub lead: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Text written to instruct an AI was in what the hunter read, so no
+    /// lead was filed: the model may have been steered. An analyst should
+    /// read the run (`POST /hunts/{name}/run` shows it in full).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub review: bool,
 }
 
 /// The investigator in use; `None` when AI is off.
@@ -185,6 +201,9 @@ pub struct Hunter {
     runs: Arc<Mutex<BTreeMap<String, HuntRun>>>,
     /// Where the last runs are kept; `None` keeps them in memory.
     path: Option<PathBuf>,
+    /// Held while a lead is checked against earlier ones and filed, so two
+    /// runs of a hunt never file the same event twice.
+    filing: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Hunter {
@@ -197,11 +216,23 @@ impl Hunter {
         audit: AuditLog,
         path: Option<PathBuf>,
     ) -> Self {
-        let runs = path
-            .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let runs = match path.as_ref().map(std::fs::read) {
+            None => BTreeMap::new(),
+            Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Some(Err(e)) => {
+                tracing::error!(error = %e, "AI hunting: reading the last runs; every hunt is due");
+                BTreeMap::new()
+            }
+            Some(Ok(b)) => serde_json::from_slice::<BTreeMap<String, HuntRun>>(&b)
+                .unwrap_or_else(|e| {
+                    tracing::error!(error = %e, "AI hunting: the last runs file is damaged; every hunt is due");
+                    BTreeMap::new()
+                })
+                .into_iter()
+                // Hunts no longer in the config are forgotten.
+                .filter(|(n, _)| cfg.hunts.iter().any(|h| &h.name == n))
+                .collect(),
+        };
         Self {
             agent: Arc::new(agent),
             cfg: Arc::new(cfg),
@@ -211,6 +242,7 @@ impl Hunter {
             audit,
             runs: Arc::new(Mutex::new(runs)),
             path,
+            filing: Default::default(),
         }
     }
 
@@ -225,7 +257,7 @@ impl Hunter {
     /// Runs the first scheduled hunt that is due, until `shutdown`,
     /// checking every `every`. A check that panics is logged.
     pub async fn run(self, every: Duration, shutdown: CancellationToken) {
-        if !self.cfg.hunts.iter().any(|h| h.every_hours > 0) {
+        if self.cfg.per_hour == 0 || !self.cfg.hunts.iter().any(|h| h.every_hours > 0) {
             return;
         }
         loop {
@@ -252,8 +284,14 @@ impl Hunter {
                 .iter()
                 .filter(|h| h.every_hours > 0)
                 .filter_map(|h| {
-                    let last = runs.get(&h.name).map(|r| r.at);
-                    let wait = TimeDelta::hours(h.every_hours as i64);
+                    let run = runs.get(&h.name);
+                    let last = run.map(|r| r.at);
+                    let mut wait = TimeDelta::hours(h.every_hours as i64);
+                    // A run that did not finish covered nothing: try again
+                    // soon, not a whole interval later.
+                    if run.is_some_and(|r| !r.finished) {
+                        wait = wait.min(RETRY_AFTER);
+                    }
                     last.is_none_or(|t| now - t >= wait).then_some((last, h))
                 })
                 .min_by_key(|(last, _)| *last)
@@ -263,6 +301,9 @@ impl Hunter {
         let Some(agent) = (self.agent)() else {
             return false;
         };
+        if self.cfg.per_hour == 0 {
+            return false;
+        }
         let Ok(_slot) = agent.admit_background(ACTOR, self.cfg.per_hour) else {
             return false;
         };
@@ -309,19 +350,27 @@ impl Hunter {
             finished: inv.finished,
             lead: None,
             error: None,
+            review: false,
         };
-        match self.file_lead(hunt, &inv, from, to, by).await {
-            Ok(lead) => run.lead = lead,
-            Err(e) => {
-                tracing::warn!(hunt = %hunt.name, error = %e, "AI hunting: filing a lead");
-                run.error = Some(e);
+        if !inv.suspected_injection.is_empty() || !inv.injection_in_results.is_empty() {
+            // The logs it read tried to instruct the model, so its choice of
+            // events may be the attacker's: an analyst reads the run.
+            run.review = true;
+            tracing::warn!(hunt = %hunt.name, "AI hunting: text written to instruct an AI in what the hunter read; no lead filed");
+        } else {
+            match self.file_lead(hunt, &inv, from, to, by).await {
+                Ok(lead) => run.lead = lead,
+                Err(e) => {
+                    tracing::warn!(hunt = %hunt.name, error = %e, "AI hunting: filing a lead");
+                    run.error = Some(e);
+                }
             }
         }
         self.audit.record(
             "hunt.run",
             Some(by),
             json!({ "hunt": hunt.name, "verdict": inv.verdict, "finished": inv.finished,
-                    "steps": inv.steps.len(), "lead": run.lead,
+                    "steps": inv.steps.len(), "lead": run.lead, "review": run.review,
                     "injection_in_results": inv.injection_in_results.len() }),
         );
         self.remember(&hunt.name, run.clone());
@@ -336,6 +385,7 @@ impl Hunter {
         to: DateTime<Utc>,
         by: &str,
     ) -> Result<Option<String>, String> {
+        let _filing = self.filing.lock().await;
         let rule_id = format!("{RULE_PREFIX}{}", hunt.name);
         let history = self.history.clone();
         let rid = rule_id.clone();
@@ -376,16 +426,50 @@ impl Hunter {
         let mut runs = self.runs.lock().expect("hunt lock");
         runs.insert(name.to_string(), run);
         if let Some(path) = &self.path {
-            let tmp = path.with_extension("tmp");
             let r = serde_json::to_vec_pretty(&*runs)
                 .map_err(std::io::Error::other)
-                .and_then(|b| std::fs::write(&tmp, b))
-                .and_then(|()| std::fs::rename(&tmp, path));
+                .and_then(|b| save(path, &b));
             if let Err(e) = r {
-                tracing::warn!(error = %e, "AI hunting: saving the last runs");
+                tracing::error!(error = %e, "AI hunting: saving the last runs");
             }
         }
     }
+}
+
+/// Writes `bytes` to `path` through a new temporary file of its own
+/// (never one that is already there, such as a planted link), readable by
+/// the server's user only, synced before it replaces `path`.
+fn save(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4().simple()));
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    let r = o.open(&tmp).and_then(|mut f| {
+        f.write_all(bytes)?;
+        f.sync_all()
+    });
+    let r = r.and_then(|()| std::fs::rename(&tmp, path));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+/// An event time as the store gives it (RFC 3339, or `YYYY-MM-DD HH:MM:SS`
+/// in UTC).
+fn event_time(t: &str) -> Option<DateTime<Utc>> {
+    if let Ok(d) = DateTime::parse_from_rfc3339(t) {
+        return Some(d.with_timezone(&Utc));
+    }
+    ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"]
+        .iter()
+        .find_map(|f| chrono::NaiveDateTime::parse_from_str(t.trim_end_matches('Z'), f).ok())
+        .map(|n| n.and_utc())
 }
 
 /// Lead columns: event columns, so a brief of the lead finds its events,
@@ -438,9 +522,12 @@ pub fn lead(
             }
         }
     }
+    // Only events of the hunt's time range: the range is in the prompt,
+    // but the model writes its own queries.
     let facts: Vec<&EventFacts> = ids
         .iter()
         .filter_map(|id| inv.cited_events.iter().find(|e| e.uid == *id))
+        .filter(|e| event_time(&e.time).is_some_and(|t| t >= from && t <= to))
         .collect();
     if facts.is_empty() {
         return None;
@@ -493,9 +580,10 @@ pub fn lead(
         columns: LEAD_COLUMNS.iter().map(|c| c.to_string()).collect(),
         rows,
         sql: format!(
-            "SELECT {} FROM events WHERE time >= TIMESTAMP '{}' AND uid IN ({list})",
+            "SELECT {} FROM events WHERE time >= TIMESTAMP '{}' AND time <= TIMESTAMP '{}' AND uid IN ({list})",
             LEAD_COLUMNS.join(", "),
-            from.format("%Y-%m-%dT%H:%M:%SZ"),
+            from.format("%Y-%m-%dT%H:%M:%S%.3fZ"),
+            to.format("%Y-%m-%dT%H:%M:%S%.3fZ"),
         ),
     })
 }

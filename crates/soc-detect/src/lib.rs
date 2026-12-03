@@ -337,7 +337,21 @@ impl AlertService {
             .ok_or_else(|| DetectError::NotFound(id.into()))
     }
 
+    /// Switches a rule on or off. Decoy rules (origin `decoy:`) cannot be
+    /// switched off here: a decoy is removed from the config, where the
+    /// change is reviewed, not silenced through the API.
     pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<AlertRule> {
+        if !enabled
+            && self
+                .rules
+                .get()
+                .iter()
+                .any(|r| r.id == id && r.origin.as_deref().is_some_and(|o| o.starts_with("decoy:")))
+        {
+            return Err(DetectError::Invalid(
+                "a decoy cannot be switched off here; remove it from [decoys] in the config".into(),
+            ));
+        }
         self.rules
             .update(|v| {
                 let r = v.iter_mut().find(|r| r.id == id)?;
@@ -377,6 +391,26 @@ impl AlertService {
         Ok(())
     }
 
+    /// Why `m` cannot be used (an unknown channel, or SQL that fails the
+    /// query checks), without changing anything.
+    pub async fn check_managed(&self, m: &ManagedRule) -> std::result::Result<(), String> {
+        if let Some(c) = m.channels.iter().find(|c| !self.channels.contains(c)) {
+            return Err(format!("no notification channel named `{c}`"));
+        }
+        let now = Utc::now();
+        let interval = m.interval_secs.clamp(MIN_INTERVAL_SECS, MAX_INTERVAL_SECS);
+        let sample = fill_window(
+            &m.sql,
+            now - chrono::Duration::seconds(interval as i64),
+            now,
+        );
+        self.engine
+            .check(&sample)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
     /// Makes the managed rules whose origin starts with `prefix` match `rules`:
     /// adds new ones, updates changed ones (keeping whether each is enabled,
     /// and its run state), and removes the ones no longer there. Rules that
@@ -388,20 +422,8 @@ impl AlertService {
         for mut m in rules {
             m.interval_secs = m.interval_secs.clamp(MIN_INTERVAL_SECS, MAX_INTERVAL_SECS);
             m.throttle_secs = m.throttle_secs.min(MAX_THROTTLE_SECS);
-            if let Some(c) = m.channels.iter().find(|c| !self.channels.contains(c)) {
-                report.failed.push((
-                    m.origin.clone(),
-                    format!("no notification channel named `{c}`"),
-                ));
-                continue;
-            }
-            let sample = fill_window(
-                &m.sql,
-                now - chrono::Duration::seconds(m.interval_secs as i64),
-                now,
-            );
-            if let Err(e) = self.engine.check(&sample).await {
-                report.failed.push((m.origin.clone(), e.to_string()));
+            if let Err(e) = self.check_managed(&m).await {
+                report.failed.push((m.origin.clone(), e));
                 continue;
             }
             good.push(m);

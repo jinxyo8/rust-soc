@@ -473,11 +473,14 @@ impl AutoTriage {
                 let closed = {
                     let me = self.clone();
                     let id = p.alert_id.clone();
+                    // `None`: the check itself failed, which is not a closure.
                     tokio::task::spawn_blocking(move || me.cases.escalation_closed(&id))
                         .await
-                        .unwrap_or(true)
+                        .ok()
                 };
-                let d = if closed {
+                let d = if closed.is_none() {
+                    Delivery::Failed
+                } else if closed == Some(true) {
                     Delivery::Dropped(
                         "the alert or its case was closed / 告警或其案件已結案".into(),
                     )
