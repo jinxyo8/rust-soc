@@ -367,6 +367,74 @@ mod tests {
         }
     }
 
+    /// Found in the step 7 audit: the pgaudit parser sliced a string inside
+    /// a multibyte character and panicked, and no ingest path catches a
+    /// panic. Every line of each line-based sample, with a multibyte
+    /// character put before or in place of each of its characters, must
+    /// parse or be refused, never panic.
+    #[test]
+    fn no_parser_panics_on_multibyte_text_anywhere_in_a_line() {
+        let samples: [(&str, &str); 7] = [
+            (
+                "auditd",
+                include_str!("../../../../content/sigma/samples/linux_audit.log"),
+            ),
+            (
+                "syslog",
+                include_str!("../../../../content/sigma/samples/linux_auth.log"),
+            ),
+            (
+                "netfilter",
+                include_str!("../../../../content/sigma/samples/netfilter.log"),
+            ),
+            (
+                "pgaudit",
+                include_str!("../../../../content/sigma/samples/pgaudit.log"),
+            ),
+            (
+                "mysql_audit",
+                include_str!("../../../../content/sigma/samples/mysql_audit.jsonl"),
+            ),
+            (
+                "zeek",
+                include_str!("../../../../content/sigma/samples/zeek.jsonl"),
+            ),
+            (
+                "aws_vpcflow",
+                include_str!("../../../../content/sigma/samples/aws_vpcflow.log"),
+            ),
+        ];
+        let r = ParserRegistry::with_builtins();
+        let mut tried = 0usize;
+        for (name, text) in samples {
+            let p = r.get(name).expect(name);
+            for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                let cuts: Vec<usize> = line
+                    .char_indices()
+                    .map(|(i, _)| i)
+                    .chain([line.len()])
+                    .collect();
+                for w in cuts.windows(2) {
+                    let (at, next) = (w[0], w[1]);
+                    for m in ["é", "名前", "é: ", "\u{1F600}"] {
+                        for input in [
+                            format!("{}{m}{}", &line[..at], &line[at..]),
+                            format!("{}{m}{}", &line[..at], &line[next..]),
+                        ] {
+                            tried += 1;
+                            let res =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    let _ = p.parse("s", &input);
+                                }));
+                            assert!(res.is_ok(), "{name} panicked on {input:?}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(tried > 100_000, "{tried}");
+    }
+
     #[test]
     fn times_parse_in_several_forms() {
         let a = time_from(&Value::String("2026-11-26T01:02:03Z".into())).unwrap();

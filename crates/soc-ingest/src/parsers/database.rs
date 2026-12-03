@@ -158,9 +158,12 @@ fn pg_message(body: &str) -> Option<(&str, usize)> {
     ];
     let mut from = 0;
     while let Some(i) = body[from..].find(':').map(|i| i + from) {
+        // The byte after the last character that is not a letter or digit;
+        // that character may be several bytes long (`é: x`, `名前: x`).
         let word_start = body[..i]
-            .rfind(|c: char| !c.is_ascii_alphanumeric())
-            .map_or(0, |j| j + 1);
+            .char_indices()
+            .rfind(|(_, c)| !c.is_ascii_alphanumeric())
+            .map_or(0, |(j, c)| j + c.len_utf8());
         let word = &body[word_start..i];
         if LEVELS.contains(&word) && body[i + 1..].starts_with(' ') {
             let m = i + 1 + (body[i + 1..].len() - body[i + 1..].trim_start().len());
@@ -481,6 +484,23 @@ mod tests {
             p.parse("db", "LOG:  AUDIT: SESSION,x,1,READ,SELECT,TABLE,t,\"x\"")
                 .is_err()
         );
+    }
+
+    /// Found in the step 7 audit: a colon after a multibyte character made
+    /// the level search slice inside that character and panic.
+    #[test]
+    fn pgaudit_lines_with_multibyte_text_before_a_colon_do_not_panic() {
+        let p = PgAuditParser;
+        for line in [
+            "\tWHERE name = 'café: x'",
+            "  é: continuation",
+            "<86>1 2026-11-26T10:30:01Z db pgaudit - - - 名前: x",
+        ] {
+            assert!(p.parse("db", line).is_err(), "{line:?}");
+        }
+        // A real record whose statement holds such text still parses.
+        let line = "2026-12-03 01:02:03 UTC [7] LOG:  AUDIT: SESSION,1,1,READ,SELECT,,,\"SELECT 'café: 名前: x'\"";
+        assert_eq!(p.parse("db", line).unwrap().len(), 1);
     }
 
     #[test]
