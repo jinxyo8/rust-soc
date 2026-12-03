@@ -1,0 +1,20 @@
+title: SSH authorized_keys File Written
+id: 569432ac-a0fc-5cdd-8ed4-e0113b11aa2c
+status: experimental
+description: A process opened an SSH authorized_keys file for writing, as recorded by an auditd watch (key rust-soc-persist). This also catches the shell builtin `echo key >> authorized_keys`, which starts no program and so never shows as a command.
+author: rust-soc
+date: 2026-12-03
+tags:
+  - attack.persistence
+  - attack.t1098.004
+logsource:
+  product: linux
+  service: auditd
+detection:
+  selection:
+    key: rust-soc-persist
+    name|contains: authorized_keys
+  condition: selection
+falsepositives:
+  - Administrators adding keys by hand or with configuration tools; ssh-copy-id
+level: high

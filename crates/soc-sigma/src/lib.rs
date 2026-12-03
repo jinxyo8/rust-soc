@@ -729,6 +729,10 @@ pub static BUNDLED_RULES: &[(&str, &str)] = &[
         "linux_process_start.yml",
         include_str!("../../../content/sigma/linux/linux_process_start.yml"),
     ),
+    (
+        "linux_ssh_key_file_written.yml",
+        include_str!("../../../content/sigma/linux/linux_ssh_key_file_written.yml"),
+    ),
     // Correlation rules (content/sigma/correlation).
     (
         "linux_command_burst.yml",
@@ -741,6 +745,10 @@ pub static BUNDLED_RULES: &[(&str, &str)] = &[
     (
         "linux_web_shell_then_exfil.yml",
         include_str!("../../../content/sigma/correlation/linux_web_shell_then_exfil.yml"),
+    ),
+    (
+        "net_vpcflow_rejected_scan.yml",
+        include_str!("../../../content/sigma/correlation/net_vpcflow_rejected_scan.yml"),
     ),
     (
         "aws_access_key_created.yml",
@@ -825,6 +833,10 @@ pub static BUNDLED_RULES: &[(&str, &str)] = &[
     (
         "net_internal_web_upload.yml",
         include_str!("../../../content/sigma/network/net_internal_web_upload.yml"),
+    ),
+    (
+        "net_vpcflow_rejected.yml",
+        include_str!("../../../content/sigma/network/net_vpcflow_rejected.yml"),
     ),
     (
         "db_postgres_copy_program.yml",

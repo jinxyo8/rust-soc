@@ -30,6 +30,7 @@ linux_exec_authorized_keys.yml: 1
 linux_exec_exfil_webhook.yml: 1
 linux_pkexec_refused.yml: 1
 linux_suid_search.yml: 1
+linux_ssh_key_file_written.yml: 1
 linux_process_start.yml: 31
 # Correlation rules: groups (hosts) that meet the rule.
 # 關聯規則：符合規則的群組（主機）數。
@@ -41,3 +42,5 @@ net_internal_web_upload.yml: 2
 db_postgres_copy_program.yml: 2
 db_file_access_functions.yml: 5
 db_privilege_change.yml: 5
+net_vpcflow_rejected.yml: 55
+net_vpcflow_rejected_scan.yml: 1

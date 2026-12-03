@@ -650,42 +650,28 @@ mod content_pack {
     /// The VPC flow scan rule needs correlation support, which this engine
     /// does not have yet: its files must stay valid, and the base rule must
     /// match the rejected flows of the sample.
-    #[tokio::test]
-    async fn vpcflow_scan_correlation_files_are_ready() {
-        let dir = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../content/sigma/correlation/"
+    #[test]
+    fn the_vpcflow_scan_is_a_correlation_and_its_base_stays_quiet() {
+        let all = load_all(
+            BUNDLED_RULES
+                .iter()
+                .map(|(n, y)| (n.to_string(), y.to_string())),
+            &Mappings::bundled(),
         );
-        let scan: serde_yaml_ng::Value = serde_yaml_ng::from_str(
-            &std::fs::read_to_string(format!("{dir}net_vpcflow_rejected_scan.yml")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(scan["correlation"]["type"], "event_count");
-        assert_eq!(scan["correlation"]["rules"][0], "net_vpcflow_rejected");
-        assert_eq!(scan["correlation"]["condition"]["gte"], 50);
+        let scan = all
+            .correlations
+            .iter()
+            .find(|c| c.origin == "net_vpcflow_rejected_scan.yml")
+            .expect("bundled");
+        assert_eq!(scan.rule.correlation.rules, vec!["net_vpcflow_rejected"]);
+        // VPC flow logs come from a bucket: up to an hour late.
+        assert_eq!(scan.translated.lag_secs, 3600);
         assert!(
-            parse_rule(
-                &std::fs::read_to_string(format!("{dir}net_vpcflow_rejected_scan.yml")).unwrap()
-            )
-            .is_err()
+            !all.standalone()
+                .iter()
+                .any(|r| r.origin == "net_vpcflow_rejected.yml"),
+            "every rejected flow is not an alert"
         );
-
-        let base = std::fs::read_to_string(format!("{dir}net_vpcflow_rejected.yml")).unwrap();
-        let rule = parse_rule(&base).unwrap();
-        let t = translate(&rule, &Mappings::bundled()).unwrap();
-        let tmp = tempfile::tempdir().unwrap();
-        let store = Arc::new(LocalStore::new(tmp.path().join("store")));
-        store.init().await.unwrap();
-        store
-            .write(soc_schema::to_record_batch(&sample_events()).unwrap())
-            .await
-            .unwrap();
-        let engine = QueryEngine::new(store, QueryLimits::default());
-        let sql = format!(
-            "SELECT uid FROM events WHERE time > now() - INTERVAL '7 days' AND {}",
-            t.condition
-        );
-        assert_eq!(engine.run(&sql).await.unwrap().result.rows.len(), 5);
     }
 
     /// The same against a real GreptimeDB when `SOC_GREPTIME_URL` is set.

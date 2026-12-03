@@ -1,7 +1,7 @@
 title: Many Rejected Flows from One Source
 id: 6adf697b-8e23-5d5a-877d-de34a4c0cc83
 status: experimental
-description: 50 or more rejected VPC flows from one source address within a minute is a port or host scan. Needs Sigma correlation support (event_count), so it is not bundled yet; the base rule net_vpcflow_rejected is in this folder.
+description: 50 or more rejected VPC flows from one source address within a minute is a port or host scan.
 author: rust-soc
 date: 2026-12-03
 tags:
