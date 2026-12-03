@@ -156,6 +156,18 @@ fn webserver_rules_use_columns() {
 }
 
 #[test]
+fn zeek_services_are_told_apart_by_path() {
+    let rule = "title: t\nlogsource: {product: zeek, service: dns}\ndetection:\n  sel:\n    id.orig_h: 10.0.0.5\n  condition: sel\n";
+    let t = translate(&parse_rule(rule).unwrap(), &Mappings::bundled()).unwrap();
+    assert!(
+        t.condition
+            .contains("json_get_string(parse_json(raw_data), '_path') = 'dns'"),
+        "{}",
+        t.condition
+    );
+}
+
+#[test]
 fn severities() {
     assert_eq!(severity(Some("critical")), "critical");
     assert_eq!(severity(Some("informational")), "info");
@@ -249,6 +261,76 @@ mod end_to_end {
             .unwrap_or_else(|e| panic!("{e}\n{sql}"))
             .result
             .rows
+    }
+
+    /// Which commands the bundled `linux_exec_authorized_keys` rule takes
+    /// as a write into the file.
+    #[tokio::test]
+    async fn authorized_keys_rule_needs_a_write_into_the_file() {
+        let cases = [
+            ("echo ssh-ed25519 AAAA >> /root/.ssh/authorized_keys", true),
+            ("echo key 1>> ~/.ssh/authorized_keys", true),
+            (
+                "cat key.pub | tee -a /home/deploy/.ssh/authorized_keys",
+                true,
+            ),
+            ("cp /tmp/k /root/.ssh/authorized_keys", true),
+            ("/usr/bin/mv /tmp/k /root/.ssh/authorized_keys2", true),
+            ("dd if=/tmp/k of=/root/.ssh/authorized_keys", true),
+            ("chattr +i /root/.ssh/authorized_keys", true),
+            ("sed -i s/old/new/ /root/.ssh/authorized_keys", true),
+            ("cat /root/.ssh/authorized_keys 2>/dev/null", false),
+            ("cp /root/.ssh/authorized_keys /backup/", false),
+            ("scp /root/.ssh/authorized_keys host:/tmp/", false),
+            ("grep key /root/.ssh/authorized_keys > /tmp/found", false),
+        ];
+        let parsers = ParserRegistry::with_builtins();
+        let now = chrono::Utc::now().timestamp() - 60;
+        let mut events = Vec::new();
+        for (i, (cmd, _)) in cases.iter().enumerate() {
+            let line = format!(
+                "type=SYSCALL msg=audit({now}.{i:03}:{i}): syscall=59 success=yes ppid=1 pid={i} uid=0 comm=\"sh\" exe=\"/usr/bin/dash\" key=\"rust-soc-exec\"\x1etype=EXECVE msg=audit({now}.{i:03}:{i}): argc=3 a0=\"sh\" a1=\"-c\" a2={}",
+                hex(cmd)
+            );
+            events.extend(
+                parsers
+                    .get("auditd")
+                    .unwrap()
+                    .parse("audit", &line)
+                    .unwrap(),
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(LocalStore::new(dir.path().join("store")));
+        store.init().await.unwrap();
+        store
+            .write(soc_schema::to_record_batch(&events).unwrap())
+            .await
+            .unwrap();
+        let e = QueryEngine::new(store, QueryLimits::default());
+        let rule = BUNDLED_RULES
+            .iter()
+            .find(|(n, _)| n.ends_with("linux_exec_authorized_keys.yml"))
+            .unwrap()
+            .1;
+        let t = translate(&parse_rule(rule).unwrap(), &Mappings::bundled()).unwrap();
+        let sql = format!(
+            "SELECT message FROM events WHERE time > now() - INTERVAL '1 days' AND {}",
+            t.condition
+        );
+        let found: Vec<String> = e
+            .run(&sql)
+            .await
+            .unwrap()
+            .result
+            .rows
+            .iter()
+            .map(|r| r[0].as_str().unwrap_or_default().to_string())
+            .collect();
+        for (cmd, want) in cases {
+            let got = found.iter().any(|m| m.contains(cmd));
+            assert_eq!(got, want, "{cmd}: {found:?}");
+        }
     }
 
     #[tokio::test]

@@ -65,7 +65,7 @@ struct PgPrefix {
     client: Option<String>,
 }
 
-/// `UTC`, `+02`, `-0530` → offset in seconds. Other names are taken as UTC.
+/// `UTC`, `+02`, `-0530` → offset in seconds; `None` for other names.
 fn tz_offset(tz: &str) -> Option<i32> {
     if matches!(tz, "UTC" | "GMT") {
         return Some(0);
@@ -96,14 +96,18 @@ fn pg_prefix(prefix: &str) -> PgPrefix {
     if let [d, t, rest @ ..] = toks.as_slice()
         && let Ok(n) = NaiveDateTime::parse_from_str(&format!("{d} {t}"), "%Y-%m-%d %H:%M:%S%.f")
     {
-        let off = rest
-            .first()
-            .and_then(|tz| tz_offset(tz))
-            .and_then(FixedOffset::east_opt)
-            .unwrap_or_else(|| FixedOffset::east_opt(0).expect("zero is a valid offset"));
+        // A zone name other than UTC/GMT (`PST`, `CET`) is ambiguous, so
+        // the time is not trusted; the syslog or arrival time is used.
+        let off = match rest.first() {
+            Some(tz)
+                if tz.starts_with(|c: char| c.is_ascii_alphabetic() || c == '+' || c == '-') =>
+            {
+                tz_offset(tz).and_then(FixedOffset::east_opt)
+            }
+            _ => FixedOffset::east_opt(0),
+        };
         p.time = off
-            .from_local_datetime(&n)
-            .single()
+            .and_then(|o| o.from_local_datetime(&n).single())
             .map(|d| d.with_timezone(&Utc));
     }
     for tok in &toks {
@@ -129,6 +133,44 @@ fn pg_prefix(prefix: &str) -> PgPrefix {
     p
 }
 
+/// The first severity of a Postgres log line (`LOG`, `STATEMENT`,
+/// `ERROR`, ...) and where its message starts.
+fn pg_message(body: &str) -> Option<(&str, usize)> {
+    const LEVELS: &[&str] = &[
+        "LOG",
+        "STATEMENT",
+        "ERROR",
+        "WARNING",
+        "NOTICE",
+        "INFO",
+        "DETAIL",
+        "HINT",
+        "CONTEXT",
+        "FATAL",
+        "PANIC",
+        "DEBUG1",
+        "DEBUG2",
+        "DEBUG3",
+        "DEBUG4",
+        "DEBUG5",
+        "QUERY",
+        "LOCATION",
+    ];
+    let mut from = 0;
+    while let Some(i) = body[from..].find(':').map(|i| i + from) {
+        let word_start = body[..i]
+            .rfind(|c: char| !c.is_ascii_alphanumeric())
+            .map_or(0, |j| j + 1);
+        let word = &body[word_start..i];
+        if LEVELS.contains(&word) && body[i + 1..].starts_with(' ') {
+            let m = i + 1 + (body[i + 1..].len() - body[i + 1..].trim_start().len());
+            return Some((word, m));
+        }
+        from = i + 1;
+    }
+    None
+}
+
 /// The client address of `%h`: no port, and only an IP counts for the
 /// endpoint column (`[local]` and host names do not).
 fn client_ip(client: &str) -> Option<String> {
@@ -150,12 +192,20 @@ impl Parser for PgAuditParser {
     fn parse(&self, source_name: &str, line: &str) -> Result<Vec<Event>, ParseError> {
         let un = syslog::unwrap_line(line);
         let body = un.body.as_str();
-        let at = body
-            .find("AUDIT: ")
-            .ok_or_else(|| ParseError::new("not a pgaudit line: no \"AUDIT: \""))?;
+        // The marker opens the message of a LOG line (`LOG:  AUDIT: ...`);
+        // a statement or error that merely quotes one is not an audit record.
+        let at = pg_message(body)
+            .filter(|(level, m)| *level == "LOG" && body[*m..].starts_with("AUDIT: "))
+            .map(|(_, m)| m)
+            .ok_or_else(|| ParseError::new("not a pgaudit line: no \"LOG:  AUDIT: \""))?;
         let prefix = pg_prefix(&body[..at]);
         let f = csv_fields(body[at + "AUDIT: ".len()..].trim_end_matches(['\r', '\n']));
-        if f.len() < 8 || !matches!(f[0].as_str(), "SESSION" | "OBJECT") {
+        let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if f.len() < 8
+            || !matches!(f[0].as_str(), "SESSION" | "OBJECT")
+            || !number(&f[1])
+            || !number(&f[2])
+        {
             return Err(ParseError::new(
                 "pgaudit record must be SESSION|OBJECT,statement id,substatement id,class,command,object type,object name,statement[,parameter]",
             ));
@@ -412,6 +462,39 @@ mod tests {
             .is_ok()
         );
         assert!(p.parse("db", "<13>é AUDIT: é").is_err());
+        // A logged statement that quotes an audit line is not one.
+        assert!(
+            p.parse(
+                "db",
+                "2026-12-03 01:02:03 UTC [1] user=app,db=shop STATEMENT:  SELECT 'LOG:  AUDIT: SESSION,1,1,ROLE,GRANT,,,x'"
+            )
+            .is_err()
+        );
+        assert!(
+            p.parse(
+                "db",
+                "2026-12-03 01:02:03 UTC [1] user=app,db=shop ERROR:  bad input AUDIT: SESSION,1,1,ROLE,GRANT,,,x"
+            )
+            .is_err()
+        );
+        assert!(
+            p.parse("db", "LOG:  AUDIT: SESSION,x,1,READ,SELECT,TABLE,t,\"x\"")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn pgaudit_zone_names_are_not_taken_as_utc() {
+        let p = PgAuditParser;
+        let line =
+            "2026-12-03 01:02:03 PST [7] LOG:  AUDIT: SESSION,1,1,READ,SELECT,,,\"SELECT 1\"";
+        let before = Utc::now();
+        let e = p.parse("db", line).unwrap().remove(0);
+        assert!(e.time >= before, "PST is not read as UTC: {}", e.time);
+        let line =
+            "2026-12-03 01:02:03 +08 [7] LOG:  AUDIT: SESSION,1,1,READ,SELECT,,,\"SELECT 1\"";
+        let e = p.parse("db", line).unwrap().remove(0);
+        assert_eq!(e.time.to_rfc3339(), "2026-12-02T17:02:03+00:00");
     }
 
     #[test]

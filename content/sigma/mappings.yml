@@ -130,6 +130,7 @@ sources:
     service: conn
     source_types: [zeek]
     json: true
+    where: {_path: conn}
     fields: &zeek_endpoints
       id.orig_h: src_endpoint_ip
       id.orig_p: src_endpoint_port
@@ -140,12 +141,14 @@ sources:
     service: dns
     source_types: [zeek]
     json: true
+    where: {_path: dns}
     fields: *zeek_endpoints
 
   - product: zeek
     service: http
     source_types: [zeek]
     json: true
+    where: {_path: http}
     fields:
       id.orig_h: src_endpoint_ip
       id.orig_p: src_endpoint_port
@@ -159,6 +162,7 @@ sources:
     service: ssl
     source_types: [zeek]
     json: true
+    where: {_path: ssl}
     fields: *zeek_endpoints
 
   # Linux kernel firewall logs (parser "netfilter"): iptables, nftables, UFW.

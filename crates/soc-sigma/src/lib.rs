@@ -122,6 +122,11 @@ pub struct SourceMap {
     /// one completes. Default: one hour.
     #[serde(default)]
     pub delay: Option<String>,
+    /// Fields of the original record that must have these values, for
+    /// log types that share a `source_type` (Zeek `_path: dns`). JSON
+    /// log types only.
+    #[serde(default, rename = "where")]
+    pub only: BTreeMap<String, String>,
 }
 
 impl SourceMap {
@@ -247,7 +252,7 @@ pub fn translate(rule: &SigmaRule, mappings: &Mappings) -> Result<Translated> {
         ));
     }
     let expr = Condition::parse(&cond, &selections)?;
-    let source = format!(
+    let mut source = format!(
         "source_type IN ({})",
         map.source_types
             .iter()
@@ -255,6 +260,18 @@ pub fn translate(rule: &SigmaRule, mappings: &Mappings) -> Result<Translated> {
             .collect::<Vec<_>>()
             .join(", ")
     );
+    if !map.only.is_empty() && !map.json {
+        return Err(SigmaError::Parse(
+            "a mapping's `where` needs `json: true`".into(),
+        ));
+    }
+    for (field, value) in &map.only {
+        source.push_str(&format!(
+            " AND json_get_string(parse_json(raw_data), {}) = {}",
+            lit(field),
+            lit(value)
+        ));
+    }
     Ok(Translated {
         condition: format!("{source} AND ({expr})"),
         source_types: map.source_types.clone(),
