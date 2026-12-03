@@ -529,8 +529,7 @@ impl AutoTriage {
     async fn record(&self, alert_id: &str, results: Vec<(String, Delivery)>) {
         let me = self.clone();
         let id = alert_id.to_string();
-        match tokio::task::spawn_blocking(move || me.cases.record_deliveries(&id, &results)).await
-        {
+        match tokio::task::spawn_blocking(move || me.cases.record_deliveries(&id, &results)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 tracing::warn!(alert = %alert_id, error = %e, "automatic AI triage: recording a delivery")

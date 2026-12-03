@@ -32,6 +32,9 @@ pub struct Config {
     /// Sigma detections, run as alert rules.
     #[serde(default)]
     pub detections: DetectionsConfig,
+    /// Decoys (honeytokens): any event naming one alerts.
+    #[serde(default)]
+    pub decoys: crate::decoys::DecoysConfig,
     /// Alert channels (`[[notify]]`); rules refer to them by name.
     #[serde(default)]
     pub notify: Vec<soc_notify::ChannelConfig>,

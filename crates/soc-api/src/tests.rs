@@ -2940,7 +2940,10 @@ async fn one_delivery_pass_counts_one_attempt_however_many_channels_fail() {
     assert_eq!((a.tries.load(SeqCst), b.tries.load(SeqCst)), (1, 1));
     let r = t.cases.alert("m").unwrap().triage.escalation.unwrap();
     assert_eq!(r.pending, vec!["oncall".to_string(), "pager".to_string()]);
-    assert_eq!(r.attempts, 1, "two channels failed in one pass: one attempt");
+    assert_eq!(
+        r.attempts, 1,
+        "two channels failed in one pass: one attempt"
+    );
 }
 
 #[tokio::test]

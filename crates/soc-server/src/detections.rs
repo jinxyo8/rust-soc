@@ -212,14 +212,13 @@ mod tests {
         let cfg = DetectionsConfig::default();
         let (rules, failed) = load(&cfg).unwrap();
         assert!(failed.is_empty(), "{failed:?}");
-        // Every bundled file but the quiet building block (linux_process_start).
-        assert_eq!(rules.len(), soc_sigma::BUNDLED_RULES.len() - 1);
-        assert!(
-            !rules
-                .iter()
-                .any(|r| r.origin.ends_with("/linux_process_start.yml"))
-        );
-        assert_eq!(rules.iter().filter(|r| r.correlation.is_some()).count(), 3);
+        // Every bundled file but the quiet building blocks.
+        assert_eq!(rules.len(), soc_sigma::BUNDLED_RULES.len() - 2);
+        assert!(!rules.iter().any(|r| {
+            r.origin.ends_with("/linux_process_start.yml")
+                || r.origin.ends_with("/net_vpcflow_rejected.yml")
+        }));
+        assert_eq!(rules.iter().filter(|r| r.correlation.is_some()).count(), 4);
         assert!(rules.iter().all(|r| r.origin.starts_with("sigma:bundled/")));
         assert!(rules.iter().all(|r| r.sql.contains("$window_start")));
     }

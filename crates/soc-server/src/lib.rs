@@ -2,6 +2,7 @@
 //! config section; add-ons register extra sources, parsers or stores here.
 
 pub mod config;
+pub mod decoys;
 pub mod detections;
 
 use std::collections::HashMap;
@@ -370,6 +371,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
     )
     .context("opening alert rules")?;
     let detections = sync_detections(&cfg, &alerts).await;
+    let decoys = sync_decoys(&cfg, &alerts).await?;
     if cfg.alerts.enabled {
         tasks.spawn(alerts.clone().run(shutdown.clone()));
     } else {
@@ -432,6 +434,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
                 "sources": sources,
                 "alerts": alerts_health,
                 "detections": detections,
+                "decoys": decoys,
             })
         })
     };
@@ -568,6 +571,32 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         shutdown,
         tasks,
     })
+}
+
+/// Brings the decoy rules in step with `[decoys]`. A bad decoy stops the
+/// server: a decoy that never fires would look like quiet.
+async fn sync_decoys(
+    cfg: &Config,
+    alerts: &soc_detect::AlertService,
+) -> anyhow::Result<serde_json::Value> {
+    let rules =
+        decoys::rules(&cfg.decoys, &cfg.detections.channels).context("checking [decoys]")?;
+    let count = rules.len();
+    let report = alerts
+        .sync_managed(decoys::ORIGIN_PREFIX, rules)
+        .await
+        .context("adding decoy rules")?;
+    if let Some((origin, e)) = report.failed.first() {
+        anyhow::bail!("decoy rule {origin}: {e}");
+    }
+    if count > 0 || report.removed > 0 {
+        tracing::info!(
+            decoys = count,
+            removed = report.removed,
+            "decoy rules synced"
+        );
+    }
+    Ok(json!({ "rules": count }))
 }
 
 /// Brings the Sigma detections in step with the rule files. Problems are

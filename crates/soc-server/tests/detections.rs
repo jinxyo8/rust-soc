@@ -67,8 +67,9 @@ async fn bundled_sigma_rules_run_as_managed_alert_rules() {
     let health = get(&http, format!("{base}/health")).await;
     assert_eq!(
         health["detections"]["rules"],
-        // All but linux_process_start, a quiet building block for a correlation.
-        json!(soc_sigma::BUNDLED_RULES.len() - 1),
+        // All but the quiet building blocks of correlations
+        // (linux_process_start, net_vpcflow_rejected).
+        json!(soc_sigma::BUNDLED_RULES.len() - 2),
         "{health}"
     );
     assert_eq!(health["detections"]["failed"], json!([]));
@@ -161,5 +162,83 @@ async fn bundled_sigma_rules_run_as_managed_alert_rules() {
     let base = format!("http://{}/api/v1", server.addr);
     let rules = get(&http, format!("{base}/alerts/rules")).await;
     assert_eq!(rules, json!([]));
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_decoy_key_in_any_event_alerts() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket = tempfile::tempdir().unwrap();
+    let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ");
+    std::fs::write(
+        bucket.path().join("key.json"),
+        json!({"Records": [{
+            "eventVersion": "1.08", "eventTime": now.to_string(), "eventSource": "sts.amazonaws.com",
+            "eventName": "GetCallerIdentity", "awsRegion": "us-east-1", "sourceIPAddress": "198.51.100.7",
+            "userIdentity": {"type": "IAMUser", "userName": "backup", "accessKeyId": "AKIA2E0A8F3B244C9986",
+                             "accountId": "111122223333"},
+            "recipientAccountId": "111122223333"
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let decoys = "enabled = false\n\n[decoys]\n[[decoys.items]]\nname = \"backup key\"\nkind = \"text\"\n\
+                  value = \"akia2e0a8f3b244c9986\"\nnote = \"in /srv/app/.env on web01\"\n\
+                  [[decoys.items]]\nname = \"old vault\"\nkind = \"ip\"\nvalue = \"10.0.9.9\"\n";
+    let server = start(config(dir.path(), bucket.path(), decoys))
+        .await
+        .unwrap();
+    let base = format!("http://{}/api/v1", server.addr);
+    let http = reqwest::Client::new();
+    let health = get(&http, format!("{base}/health")).await;
+    assert_eq!(health["decoys"]["rules"], 2, "{health}");
+    let rules = get(&http, format!("{base}/alerts/rules")).await;
+    let rule = |origin: &str| {
+        rules
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["origin"] == origin)
+            .unwrap_or_else(|| panic!("{origin} listed"))
+            .clone()
+    };
+    let key = rule("decoy:backup key");
+    assert_eq!(key["severity"], "critical");
+    let fire = |id: String| {
+        let http = http.clone();
+        let base = base.clone();
+        async move {
+            http.post(format!("{base}/alerts/rules/{id}/test"))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let mut fired = Value::Null;
+    for _ in 0..50 {
+        fired = fire(key["id"].as_str().unwrap().to_string()).await;
+        if fired["would_fire"] == true {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert_eq!(fired["would_fire"], true, "{fired}");
+    // The address decoy is not in the event.
+    let ip = fire(rule("decoy:old vault")["id"].as_str().unwrap().to_string()).await;
+    assert_eq!(ip["would_fire"], false, "{ip}");
+    // Decoy rules are changed in the config, not through the API.
+    let r = http
+        .put(format!(
+            "{base}/alerts/rules/{}",
+            key["id"].as_str().unwrap()
+        ))
+        .json(&json!({"name": "x", "sql": "SELECT 1"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_client_error(), "{}", r.status());
     server.stop().await;
 }
