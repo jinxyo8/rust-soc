@@ -466,6 +466,9 @@ impl AutoTriage {
             if !p.closed && now - r.at <= NOTIFY_FOR && !due(r.attempts, r.last_attempt, now) {
                 continue;
             }
+            // Failures are recorded together after the pass, so one pass
+            // counts one attempt however many channels failed.
+            let mut failed: Vec<(String, Delivery)> = Vec::new();
             for name in &r.pending {
                 let closed = {
                     let me = self.clone();
@@ -510,20 +513,30 @@ impl AutoTriage {
                                 Delivery::Dropped(why) => format!("dropped: {why}"),
                             } }),
                 );
-                let me = self.clone();
-                let id = p.alert_id.clone();
-                let result = vec![(name.clone(), d)];
-                match tokio::task::spawn_blocking(move || me.cases.record_deliveries(&id, &result))
-                    .await
-                {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        tracing::warn!(alert = %p.alert_id, error = %e, "automatic AI triage: recording a delivery")
-                    }
-                    Err(e) => {
-                        tracing::warn!(alert = %p.alert_id, error = %e, "automatic AI triage: recording a delivery")
-                    }
+                if d == Delivery::Failed {
+                    failed.push((name.clone(), d));
+                } else {
+                    // Recorded at once, so a restart does not send it again.
+                    self.record(&p.alert_id, vec![(name.clone(), d)]).await;
                 }
+            }
+            if !failed.is_empty() {
+                self.record(&p.alert_id, failed).await;
+            }
+        }
+    }
+
+    async fn record(&self, alert_id: &str, results: Vec<(String, Delivery)>) {
+        let me = self.clone();
+        let id = alert_id.to_string();
+        match tokio::task::spawn_blocking(move || me.cases.record_deliveries(&id, &results)).await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(alert = %alert_id, error = %e, "automatic AI triage: recording a delivery")
+            }
+            Err(e) => {
+                tracing::warn!(alert = %alert_id, error = %e, "automatic AI triage: recording a delivery")
             }
         }
     }

@@ -2806,6 +2806,8 @@ async fn auto_triage_escalates_a_verified_true_positive_into_a_case() {
 /// Fails until told to work.
 #[derive(Default)]
 struct Flaky {
+    /// The channel name; empty is `oncall`.
+    name: &'static str,
     up: std::sync::atomic::AtomicBool,
     sent: std::sync::atomic::AtomicUsize,
     tries: std::sync::atomic::AtomicUsize,
@@ -2814,7 +2816,11 @@ struct Flaky {
 #[async_trait]
 impl soc_notify::Notifier for Flaky {
     fn name(&self) -> &str {
-        "oncall"
+        if self.name.is_empty() {
+            "oncall"
+        } else {
+            self.name
+        }
     }
     fn kind(&self) -> &'static str {
         "test"
@@ -2901,6 +2907,40 @@ async fn a_failed_escalation_notice_is_kept_and_retried_later() {
         0,
         "nothing sent after it was closed"
     );
+}
+
+#[tokio::test]
+async fn one_delivery_pass_counts_one_attempt_however_many_channels_fail() {
+    use soc_notify::Severity::*;
+    use std::sync::atomic::Ordering::SeqCst;
+    let a = Arc::new(Flaky::default());
+    let b = Arc::new(Flaky {
+        name: "pager",
+        ..Default::default()
+    });
+    let mut channels = Channels::default();
+    channels.insert(a.clone());
+    channels.insert(b.clone());
+    let auto = settings::AutoSettings {
+        min_severity: Medium,
+        per_hour: 10,
+        identity: true,
+        identity_steps: 2,
+        escalate: true,
+        notify: vec!["oncall".into(), "pager".into()],
+    };
+    let t = triage_fixture_with(None, Arc::new(ConfirmingLlm), Some(auto), channels).await;
+    let stop = tokio_util::sync::CancellationToken::new();
+    *t.level.lock().unwrap() = Some((Medium, 10));
+    let mut e = fired_at("m", "r1", Medium, 1);
+    e.alert.columns = vec!["actor_user_name".into(), "uid".into()];
+    e.alert.rows = vec![vec![json!("root"), json!(t.event_uid)]];
+    t.history.append(&e).unwrap();
+    assert!(t.triage.tick(&stop).await);
+    assert_eq!((a.tries.load(SeqCst), b.tries.load(SeqCst)), (1, 1));
+    let r = t.cases.alert("m").unwrap().triage.escalation.unwrap();
+    assert_eq!(r.pending, vec!["oncall".to_string(), "pager".to_string()]);
+    assert_eq!(r.attempts, 1, "two channels failed in one pass: one attempt");
 }
 
 #[tokio::test]
