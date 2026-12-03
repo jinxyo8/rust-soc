@@ -7,9 +7,11 @@
 
 pub mod auditd;
 mod aws;
+mod database;
 mod gcp;
 mod json;
 mod m365;
+mod network;
 pub mod syslog;
 pub mod vrl;
 
@@ -22,9 +24,11 @@ use soc_schema::Event;
 
 pub use auditd::AuditdParser;
 pub use aws::{AwsWafParser, CloudTrailParser};
+pub use database::{MysqlAuditParser, PgAuditParser};
 pub use gcp::{GcpAuditParser, GcpCloudArmorParser};
 pub use json::JsonParser;
 pub use m365::M365AuditParser;
+pub use network::{AwsVpcFlowParser, NetfilterParser, ZeekParser};
 pub use syslog::SyslogParser;
 pub use vrl::{VrlCompileError, VrlParser};
 
@@ -234,6 +238,11 @@ impl ParserRegistry {
         r.register("json", JsonParser);
         r.register("syslog", SyslogParser);
         r.register("auditd", AuditdParser);
+        r.register("aws_vpcflow", AwsVpcFlowParser);
+        r.register("zeek", ZeekParser);
+        r.register("netfilter", NetfilterParser);
+        r.register("pgaudit", PgAuditParser);
+        r.register("mysql_audit", MysqlAuditParser);
         r.register("cloudtrail", CloudTrailParser);
         r.register("aws_waf", AwsWafParser);
         r.register("gcp_audit", GcpAuditParser);
@@ -342,6 +351,11 @@ mod tests {
             "json",
             "syslog",
             "auditd",
+            "aws_vpcflow",
+            "zeek",
+            "netfilter",
+            "pgaudit",
+            "mysql_audit",
             "cloudtrail",
             "aws_waf",
             "gcp_audit",

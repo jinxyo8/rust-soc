@@ -315,7 +315,7 @@ mod content_pack {
 
     #[test]
     fn every_file_in_content_is_bundled_and_translates() {
-        let mut files: Vec<String> = ["cloud", "linux", "correlation"]
+        let mut files: Vec<String> = ["cloud", "linux", "correlation", "network", "database"]
             .iter()
             .flat_map(|d| {
                 std::fs::read_dir(format!(
@@ -379,6 +379,28 @@ mod content_pack {
         out
     }
 
+    /// VPC flow logs carry epoch seconds in fields 11 and 12: moves
+    /// 2026-11-26 to yesterday, like [`shift`].
+    fn shift_vpcflow(text: &str) -> String {
+        let y = (chrono::Utc::now() - chrono::Duration::days(1)).date_naive();
+        let from = chrono::NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
+        let delta = (y - from).num_days() * 86_400;
+        text.lines()
+            .map(|l| {
+                let mut f: Vec<String> = l.split(' ').map(str::to_string).collect();
+                if f.len() == 14 && f[0] == "2" {
+                    for i in [10, 11] {
+                        if let Ok(n) = f[i].parse::<i64>() {
+                            f[i] = (n + delta).to_string();
+                        }
+                    }
+                }
+                f.join(" ")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     fn sample_events() -> Vec<soc_schema::Event> {
         let parsers = ParserRegistry::with_builtins();
         let samples = concat!(env!("CARGO_MANIFEST_DIR"), "/../../content/sigma/samples/");
@@ -394,9 +416,16 @@ mod content_pack {
             ("nginx_access", "nginx.log"),
             ("syslog", "linux_auth.log"),
             ("auditd", "linux_audit.log"),
+            ("aws_vpcflow", "aws_vpcflow.log"),
+            ("zeek", "zeek.jsonl"),
+            ("netfilter", "netfilter.log"),
+            ("pgaudit", "pgaudit.log"),
+            ("mysql_audit", "mysql_audit.jsonl"),
         ] {
             let text = if parser == "auditd" {
                 shift_audit(&read(file))
+            } else if parser == "aws_vpcflow" {
+                shift_vpcflow(&read(file))
             } else {
                 read(file)
             };
@@ -616,6 +645,47 @@ mod content_pack {
             .await
             .unwrap();
         assert_expected_hits(&QueryEngine::new(store, QueryLimits::default())).await;
+    }
+
+    /// The VPC flow scan rule needs correlation support, which this engine
+    /// does not have yet: its files must stay valid, and the base rule must
+    /// match the rejected flows of the sample.
+    #[tokio::test]
+    async fn vpcflow_scan_correlation_files_are_ready() {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../content/sigma/correlation/"
+        );
+        let scan: serde_yaml_ng::Value = serde_yaml_ng::from_str(
+            &std::fs::read_to_string(format!("{dir}net_vpcflow_rejected_scan.yml")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(scan["correlation"]["type"], "event_count");
+        assert_eq!(scan["correlation"]["rules"][0], "net_vpcflow_rejected");
+        assert_eq!(scan["correlation"]["condition"]["gte"], 50);
+        assert!(
+            parse_rule(
+                &std::fs::read_to_string(format!("{dir}net_vpcflow_rejected_scan.yml")).unwrap()
+            )
+            .is_err()
+        );
+
+        let base = std::fs::read_to_string(format!("{dir}net_vpcflow_rejected.yml")).unwrap();
+        let rule = parse_rule(&base).unwrap();
+        let t = translate(&rule, &Mappings::bundled()).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(LocalStore::new(tmp.path().join("store")));
+        store.init().await.unwrap();
+        store
+            .write(soc_schema::to_record_batch(&sample_events()).unwrap())
+            .await
+            .unwrap();
+        let engine = QueryEngine::new(store, QueryLimits::default());
+        let sql = format!(
+            "SELECT uid FROM events WHERE time > now() - INTERVAL '7 days' AND {}",
+            t.condition
+        );
+        assert_eq!(engine.run(&sql).await.unwrap().result.rows.len(), 5);
     }
 
     /// The same against a real GreptimeDB when `SOC_GREPTIME_URL` is set.

@@ -36,3 +36,8 @@ linux_process_start.yml: 31
 linux_command_burst.yml: 1
 linux_web_shell_then_ssh_key.yml: 1
 linux_web_shell_then_exfil.yml: 1
+net_dns_exfil_service.yml: 3
+net_internal_web_upload.yml: 2
+db_postgres_copy_program.yml: 2
+db_file_access_functions.yml: 5
+db_privilege_change.yml: 5

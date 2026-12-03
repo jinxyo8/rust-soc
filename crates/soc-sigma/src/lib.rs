@@ -818,6 +818,26 @@ pub static BUNDLED_RULES: &[(&str, &str)] = &[
         "web_sensitive_file_probe.yml",
         include_str!("../../../content/sigma/cloud/web_sensitive_file_probe.yml"),
     ),
+    (
+        "net_dns_exfil_service.yml",
+        include_str!("../../../content/sigma/network/net_dns_exfil_service.yml"),
+    ),
+    (
+        "net_internal_web_upload.yml",
+        include_str!("../../../content/sigma/network/net_internal_web_upload.yml"),
+    ),
+    (
+        "db_postgres_copy_program.yml",
+        include_str!("../../../content/sigma/database/db_postgres_copy_program.yml"),
+    ),
+    (
+        "db_file_access_functions.yml",
+        include_str!("../../../content/sigma/database/db_file_access_functions.yml"),
+    ),
+    (
+        "db_privilege_change.yml",
+        include_str!("../../../content/sigma/database/db_privilege_change.yml"),
+    ),
 ];
 
 /// A rule file read from disk or bundled content.

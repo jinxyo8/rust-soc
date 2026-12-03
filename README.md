@@ -119,7 +119,7 @@ For keyword search in `message` and `raw_data`, use `matches_term(message, 'fail
 
 ### Parsers
 
-Built-in parsers: `json`, `syslog`, `auditd` (Linux audit records, see [Commands on Linux hosts](#commands-on-linux-hosts-auditd)), `cloudtrail`, `aws_waf`, `gcp_audit`, `gcp_cloud_armor`, `m365`, and `nginx_access` (nginx "combined" access logs, written in VRL: `content/parsers/nginx_access.vrl`).
+Built-in parsers: `json`, `syslog`, `auditd` (Linux audit records, see [Commands on Linux hosts](#commands-on-linux-hosts-auditd)), `aws_vpcflow`, `zeek`, `netfilter`, `pgaudit` and `mysql_audit` (see [Network and database logs](#network-and-database-logs)), `cloudtrail`, `aws_waf`, `gcp_audit`, `gcp_cloud_armor`, `m365`, and `nginx_access` (nginx "combined" access logs, written in VRL: `content/parsers/nginx_access.vrl`).
 
 New log formats are VRL programs ([Vector Remap Language](https://vrl.dev)), added in config without code:
 
@@ -311,6 +311,18 @@ Web shells, persistence and data theft run as commands, which no web or auth log
 
 With `format = "auditd"` the agent sends the records of one audit event (SYSCALL, EXECVE, CWD, PATH, PROCTITLE, which share a serial number) on one line, and the server makes one event of them: `source_type` `linux:auditd`, OCSF Process Activity for program starts, the command line in `message`, the user in `actor_user_name` (the name with auditd's default `log_format = ENRICHED`, otherwise the uid), the host from `node=`. auditd writes `node=` only when `name_format` is set in `/etc/audit/auditd.conf` (the default is `NONE`), so the agent puts its own host name on bare records, the lines that start with `type=` (the `host` option overrides it; records forwarded through syslog keep their header, which names the host); without a host, rules that group by host (`ComputerName`), such as `linux_command_burst`, cannot fire. The parser also reads single records, raw `audit.log` lines and records forwarded through syslog (`audisp-syslog`), one event per record. Hex-encoded arguments are decoded. `raw_data` is a JSON object, so Sigma rules with `logsource: {product: linux, category: process_creation}` use `Image`, `CommandLine`, `User`, `CurrentDirectory`, `ProcessId`, `ParentProcessId`, and rules with `{product: linux, service: auditd}` use any audit field (`exe`, `key`, `a0`, `syscall`, `name`, ...). Recording every exec is busy on build or CI hosts; exclude noisy programs there with auditd's own `-F exe!=` filters.
 
+#### Network and database logs
+
+Five more parsers read what the network and the databases know. None adds columns: the source and destination are the endpoint columns, the rest is a JSON object in `raw_data` that Sigma reads through `json: true` mappings in `content/sigma/mappings.yml`.
+
+- **AWS VPC flow logs** (`parser = "aws_vpcflow"`, `aws:vpcflow`). The default version 2 format: `version account-id interface-id srcaddr dstaddr srcport dstport protocol packets bytes start end action log-status`. Header lines and `NODATA`/`SKIPDATA` records make no events; custom formats with other fields are not read. `time` is `start`, `action` is `ACCEPT` or `REJECT`, and `raw_data` has every field under its AWS name. Sigma: `logsource: {product: aws, service: vpcflow}`.
+- **Zeek** (`parser = "zeek"`, `zeek`). JSON logs, one object per line: set `redef LogAscii::use_json = T;` in `local.zeek`. `conn`, `dns`, `http` and `ssl` are told apart by `_path` (when the line has it) or by their fields; `ts` may be epoch seconds or ISO 8601. Sigma: `logsource: {product: zeek, service: conn|dns|http|ssl}` and Zeek's own field names (`query`, `qtype_name`, `method`, `host`, `uri`, `server_name`, `service`, `conn_state`, ...). Zeek writes `id.orig_h` as a flat key with a dot, and Sigma reads a dot as nesting, so the parser also adds an `id` object to `raw_data`, and `id.orig_h`, `id.orig_p`, `id.resp_h`, `id.resp_p` are mapped to the endpoint columns. Write `id.orig_h` in rules.
+- **Linux firewall** (`parser = "netfilter"`, `linux:netfilter`). Kernel lines of iptables/nftables `LOG` rules and UFW (`[UFW BLOCK] IN=eth0 OUT= SRC=... DST=... PROTO=TCP SPT=... DPT=...`), with a syslog header or without. A prefix with BLOCK, DROP, REJECT or DENY makes `action` `Denied`, ALLOW or ACCEPT makes it `Allowed`. `raw_data` has every `KEY=VALUE` and the `prefix`. Sigma: `logsource: {product: linux, category: firewall}` with `SRC`, `DST`, `SPT`, `DPT`, `PROTO`, `IN`, `OUT`, `prefix`.
+- **PostgreSQL** (`parser = "pgaudit"`, `postgresql:pgaudit`). Lines of the `pgaudit` extension. In `postgresql.conf`: `shared_preload_libraries = 'pgaudit'`, `pgaudit.log = 'ddl, role, write, misc'` (add `read` if you can afford the volume), and `log_line_prefix = '%m [%p] user=%u,db=%d,client=%h '`, so every line says who and from where. Without the `user=...` part the events have no user or client; a plain `'%m [%p] '` prefix and lines forwarded through syslog also parse. The statement is in `message`, the command in `api_operation`.
+- **MySQL / Percona** (`parser = "mysql_audit"`, `mysql:audit`). The `audit_log` plugin in JSON format (`audit_log_format = JSON`). Queries are Datastore Activity (`status` 0 is `Success`); `Connect` and `Quit` records are logons and logoffs.
+
+Sigma rules for both databases use `logsource: {category: database}` and the same field names: `user`, `client`, `database`, `command`, `statement`, `class`; PostgreSQL adds `object_type`, `object_name`, `parameter`. Bundled rules: DNS lookups of exfiltration services, internal web uploads, `COPY ... PROGRAM`, server file access functions, and privilege changes. `content/sigma/correlation/` holds a scan rule over VPC flows (`event_count`, 50 rejected flows in a minute) that waits for Sigma correlation support.
+
 ### Add-ons: Lua scripts
 
 Lua scripts parse log formats nothing else reads, and enrich, tag or drop events after any parser. They run inside the server in Luau's sandbox: no files, network, environment or module loading, with a time limit per call and a memory limit. A script defines `parse(record, data)`, `transform(event)`, or both; `content/scripts/` has an example of each.
@@ -495,7 +507,7 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 ### 解析器
 
-内置解析器：`json`、`syslog`、`auditd`（Linux 稽核記錄，見「Linux 主機上的指令」）、`cloudtrail`、`aws_waf`、`gcp_audit`、`gcp_cloud_armor`、`m365`，以及 `nginx_access`（nginx "combined" 格式访问日志，用 VRL 编写：`content/parsers/nginx_access.vrl`）。
+内置解析器：`json`、`syslog`、`auditd`（Linux 稽核記錄，見「Linux 主機上的指令」）、`aws_vpcflow`、`zeek`、`netfilter`、`pgaudit`、`mysql_audit`（見「網路與資料庫記錄」）、`cloudtrail`、`aws_waf`、`gcp_audit`、`gcp_cloud_armor`、`m365`，以及 `nginx_access`（nginx "combined" 格式访问日志，用 VRL 编写：`content/parsers/nginx_access.vrl`）。
 
 新的日志格式用 VRL 程序（[Vector Remap Language](https://vrl.dev)）编写，在配置中添加，无需改代码（配置示例见英文部分）。程序把每条记录作为 `.` 接收（JSON 对象，或文本行的 `{"message": "<行>"}`），并设置与事件表列同名的字段：`.time`、`.class_uid`、`.activity_id`、`.severity_id`、`.actor_user_name`、`.src_endpoint_ip`、`.http_response_code` 等；其他字段保存在 `unmapped` 中。`abort` 丢弃该记录；把 `.` 设为数组会生成多个事件。数据源通过名称使用解析器（`parser = "my_app"`）。程序无法编译时，服务会拒绝启动并显示 VRL 的错误信息。网络、环境变量、系统和加密函数均未编译进来，因此解析器无法发起请求或读取密钥。
 
@@ -601,6 +613,18 @@ Web shell、持久化和資料外洩都是以指令執行，網站和登入記�
 3. 伺服器上建立 `parser = "auditd"` 的 HTTP 數據源；代理中加入 `format = "auditd"` 的 input（見 `config/soc-agent.example.toml`）。
 
 設定 `format = "auditd"` 後，代理會把同一個稽核事件的記錄（SYSCALL、EXECVE、CWD、PATH、PROCTITLE，共用同一個序號）放在同一行送出，伺服器把它們合成一個事件：`source_type` 為 `linux:auditd`，程式啟動屬於 OCSF Process Activity，指令列放在 `message`，使用者放在 `actor_user_name`（auditd 預設 `log_format = ENRICHED` 時為名稱，否則為 uid），主機取自 `node=`。auditd 只有在 `/etc/audit/auditd.conf` 設定了 `name_format` 時才會寫入 `node=`（預設為 `NONE`），因此代理會在以 `type=` 開頭的原始記錄前加上自己的主機名稱（可用 `host` 選項覆寫；經 syslog 轉送的記錄保留其標頭，標頭中已有主機名稱）；沒有主機名稱時，依主機分組（`ComputerName`）的規則（例如 `linux_command_burst`）無法觸發。解析器也能讀取單筆記錄、原始 `audit.log` 行和經 syslog（`audisp-syslog`）轉送的記錄，每筆記錄一個事件。十六進位編碼的參數會被解碼。`raw_data` 是 JSON 物件，因此 `logsource: {product: linux, category: process_creation}` 的 Sigma 規則可使用 `Image`、`CommandLine`、`User`、`CurrentDirectory`、`ProcessId`、`ParentProcessId`，`{product: linux, service: auditd}` 的規則可使用任何稽核欄位（`exe`、`key`、`a0`、`syscall`、`name` 等）。在建置或 CI 主機上記錄每次執行會很頻繁，可用 auditd 自己的 `-F exe!=` 篩選排除吵雜的程式。
+
+#### 網路與資料庫記錄
+
+另外五個解析器讀取網路和資料庫已知的資訊。都不新增欄位：來源和目的是端點欄位，其餘是 `raw_data` 中的 JSON 物件，由 `content/sigma/mappings.yml` 中 `json: true` 的對應交給 Sigma 讀取。
+
+- **AWS VPC 流量記錄**（`parser = "aws_vpcflow"`，`aws:vpcflow`）。預設的第 2 版格式：`version account-id interface-id srcaddr dstaddr srcport dstport protocol packets bytes start end action log-status`。標題行及 `NODATA`/`SKIPDATA` 記錄不產生事件；欄位不同的自訂格式不支援。`time` 取自 `start`，`action` 為 `ACCEPT` 或 `REJECT`，`raw_data` 以 AWS 的名稱保存所有欄位。Sigma：`logsource: {product: aws, service: vpcflow}`。
+- **Zeek**（`parser = "zeek"`，`zeek`）。JSON 記錄，每行一個物件：在 `local.zeek` 設定 `redef LogAscii::use_json = T;`。`conn`、`dns`、`http`、`ssl` 依 `_path`（若該行有）或欄位區分；`ts` 可為 epoch 秒或 ISO 8601。Sigma：`logsource: {product: zeek, service: conn|dns|http|ssl}`，使用 Zeek 自己的欄位名稱（`query`、`qtype_name`、`method`、`host`、`uri`、`server_name`、`service`、`conn_state` 等）。Zeek 把 `id.orig_h` 寫成含點的扁平鍵，而 Sigma 把點視為巢狀，因此解析器也會在 `raw_data` 加入 `id` 物件，並把 `id.orig_h`、`id.orig_p`、`id.resp_h`、`id.resp_p` 對應到端點欄位。規則請寫 `id.orig_h`。
+- **Linux 防火牆**（`parser = "netfilter"`，`linux:netfilter`）。iptables/nftables `LOG` 規則與 UFW 的核心記錄行（`[UFW BLOCK] IN=eth0 OUT= SRC=... DST=... PROTO=TCP SPT=... DPT=...`），有無 syslog 標頭皆可。前綴含 BLOCK、DROP、REJECT 或 DENY 時 `action` 為 `Denied`，含 ALLOW 或 ACCEPT 時為 `Allowed`。`raw_data` 保存所有 `KEY=VALUE` 及 `prefix`。Sigma：`logsource: {product: linux, category: firewall}`，可用 `SRC`、`DST`、`SPT`、`DPT`、`PROTO`、`IN`、`OUT`、`prefix`。
+- **PostgreSQL**（`parser = "pgaudit"`，`postgresql:pgaudit`）。`pgaudit` 擴充套件的記錄行。在 `postgresql.conf` 設定：`shared_preload_libraries = 'pgaudit'`、`pgaudit.log = 'ddl, role, write, misc'`（若能承受資料量再加 `read`），以及 `log_line_prefix = '%m [%p] user=%u,db=%d,client=%h '`，讓每一行都註明是誰、從哪裡。沒有 `user=...` 部分時，事件就沒有使用者和客戶端；單純的 `'%m [%p] '` 前綴和經 syslog 轉送的行也能解析。陳述式在 `message`，指令在 `api_operation`。
+- **MySQL / Percona**（`parser = "mysql_audit"`，`mysql:audit`）。`audit_log` 外掛的 JSON 格式（`audit_log_format = JSON`）。查詢屬於 Datastore Activity（`status` 為 0 即 `Success`）；`Connect` 和 `Quit` 記錄是登入和登出。
+
+兩種資料庫的 Sigma 規則都使用 `logsource: {category: database}` 和相同的欄位名稱：`user`、`client`、`database`、`command`、`statement`、`class`；PostgreSQL 另有 `object_type`、`object_name`、`parameter`。內建規則：查詢外洩服務的 DNS、內網網頁上傳、`COPY ... PROGRAM`、讀寫伺服器檔案的函式、權限變更。`content/sigma/correlation/` 有一條針對 VPC 流量的掃描規則（`event_count`，一分鐘內 50 筆被拒絕的流量），待 Sigma 支援關聯規則後啟用。
 
 ### 附加组件：Lua 脚本
 

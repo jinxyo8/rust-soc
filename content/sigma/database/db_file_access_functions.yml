@@ -1,0 +1,28 @@
+title: Database Statement Reads or Writes Server Files
+id: 8b396920-cc62-52aa-a0ed-7054d2bd693a
+status: experimental
+description: The statement uses a function or clause that reads or writes files on the database server (pg_read_file, lo_import, LOAD_FILE, INTO OUTFILE, ...). Used to read secrets and to write web shells.
+author: rust-soc
+date: 2026-12-03
+tags:
+  - attack.collection
+  - attack.t1005
+  - attack.persistence
+  - attack.t1505.003
+logsource:
+  category: database
+detection:
+  selection:
+    statement|contains:
+      - 'pg_read_file'
+      - 'pg_read_binary_file'
+      - 'pg_ls_dir'
+      - 'lo_import'
+      - 'lo_export'
+      - 'load_file('
+      - 'into outfile'
+      - 'into dumpfile'
+  condition: selection
+falsepositives:
+  - Administrators loading data with lo_import or LOAD DATA; restrict by user
+level: high

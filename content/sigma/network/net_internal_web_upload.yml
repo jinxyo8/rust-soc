@@ -1,0 +1,64 @@
+title: Internal Host Uploads to Another Internal Web Server
+id: 7d650b8f-8344-508c-90ab-a0a3f0a97f5b
+status: experimental
+description: A POST or PUT to a .php or /upload address between two private (RFC 1918) addresses, seen by Zeek http.log. This is how web shells are planted and data is staged inside a network. Sigma cidr is not supported here, so the private ranges are written as address prefixes (10., 192.168., 172.16. to 172.31.), which is exact for dotted IPv4.
+author: rust-soc
+date: 2026-12-03
+tags:
+  - attack.lateral_movement
+  - attack.t1105
+  - attack.persistence
+  - attack.t1505.003
+logsource:
+  product: zeek
+  service: http
+detection:
+  selection:
+    method:
+      - POST
+      - PUT
+    uri|contains:
+      - '.php'
+      - '/upload'
+    id.orig_h|startswith:
+      - '10.'
+      - '192.168.'
+      - '172.16.'
+      - '172.17.'
+      - '172.18.'
+      - '172.19.'
+      - '172.20.'
+      - '172.21.'
+      - '172.22.'
+      - '172.23.'
+      - '172.24.'
+      - '172.25.'
+      - '172.26.'
+      - '172.27.'
+      - '172.28.'
+      - '172.29.'
+      - '172.30.'
+      - '172.31.'
+    id.resp_h|startswith:
+      - '10.'
+      - '192.168.'
+      - '172.16.'
+      - '172.17.'
+      - '172.18.'
+      - '172.19.'
+      - '172.20.'
+      - '172.21.'
+      - '172.22.'
+      - '172.23.'
+      - '172.24.'
+      - '172.25.'
+      - '172.26.'
+      - '172.27.'
+      - '172.28.'
+      - '172.29.'
+      - '172.30.'
+      - '172.31.'
+  condition: selection
+falsepositives:
+  - Intranet applications that upload files by design; exclude by host
+level: high

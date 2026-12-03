@@ -75,8 +75,7 @@ pub fn parse_line(line: &str, now: DateTime<Utc>) -> Result<SyslogMessage, Parse
             .to_string();
     } else {
         // RFC 3164: "Mmm dd hh:mm:ss HOST TAG[pid]: MSG"
-        if rest.len() >= 16 {
-            let ts = &rest[..15];
+        if let Some(ts) = rest.get(..15) {
             let with_year = format!("{} {}", now.year(), ts);
             if let Ok(t) = NaiveDateTime::parse_from_str(&with_year, "%Y %b %e %H:%M:%S") {
                 let mut t = t.and_utc();
@@ -87,7 +86,7 @@ pub fn parse_line(line: &str, now: DateTime<Utc>) -> Result<SyslogMessage, Parse
                     t = prev;
                 }
                 msg.time = Some(t);
-                let r = rest[16..].trim_start();
+                let r = rest.get(16..).unwrap_or("").trim_start();
                 let (host, r) = r.split_once(' ').unwrap_or((r, ""));
                 msg.hostname = nil(host);
                 let (tag, body) = match r.split_once(": ") {
@@ -138,7 +137,64 @@ fn skip_structured_data(s: &str) -> &str {
             }
         }
     }
-    s[i.min(s.len())..].trim_start()
+    s.get(i..).unwrap_or("").trim_start()
+}
+
+/// A log line with its syslog header taken off.
+#[derive(Debug, Default, PartialEq)]
+pub struct Unwrapped {
+    /// The message: the line itself when it has no syslog header.
+    pub body: String,
+    pub hostname: Option<String>,
+    pub time: Option<DateTime<Utc>>,
+}
+
+/// Takes the syslog header off a line, if it has one: RFC 5424 or 3164 with
+/// `<PRI>`, a BSD stamp without `<PRI>` (`/var/log/kern.log`), or the stamp
+/// rsyslog writes to files (`2026-12-03T01:02:03.123456+00:00 host tag: msg`).
+/// A line without any of them is returned as it is. Used by parsers whose
+/// logs often travel through syslog (netfilter, PostgreSQL).
+pub fn unwrap_line(line: &str) -> Unwrapped {
+    let line = line.trim_end_matches(['\r', '\n']);
+    let plain = || Unwrapped {
+        body: line.to_string(),
+        ..Default::default()
+    };
+    if line.starts_with('<') {
+        return match parse_line(line, Utc::now()) {
+            Ok(m) => Unwrapped {
+                body: m.message,
+                hostname: m.hostname,
+                time: m.time,
+            },
+            Err(_) => plain(),
+        };
+    }
+    if line.get(..15).is_some_and(|s| s.as_bytes()[3] == b' ')
+        && let Ok(m) = parse_line(&format!("<13>{line}"), Utc::now())
+        && m.time.is_some()
+    {
+        return Unwrapped {
+            body: m.message,
+            hostname: m.hostname,
+            time: m.time,
+        };
+    }
+    let mut parts = line.splitn(3, ' ');
+    if let (Some(ts), Some(host), Some(rest)) = (parts.next(), parts.next(), parts.next())
+        && let Ok(t) = DateTime::parse_from_rfc3339(ts)
+    {
+        let body = match rest.split_once(": ") {
+            Some((tag, body)) if !tag.contains(' ') => body,
+            _ => rest,
+        };
+        return Unwrapped {
+            body: body.to_string(),
+            hostname: nil(host),
+            time: Some(t.with_timezone(&Utc)),
+        };
+    }
+    plain()
 }
 
 impl Parser for SyslogParser {
