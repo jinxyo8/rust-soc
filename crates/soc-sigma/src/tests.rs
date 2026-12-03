@@ -279,7 +279,7 @@ mod content_pack {
 
     #[test]
     fn every_file_in_content_is_bundled_and_translates() {
-        let mut files: Vec<String> = ["cloud", "linux"]
+        let mut files: Vec<String> = ["cloud", "linux", "correlation"]
             .iter()
             .flat_map(|d| {
                 std::fs::read_dir(format!(
@@ -294,17 +294,24 @@ mod content_pack {
         let mut bundled: Vec<String> = BUNDLED_RULES.iter().map(|(n, _)| n.to_string()).collect();
         bundled.sort();
         assert_eq!(files, bundled, "add new rule files to BUNDLED_RULES");
-        let (ok, bad) = load(
+        let all = load_all(
             BUNDLED_RULES
                 .iter()
                 .map(|(n, y)| (n.to_string(), y.to_string())),
             &Mappings::bundled(),
         );
-        assert!(bad.is_empty(), "{bad:?}");
-        let mut ids: Vec<_> = ok.iter().map(|r| r.rule.id.clone().unwrap()).collect();
+        assert!(all.failed.is_empty(), "{:?}", all.failed);
+        let mut ids: Vec<_> = all
+            .rules
+            .iter()
+            .map(|r| r.rule.id.clone().unwrap())
+            .chain(all.correlations.iter().map(|c| c.rule.id.clone().unwrap()))
+            .collect();
+        let n = ids.len();
         ids.sort();
         ids.dedup();
-        assert_eq!(ids.len(), ok.len(), "rule ids are unique");
+        assert_eq!(ids.len(), n, "rule ids are unique");
+        assert_eq!(n, BUNDLED_RULES.len());
     }
 
     /// Sample logs with dates moved to yesterday, so the test does not age.
@@ -378,14 +385,39 @@ mod content_pack {
             &std::fs::read_to_string(format!("{samples}expected.yml")).unwrap(),
         )
         .unwrap();
-        let (rules, _) = load(
+        let all = load_all(
             BUNDLED_RULES
                 .iter()
                 .map(|(n, y)| (n.to_string(), y.to_string())),
             &Mappings::bundled(),
         );
+        let rules = &all.rules;
         let mut wrong = Vec::new();
-        for r in &rules {
+        for c in &all.correlations {
+            // The scheduler's own query, with a window over the samples.
+            let lit = |t: chrono::DateTime<chrono::Utc>| {
+                format!("'{}'", t.format("%Y-%m-%dT%H:%M:%S%.3fZ"))
+            };
+            let now = chrono::Utc::now();
+            let sql = c
+                .translated
+                .detection_sql(3600)
+                .replace("$window_start", &lit(now - chrono::Duration::days(2)))
+                .replace("$window_end", &lit(now + chrono::Duration::minutes(1)));
+            let out = engine
+                .run(&sql)
+                .await
+                .unwrap_or_else(|e| panic!("{}: {e}\n{sql}", c.origin));
+            let got = correlation::evaluate(&c.translated.plan, &out.result.rows, None).len();
+            let want = expected.get(&c.origin).copied().unwrap_or(0);
+            if got != want {
+                wrong.push(format!(
+                    "{}: matched {got} groups, expected {want}",
+                    c.origin
+                ));
+            }
+        }
+        for r in rules {
             let sql = format!(
                 "SELECT uid FROM events WHERE time > now() - INTERVAL '7 days' AND {}",
                 r.translated.condition
@@ -405,7 +437,7 @@ mod content_pack {
         assert!(wrong.is_empty(), "{wrong:#?}");
         assert_eq!(
             expected.len(),
-            rules.len(),
+            rules.len() + all.correlations.len(),
             "every rule has an expected count"
         );
     }

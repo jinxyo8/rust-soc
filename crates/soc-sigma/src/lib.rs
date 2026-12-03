@@ -18,9 +18,15 @@
 //! - **Conditions.** `and`, `or`, `not`, parentheses, `1 of x*`, `all of x*`,
 //!   `1 of them`, `all of them`.
 //!
+//! - **Correlation rules** (`event_count`, `value_count`, `temporal`,
+//!   `temporal_ordered`) over other rules: see [`correlation`] and
+//!   [`load_all`].
+//!
 //! Anything else (`cidr`, `base64`, `windash`, comparisons, aggregation
-//! pipes, correlation rules) is refused with an error naming it, rather than
-//! translated into something that silently does not match.
+//! pipes) is refused with an error naming it, rather than translated into
+//! something that silently does not match.
+
+pub mod correlation;
 
 use std::collections::BTreeMap;
 
@@ -56,6 +62,9 @@ pub struct SigmaRule {
     pub title: String,
     #[serde(default)]
     pub id: Option<String>,
+    /// Name correlation rules can refer to this rule by.
+    #[serde(default)]
+    pub name: Option<String>,
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
@@ -78,7 +87,7 @@ pub fn parse_rule(yaml: &str) -> Result<SigmaRule> {
     let v: Yaml = serde_yaml_ng::from_str(yaml).map_err(|e| SigmaError::Parse(e.to_string()))?;
     if v.get("correlation").is_some() {
         return Err(SigmaError::Unsupported(
-            "correlation rules are not supported yet".into(),
+            "this is a correlation rule; it is loaded together with its base rules".into(),
         ));
     }
     let r: SigmaRule =
@@ -216,7 +225,7 @@ pub fn translate(rule: &SigmaRule, mappings: &Mappings) -> Result<Translated> {
     };
     if rule.detection.contains_key("timeframe") {
         return Err(SigmaError::Unsupported(
-            "timeframe needs a correlation rule, which is not supported yet".into(),
+            "timeframe is replaced by correlation rules; write one with a timespan".into(),
         ));
     }
     let expr = Condition::parse(&cond, &selections)?;
@@ -664,6 +673,23 @@ pub static BUNDLED_RULES: &[(&str, &str)] = &[
         include_str!("../../../content/sigma/linux/linux_suid_search.yml"),
     ),
     (
+        "linux_process_start.yml",
+        include_str!("../../../content/sigma/linux/linux_process_start.yml"),
+    ),
+    // Correlation rules (content/sigma/correlation).
+    (
+        "linux_command_burst.yml",
+        include_str!("../../../content/sigma/correlation/linux_command_burst.yml"),
+    ),
+    (
+        "linux_web_shell_then_ssh_key.yml",
+        include_str!("../../../content/sigma/correlation/linux_web_shell_then_ssh_key.yml"),
+    ),
+    (
+        "linux_web_shell_then_exfil.yml",
+        include_str!("../../../content/sigma/correlation/linux_web_shell_then_exfil.yml"),
+    ),
+    (
         "aws_access_key_created.yml",
         include_str!("../../../content/sigma/cloud/aws_access_key_created.yml"),
     ),
@@ -768,6 +794,82 @@ pub fn load(
         }
     }
     (ok, bad)
+}
+
+/// A correlation rule with its query.
+#[derive(Debug)]
+pub struct LoadedCorrelation {
+    pub origin: String,
+    pub rule: correlation::CorrelationRule,
+    pub translated: correlation::TranslatedCorrelation,
+}
+
+/// Rule files of both kinds, loaded together so correlations find their
+/// base rules in any file.
+#[derive(Debug, Default)]
+pub struct Loaded {
+    pub rules: Vec<LoadedRule>,
+    pub correlations: Vec<LoadedCorrelation>,
+    pub failed: Vec<(String, SigmaError)>,
+}
+
+impl Loaded {
+    /// Rules that alert on their own: all but those used only by
+    /// correlations with `generate: false` (Sigma's default).
+    pub fn standalone(&self) -> Vec<&LoadedRule> {
+        let mut quiet = std::collections::HashSet::new();
+        let mut loud = std::collections::HashSet::new();
+        for c in &self.correlations {
+            for name in &c.rule.correlation.rules {
+                if let Some(r) = correlation::find_rule(&self.rules, name) {
+                    let set = if c.rule.correlation.generate {
+                        &mut loud
+                    } else {
+                        &mut quiet
+                    };
+                    set.insert(r.origin.as_str());
+                }
+            }
+        }
+        self.rules
+            .iter()
+            .filter(|r| loud.contains(r.origin.as_str()) || !quiet.contains(r.origin.as_str()))
+            .collect()
+    }
+}
+
+/// Parses and translates single rules and correlation rules.
+pub fn load_all(files: impl IntoIterator<Item = (String, String)>, mappings: &Mappings) -> Loaded {
+    let mut out = Loaded::default();
+    let mut correlations = Vec::new();
+    for (origin, yaml) in files {
+        if correlation::is_correlation(&yaml) {
+            match correlation::parse_correlation(&yaml) {
+                Ok(c) => correlations.push((origin, c)),
+                Err(e) => out.failed.push((origin, e)),
+            }
+            continue;
+        }
+        match parse_rule(&yaml).and_then(|rule| translate(&rule, mappings).map(|t| (rule, t))) {
+            Ok((rule, translated)) => out.rules.push(LoadedRule {
+                origin,
+                rule,
+                translated,
+            }),
+            Err(e) => out.failed.push((origin, e)),
+        }
+    }
+    for (origin, rule) in correlations {
+        match correlation::translate_correlation(&rule, &out.rules, mappings) {
+            Ok(translated) => out.correlations.push(LoadedCorrelation {
+                origin,
+                rule,
+                translated,
+            }),
+            Err(e) => out.failed.push((origin, e)),
+        }
+    }
+    out
 }
 
 /// `*.yml` and `*.yaml` files in a folder (not recursive), sorted by name.

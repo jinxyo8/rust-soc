@@ -71,22 +71,90 @@ pub type Skipped = (String, String);
 /// an error message per file that could not be used.
 pub fn load(cfg: &DetectionsConfig) -> anyhow::Result<(Vec<ManagedRule>, Vec<Skipped>)> {
     let mappings = mappings(cfg)?;
-    let (loaded, bad) = soc_sigma::load(rule_files(cfg)?, &mappings);
-    let mut failed: Vec<Skipped> = bad.into_iter().map(|(o, e)| (o, e.to_string())).collect();
+    let loaded = soc_sigma::load_all(rule_files(cfg)?, &mappings);
+    let mut failed: Vec<Skipped> = loaded
+        .failed
+        .iter()
+        .map(|(o, e)| (o.clone(), e.to_string()))
+        .collect();
     let mut seen = HashSet::new();
     let mut rules = Vec::new();
-    for l in &loaded {
-        let m = managed_rule(l, cfg);
+    let all = loaded
+        .standalone()
+        .into_iter()
+        .map(|l| (l.origin.clone(), managed_rule(l, cfg)))
+        .chain(
+            loaded
+                .correlations
+                .iter()
+                .map(|c| (c.origin.clone(), managed_correlation(c, cfg))),
+        );
+    for (origin, m) in all {
         if !seen.insert(m.id.clone()) {
-            failed.push((
-                l.origin.clone(),
-                format!("another rule already has id {}", m.id),
-            ));
+            failed.push((origin, format!("another rule already has id {}", m.id)));
             continue;
         }
         rules.push(m);
     }
     Ok((rules, failed))
+}
+
+/// How far back, beyond the timespan, a correlation looks for events that
+/// arrived late (bucket logs often lag by minutes).
+pub const CORRELATION_LAG_SECS: u64 = 3600;
+
+/// One translated correlation rule as an alert rule.
+pub fn managed_correlation(
+    c: &soc_sigma::LoadedCorrelation,
+    cfg: &DetectionsConfig,
+) -> ManagedRule {
+    let id = c
+        .rule
+        .id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, c.origin.as_bytes()).to_string()
+        });
+    let p = &c.translated.plan;
+    let mut description = c
+        .rule
+        .description
+        .clone()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if !description.is_empty() {
+        description.push_str("\n\n");
+    }
+    description.push_str(&format!(
+        "Correlation ({:?}) of {} within {} s, grouped by {}.",
+        p.kind,
+        p.rules.join(", "),
+        p.timespan_secs,
+        if p.group_by.is_empty() {
+            "nothing".to_string()
+        } else {
+            p.group_by.join(", ")
+        }
+    ));
+    if !c.rule.tags.is_empty() {
+        description.push_str("\n\nTags: ");
+        description.push_str(&c.rule.tags.join(", "));
+    }
+    ManagedRule {
+        id,
+        origin: c.origin.clone(),
+        name: c.rule.title.clone(),
+        description: Some(description),
+        sql: c.translated.detection_sql(CORRELATION_LAG_SECS),
+        severity: severity(c.rule.level.as_deref()),
+        interval_secs: cfg.interval_secs,
+        channels: cfg.channels.clone(),
+        throttle_secs: cfg.throttle_secs,
+        enabled_when_new: cfg.enable_new,
+        correlation: Some(p.clone()),
+    }
 }
 
 /// One translated Sigma rule as an alert rule.
@@ -124,6 +192,7 @@ pub fn managed_rule(l: &LoadedRule, cfg: &DetectionsConfig) -> ManagedRule {
         channels: cfg.channels.clone(),
         throttle_secs: cfg.throttle_secs,
         enabled_when_new: cfg.enable_new,
+        correlation: None,
     }
 }
 
@@ -147,7 +216,14 @@ mod tests {
         let cfg = DetectionsConfig::default();
         let (rules, failed) = load(&cfg).unwrap();
         assert!(failed.is_empty(), "{failed:?}");
-        assert_eq!(rules.len(), soc_sigma::BUNDLED_RULES.len());
+        // Every bundled file but the quiet building block (linux_process_start).
+        assert_eq!(rules.len(), soc_sigma::BUNDLED_RULES.len() - 1);
+        assert!(
+            !rules
+                .iter()
+                .any(|r| r.origin.ends_with("/linux_process_start.yml"))
+        );
+        assert_eq!(rules.iter().filter(|r| r.correlation.is_some()).count(), 3);
         assert!(rules.iter().all(|r| r.origin.starts_with("sigma:bundled/")));
         assert!(rules.iter().all(|r| r.sql.contains("$window_start")));
     }

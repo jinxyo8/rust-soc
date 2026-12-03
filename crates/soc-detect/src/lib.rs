@@ -139,6 +139,8 @@ pub struct ManagedRule {
     pub throttle_secs: u64,
     /// Whether a rule seen for the first time starts enabled.
     pub enabled_when_new: bool,
+    /// Set for Sigma correlation rules.
+    pub correlation: Option<soc_sigma::correlation::Plan>,
 }
 
 /// What `sync_managed` did.
@@ -306,6 +308,7 @@ impl AlertService {
             created: now,
             updated: now,
             origin: None,
+            correlation: None,
         };
         let r = rule.clone();
         self.rules.update(|v| v.push(r))?;
@@ -425,7 +428,8 @@ impl AlertService {
                             || r.interval_secs != m.interval_secs
                             || r.channels != m.channels
                             || r.throttle_secs != m.throttle_secs
-                            || r.origin.as_deref() != Some(&m.origin);
+                            || r.origin.as_deref() != Some(&m.origin)
+                            || r.correlation != m.correlation;
                         if changed {
                             r.name = m.name.clone();
                             r.description = m.description.clone();
@@ -435,6 +439,7 @@ impl AlertService {
                             r.channels = m.channels.clone();
                             r.throttle_secs = m.throttle_secs;
                             r.origin = Some(m.origin.clone());
+                            r.correlation = m.correlation.clone();
                             r.updated = now;
                             report.updated += 1;
                         }
@@ -454,6 +459,7 @@ impl AlertService {
                             created: now,
                             updated: now,
                             origin: Some(m.origin.clone()),
+                            correlation: m.correlation.clone(),
                         });
                         report.added += 1;
                     }
@@ -517,12 +523,26 @@ impl AlertService {
         });
         let sql = fill_window(&v.rule.sql, from, to);
         let out = self.engine.run(&sql).await?;
+        let (columns, rows) = match &v.rule.correlation {
+            Some(plan) => {
+                use soc_sigma::correlation::{evaluate, match_columns, match_row};
+                let m = evaluate(plan, &out.result.rows, Some(from));
+                (
+                    match_columns(plan),
+                    m.iter().map(|m| match_row(plan, m)).collect::<Vec<_>>(),
+                )
+            }
+            None => (
+                out.result.columns.into_iter().map(|c| c.name).collect(),
+                out.result.rows,
+            ),
+        };
         Ok(TestResult {
-            would_fire: out.result.rows.len() > v.rule.threshold,
-            row_count: out.result.rows.len(),
+            would_fire: rows.len() > v.rule.threshold,
+            row_count: rows.len(),
             truncated: out.result.truncated,
-            columns: out.result.columns.into_iter().map(|c| c.name).collect(),
-            rows: out.result.rows.into_iter().take(MAX_SAMPLE_ROWS).collect(),
+            columns,
+            rows: rows.into_iter().take(MAX_SAMPLE_ROWS).collect(),
             sql,
             elapsed_ms: out.elapsed_ms,
         })
@@ -587,6 +607,23 @@ impl AlertService {
         if uses_window {
             state.last_window_end = Some(to);
         }
+        // A correlation's query returns its base rules' events; the plan
+        // turns them into one row per group that met it, counting only
+        // groups this window's events completed.
+        let mut output = output;
+        let mut columns: Vec<String> = std::mem::take(&mut output.result.columns)
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        if let Some(plan) = &rule.correlation {
+            use soc_sigma::correlation::{evaluate as correlate, match_columns, match_row};
+            if output.result.truncated {
+                tracing::warn!(rule = %rule.name, "correlation input was cut at the row limit; some groups may be missed");
+            }
+            let matches = correlate(plan, &output.result.rows, uses_window.then_some(from));
+            columns = match_columns(plan);
+            output.result.rows = matches.iter().map(|m| match_row(plan, m)).collect();
+        }
         let rows = output.result.rows.len();
         state.last_row_count = Some(rows);
 
@@ -620,7 +657,7 @@ impl AlertService {
             window_to,
             row_count: rows,
             truncated: output.result.truncated,
-            columns: output.result.columns.into_iter().map(|c| c.name).collect(),
+            columns,
             rows: output
                 .result
                 .rows

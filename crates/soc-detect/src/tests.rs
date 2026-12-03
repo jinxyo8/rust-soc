@@ -13,6 +13,8 @@ struct FakeStore {
     rows: Mutex<usize>,
     fail: Mutex<bool>,
     seen: Mutex<Vec<String>>,
+    /// Returned as is when set.
+    canned: Mutex<Option<QueryResult>>,
 }
 
 #[async_trait]
@@ -30,6 +32,9 @@ impl Store for FakeStore {
         self.seen.lock().unwrap().push(sql.to_string());
         if *self.fail.lock().unwrap() {
             return Err(StoreError::Query("backend down".into()));
+        }
+        if let Some(r) = self.canned.lock().unwrap().clone() {
+            return Ok(r);
         }
         let n = *self.rows.lock().unwrap();
         Ok(QueryResult {
@@ -342,6 +347,7 @@ fn managed(id: &str, sql: &str) -> ManagedRule {
         channels: vec!["rec".into()],
         throttle_secs: 0,
         enabled_when_new: true,
+        correlation: None,
     }
 }
 
@@ -578,4 +584,71 @@ async fn windows_wait_for_the_store_to_catch_up() {
         last.contains("received_time >= '2026-11-27T02:59:00.000Z' AND received_time < '2026-11-27T03:19:30.000Z'"),
         "{last}"
     );
+}
+
+#[tokio::test]
+async fn correlation_rules_fire_once_per_group_that_new_events_complete() {
+    use soc_sigma::correlation::{Cmp, Kind, Plan};
+    let s = setup();
+    let plan = Plan {
+        kind: Kind::ValueCount,
+        timespan_secs: 60,
+        rules: vec!["Program Started".into()],
+        group_by: vec!["ComputerName".into()],
+        field: Some("CommandLine".into()),
+        condition: vec![(Cmp::Gte, 3)],
+    };
+    let mut m = managed(
+        "c1",
+        "SELECT time, received_time, uid, 1 AS sigma_rules, device_hostname AS group_0, message AS sigma_value \
+         FROM events WHERE time > now() - INTERVAL '8 days' AND received_time < $window_end \
+         AND time >= CAST($window_start AS TIMESTAMP) - INTERVAL '3660 seconds'",
+    );
+    m.correlation = Some(plan);
+    s.svc.sync_managed("sigma:", vec![m]).await.unwrap();
+    s.svc.set_enabled("c1", true).unwrap();
+    // web01: three commands in 20 s, received in the first window; db01: two.
+    let row = |t: &str, host: &str, cmd: &str| {
+        vec![
+            serde_json::json!(t),
+            serde_json::json!(t),
+            serde_json::json!(format!("{host}-{cmd}")),
+            serde_json::json!(1),
+            serde_json::json!(host),
+            serde_json::json!(cmd),
+        ]
+    };
+    *s.store.canned.lock().unwrap() = Some(QueryResult {
+        columns: vec![],
+        rows: vec![
+            row("2026-11-27T02:57:00.000", "web01", "id"),
+            row("2026-11-27T02:57:10.000", "web01", "uname -a"),
+            row("2026-11-27T02:57:20.000", "web01", "cat /etc/passwd"),
+            row("2026-11-27T02:57:20.000", "db01", "ls"),
+            row("2026-11-27T02:57:30.000", "db01", "ps"),
+        ],
+        truncated: false,
+    });
+    let o = s.svc.run_due(t("2026-11-27T03:00:00Z")).await;
+    let Outcome::Fired { .. } = &o[0].1 else {
+        panic!("{o:?}")
+    };
+    let a = s.rec.got.lock().unwrap()[0].clone();
+    assert_eq!(a.row_count, 1);
+    assert_eq!(
+        a.columns,
+        [
+            "ComputerName",
+            "first_time",
+            "last_time",
+            "events",
+            "distinct_CommandLine",
+            "event_uids"
+        ]
+    );
+    assert_eq!(a.rows[0][0], "web01");
+    assert_eq!(a.rows[0][4], 3);
+    // The next window sees the same, already reported events: no new alert.
+    let o = s.svc.run_due(t("2026-11-27T03:05:00Z")).await;
+    assert_eq!(o[0].1, Outcome::NoMatch { rows: 0 });
 }

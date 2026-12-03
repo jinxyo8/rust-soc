@@ -1,0 +1,23 @@
+title: Burst of Different Commands on One Host
+id: b59407c3-fc8b-5466-8a9b-cacf02cdcd3c
+status: experimental
+description: Twenty or more different command lines on one host within a minute. People type slower than that; scripts usually repeat the same commands. AI-driven intrusions (such as CyberStrike) run many distinct probes in a short time.
+author: rust-soc
+date: 2026-12-03
+tags:
+  - attack.execution
+  - attack.t1059.004
+  - attack.discovery
+correlation:
+  type: value_count
+  rules:
+    - linux_process_start
+  group-by:
+    - ComputerName
+  timespan: 1m
+  condition:
+    field: CommandLine
+    gte: 20
+falsepositives:
+  - Configuration management runs (Ansible, Puppet) and package installs; raise the threshold or exclude their hosts
+level: high
