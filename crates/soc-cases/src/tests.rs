@@ -330,6 +330,32 @@ mod grouping_tests {
     }
 
     #[test]
+    fn an_escalated_alert_joins_the_grouping_case_of_its_subject() {
+        let h = AlertHistory::in_memory();
+        let s = CaseService::in_memory(h.clone());
+        let mut g = Grouper::new(s.clone(), h.clone(), GroupOptions::default());
+        let cols = ["device_hostname"];
+        h.append(&on("a1", "r1", Severity::Medium, &cols, &["web01"]))
+            .unwrap();
+        h.append(&on("a2", "r2", Severity::Medium, &cols, &["web01"]))
+            .unwrap();
+        g.tick().unwrap();
+        let grouped = s.alert("a1").unwrap().triage.case_id.unwrap();
+        // a3 is escalated before grouping saw it: it joins, no second case.
+        h.append(&on("a3", "r3", Severity::Medium, &cols, &["web01"]))
+            .unwrap();
+        let e = s
+            .escalate("a3", Severity::High, "x", "AI triage", &[], |_| {
+                alert("p", Severity::High).alert
+            })
+            .unwrap();
+        assert!(!e.opened);
+        assert_eq!(e.case_id.as_deref(), Some(grouped.as_str()));
+        assert_eq!(s.case(&grouped).unwrap().severity, Severity::High);
+        assert_eq!(s.alert("a3").unwrap().triage.status, AlertStatus::New);
+    }
+
+    #[test]
     fn later_alerts_join_the_case_an_escalation_opened() {
         let h = AlertHistory::in_memory();
         let s = CaseService::in_memory(h.clone());

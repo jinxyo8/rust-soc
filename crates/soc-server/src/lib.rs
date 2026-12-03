@@ -326,6 +326,17 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
     // in the config file, a reason not to start; in settings saved on the
     // web (checked when saved, but a channel may have left [[notify]]
     // since), a warning, so the server still starts.
+    if let Some(("file", names)) = ai.escalate_notify() {
+        let mut distinct = names.clone();
+        distinct.sort();
+        distinct.dedup();
+        if distinct.len() > soc_cases::escalation::MAX_CHANNELS {
+            anyhow::bail!(
+                "[ai] escalate_notify: at most {} channels",
+                soc_cases::escalation::MAX_CHANNELS
+            );
+        }
+    }
     if let Some((source, names)) = ai.escalate_notify()
         && let Some(c) = names.iter().find(|c| !channels.contains(c))
     {

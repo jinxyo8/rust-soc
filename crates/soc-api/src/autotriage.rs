@@ -71,6 +71,11 @@ const NOTIFY_FOR: chrono::TimeDelta = chrono::TimeDelta::hours(24);
 /// Rows in an escalation notification at most.
 const MAX_NOTIFY_ROWS: usize = 20;
 
+/// Escalations that page in one hour at most. More still open or raise a
+/// case, without a notification, so text that sets off escalations (for
+/// example written into many logged requests) cannot page without end.
+pub const MAX_PAGES_PER_HOUR: usize = 20;
+
 /// Whether the next attempt is due: at once the first time, then after
 /// 1, 2, 4 … minutes, at most an hour apart.
 pub(crate) fn due(attempts: u32, last: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
@@ -84,10 +89,11 @@ pub(crate) fn due(attempts: u32, last: Option<DateTime<Utc>>, now: DateTime<Utc>
 }
 
 /// The line under the escalation decision that says what was done.
-fn outcome(team: &TeamResult, on: bool, result: Option<&Option<Escalated>>) -> Option<String> {
+fn outcome(team: &TeamResult, on: bool, result: Option<&Escalation>) -> Option<String> {
     team.escalate?;
     let done = "Done / 已執行";
-    Some(match result {
+    let capped = result.is_some_and(|e| e.capped);
+    let line = match result.map(|e| &e.result) {
         _ if !on => {
             format!("{done}: nothing, automatic escalation is off / 未採取行動，自動升級未開啟")
         }
@@ -114,7 +120,23 @@ fn outcome(team: &TeamResult, on: bool, result: Option<&Option<Escalated>>) -> O
                 )
             }
         }
+    };
+    Some(if capped {
+        format!(
+            "{line}; no notification, {MAX_PAGES_PER_HOUR} escalations already paged in the last hour / 未發通知，過去一小時已有 {MAX_PAGES_PER_HOUR} 次升級通知"
+        )
+    } else {
+        line
     })
+}
+
+/// What [`AutoTriage::escalate_case`] did.
+#[derive(Debug)]
+struct Escalation {
+    /// `None` when the case could not be written.
+    result: Option<Escalated>,
+    /// No channels were told: the hourly page limit was reached.
+    capped: bool,
 }
 
 /// The investigator in use and its automatic settings; `None` when off.
@@ -130,6 +152,8 @@ pub struct AutoTriage {
     audit: AuditLog,
     channels: Channels,
     state: Arc<Mutex<State>>,
+    /// Held while notifications go out, so two passes never send one twice.
+    delivering: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -166,19 +190,44 @@ impl AutoTriage {
             audit,
             channels,
             state: Default::default(),
+            delivering: Default::default(),
         }
     }
 
     /// Checks for new alerts until `shutdown`, waiting `every` after each
-    /// check (and so after each run).
+    /// check (and so after each run). Notifications still to send go out
+    /// on their own task, so a backlog of retries never holds up new
+    /// investigations. A check that panics is logged, and the next runs.
     pub async fn run(self, every: Duration, shutdown: CancellationToken) {
+        let notifier = {
+            let me = self.clone();
+            let stop = shutdown.clone();
+            tokio::spawn(async move {
+                loop {
+                    let m = me.clone();
+                    if let Err(e) = tokio::spawn(async move { m.deliver_pending(None).await }).await
+                    {
+                        tracing::error!(error = %e, "automatic AI triage: sending escalation notices stopped; trying again");
+                    }
+                    tokio::select! {
+                        _ = stop.cancelled() => return,
+                        _ = tokio::time::sleep(every) => {}
+                    }
+                }
+            })
+        };
         loop {
-            self.tick(&shutdown).await;
+            let me = self.clone();
+            let stop = shutdown.clone();
+            if let Err(e) = tokio::spawn(async move { me.tick(&stop).await }).await {
+                tracing::error!(error = %e, "automatic AI triage: a check stopped; the next check runs as usual");
+            }
             tokio::select! {
-                _ = shutdown.cancelled() => return,
+                _ = shutdown.cancelled() => break,
                 _ = tokio::time::sleep(every) => {}
             }
         }
+        let _ = notifier.await;
     }
 
     /// Reads the alerts fired since the last check, then investigates the
@@ -194,9 +243,6 @@ impl AutoTriage {
             Ok(Err(e)) => tracing::warn!(error = %e, "automatic AI triage: reading alerts"),
             Err(e) => tracing::warn!(error = %e, "automatic AI triage: reading alerts stopped"),
         }
-        // Escalations still to announce, from earlier checks or before a
-        // restart: even with the investigator off since.
-        self.deliver_pending().await;
         let Some((agent, auto)) = source else {
             return false;
         };
@@ -314,8 +360,10 @@ impl AutoTriage {
                 escalate = ?team.escalate,
                 "automatic AI triage added its report"
             );
+            // This alert's notification goes out now; older ones are sent by
+            // the notice task.
             if escalation.is_some() {
-                self.deliver_pending().await;
+                self.deliver_pending(Some(&w.id)).await;
             }
             return true;
         }
@@ -323,8 +371,8 @@ impl AutoTriage {
     }
 
     /// Puts the alert in a case at a raised severity, with the evidence as a
-    /// comment, and records the escalation with its notification. `None`
-    /// when the case could not be written.
+    /// comment, and records the escalation with its notification, unless
+    /// [`MAX_PAGES_PER_HOUR`] escalations already paged.
     async fn escalate_case(
         &self,
         alert: &Alert,
@@ -332,8 +380,14 @@ impl AutoTriage {
         team: &TeamResult,
         reason: EscalationReason,
         notify: &[String],
-    ) -> Option<Escalated> {
+    ) -> Escalation {
         let severity = escalated_severity(alert.severity);
+        let capped = !notify.is_empty()
+            && self
+                .cases
+                .escalations_paged_since(Utc::now() - chrono::TimeDelta::hours(1))
+                >= MAX_PAGES_PER_HOUR;
+        let notify: &[String] = if capped { &[] } else { notify };
         let comment = escalation_comment(alert, team, reason);
         let message = {
             let (alert, brief, team) = (alert.clone(), brief.clone(), team.clone());
@@ -369,6 +423,7 @@ impl AutoTriage {
                     "closed": result.as_ref().is_some_and(|c| c.closed),
                     "earlier": result.as_ref().is_some_and(|c| c.earlier),
                     "failed": result.is_none(),
+                    "page_limit": capped,
                     "confirmed_by": team.confirmed_by() }),
         );
         tracing::warn!(
@@ -377,15 +432,22 @@ impl AutoTriage {
             reason = ?reason,
             severity = ?severity,
             outcome = ?result,
+            page_limit = capped,
             "automatic AI triage escalated an alert"
         );
-        result
+        Escalation { result, capped }
     }
 
-    /// Tells the channels of every escalation still waiting, when its next
-    /// attempt is due. A channel that is not configured, an alert or case an
-    /// analyst closed, or a day without success, ends the attempts.
-    async fn deliver_pending(&self) {
+    /// Tells the channels of every escalation still waiting (or only
+    /// alert `only`'s), when its next attempt is due. Each channel's result
+    /// is saved as soon as it is known, so a restart does not send it
+    /// again, and the alert and case are checked before each send. A channel
+    /// that is not configured, an alert or case an analyst closed, or a day
+    /// without success, ends the attempts. One pass at a time.
+    pub async fn deliver_pending(&self, only: Option<&str>) {
+        let Ok(_held) = self.delivering.try_lock() else {
+            return;
+        };
         let me = self.clone();
         let pending =
             match tokio::task::spawn_blocking(move || me.cases.pending_escalations()).await {
@@ -396,63 +458,71 @@ impl AutoTriage {
                 }
             };
         let now = Utc::now();
-        for p in pending {
+        for p in pending
+            .into_iter()
+            .filter(|p| only.is_none_or(|id| p.alert_id == id))
+        {
             let r = &p.record;
-            let gave_up = if p.closed {
-                Some("the alert or its case was closed / 告警或其案件已結案")
-            } else if now - r.at > NOTIFY_FOR {
-                Some("not delivered within a day / 一天內未能送達")
-            } else if r.message.is_none() {
-                Some("no message / 沒有訊息")
-            } else {
-                None
-            };
-            if gave_up.is_none() && !due(r.attempts, r.last_attempt, now) {
+            if !p.closed && now - r.at <= NOTIFY_FOR && !due(r.attempts, r.last_attempt, now) {
                 continue;
             }
-            let mut results = Vec::new();
             for name in &r.pending {
-                let d = match (gave_up, self.channels.get(name), &r.message) {
-                    (Some(why), _, _) => Delivery::Dropped(why.into()),
-                    (None, None, _) => {
-                        tracing::warn!(channel = %name, "escalate_notify names a channel that is not configured");
-                        Delivery::Dropped("no such channel / 無此通道".into())
-                    }
-                    (None, Some(n), Some(m)) => {
-                        let d = soc_notify::deliver(n.as_ref(), m, &RetryPolicy::default()).await;
-                        if d.ok {
-                            Delivery::Delivered
-                        } else {
-                            tracing::warn!(alert = %p.alert_id, channel = %name, error = ?d.error,
-                                "automatic AI triage: telling a channel about an escalation failed; will try again");
-                            Delivery::Failed
+                let closed = {
+                    let me = self.clone();
+                    let id = p.alert_id.clone();
+                    tokio::task::spawn_blocking(move || me.cases.escalation_closed(&id))
+                        .await
+                        .unwrap_or(true)
+                };
+                let d = if closed {
+                    Delivery::Dropped(
+                        "the alert or its case was closed / 告警或其案件已結案".into(),
+                    )
+                } else if now - r.at > NOTIFY_FOR {
+                    Delivery::Dropped("not delivered within a day / 一天內未能送達".into())
+                } else {
+                    match (self.channels.get(name), &r.message) {
+                        (None, _) => {
+                            tracing::warn!(channel = %name, "escalate_notify names a channel that is not configured");
+                            Delivery::Dropped("no such channel / 無此通道".into())
+                        }
+                        (Some(_), None) => Delivery::Dropped("no message / 沒有訊息".into()),
+                        (Some(n), Some(m)) => {
+                            let d =
+                                soc_notify::deliver(n.as_ref(), m, &RetryPolicy::default()).await;
+                            if d.ok {
+                                Delivery::Delivered
+                            } else {
+                                tracing::warn!(alert = %p.alert_id, channel = %name, error = ?d.error,
+                                    "automatic AI triage: telling a channel about an escalation failed; will try again");
+                                Delivery::Failed
+                            }
                         }
                     }
-                    (None, Some(_), None) => Delivery::Dropped("no message / 沒有訊息".into()),
                 };
-                results.push((name.clone(), d));
-            }
-            self.audit.record(
-                "alert.escalate.notify",
-                Some(ACTOR),
-                json!({ "id": p.alert_id, "case": r.case_id, "attempt": r.attempts + 1,
-                        "results": results.iter().map(|(c, d)| json!({ "channel": c, "result": match d {
-                            Delivery::Delivered => "delivered".to_string(),
-                            Delivery::Failed => "failed".to_string(),
-                            Delivery::Dropped(why) => format!("dropped: {why}"),
-                        }})).collect::<Vec<_>>() }),
-            );
-            let me = self.clone();
-            let id = p.alert_id.clone();
-            match tokio::task::spawn_blocking(move || me.cases.record_deliveries(&id, &results))
-                .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => {
-                    tracing::warn!(alert = %p.alert_id, error = %e, "automatic AI triage: recording deliveries")
-                }
-                Err(e) => {
-                    tracing::warn!(alert = %p.alert_id, error = %e, "automatic AI triage: recording deliveries")
+                self.audit.record(
+                    "alert.escalate.notify",
+                    Some(ACTOR),
+                    json!({ "id": p.alert_id, "case": r.case_id, "channel": name,
+                            "result": match &d {
+                                Delivery::Delivered => "delivered".to_string(),
+                                Delivery::Failed => "failed".to_string(),
+                                Delivery::Dropped(why) => format!("dropped: {why}"),
+                            } }),
+                );
+                let me = self.clone();
+                let id = p.alert_id.clone();
+                let result = vec![(name.clone(), d)];
+                match tokio::task::spawn_blocking(move || me.cases.record_deliveries(&id, &result))
+                    .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        tracing::warn!(alert = %p.alert_id, error = %e, "automatic AI triage: recording a delivery")
+                    }
+                    Err(e) => {
+                        tracing::warn!(alert = %p.alert_id, error = %e, "automatic AI triage: recording a delivery")
+                    }
                 }
             }
         }
@@ -643,7 +713,7 @@ fn escalation_alert(
                 clean(&e.uid),
                 clean(&e.time),
                 clean(&e.source),
-                clean(&e.operation),
+                clean(&e.page_operation),
                 clean(&e.user),
                 clean(&e.ip),
                 clean(&e.host),

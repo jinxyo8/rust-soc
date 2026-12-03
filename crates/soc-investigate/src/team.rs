@@ -100,16 +100,17 @@ impl TeamResult {
             .collect()
     }
 
-    /// The stored events behind the escalation, as Rust read them: those
-    /// cited by findings that back it, the confirming investigators' first,
-    /// each event once.
+    /// The stored events behind the escalation, as Rust read them: the
+    /// subject's own and related events cited by findings that back it (not
+    /// an unrelated event cited beside them), the confirming investigators'
+    /// first, each event once.
     pub fn escalation_events(&self) -> Vec<(Specialist, EventFacts)> {
         let mut runs: Vec<&Investigation> = self.runs().collect();
         runs.sort_by_key(|i| !confirms(i));
         let mut out: Vec<(Specialist, EventFacts)> = Vec::new();
         for i in runs {
             for f in i.checked.iter().filter(|f| f.backs_escalation()) {
-                for id in &f.cites {
+                for id in &f.backing {
                     if out.iter().any(|(_, e)| &e.uid == id) {
                         continue;
                     }

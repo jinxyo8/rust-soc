@@ -99,9 +99,14 @@ pub fn citations(text: &str) -> Citations {
         for item in inner_start[..end].split(',') {
             let item = item.trim();
             let id = item.strip_prefix("evt:").unwrap_or(item).trim();
-            if !is_plain_id(id) || out.ids.len() >= MAX_CITES_PER_FINDING {
+            if !is_plain_id(id) {
                 out.malformed.push(cut(item));
-            } else if seen.insert(id) {
+            } else if seen.contains(id) {
+                // A repeat is harmless, even at the cap.
+            } else if out.ids.len() >= MAX_CITES_PER_FINDING {
+                out.malformed.push(cut(item));
+            } else {
+                seen.insert(id);
                 out.ids.push(id.to_string());
             }
         }
@@ -135,6 +140,11 @@ pub struct EventFacts {
     pub user: String,
     pub ip: String,
     pub host: String,
+    /// The operation for a notification: the API operation, else the HTTP
+    /// method and URL path. No query string (it can carry tokens, such as
+    /// a password-reset link) and no free message text.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub page_operation: String,
 }
 
 impl EventFacts {
@@ -193,6 +203,11 @@ pub struct CheckedFinding {
     /// address or host.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub related: bool,
+    /// The cited ids that are the subject's own events or related ones:
+    /// only these may go into an escalation. A finding that also cites an
+    /// unrelated event does not carry that event along.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backing: Vec<String>,
 }
 
 impl CheckedFinding {
@@ -262,13 +277,23 @@ pub async fn check(
             } else {
                 Support::Unverified
             };
-            let own = c.ids.iter().any(|id| subject.events.contains(id));
-            let related = c.ids.iter().any(|id| {
+            let is_related = |id: &String| {
                 !subject.events.contains(id)
                     && stored
                         .get(id)
                         .is_some_and(|f| f.entities().any(|e| subject.entities.contains(&e)))
-            });
+            };
+            let own = c.ids.iter().any(|id| subject.events.contains(id));
+            let related = c.ids.iter().any(is_related);
+            let backing = if support == Support::Verified {
+                c.ids
+                    .iter()
+                    .filter(|id| subject.events.contains(*id) || is_related(id))
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
             CheckedFinding {
                 text: text.clone(),
                 cites: c.ids,
@@ -276,6 +301,7 @@ pub async fn check(
                 failed,
                 own,
                 related,
+                backing,
             }
         })
         .collect();
@@ -290,13 +316,17 @@ pub async fn check(
 /// (sources that make stable ids, such as buckets and M365, use UUIDv5).
 fn v7_millis(id: &str) -> Option<i64> {
     let b = id.as_bytes();
-    if b.len() != 36 || [8, 13, 18, 23].iter().any(|i| b[*i] != b'-') || b[14] != b'7' {
+    // Hyphens exactly at 8, 13, 18 and 23, hex digits everywhere else: so
+    // the 12 digits sliced below are always there.
+    let shaped = b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        });
+    if !shaped || b[14] != b'7' {
         return None;
     }
     let hex: String = id.chars().filter(|c| *c != '-').collect();
-    if !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
     let ms = i64::from_str_radix(&hex[..12], 16).ok()?;
     // 2020 to a day from now: anything else is not an ingest time.
     let now = Utc::now().timestamp_millis();
@@ -405,7 +435,14 @@ fn facts(r: &[Value]) -> EventFacts {
         .map(|s| s.trim().to_string())
         .find(|s| !s.is_empty())
         .unwrap_or_default();
+    let path = |u: String| -> String { u.split(['?', '#']).next().unwrap_or_default().to_string() };
+    let page_operation = [text(3), format!("{} {}", text(4), path(text(5)))]
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .find(|s| !s.is_empty())
+        .unwrap_or_default();
     EventFacts {
+        page_operation: short(page_operation),
         uid: text(0),
         time,
         source: short(text(2)),
@@ -447,6 +484,12 @@ mod tests {
         let c = citations(&format!("[{}]", many.join(", ")));
         assert_eq!(c.ids.len(), MAX_CITES_PER_FINDING);
         assert_eq!(c.malformed.len(), 50 - MAX_CITES_PER_FINDING);
+        // Repeating a cited id at the cap is not an error.
+        let at_cap: Vec<String> = (0..MAX_CITES_PER_FINDING)
+            .map(|i| format!("evt:id{i}"))
+            .collect();
+        let c = citations(&format!("[{}] again [evt:id0]", at_cap.join(", ")));
+        assert!(c.malformed.is_empty() && c.ids.len() == MAX_CITES_PER_FINDING);
         // A huge finding of repeated citations is read in one pass.
         let big = "[evt:x] ".repeat(200_000);
         let started = std::time::Instant::now();
@@ -470,6 +513,12 @@ mod tests {
         let v5 = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, b"m365/1").to_string();
         assert_eq!(v7_millis(&v5), None);
         assert_eq!(v7_millis("not-a-uuid"), None);
+        // Hyphens where hex digits belong: refused, not a panic.
+        let hyphens = format!("{}7{}", "-".repeat(14), "-".repeat(21));
+        assert_eq!(hyphens.len(), 36);
+        assert_eq!(v7_millis(&hyphens), None);
+        assert_eq!(v7_millis("0190aaaa-0000-7000-8000-00000-000000"), None);
+        assert_eq!(v7_millis("0190aaaa-0000-7000-8000-00000000000é"), None);
     }
 
     #[test]
@@ -481,6 +530,7 @@ mod tests {
             failed: vec![],
             own,
             related,
+            backing: vec![],
         };
         assert!(!f(true, false, Support::Verified).backs_dismissal());
         assert!(f(true, false, Support::Verified).backs_escalation());
