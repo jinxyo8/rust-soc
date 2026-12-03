@@ -1,0 +1,31 @@
+title: Command Sends Data to a Notification or Webhook Service
+id: 078d2070-cb16-5855-a3fd-dd5929f6c3a2
+status: experimental
+description: A command on a server talked to a public notification, webhook or file drop service. Attackers use these to send stolen data out and to receive commands, because the traffic looks like normal HTTPS.
+author: rust-soc
+date: 2026-12-03
+tags:
+  - attack.exfiltration
+  - attack.t1567.004
+  - attack.command_and_control
+logsource:
+  product: linux
+  category: process_creation
+detection:
+  selection:
+    CommandLine|contains:
+      - ntfy.sh
+      - webhook.site
+      - pipedream.net
+      - requestbin
+      - interact.sh
+      - oast.
+      - transfer.sh
+      - pastebin.com
+      - hooks.slack.com
+      - discord.com/api/webhooks
+      - api.telegram.org
+  condition: selection
+falsepositives:
+  - Monitoring scripts that post alerts to these services
+level: high

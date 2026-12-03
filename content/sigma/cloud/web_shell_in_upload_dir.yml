@@ -1,0 +1,18 @@
+title: PHP File Run From an Upload Folder
+id: ac196a1e-6fa5-5dd7-87ee-6485618d20d5
+status: experimental
+description: A web request ran a PHP file inside a folder meant for uploaded files. Upload folders should only serve static files, so this is usually a web shell that an attacker uploaded.
+author: rust-soc
+date: 2026-12-03
+tags:
+  - attack.persistence
+  - attack.t1505.003
+logsource:
+  category: webserver
+detection:
+  selection:
+    c-uri|re: '(?i)/(uploads?|media/files|files|images?|attachments?|tmp)/[^?]*\.(php\d?|phtml|phar)(\?|$)'
+  condition: selection
+falsepositives:
+  - Applications that keep their own PHP code in a folder named like an upload folder
+level: high

@@ -1,0 +1,27 @@
+title: Command Changes SSH authorized_keys
+id: 548cb25a-8bce-5840-8536-bd1531345446
+status: experimental
+description: A command wrote to or copied an SSH authorized_keys file. Attackers add their own key to keep access.
+author: rust-soc
+date: 2026-12-03
+tags:
+  - attack.persistence
+  - attack.t1098.004
+logsource:
+  product: linux
+  category: process_creation
+detection:
+  keys:
+    CommandLine|contains: authorized_keys
+  write:
+    CommandLine|contains:
+      - '>'
+      - 'tee '
+      - 'cp '
+      - 'mv '
+      - 'chattr '
+      - 'sed -i'
+  condition: keys and write
+falsepositives:
+  - Administrators adding keys by hand or with configuration tools; ssh-copy-id
+level: high

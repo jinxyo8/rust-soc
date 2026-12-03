@@ -1,0 +1,19 @@
+title: pkexec Refused
+id: 38389b8c-2577-5d4d-873e-c21f7887052a
+status: experimental
+description: pkexec refused to run a command as another user. On a server this often means someone is probing for a way to root.
+author: rust-soc
+date: 2026-12-03
+tags:
+  - attack.privilege_escalation
+  - attack.t1548
+logsource:
+  product: linux
+  service: auth
+detection:
+  keywords:
+    - 'Error executing command as another user: Not authorized'
+  condition: keywords
+falsepositives:
+  - A desktop user cancelling an authentication prompt
+level: medium

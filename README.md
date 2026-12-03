@@ -154,7 +154,7 @@ curl -H "Authorization: Bearer $SOC_API_TOKEN" -H 'content-type: application/jso
 
 ### Detections (Sigma)
 
-[Sigma](https://sigmahq.io) rules run as alert rules. rust-soc ships two content packs, tagged with MITRE ATT&CK and on by default: cloud (`content/sigma/cloud`, 18 rules for AWS CloudTrail, GCP audit, Microsoft 365 and web access logs, including text written to instruct an AI in web requests) and Linux (`content/sigma/linux`, 5 rules on syslog auth messages: root SSH logins, new local users, users added to sudo/wheel/admin, sudo refusals, and sudo commands naming /etc/shadow). Add your own folders under `[detections]`:
+[Sigma](https://sigmahq.io) rules run as alert rules. rust-soc ships two content packs, tagged with MITRE ATT&CK and on by default: cloud (`content/sigma/cloud`, 19 rules for AWS CloudTrail, GCP audit, Microsoft 365 and web access logs, including text written to instruct an AI in web requests and PHP files run from upload folders) and Linux (`content/sigma/linux`, 10 rules: on syslog auth messages, root SSH logins, new local users, users added to sudo/wheel/admin, sudo and pkexec refusals, and sudo commands naming /etc/shadow; on commands from auditd, a web server account starting a shell, commands that change SSH authorized_keys, search for SUID programs, and send data to ntfy.sh, webhook.site and similar services). Add your own folders under `[detections]`:
 
 ```toml
 [detections]
@@ -495,7 +495,7 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 ### 检测规则（Sigma）
 
-[Sigma](https://sigmahq.io) 规则作为告警规则运行。rust-soc 内置两个规则包，均标注 MITRE ATT&CK 并默认启用：云安全（`content/sigma/cloud`，18 条规则，覆盖 AWS CloudTrail、GCP 审计日志、Microsoft 365 和 Web 访问日志，包括 Web 请求中试图向 AI 下达指令的文字）和 Linux（`content/sigma/linux`，5 条基于 syslog 认证消息的规则：root 通过 SSH 登录、新建本地用户、用户被加入 sudo/wheel/admin 组、sudo 拒绝，以及在 sudo 命令中出现 /etc/shadow）。可在 `[detections]` 中添加自己的规则目录（配置示例见英文部分）。
+[Sigma](https://sigmahq.io) 规则作为告警规则运行。rust-soc 内置两个规则包，均标注 MITRE ATT&CK 并默认启用：云安全（`content/sigma/cloud`，19 条规则，覆盖 AWS CloudTrail、GCP 审计日志、Microsoft 365 和 Web 访问日志，包括 Web 请求中试图向 AI 下达指令的文字，以及從上傳資料夾執行 PHP 檔）和 Linux（`content/sigma/linux`，10 條規則：基於 syslog 認證訊息的有 root 透過 SSH 登入、新建本機使用者、使用者被加入 sudo/wheel/admin 群組、sudo 與 pkexec 拒絕，以及 sudo 指令中出現 /etc/shadow；基於 auditd 指令記錄的有網站伺服器帳號啟動 shell、修改 SSH authorized_keys 的指令、搜尋 SUID 程式，以及把資料送到 ntfy.sh、webhook.site 等服務）。可在 `[detections]` 中添加自己的规则目录（配置示例见英文部分）。
 
 每次启动时，规则与文件保持一致：新增的添加、修改的更新、删除的移除。它们出现在 `GET /api/v1/alerts/rules` 中，带有 `origin`（如 `sigma:bundled/aws_root_account_usage.yml`）；通过 API 只能启用或停用，不能修改或删除，需要改动时请修改文件。健康检查页面会列出无法使用的文件及原因。
 
