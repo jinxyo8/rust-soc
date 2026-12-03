@@ -35,6 +35,9 @@ pub struct Config {
     /// Decoys (honeytokens): any event naming one alerts.
     #[serde(default)]
     pub decoys: crate::decoys::DecoysConfig,
+    /// AI threat hunts (`[[hunting.hunts]]`); leads go to the alert queue.
+    #[serde(default)]
+    pub hunting: soc_api::hunting::HuntingConfig,
     /// Alert channels (`[[notify]]`); rules refer to them by name.
     #[serde(default)]
     pub notify: Vec<soc_notify::ChannelConfig>,

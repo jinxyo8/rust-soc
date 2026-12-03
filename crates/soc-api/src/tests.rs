@@ -134,22 +134,44 @@ async fn fixture_with(
             soc_secrets::SecretStore::in_memory(Arc::new(soc_secrets::Cipher::from_key([3; 32]))),
         ),
     };
+    let ai = ai_runtime.unwrap_or_else(|| {
+        settings::AiRuntime::fixed(
+            Some(Arc::new(AskMode::new(
+                Arc::new(FixedLlm),
+                Arc::new(NoAudit),
+                AskOptions::default(),
+            ))),
+            Some(Arc::new(soc_investigate::Investigator::new(
+                Arc::new(AgentLlm),
+                Arc::new(NoAudit),
+                Default::default(),
+            ))),
+        )
+    });
+    let hunter = hunting::Hunter::new(
+        {
+            let ai = ai.clone();
+            move || ai.investigator()
+        },
+        hunting::HuntingConfig {
+            hunts: vec![hunting::Hunt {
+                name: "ssh keys".into(),
+                hypothesis: "Someone added an SSH key for root.".into(),
+                every_hours: 0,
+                lookback_hours: 24,
+                severity: soc_notify::Severity::Low,
+            }],
+            ..Default::default()
+        },
+        cases.clone(),
+        history.clone(),
+        engine.clone(),
+        AuditLog::disabled(),
+        None,
+    );
     let state = AppState {
         engine,
-        ai: ai_runtime.unwrap_or_else(|| {
-            settings::AiRuntime::fixed(
-                Some(Arc::new(AskMode::new(
-                    Arc::new(FixedLlm),
-                    Arc::new(NoAudit),
-                    AskOptions::default(),
-                ))),
-                Some(Arc::new(soc_investigate::Investigator::new(
-                    Arc::new(AgentLlm),
-                    Arc::new(NoAudit),
-                    Default::default(),
-                ))),
-            )
-        }),
+        ai,
         http_sources: receivers,
         saved: SavedSearches::in_memory(),
         alerts,
@@ -162,6 +184,7 @@ async fn fixture_with(
         auth: auth.clone(),
         cookie_secure: false,
         secrets,
+        hunter,
     };
     Fixture {
         app: router(state),
@@ -2261,6 +2284,7 @@ struct Triage {
     history: soc_detect::AlertHistory,
     cases: soc_cases::CaseService,
     agent: Arc<soc_investigate::Investigator>,
+    engine: QueryEngine,
     /// Severity investigated automatically; `None` is off.
     level: Arc<std::sync::Mutex<Option<(soc_notify::Severity, usize)>>>,
     /// The one stored event.
@@ -2326,7 +2350,7 @@ async fn triage_fixture_with(
         },
         cases.clone(),
         history.clone(),
-        engine,
+        engine.clone(),
         AuditLog::disabled(),
         channels,
     );
@@ -2335,6 +2359,7 @@ async fn triage_fixture_with(
         history,
         cases,
         agent,
+        engine,
         level,
         event_uid,
         _dir: dir,
@@ -3034,4 +3059,193 @@ async fn escalations_stop_paging_past_the_hourly_limit() {
         "{}",
         notes[0].text
     );
+}
+
+/// A hunter that searches once, then reports a true positive citing `cite`
+/// (empty: the first uid it was shown).
+#[derive(Default)]
+struct HuntingLlm {
+    cite: std::sync::Mutex<String>,
+    prompts: std::sync::Mutex<Vec<Prompt>>,
+}
+
+#[async_trait]
+impl LlmProvider for HuntingLlm {
+    fn name(&self) -> String {
+        "hunting".into()
+    }
+    fn is_external(&self) -> bool {
+        false
+    }
+    async fn complete(&self, p: Prompt) -> soc_ai::Result<String> {
+        self.prompts.lock().unwrap().push(p.clone());
+        let asked = p
+            .messages
+            .iter()
+            .filter(|m| m.role == soc_ai::Role::Assistant)
+            .count();
+        if asked == 0 {
+            return Ok(
+                "{\"action\": \"query\", \"reason\": \"root activity\", \"pipe\": \"user=root\"}"
+                    .into(),
+            );
+        }
+        let mut uid = self.cite.lock().unwrap().clone();
+        if uid.is_empty() {
+            let seen = &p.messages.last().unwrap().content;
+            uid = seen
+                .split(|c: char| !(c.is_ascii_hexdigit() || c == '-'))
+                .find(|w| w.len() == 36 && w.matches('-').count() == 4)
+                .unwrap_or_default()
+                .to_string();
+        }
+        Ok(format!(
+            "{{\"action\": \"finish\", \"summary\": \"Root wrote a key.\", \"verdict\": \"true_positive\", \
+             \"confidence\": \"medium\", \"findings\": [\"Root activity [evt:{uid}]\"]}}"
+        ))
+    }
+}
+
+fn hunt_config(every_hours: u64) -> hunting::HuntingConfig {
+    hunting::HuntingConfig {
+        per_hour: 10,
+        steps: Some(3),
+        hunts: vec![hunting::Hunt {
+            name: "root keys".into(),
+            hypothesis: "Someone added an SSH key for root.".into(),
+            every_hours,
+            lookback_hours: 24,
+            severity: soc_notify::Severity::Medium,
+        }],
+    }
+}
+
+#[tokio::test]
+async fn a_hunt_files_a_lead_of_stored_facts_once_per_event() {
+    let llm = Arc::new(HuntingLlm::default());
+    let t = triage_fixture_with(None, llm.clone(), None, Channels::default()).await;
+    let agent = t.agent.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hunts.json");
+    let hunter = hunting::Hunter::new(
+        move || Some(agent.clone()),
+        hunt_config(24),
+        t.cases.clone(),
+        t.history.clone(),
+        t.engine.clone(),
+        AuditLog::disabled(),
+        Some(path.clone()),
+    );
+    let stop = tokio_util::sync::CancellationToken::new();
+    assert!(hunter.tick(&stop).await, "never run, so due");
+    // The hypothesis is the task, outside the data markers.
+    let first = llm.prompts.lock().unwrap()[0].clone();
+    assert!(first.messages[0].content.contains("SOC threat hunter"));
+    assert!(first.messages[1].content.starts_with("Hunt for this"));
+    assert!(
+        first.messages[1]
+            .content
+            .contains("Someone added an SSH key for root.")
+    );
+    let leads = t.history.recent(10, Some("hunt:root keys")).unwrap();
+    assert_eq!(leads.len(), 1);
+    let a = &leads[0].alert;
+    assert_eq!(a.severity, soc_notify::Severity::Medium);
+    assert!(a.rule_name.starts_with("AI hunt lead"));
+    assert_eq!(a.columns.last().unwrap(), "uid");
+    assert_eq!(a.rows.len(), 1);
+    assert_eq!(a.rows[0][6], json!(t.event_uid));
+    assert_eq!(a.rows[0][3], json!("root"));
+    // No model text in the alert itself; the report is a note.
+    assert!(
+        !serde_json::to_string(a)
+            .unwrap()
+            .contains("Root wrote a key")
+    );
+    let item = t.cases.alert(&a.id).unwrap();
+    assert_eq!(item.triage.notes.len(), 1);
+    assert!(soc_investigate::is_model_text(&item.triage.notes[0].text));
+    // Not due again for a day; the last run is kept across a restart.
+    assert!(!hunter.tick(&stop).await);
+    let run = hunter.last_run("root keys").unwrap();
+    assert_eq!(run.lead.as_deref(), Some(a.id.as_str()));
+    let agent = t.agent.clone();
+    let again = hunting::Hunter::new(
+        move || Some(agent.clone()),
+        hunt_config(24),
+        t.cases.clone(),
+        t.history.clone(),
+        t.engine.clone(),
+        AuditLog::disabled(),
+        Some(path),
+    );
+    assert_eq!(again.last_run("root keys"), Some(run));
+    // Run again by hand: the same event is not filed twice.
+    let hunt = hunt_config(24).hunts.remove(0);
+    let (inv, run) = again.hunt(&t.agent, &hunt, "ann").await;
+    assert_eq!(inv.verdict, soc_investigate::Verdict::TruePositive);
+    assert_eq!(run.lead, None);
+    assert_eq!(
+        t.history.recent(10, Some("hunt:root keys")).unwrap().len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_hunt_without_verified_citations_files_nothing() {
+    let llm = Arc::new(HuntingLlm::default());
+    *llm.cite.lock().unwrap() = "0190aaaa-0000-7000-8000-000000000000".into();
+    let t = triage_fixture_with(None, llm.clone(), None, Channels::default()).await;
+    let agent = t.agent.clone();
+    let hunter = hunting::Hunter::new(
+        move || Some(agent.clone()),
+        hunt_config(24),
+        t.cases.clone(),
+        t.history.clone(),
+        t.engine.clone(),
+        AuditLog::disabled(),
+        None,
+    );
+    let hunt = hunt_config(24).hunts.remove(0);
+    let (inv, run) = hunter.hunt(&t.agent, &hunt, "ann").await;
+    assert_eq!(inv.verdict, soc_investigate::Verdict::TruePositive);
+    assert_eq!(run.lead, None);
+    assert!(t.history.recent(10, None).unwrap().is_empty());
+}
+
+#[test]
+fn hunts_are_checked() {
+    let mut cfg = hunt_config(24);
+    assert!(cfg.check(24 * 30).is_ok());
+    cfg.hunts[0].severity = soc_notify::Severity::High;
+    assert!(cfg.check(24 * 30).unwrap_err().contains("at most medium"));
+    let mut cfg = hunt_config(24);
+    cfg.hunts[0].lookback_hours = 24 * 31;
+    assert!(cfg.check(24 * 30).unwrap_err().contains("lookback_hours"));
+    let mut cfg = hunt_config(24);
+    cfg.hunts.push(cfg.hunts[0].clone());
+    assert!(cfg.check(24 * 30).unwrap_err().contains("two hunts"));
+}
+
+#[tokio::test]
+async fn analysts_list_and_run_hunts() {
+    let f = fixture(None).await;
+    let (status, body) = call(&f.app, Method::GET, "/api/v1/hunts", None, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body[0]["hunt"]["name"], "ssh keys");
+    assert_eq!(body[0]["last_run"], Value::Null);
+    let (status, body) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/hunts/ssh%20keys/run",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["run"]["by"].is_string(), "{body}");
+    let (status, _) = call(&f.app, Method::POST, "/api/v1/hunts/nope/run", None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, body) = call(&f.app, Method::GET, "/api/v1/hunts", None, None).await;
+    assert!(body[0]["last_run"]["at"].is_string(), "{body}");
 }

@@ -174,6 +174,9 @@ pub enum Specialist {
     /// Follows a user or session: login, MFA, session, authorization, and
     /// the business operation that completed (or did not).
     Identity,
+    /// Hunts for what a hypothesis written by the SOC's staff describes,
+    /// with no alert to start from.
+    Hunter,
 }
 
 impl Specialist {
@@ -181,6 +184,7 @@ impl Specialist {
         match self {
             Specialist::Main => "main investigator / 主調查",
             Specialist::Identity => "identity and business investigator / 身份與業務調查",
+            Specialist::Hunter => "threat hunter / 威脅狩獵",
         }
     }
 }
@@ -605,6 +609,15 @@ impl Investigator {
                  If you cannot resolve the chain, the verdict is unknown: do not guess.",
                 "",
             ),
+            Specialist::Hunter => (
+                "You are a SOC threat hunter. No alert has fired: the SOC's staff give you a hypothesis, \
+                 an activity that may be going on unnoticed, and a time range. Search the log store for events that show it. \
+                 The verdict means: true_positive, you found events that show the activity (cite each one); \
+                 benign, you searched well and the logs show none of it; unknown, the logs cannot tell. \
+                 An empty result shows only what you searched, never that something did not happen. \
+                 Your report is a lead for an analyst, not a decision: report only what the events show.",
+                "",
+            ),
         };
         format!(
             "{role}\n\
@@ -701,10 +714,16 @@ impl Investigator {
                 },
                 Message {
                     role: Role::User,
-                    content: format!(
-                        "Investigate the subject described in this data.\n\n{}",
-                        fence.wrap(&sent_brief)
-                    ),
+                    content: if specialist == Specialist::Hunter {
+                        // The hypothesis comes from the SOC's own staff,
+                        // not from logs: it is the task, outside the data.
+                        format!("Hunt for this, as the SOC's staff wrote it:\n\n{sent_brief}")
+                    } else {
+                        format!(
+                            "Investigate the subject described in this data.\n\n{}",
+                            fence.wrap(&sent_brief)
+                        )
+                    },
                 },
             ],
             temperature: 0.0,

@@ -38,6 +38,7 @@ pub mod autotriage;
 pub mod cases;
 pub mod dashboards;
 pub mod discover;
+pub mod hunting;
 pub mod responses;
 pub mod saved;
 pub mod secrets;
@@ -87,6 +88,8 @@ pub struct AppState {
     pub cookie_secure: bool,
     /// Encrypted secret store (admin API; values are never returned).
     pub secrets: soc_secrets::SecretStore,
+    /// AI threat hunts and their last runs.
+    pub hunter: hunting::Hunter,
 }
 
 /// API errors as `{ "error": "..." }` with a fitting status.
@@ -129,6 +132,7 @@ pub fn router(state: AppState) -> Router {
         .merge(cases::read_routes())
         .merge(dashboards::read_routes())
         .merge(discover::routes())
+        .merge(hunting::read_routes())
         .merge(responses::read_routes())
         .route_layer(role(Role::Viewer));
     let analyst = Router::new()
@@ -138,6 +142,7 @@ pub fn router(state: AppState) -> Router {
         .merge(alerts::write_routes())
         .merge(cases::write_routes())
         .merge(dashboards::write_routes())
+        .merge(hunting::write_routes())
         .merge(responses::write_routes())
         .route_layer(role(Role::Analyst));
     let admin = auth::admin_routes()

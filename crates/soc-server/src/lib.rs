@@ -532,7 +532,31 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
             shutdown.clone(),
         ));
     }
+    cfg.hunting
+        .check(cfg.query.max_range_days * 24)
+        .map_err(anyhow::Error::msg)
+        .context("checking [hunting]")?;
+    let hunter = soc_api::hunting::Hunter::new(
+        {
+            let ai = ai.clone();
+            move || ai.investigator()
+        },
+        cfg.hunting.clone(),
+        cases.clone(),
+        alerts.history().clone(),
+        engine.clone(),
+        audit.clone(),
+        Some(cfg.data_dir.join("hunts.json")),
+    );
+    if cfg.alerts.enabled {
+        tasks.spawn(
+            hunter
+                .clone()
+                .run(Duration::from_secs(60), shutdown.clone()),
+        );
+    }
     let state = AppState {
+        hunter,
         engine,
         ai,
         http_sources: registry.http_receivers(),
