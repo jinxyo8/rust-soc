@@ -26,6 +26,9 @@ pub struct Config {
     pub sources: Vec<SourceConfig>,
     #[serde(default)]
     pub alerts: AlertsConfig,
+    /// Automatic grouping of related alerts into cases.
+    #[serde(default)]
+    pub cases: CasesConfig,
     /// Sigma detections, run as alert rules.
     #[serde(default)]
     pub detections: DetectionsConfig,
@@ -226,6 +229,39 @@ impl Default for AlertsConfig {
             max_catch_up_hours: default_catch_up(),
         }
     }
+}
+
+/// Automatic cases (`[cases]`): alerts about the same host, session, user
+/// or source within `group_window_mins` go into one case.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CasesConfig {
+    #[serde(default = "yes")]
+    pub auto_group: bool,
+    #[serde(default = "default_group_window")]
+    pub group_window_mins: u64,
+    /// A case with alerts from this many different rules is raised one
+    /// severity level (0 = never).
+    #[serde(default = "default_escalate_rules")]
+    pub escalate_after_rules: usize,
+}
+
+impl Default for CasesConfig {
+    fn default() -> Self {
+        Self {
+            auto_group: true,
+            group_window_mins: default_group_window(),
+            escalate_after_rules: default_escalate_rules(),
+        }
+    }
+}
+
+fn default_group_window() -> u64 {
+    60
+}
+
+fn default_escalate_rules() -> usize {
+    3
 }
 
 /// Sigma rules run as alert rules (`[detections]`). Rules from these files

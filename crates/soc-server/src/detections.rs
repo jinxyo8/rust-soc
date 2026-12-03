@@ -17,8 +17,8 @@ use crate::config::DetectionsConfig;
 pub const ORIGIN_PREFIX: &str = "sigma:";
 
 /// Columns a detection returns; enough to triage without opening the event.
-const COLUMNS: &str = "time, source_type, severity_id, actor_user_name, src_endpoint_ip, \
-                       api_operation, http_request_url, message";
+const COLUMNS: &str = "time, source_type, severity_id, device_hostname, actor_user_name, \
+                       src_endpoint_ip, api_operation, http_request_url, message, uid";
 
 /// The alert SQL for a translated Sigma condition. The `time` bound lets the
 /// store skip old partitions; the window bounds make each run see new events

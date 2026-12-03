@@ -571,6 +571,16 @@ fn audit_records_of_one_event_go_on_one_line() {
     assert!(g[1].starts_with("node=web01 type=EXECVE"));
     assert!(g[2].starts_with("node=b type=EXECVE"), "{}", g[2]);
     assert_eq!(g[3], "not an audit line");
+
+    // A record forwarded through syslog names its host in the header; a
+    // node= in front of the header would make the line unreadable.
+    let wrapped = l(
+        "<85>1 2026-12-02T03:02:03Z web02 audisp-syslog - - - type=EXECVE msg=audit(1796180523.101:9913): argc=1 a0=\"id\"",
+    );
+    assert_eq!(
+        group_audit(std::slice::from_ref(&wrapped), Some("web01")),
+        vec![wrapped]
+    );
 }
 
 #[test]

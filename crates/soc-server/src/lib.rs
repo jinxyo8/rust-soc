@@ -464,6 +464,23 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
             shutdown.clone(),
         ));
     }
+    // Related alerts into cases.
+    if cfg.alerts.enabled && cfg.cases.auto_group {
+        let grouper = soc_cases::grouping::Grouper::new(
+            cases.clone(),
+            alerts.history().clone(),
+            soc_cases::grouping::GroupOptions {
+                window: chrono::TimeDelta::minutes(
+                    cfg.cases.group_window_mins.clamp(1, 7 * 24 * 60) as i64,
+                ),
+                escalate_after_rules: cfg.cases.escalate_after_rules,
+            },
+        );
+        tasks.spawn(grouper.run(
+            Duration::from_secs(cfg.alerts.tick_secs.max(1)),
+            shutdown.clone(),
+        ));
+    }
     // Automatic AI triage; it does nothing until `auto_investigate` is set,
     // and follows the AI settings as they change on the web.
     if cfg.alerts.enabled {

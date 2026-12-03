@@ -39,11 +39,12 @@ token_env = "SOC_AUTH_TOKEN"
 # 伺服器端的數據源使用 parser = "auditd"。讓代理能讀取記錄：在
 # /etc/audit/auditd.conf 設定 log_group = adm，然後重新啟動 auditd。
 # auditd writes the host (node=) only with name_format set in auditd.conf
-# (default NONE), so the agent adds this machine's host name to records
-# that have none. Set host to override it (top level, before [[inputs]]).
+# (default NONE), so the agent adds this machine's host name to bare records
+# (lines that start with type=). Set host to override it (top level, before
+# [[inputs]]).
 # auditd 只有在 auditd.conf 設定 name_format 時才寫入主機（node=，預設為 NONE），
-# 因此代理會在沒有主機的記錄前加上本機名稱。可在最上層（[[inputs]] 之前）
-# 設定 host 覆寫。
+# 因此代理會在原始記錄（以 type= 開頭的行）前加上本機名稱。可在最上層
+# （[[inputs]] 之前）設定 host 覆寫。
 # host = "web01"
 # [[inputs]]
 # source = "audit"

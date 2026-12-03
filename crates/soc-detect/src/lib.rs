@@ -622,7 +622,8 @@ impl AlertService {
             if output.result.truncated {
                 tracing::warn!(rule = %rule.name, "correlation input was cut at the row limit; the oldest events were left out, so groups that need them may be missed");
             }
-            let skipped = ungrouped(plan, &output.result.rows);
+            // Only this window's events, so one such event is reported once.
+            let skipped = ungrouped(plan, &output.result.rows, uses_window.then_some(from));
             if skipped > 0 {
                 tracing::warn!(
                     rule = %rule.name,

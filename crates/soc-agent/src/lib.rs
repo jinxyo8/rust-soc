@@ -139,14 +139,17 @@ fn audit_stamp(line: &str) -> Option<(&str, &str)> {
 /// Joins consecutive audit records of the same event into one line.
 /// auditd writes an event's records together, so they arrive in a row; an
 /// event cut by a batch boundary is sent as two parts, and the server makes
-/// an event of each. Records without `node=` get `node=<host>` when `host`
-/// is given, so the server knows the machine.
+/// an event of each. Bare records (starting with `type=`, as auditd writes
+/// them with its default `name_format = NONE`) get `node=<host>` when `host`
+/// is given, so the server knows the machine. Records that name a node, and
+/// records wrapped in a syslog header (which names the host), are sent as
+/// they are.
 pub fn group_audit(lines: &[String], host: Option<&str>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut last: Option<(String, String)> = None;
     for line in lines {
         let line = match host {
-            Some(h) if !line.starts_with("node=") && audit_stamp(line).is_some() => {
+            Some(h) if line.starts_with("type=") && audit_stamp(line).is_some() => {
                 format!("node={h} {line}")
             }
             _ => line.clone(),
