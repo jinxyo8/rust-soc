@@ -319,14 +319,14 @@ impl Ctx<'_> {
                     .iter()
                     .map(|i| self.field_map(i.as_mapping().expect("checked")))
                     .collect::<Result<Vec<_>>>()?;
-                Ok(format!("({})", parts.join(" OR ")))
+                Ok(balanced(&parts, " OR "))
             }
             Yaml::Sequence(items) => {
                 let parts = items
                     .iter()
                     .map(|v| self.keyword(v))
                     .collect::<Result<Vec<_>>>()?;
-                Ok(format!("({})", parts.join(" OR ")))
+                Ok(balanced(&parts, " OR "))
             }
             Yaml::String(_) | Yaml::Number(_) => self.keyword(body),
             _ => Err(SigmaError::Parse(format!(
@@ -356,7 +356,7 @@ impl Ctx<'_> {
                 .ok_or_else(|| SigmaError::Parse("field names must be strings".into()))?;
             parts.push(self.field_match(key, v)?);
         }
-        Ok(format!("({})", parts.join(" AND ")))
+        Ok(balanced(&parts, " AND "))
     }
 
     fn field_match(&self, key: &str, v: &Yaml) -> Result<String> {
@@ -436,7 +436,7 @@ impl Ctx<'_> {
         Ok(if parts.len() == 1 {
             parts[0].clone()
         } else {
-            format!("({})", parts.join(join))
+            balanced(&parts, join)
         })
     }
 }
@@ -510,11 +510,29 @@ fn like_pattern(s: &str, op: Op) -> String {
     out
 }
 
+/// Parentheses and `not`s nested deeper than this in a condition are
+/// refused: the parser recurses on them.
+const MAX_CONDITION_NESTING: usize = 64;
+
+/// `(a OR b OR c)`, with a long list nested in balanced halves: a value
+/// list of hundreds (common in community rules) would otherwise be one long
+/// chain, which the query engine refuses because its planner recurses on it.
+fn balanced(parts: &[String], sep: &str) -> String {
+    if parts.len() <= 8 {
+        format!("({})", parts.join(sep))
+    } else {
+        let (a, b) = parts.split_at(parts.len() / 2);
+        format!("({}{sep}{})", balanced(a, sep), balanced(b, sep))
+    }
+}
+
 /// The condition expression.
 struct Condition<'a> {
     tokens: Vec<String>,
     pos: usize,
     selections: &'a BTreeMap<String, String>,
+    /// Parentheses and `not`s open around the current position.
+    depth: usize,
 }
 
 impl<'a> Condition<'a> {
@@ -534,6 +552,7 @@ impl<'a> Condition<'a> {
             tokens,
             pos: 0,
             selections,
+            depth: 0,
         };
         let e = p.or()?;
         if p.pos != p.tokens.len() {
@@ -555,6 +574,17 @@ impl<'a> Condition<'a> {
         t
     }
 
+    /// One level deeper, unless that is too deep.
+    fn nest(&mut self) -> Result<()> {
+        self.depth += 1;
+        if self.depth > MAX_CONDITION_NESTING {
+            return Err(SigmaError::Parse(format!(
+                "the condition nests parentheses or not more than {MAX_CONDITION_NESTING} deep"
+            )));
+        }
+        Ok(())
+    }
+
     fn or(&mut self) -> Result<String> {
         let mut parts = vec![self.and()?];
         while self.peek().as_deref() == Some("or") {
@@ -564,7 +594,7 @@ impl<'a> Condition<'a> {
         Ok(if parts.len() == 1 {
             parts.remove(0)
         } else {
-            format!("({})", parts.join(" OR "))
+            balanced(&parts, " OR ")
         })
     }
 
@@ -577,7 +607,7 @@ impl<'a> Condition<'a> {
         Ok(if parts.len() == 1 {
             parts.remove(0)
         } else {
-            format!("({})", parts.join(" AND "))
+            balanced(&parts, " AND ")
         })
     }
 
@@ -585,7 +615,10 @@ impl<'a> Condition<'a> {
         if self.peek().as_deref() == Some("not") {
             self.pos += 1;
             // NULL comparisons count as "no match", as Sigma means.
-            return Ok(format!("NOT COALESCE({}, FALSE)", self.not()?));
+            self.nest()?;
+            let inner = self.not()?;
+            self.depth -= 1;
+            return Ok(format!("NOT COALESCE({inner}, FALSE)"));
         }
         self.atom()
     }
@@ -596,10 +629,12 @@ impl<'a> Condition<'a> {
             .ok_or_else(|| SigmaError::Parse("condition ends too early".into()))?;
         let lower = t.to_lowercase();
         if t == "(" {
+            self.nest()?;
             let e = self.or()?;
             if self.next().as_deref() != Some(")") {
                 return Err(SigmaError::Parse("missing ) in condition".into()));
             }
+            self.depth -= 1;
             return Ok(e);
         }
         if lower == "1" || lower == "all" {
@@ -625,7 +660,7 @@ impl<'a> Condition<'a> {
             }
             let parts: Vec<String> = names.iter().map(|n| self.selections[*n].clone()).collect();
             let join = if lower == "all" { " AND " } else { " OR " };
-            return Ok(format!("({})", parts.join(join)));
+            return Ok(balanced(&parts, join));
         }
         if lower.chars().all(|c| c.is_ascii_digit()) {
             return Err(SigmaError::Unsupported(format!(

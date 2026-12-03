@@ -330,6 +330,35 @@ mod grouping_tests {
     }
 
     #[test]
+    fn later_alerts_join_the_case_an_escalation_opened() {
+        let h = AlertHistory::in_memory();
+        let s = CaseService::in_memory(h.clone());
+        let mut g = Grouper::new(s.clone(), h.clone(), GroupOptions::default());
+        let cols = ["device_hostname"];
+        h.append(&on("a1", "r1", Severity::Medium, &cols, &["web01"]))
+            .unwrap();
+        assert_eq!(g.tick().unwrap(), vec![Grouped::Alone]);
+        let e = s
+            .escalate("a1", Severity::High, "x", "AI triage", &[], |_| {
+                alert("p", Severity::High).alert
+            })
+            .unwrap();
+        let id = e.case_id.unwrap();
+        h.append(&on("a2", "r2", Severity::Medium, &cols, &["WEB01"]))
+            .unwrap();
+        h.append(&on("a3", "r3", Severity::Medium, &cols, &["web01"]))
+            .unwrap();
+        let out = g.tick().unwrap();
+        assert!(
+            matches!(&out[1], Grouped::Joined { case_id, .. } if *case_id == id),
+            "{out:?}"
+        );
+        let c = s.case(&id).unwrap();
+        assert_eq!(c.alerts.len(), 2);
+        assert_eq!(c.severity, Severity::High, "not lowered");
+    }
+
+    #[test]
     fn related_alerts_become_one_case_that_escalates() {
         let h = AlertHistory::in_memory();
         let s = CaseService::in_memory(h.clone());
@@ -457,4 +486,214 @@ mod grouping_tests {
         let mut g = Grouper::new(s, h, GroupOptions::default());
         assert_eq!(g.tick().unwrap(), vec![Grouped::Skipped, Grouped::Skipped]);
     }
+}
+
+/// The notification an escalation records, naming its case.
+fn page(case_id: &str) -> Alert {
+    let mut a = alert("page", Severity::High).alert;
+    a.description = Some(format!("case {case_id}"));
+    a
+}
+
+#[test]
+fn escalation_opens_or_raises_a_case_once_and_never_lowers_or_reopens() {
+    use crate::escalation::Delivery;
+    let s = service();
+    let chans = vec!["oncall".to_string(), "oncall".into(), "mail".into()];
+    // a2 (low) is in no case: a new one at high, the alert stays new.
+    let mut a2 = alert("a2", Severity::Low);
+    a2.alert.columns = vec!["actor_user_name".into()];
+    a2.alert.rows = vec![vec![serde_json::json!("root")]];
+    let h = AlertHistory::in_memory();
+    h.append(&a2).unwrap();
+    h.append(&alert("a1", Severity::Medium)).unwrap();
+    h.append(&alert("a3", Severity::Low)).unwrap();
+    let s2 = CaseService::in_memory(h);
+    let e = s2
+        .escalate(
+            "a2",
+            Severity::High,
+            "AI triage: true positive [evt:u-1]",
+            "AI triage",
+            &chans,
+            page,
+        )
+        .unwrap();
+    assert!(e.opened && e.raised && !e.closed && !e.earlier);
+    let id = e.case_id.clone().unwrap();
+    let case = s2.case(&id).unwrap();
+    assert_eq!(case.severity, Severity::High);
+    assert_eq!(case.alerts.len(), 1);
+    assert!(case.title.contains("Rule a2"));
+    assert_eq!(case.entities, vec!["user:root"], "grouping can find it");
+    assert!(matches!(
+        &case.timeline.last().unwrap().event,
+        CaseEvent::Comment { text } if text.contains("evt:u-1")
+    ));
+    let item = s2.alert("a2").unwrap();
+    assert_eq!(item.triage.status, AlertStatus::New);
+    // The record holds the message and the channels, once each.
+    let r = item.triage.escalation.clone().unwrap();
+    assert_eq!(r.case_id, id);
+    assert_eq!(r.pending, vec!["oncall", "mail"]);
+    assert_eq!(
+        r.message.as_ref().unwrap().description.as_deref(),
+        Some(format!("case {id}").as_str())
+    );
+
+    // A second escalation changes nothing: no second comment, no new page.
+    let before = s2.case(&id).unwrap();
+    let again = s2
+        .escalate("a2", Severity::Critical, "again", "AI triage", &chans, page)
+        .unwrap();
+    assert!(again.earlier && !again.raised && !again.opened);
+    assert_eq!(again.case_id.as_deref(), Some(id.as_str()));
+    assert_eq!(s2.case(&id).unwrap(), before);
+
+    // Deliveries: one told, one failed and kept for later.
+    let p = s2.pending_escalations();
+    assert_eq!(p.len(), 1);
+    assert!(!p[0].closed);
+    s2.record_deliveries(
+        "a2",
+        &[
+            ("oncall".into(), Delivery::Delivered),
+            ("mail".into(), Delivery::Failed),
+        ],
+    )
+    .unwrap();
+    let r = s2.alert("a2").unwrap().triage.escalation.unwrap();
+    assert_eq!(
+        (r.delivered.clone(), r.pending.clone(), r.attempts),
+        (vec!["oncall".to_string()], vec!["mail".to_string()], 1)
+    );
+    assert!(r.last_attempt.is_some());
+    s2.record_deliveries(
+        "a2",
+        &[("mail".into(), Delivery::Dropped("gave up".into()))],
+    )
+    .unwrap();
+    assert!(s2.pending_escalations().is_empty());
+    assert_eq!(
+        s2.alert("a2").unwrap().triage.escalation.unwrap().dropped,
+        vec!["mail: gave up"]
+    );
+
+    // An alert already in an open case raises that case, with an edit entry.
+    let c = s
+        .create_case(
+            NewCase {
+                title: "Mine".into(),
+                description: String::new(),
+                severity: Some(Severity::Medium),
+                assignee: None,
+                alert_ids: vec!["a2".into()],
+            },
+            "ann",
+        )
+        .unwrap();
+    let up = s
+        .escalate("a2", Severity::Critical, "", "AI triage", &[], page)
+        .unwrap();
+    assert!(up.raised && !up.opened);
+    let case = s.case(&c.id).unwrap();
+    assert_eq!(case.severity, Severity::Critical);
+    assert!(matches!(
+        &case.timeline.last().unwrap().event,
+        CaseEvent::Edited { fields } if fields == &["severity"]
+    ));
+    // No channels: no message kept, nothing pending.
+    let r = s.alert("a2").unwrap().triage.escalation.unwrap();
+    assert!(r.message.is_none() && r.pending.is_empty());
+
+    // A case already at a higher severity is not lowered.
+    let c3 = s
+        .create_case(
+            NewCase {
+                title: "High".into(),
+                description: String::new(),
+                severity: Some(Severity::Critical),
+                assignee: None,
+                alert_ids: vec!["a3".into()],
+            },
+            "ann",
+        )
+        .unwrap();
+    let same = s
+        .escalate("a3", Severity::High, "x", "AI triage", &[], page)
+        .unwrap();
+    assert!(!same.raised);
+    assert_eq!(s.case(&c3.id).unwrap().severity, Severity::Critical);
+
+    // A closed case stays closed and unchanged, and nothing is recorded.
+    let c1 = s
+        .create_case(
+            NewCase {
+                title: "Done".into(),
+                description: String::new(),
+                severity: None,
+                assignee: None,
+                alert_ids: vec!["a1".into()],
+            },
+            "ann",
+        )
+        .unwrap();
+    s.update_case(
+        &c1.id,
+        CaseUpdate {
+            status: Some(CaseStatus::Closed),
+            disposition: Some(Disposition::TruePositive),
+            ..Default::default()
+        },
+        "ann",
+    )
+    .unwrap();
+    let before = s.case(&c1.id).unwrap();
+    let closed = s
+        .escalate("a1", Severity::Critical, "late", "AI triage", &chans, page)
+        .unwrap();
+    assert!(closed.closed && !closed.raised);
+    assert_eq!(s.case(&c1.id).unwrap(), before);
+    assert!(s.alert("a1").unwrap().triage.escalation.is_none());
+
+    // A closed alert in no case: no case is opened for it.
+    let s3 = service();
+    s3.triage(
+        "a2",
+        upd(serde_json::json!({"status": "closed", "disposition": "benign"})),
+        "ann",
+    )
+    .unwrap();
+    let closed = s3
+        .escalate("a2", Severity::High, "late", "AI triage", &chans, page)
+        .unwrap();
+    assert!(closed.closed && closed.case_id.is_none());
+    assert!(
+        s3.cases(&CaseFilter {
+            limit: 10,
+            ..Default::default()
+        })
+        .is_empty()
+    );
+
+    // An escalation whose case was closed since: listed as closed.
+    let s4 = service();
+    let e = s4
+        .escalate("a2", Severity::High, "x", "AI triage", &chans, page)
+        .unwrap();
+    s4.update_case(
+        e.case_id.as_deref().unwrap(),
+        CaseUpdate {
+            status: Some(CaseStatus::Closed),
+            disposition: Some(Disposition::Benign),
+            ..Default::default()
+        },
+        "ann",
+    )
+    .unwrap();
+    assert!(s4.pending_escalations()[0].closed);
+    assert!(
+        s.escalate("nope", Severity::High, "", "AI triage", &[], page)
+            .is_err()
+    );
 }

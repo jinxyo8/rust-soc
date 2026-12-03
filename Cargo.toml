@@ -44,7 +44,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "v5", "v7", "serde"] }
 tempfile = "3"
 arrow = { version = "60", default-features = false, features = ["prettyprint"] }
-datafusion = { version = "56", default-features = false, features = ["sql", "parquet", "nested_expressions", "datetime_expressions", "string_expressions", "unicode_expressions", "regex_expressions", "crypto_expressions"] }
+datafusion = { version = "56", default-features = false, features = ["sql", "parquet", "nested_expressions", "datetime_expressions", "string_expressions", "unicode_expressions", "regex_expressions", "crypto_expressions", "recursive_protection"] }
 object_store = { version = "0.14", default-features = false }
 sqlparser = "0.63"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "query", "form"] }

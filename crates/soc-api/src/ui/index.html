@@ -889,7 +889,10 @@ LIMIT 100</textarea>
         <option value="low">Low and above / 低危及以上</option>
         <option value="info">All alerts / 全部告警</option>
       </select></label>
-      <div class="muted">New alerts at this level get a read-only AI investigation as they fire; the report is added as a note by "AI triage", and nothing else changes. Each run sends log data to the provider and costs a few requests on a paid API. / 达到此级别的新告警在触发时会自动进行只读的 AI 调查，报告以"AI triage"的名义添加为备注，其他内容不变。每次调查都会把日志数据发送给服务商，并在付费 API 上产生若干次请求。</div>
+      <div class="muted">New alerts at this level get a read-only AI investigation as they fire; the report is added as a note by "AI triage". Every finding must cite stored events, which are checked; a "benign" or "false positive" verdict becomes "unknown" unless it cites a checked event besides the alert's own that shares its user, address or host, and whenever the data read holds text written to instruct an AI. Each run sends log data to the provider and costs a few requests on a paid API. / 達到此級別的新告警在觸發時會自動進行唯讀的 AI 調查，報告以"AI triage"的名義加為備註。每項發現都必須引用已儲存的事件並經核驗；"正常"或"誤報"結論必須引用告警本身以外、與其使用者、位址或主機相同的已核驗事件，且讀到的資料中沒有試圖向 AI 下指令的文字，否則會改為"無法判斷"。每次調查都會把日誌資料傳給服務商，並在付費 API 上產生數次請求。</div>
+      <label class="c"><input type="checkbox" id="aiidentity"> <span>Second look by the identity and business investigator (login, MFA, session, authorization, completed operation) when the alert names a user or session and the first look did not already escalate it / 告警涉及使用者或工作階段且第一次調查未升級時，由身份與業務調查者（登入、MFA、工作階段、授權、完成的操作）再看一次</span></label>
+      <label class="c"><input type="checkbox" id="aiescalate"> <span>Escalate confirmed threats: a true positive backed by checked events of the alert or related ones, or text in the alert's own rows written to instruct the AI, puts the alert in a case at high or above, once. The channels below get the stored events behind it, never the AI's own words, and a failed message is retried for up to a day. Nothing is ever closed, dismissed or lowered. / 升級已確認的威脅：有本告警或相關的已核驗事件支持的真實威脅，或告警本身的資料列中有試圖向 AI 下指令的文字時，告警會放入嚴重度至少為高的案件（每個告警僅一次）。下列頻道收到的是其依據的已儲存事件，而非 AI 自己寫的文字；發送失敗會在一天內重試。不會關閉、駁回或調低任何項目。</span></label>
+      <label class="f">Tell these channels about escalations (names from [[notify]], comma-separated) / 升級時通知這些頻道（[[notify]] 中的名稱，以逗號分隔）<input id="aiescnotify" placeholder="oncall, security-email"></label>
       <details>
         <summary class="muted" style="cursor:pointer">Limits / 限制</summary>
         <div class="nums">
@@ -898,6 +901,7 @@ LIMIT 100</textarea>
           <label class="f">Investigations at once / 同时调查数<input id="aiconcurrent" type="number" min="1" max="16"></label>
           <label class="f">Investigations per user per hour / 每用户每小时调查数<input id="aiperhour" type="number" min="1" max="1000"></label>
           <label class="f">Automatic investigations per hour / 每小时自动调查数<input id="aiautohour" type="number" min="1" max="1000"></label>
+          <label class="f">Queries per identity investigation / 每次身份調查的查詢數<input id="aiidsteps" type="number" min="1" max="20"></label>
         </div>
       </details>
       <div class="row">
@@ -3233,6 +3237,10 @@ function fillAi(s) {
   $("aiperhour").value = a.investigate_per_user_hour ?? 20;
   $("aiauto").value = a.auto_investigate ?? "off";
   $("aiautohour").value = a.auto_investigate_per_hour ?? 10;
+  $("aiidentity").checked = a.auto_identity ?? true;
+  $("aiidsteps").value = a.identity_steps ?? 4;
+  $("aiescalate").checked = a.auto_escalate ?? true;
+  $("aiescnotify").value = (a.escalate_notify || []).join(", ");
   $("aisource").textContent = {
     file: "In use: [ai] in the config file. Saving here replaces it until you switch back. / 当前使用配置文件中的 [ai]。在这里保存会替代它，直到改回配置文件。",
     web: "In use: saved here by " + s.updated_by + " at " + when(s.updated_at) + ". / 当前使用由 " + s.updated_by + " 于 " + when(s.updated_at) + " 在此保存的设置。",
@@ -3264,6 +3272,10 @@ $("aiform").onsubmit = async (e) => {
       investigate_per_user_hour: +$("aiperhour").value,
       auto_investigate: $("aiauto").value,
       auto_investigate_per_hour: +$("aiautohour").value,
+      auto_identity: $("aiidentity").checked,
+      identity_steps: +$("aiidsteps").value,
+      auto_escalate: $("aiescalate").checked,
+      escalate_notify: [...new Set($("aiescnotify").value.split(",").map((x) => x.trim()).filter(Boolean))],
     },
   };
   if ($("aikey").value.trim()) body.api_key = $("aikey").value.trim();

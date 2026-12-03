@@ -280,11 +280,13 @@ pub fn translate_correlation(
     if !values.is_empty() {
         cols.push(format!("CASE {} END AS sigma_value", values.join(" ")));
     }
-    let any = base
-        .iter()
-        .map(|(_, r)| format!("({})", r.translated.condition))
-        .collect::<Vec<_>>()
-        .join(" OR ");
+    let any = crate::balanced(
+        &base
+            .iter()
+            .map(|(_, r)| format!("({})", r.translated.condition))
+            .collect::<Vec<_>>(),
+        " OR ",
+    );
     Ok(TranslatedCorrelation {
         plan: Plan {
             kind: spec.kind,

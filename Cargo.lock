@@ -1134,6 +1134,7 @@ dependencies = [
  "num-traits",
  "object_store",
  "parquet",
+ "recursive",
  "sqlparser",
  "tokio",
  "uuid",
@@ -1334,6 +1335,7 @@ dependencies = [
  "datafusion-physical-expr-common",
  "indexmap",
  "itertools 0.15.0",
+ "recursive",
  "serde",
  "serde_json",
  "sqlparser",
@@ -1513,6 +1515,7 @@ dependencies = [
  "indexmap",
  "itertools 0.15.0",
  "log",
+ "recursive",
  "regex",
  "regex-syntax",
 ]
@@ -1536,6 +1539,7 @@ dependencies = [
  "itertools 0.15.0",
  "parking_lot 0.13.0",
  "petgraph",
+ "recursive",
  "regex",
  "tokio",
 ]
@@ -1591,6 +1595,7 @@ dependencies = [
  "datafusion-pruning",
  "datafusion-session",
  "itertools 0.15.0",
+ "recursive",
 ]
 
 [[package]]
@@ -1678,8 +1683,10 @@ dependencies = [
  "datafusion-functions-nested",
  "indexmap",
  "log",
+ "recursive",
  "regex",
  "sqlparser",
+ "stacker",
 ]
 
 [[package]]
@@ -4582,6 +4589,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

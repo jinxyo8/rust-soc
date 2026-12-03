@@ -36,6 +36,42 @@ fn mapped_and_json_fields() {
 }
 
 #[test]
+fn long_value_lists_are_shallow_and_deep_conditions_are_refused() {
+    // Community rules list hundreds of values. One chain of 500 ORs is too
+    // deep for the query engine (its planner recurses); balanced halves are
+    // not.
+    let values: Vec<String> = (0..500).map(|i| format!("      - Evil{i}")).collect();
+    let s = sql(&format!(
+        "title: t\n{CT}detection:\n  sel:\n    eventName:\n{}\n  condition: sel\n",
+        values.join("\n")
+    ));
+    assert_eq!(s.matches(" OR ").count(), 499);
+    let (mut depth, mut max) = (0, 0);
+    for c in s.chars() {
+        match c {
+            '(' => {
+                depth += 1;
+                max = max.max(depth);
+            }
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    assert!(max < 20, "{max}");
+    let deep = format!(
+        "title: t\n{CT}detection:\n  sel: {{eventName: x}}\n  condition: {}sel{}\n",
+        "( ".repeat(100),
+        " )".repeat(100)
+    );
+    assert!(err(&deep).to_string().contains("more than 64 deep"));
+    let nots = format!(
+        "title: t\n{CT}detection:\n  sel: {{eventName: x}}\n  condition: {}sel\n",
+        "not ".repeat(100)
+    );
+    assert!(err(&nots).to_string().contains("more than 64 deep"));
+}
+
+#[test]
 fn modifiers_lists_and_wildcards() {
     let s = sql(&format!(
         "title: t\n{CT}detection:\n  sel:\n    eventName: [AttachUserPolicy, 'Attach*Policy']\n    requestParameters.policyArn|endswith: '/AdministratorAccess'\n    userAgent|contains|all: [boto, '50%']\n    errorCode: null\n  condition: sel\n"
