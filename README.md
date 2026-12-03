@@ -154,7 +154,7 @@ curl -H "Authorization: Bearer $SOC_API_TOKEN" -H 'content-type: application/jso
 
 ### Detections (Sigma)
 
-[Sigma](https://sigmahq.io) rules run as alert rules. rust-soc ships two content packs, tagged with MITRE ATT&CK and on by default: cloud (`content/sigma/cloud`, 19 rules for AWS CloudTrail, GCP audit, Microsoft 365 and web access logs, including text written to instruct an AI in web requests and PHP files run from upload folders) and Linux (`content/sigma/linux`, 10 rules: on syslog auth messages, root SSH logins, new local users, users added to sudo/wheel/admin, sudo and pkexec refusals, and sudo commands naming /etc/shadow; on commands from auditd, a web server account starting a shell, commands that change SSH authorized_keys, search for SUID programs, and send data to ntfy.sh, webhook.site and similar services). Add your own folders under `[detections]`:
+[Sigma](https://sigmahq.io) rules run as alert rules. rust-soc ships two content packs, tagged with MITRE ATT&CK and on by default: cloud (`content/sigma/cloud`, 19 rules for AWS CloudTrail, GCP audit, Microsoft 365 and web access logs, including text written to instruct an AI in web requests and PHP files run from upload folders) and Linux (`content/sigma/linux`, 11 rules: on syslog auth messages, root SSH logins, new local users, users added to sudo/wheel/admin, sudo and pkexec refusals, and sudo commands naming /etc/shadow; on commands from auditd, a web server account starting a shell, commands that change SSH authorized_keys, search for SUID programs, and send data to ntfy.sh, webhook.site and similar services; on auditd file watches, SSH `authorized_keys` opened for writing, which also catches `echo key >> authorized_keys`, a shell builtin that starts no program). Add your own folders under `[detections]`:
 
 ```toml
 [detections]
@@ -167,7 +167,7 @@ At every start the rules are brought in step with the files: new ones are added,
 
 `content/sigma/mappings.yml` says how a Sigma `logsource` maps onto events: which `source_type`s it covers and which Sigma fields are event columns. For JSON logs (CloudTrail, GCP, M365, WAF) any other field is read from the original record by path, e.g. `userIdentity.type`, so vendor field names work as they are. Supported: field lists and wildcards, `contains`, `startswith`, `endswith`, `all`, `re` (with `i`, `m`, `s`), `exists`, null values, keywords, and conditions with `and`, `or`, `not`, `1 of` and `all of`. Matching is case-insensitive, as in Sigma. Rules using anything else (`cidr`, `base64`, `cased`, aggregations) are refused with a message naming the feature.
 
-**Correlation rules** ([Sigma correlations](https://github.com/SigmaHQ/sigma-specification)) join the events of other rules: `event_count` (at least N events per group), `value_count` (at least N distinct values of a field per group), `temporal` (every rule matched for the group, any order) and `temporal_ordered` (in the listed order), within a `timespan` (1 s to 7 days). Base rules are named by `id`, `name` or file name. `group-by` fields are read through each base rule's own log source, so one name can join different log types, and `aliases` give a field another name per rule (`request_id` is `httpRequest.requestId` in AWS WAF). Base rules used only by correlations stay quiet unless the correlation sets `generate: true`. Each run reads the base rules' events received up to the window's end and reaching one timespan back, plus the `delay` of their log sources for late logs (5 minutes for agent and syslog sources, an hour for bucket and API sources; set per source in `mappings.yml`), slides the timespan over each group in time order, and alerts once per group that this window's events completed; the alert's rows are the groups, with first and last time, counts and event ids. The newest events come first, so when the row limit (10 000) cuts the input, the oldest context is what is left out. Events without a group-by value (an audit record without a host, say) cannot join a group; the scheduler logs how many of each window's events it left out. A burst that goes on past one window alerts again in the next ones, as far as the rule's throttle allows. The bundled pack has three: 20 or more different commands on one host in a minute (`linux_command_burst`, the tempo of AI-driven intrusions), and a web server shell followed by an SSH key change or by data sent to ntfy.sh and similar (critical).
+**Correlation rules** ([Sigma correlations](https://github.com/SigmaHQ/sigma-specification)) join the events of other rules: `event_count` (at least N events per group), `value_count` (at least N distinct values of a field per group), `temporal` (every rule matched for the group, any order) and `temporal_ordered` (in the listed order), within a `timespan` (1 s to 7 days). Base rules are named by `id`, `name` or file name. `group-by` fields are read through each base rule's own log source, so one name can join different log types, and `aliases` give a field another name per rule (`request_id` is `httpRequest.requestId` in AWS WAF). Base rules used only by correlations stay quiet unless the correlation sets `generate: true`. Each run reads the base rules' events received up to the window's end and reaching one timespan back, plus the `delay` of their log sources for late logs (5 minutes for agent and syslog sources, an hour for bucket and API sources; set per source in `mappings.yml`), slides the timespan over each group in time order, and alerts once per group that this window's events completed; the alert's rows are the groups, with first and last time, counts and event ids. The newest events come first, so when the row limit (10 000) cuts the input, the oldest context is what is left out. Events without a group-by value (an audit record without a host, say) cannot join a group; the scheduler logs how many of each window's events it left out. A burst that goes on past one window alerts again in the next ones, as far as the rule's throttle allows. The bundled pack has four: 20 or more different commands on one host in a minute (`linux_command_burst`, the tempo of AI-driven intrusions), a web server shell followed by an SSH key change or by data sent to ntfy.sh and similar (critical), and 50 or more rejected VPC flows from one address in a minute (`net_vpcflow_rejected_scan`, a scan).
 
 See the SQL a rule turns into, or why it cannot be used:
 
@@ -176,6 +176,41 @@ soc-server sigma test rules/sigma/my_rule.yml --config soc.toml
 ```
 
 `content/sigma/samples/` holds sample logs with the number of hits each bundled rule must have on them; CI runs every rule over them on the local store and on GreptimeDB.
+
+### Decoys
+
+A decoy (honeytoken) is a value nobody has a reason to use: a fake access key left in a config file, an account nobody logs in with, an address nothing talks to, a DNS name nothing resolves. Any event that names one is an intruder, a leaked copy or a test, so it alerts at once, from any source, with plain SQL: no model is involved.
+
+```toml
+[decoys]
+channels = ["oncall"]          # default: the [detections] channels
+# severity = "critical"        # default
+# interval_secs = 60
+# throttle_secs = 300
+
+[[decoys.items]]
+name = "backup key"
+kind = "text"                  # anywhere in raw_data, message or URL; at least 8 characters
+value = "AKIA2E0A8F3B244C9986"
+note = "in /srv/app/.env on web01"
+
+[[decoys.items]]
+name = "old vault"
+kind = "ip"                    # an event's source or destination address
+value = "10.0.9.9"
+
+[[decoys.items]]
+name = "svc_backup"
+kind = "user"                  # an event's user
+value = "svc_backup"
+
+[[decoys.items]]
+name = "vault-old"
+kind = "host"                  # an event's host, or anywhere in raw_data or URL (DNS queries)
+value = "vault-old.corp.example"
+```
+
+Each decoy becomes an alert rule with an `origin` of `decoy:<name>`, changed in the config, not through the API. Matching ignores case. A bad decoy (a short text value, an address that does not parse, two decoys with one name or value) stops the server with a message, since a decoy that never fires looks just like quiet. Plant decoys where only an intruder would look (config files, a database table nobody reads, a fake `~/.aws/credentials`), never in a place your own tools scan, or the scanner sets them off. Rules are visible to every account that can read alert rules, and alerts with their rows may go to the AI provider, so use values that are worthless anywhere else. See ADR 0024.
 
 ### Triage and cases
 
@@ -245,6 +280,21 @@ auto_escalate = true
 escalate_notify = ["oncall"]     # names from [[notify]]
 ```
 
+**AI threat hunting.** Hunts look for what no rule catches yet. Each is a hypothesis in plain words, written by your team in the config file, which the hunter gets as its task (outside the data markers, as it does not come from the logs), with a time range. When the hunter reports a true positive and at least one finding's citations check out, rust-soc files a **lead**: an alert named "AI hunt lead" at `low` or `medium`, whose rows are the cited events as the store holds them (never the model's words), with the hunter's report as a note. The lead then goes through the queue like any alert: automatic triage, with its own checks, may escalate it; nothing pages on the hunter's word alone. Events already in an earlier lead of the same hunt are left out, so a hunt does not file the same thing every day. Scheduled hunts share the investigator with analysts and automatic triage: at most `per_hour` runs an hour, never in the last free slot. Analysts list hunts with `GET /api/v1/hunts` and run one now with `POST /api/v1/hunts/{name}/run` (counted against their own limit). See ADR 0024.
+
+```toml
+[hunting]
+per_hour = 2
+# steps = 6                      # queries per hunt; default investigate_steps
+
+[[hunting.hunts]]
+name = "ssh keys after web shell"
+hypothesis = "A web server account (www-data, nginx, apache) ran a shell, and soon after an SSH authorized_keys file changed on the same host."
+every_hours = 24                 # 0: only when an analyst runs it
+lookback_hours = 24
+severity = "medium"              # low (default) or medium
+```
+
 ### Response playbooks
 
 A playbook is a list of steps in the config. Four actions exist: `notify` (send the alert to a `[[notify]]` channel — a signed webhook or email), `open_case` (open a case with the alert, unless it is in one already), `case_comment` (comment on the alert's case) and `run` (start an external program listed in `[[actions]]`, see below). Text may use `{rule_name}`, `{severity}`, `{alert_id}`, `{row_count}` and `{fired_at}`.
@@ -311,6 +361,8 @@ Web shells, persistence and data theft run as commands, which no web or auth log
 
 With `format = "auditd"` the agent sends the records of one audit event (SYSCALL, EXECVE, CWD, PATH, PROCTITLE, which share a serial number) on one line, and the server makes one event of them: `source_type` `linux:auditd`, OCSF Process Activity for program starts, the command line in `message`, the user in `actor_user_name` (the name with auditd's default `log_format = ENRICHED`, otherwise the uid), the host from `node=`. auditd writes `node=` only when `name_format` is set in `/etc/audit/auditd.conf` (the default is `NONE`), so the agent puts its own host name on bare records, the lines that start with `type=` (the `host` option overrides it; records forwarded through syslog keep their header, which names the host); without a host, rules that group by host (`ComputerName`), such as `linux_command_burst`, cannot fire. The parser also reads single records, raw `audit.log` lines and records forwarded through syslog (`audisp-syslog`), one event per record. Hex-encoded arguments are decoded. `raw_data` is a JSON object, so Sigma rules with `logsource: {product: linux, category: process_creation}` use `Image`, `CommandLine`, `User`, `CurrentDirectory`, `ProcessId`, `ParentProcessId`, and rules with `{product: linux, service: auditd}` use any audit field (`exe`, `key`, `a0`, `syscall`, `name`, ...). Recording every exec is busy on build or CI hosts; exclude noisy programs there with auditd's own `-F exe!=` filters.
 
+Two settings matter for the bundled rules. `linux_web_user_shell` matches account names (`www-data`, `nginx`, ...), which audit records carry only with auditd's default `log_format = ENRICHED`; with `RAW` they carry only uids and the rule cannot fire. And auditd watches cannot use wildcards, so the rules file watches `/root/.ssh/` only: add one line per account that can log in, such as `-w /home/deploy/.ssh/ -p wa -k rust-soc-persist`, or `linux_ssh_key_file_written` stays blind to their keys. That rule catches key changes a command rule cannot see, such as `echo key >> ~/.ssh/authorized_keys`, where the shell writes the file without starting a program.
+
 #### Network and database logs
 
 Five more parsers read what the network and the databases know. None adds columns: the source and destination are the endpoint columns, the rest is a JSON object in `raw_data` that Sigma reads through `json: true` mappings in `content/sigma/mappings.yml`.
@@ -321,7 +373,7 @@ Five more parsers read what the network and the databases know. None adds column
 - **PostgreSQL** (`parser = "pgaudit"`, `postgresql:pgaudit`). Lines of the `pgaudit` extension. In `postgresql.conf`: `shared_preload_libraries = 'pgaudit'`, `pgaudit.log = 'ddl, role, write, misc'` (add `read` if you can afford the volume), and `log_line_prefix = '%m [%p] user=%u,db=%d,client=%h '`, so every line says who and from where. Without the `user=...` part the events have no user or client; a plain `'%m [%p] '` prefix and lines forwarded through syslog also parse. The statement is in `message`, the command in `api_operation`.
 - **MySQL / Percona** (`parser = "mysql_audit"`, `mysql:audit`). The `audit_log` plugin in JSON format (`audit_log_format = JSON`). Queries are Datastore Activity (`status` 0 is `Success`); `Connect` and `Quit` records are logons and logoffs.
 
-Sigma rules for both databases use `logsource: {category: database}` and the same field names: `user`, `client`, `database`, `command`, `statement`, `class`; PostgreSQL adds `object_type`, `object_name`, `parameter`. Bundled rules: DNS lookups of exfiltration services, internal web uploads, `COPY ... PROGRAM`, server file access functions, and privilege changes. `content/sigma/correlation/` holds a scan rule over VPC flows (`event_count`, 50 rejected flows in a minute) that waits for Sigma correlation support.
+Sigma rules for both databases use `logsource: {category: database}` and the same field names: `user`, `client`, `database`, `command`, `statement`, `class`; PostgreSQL adds `object_type`, `object_name`, `parameter`. Bundled rules: DNS lookups of exfiltration services, internal web uploads, `COPY ... PROGRAM`, server file access functions, and privilege changes, plus the VPC flow scan correlation (50 rejected flows from one address in a minute; its base rule, every rejected flow, does not alert on its own).
 
 ### Add-ons: Lua scripts
 
@@ -519,17 +571,23 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 ### 检测规则（Sigma）
 
-[Sigma](https://sigmahq.io) 规则作为告警规则运行。rust-soc 内置两个规则包，均标注 MITRE ATT&CK 并默认启用：云安全（`content/sigma/cloud`，19 条规则，覆盖 AWS CloudTrail、GCP 审计日志、Microsoft 365 和 Web 访问日志，包括 Web 请求中试图向 AI 下达指令的文字，以及從上傳資料夾執行 PHP 檔）和 Linux（`content/sigma/linux`，10 條規則：基於 syslog 認證訊息的有 root 透過 SSH 登入、新建本機使用者、使用者被加入 sudo/wheel/admin 群組、sudo 與 pkexec 拒絕，以及 sudo 指令中出現 /etc/shadow；基於 auditd 指令記錄的有網站伺服器帳號啟動 shell、修改 SSH authorized_keys 的指令、搜尋 SUID 程式，以及把資料送到 ntfy.sh、webhook.site 等服務）。可在 `[detections]` 中添加自己的规则目录（配置示例见英文部分）。
+[Sigma](https://sigmahq.io) 规则作为告警规则运行。rust-soc 内置两个规则包，均标注 MITRE ATT&CK 并默认启用：云安全（`content/sigma/cloud`，19 条规则，覆盖 AWS CloudTrail、GCP 审计日志、Microsoft 365 和 Web 访问日志，包括 Web 请求中试图向 AI 下达指令的文字，以及從上傳資料夾執行 PHP 檔）和 Linux（`content/sigma/linux`，11 條規則：基於 syslog 認證訊息的有 root 透過 SSH 登入、新建本機使用者、使用者被加入 sudo/wheel/admin 群組、sudo 與 pkexec 拒絕，以及 sudo 指令中出現 /etc/shadow；基於 auditd 指令記錄的有網站伺服器帳號啟動 shell、修改 SSH authorized_keys 的指令、搜尋 SUID 程式，以及把資料送到 ntfy.sh、webhook.site 等服務；基於 auditd 檔案監看的有以寫入方式開啟 SSH `authorized_keys`，也能抓到不啟動任何程式的 shell 內建指令 `echo key >> authorized_keys`）。可在 `[detections]` 中添加自己的规则目录（配置示例见英文部分）。
 
 每次启动时，规则与文件保持一致：新增的添加、修改的更新、删除的移除。它们出现在 `GET /api/v1/alerts/rules` 中，带有 `origin`（如 `sigma:bundled/aws_root_account_usage.yml`）；通过 API 只能启用或停用，不能修改或删除，需要改动时请修改文件。健康检查页面会列出无法使用的文件及原因。
 
 `content/sigma/mappings.yml` 定义 Sigma `logsource` 与事件的对应关系：覆盖哪些 `source_type`，以及哪些 Sigma 字段对应事件列。对于 JSON 日志（CloudTrail、GCP、M365、WAF），其他字段按路径从原始记录读取（如 `userIdentity.type`），因此可以直接使用厂商的字段名。支持：字段值列表与通配符、`contains`、`startswith`、`endswith`、`all`、`re`（支持 `i`、`m`、`s`）、`exists`、空值、关键字，以及使用 `and`、`or`、`not`、`1 of`、`all of` 的条件。与 Sigma 一致，匹配不区分大小写。使用其他功能（`cidr`、`base64`、`cased`、聚合）的规则会被拒绝，并在提示中指出具体功能。
 
-**關聯規則**（[Sigma correlation](https://github.com/SigmaHQ/sigma-specification)）把其他規則命中的事件串起來：`event_count`（每組至少 N 個事件）、`value_count`（每組某欄位至少 N 個不同值）、`temporal`（每條規則都在該組命中，順序不拘）與 `temporal_ordered`（依列出的順序），時間範圍為 `timespan`（1 秒到 7 天）。基礎規則以 `id`、`name` 或檔名指定。`group-by` 欄位透過每條基礎規則自己的日誌來源讀取，因此同一個名稱可以串接不同日誌類型；`aliases` 可為每條規則指定不同欄位名（AWS WAF 中 `request_id` 是 `httpRequest.requestId`）。只被關聯規則使用的基礎規則不會單獨告警，除非關聯規則設定 `generate: true`。每次執行會讀取到視窗結束為止收到、時間往前回溯一個 timespan，再加上其日誌來源的 `delay`（給延遲日誌；代理與 syslog 來源為 5 分鐘，儲存桶與 API 來源為一小時，可在 `mappings.yml` 中逐一設定）的基礎規則事件，依時間順序在每組內滑動 timespan，並對本視窗新事件促成的每個群組告警一次；告警的每一列是一個群組，含首末時間、數量和事件 ID。查詢先取最新的事件，因此列數上限（10 000）截斷輸入時，被略去的是最舊的背景事件。缺少 group-by 值的事件（例如沒有主機名稱的稽核記錄）無法加入群組，排程器會記錄每個視窗的事件中略去了多少。持續超過一個視窗的爆發會在之後的視窗再次告警，次數受規則的節流限制。內建規則包有三條：同一主機一分鐘內 20 個以上不同指令（`linux_command_burst`，AI 驅動入侵的節奏），以及網站伺服器帳號的 shell 之後修改 SSH 金鑰或把資料送到 ntfy.sh 等服務（critical）。
+**關聯規則**（[Sigma correlation](https://github.com/SigmaHQ/sigma-specification)）把其他規則命中的事件串起來：`event_count`（每組至少 N 個事件）、`value_count`（每組某欄位至少 N 個不同值）、`temporal`（每條規則都在該組命中，順序不拘）與 `temporal_ordered`（依列出的順序），時間範圍為 `timespan`（1 秒到 7 天）。基礎規則以 `id`、`name` 或檔名指定。`group-by` 欄位透過每條基礎規則自己的日誌來源讀取，因此同一個名稱可以串接不同日誌類型；`aliases` 可為每條規則指定不同欄位名（AWS WAF 中 `request_id` 是 `httpRequest.requestId`）。只被關聯規則使用的基礎規則不會單獨告警，除非關聯規則設定 `generate: true`。每次執行會讀取到視窗結束為止收到、時間往前回溯一個 timespan，再加上其日誌來源的 `delay`（給延遲日誌；代理與 syslog 來源為 5 分鐘，儲存桶與 API 來源為一小時，可在 `mappings.yml` 中逐一設定）的基礎規則事件，依時間順序在每組內滑動 timespan，並對本視窗新事件促成的每個群組告警一次；告警的每一列是一個群組，含首末時間、數量和事件 ID。查詢先取最新的事件，因此列數上限（10 000）截斷輸入時，被略去的是最舊的背景事件。缺少 group-by 值的事件（例如沒有主機名稱的稽核記錄）無法加入群組，排程器會記錄每個視窗的事件中略去了多少。持續超過一個視窗的爆發會在之後的視窗再次告警，次數受規則的節流限制。內建規則包有四條：同一主機一分鐘內 20 個以上不同指令（`linux_command_burst`，AI 驅動入侵的節奏）、網站伺服器帳號的 shell 之後修改 SSH 金鑰或把資料送到 ntfy.sh 等服務（critical），以及同一位址一分鐘內 50 個以上被拒絕的 VPC 流量（`net_vpcflow_rejected_scan`，掃描）。
 
 查看规则转换后的 SQL 或无法使用的原因：`soc-server sigma test rules/sigma/my_rule.yml --config soc.toml`。
 
 `content/sigma/samples/` 中有样例日志，以及每条内置规则在样例上应命中的次数；CI 会在本地存储和 GreptimeDB 上用全部规则检查这些样例。
+
+### 誘餌
+
+誘餌（honeytoken）是沒有人有理由使用的值：放在設定檔裡的假存取金鑰、沒有人登入的帳號、沒有任何東西連線的位址、沒有任何東西解析的 DNS 名稱。任何提及它的事件都代表入侵者、外洩副本或測試，因此不論來源都會立即以單純的 SQL 告警，不經過模型。設定方式見英文部分：`[decoys]` 下的 `[[decoys.items]]`，每項有 `name`、`kind`（`text`：raw_data、訊息或 URL 中任何位置，至少 8 個字元；`ip`：事件的來源或目的位址；`user`：事件的使用者；`host`：事件的主機，或 raw_data、URL 中任何位置，例如 DNS 查詢）、`value` 和選填的 `note`（放置位置）。預設嚴重度為 critical，每 60 秒檢查一次，通知 `[detections]` 的頻道。
+
+每個誘餌成為一條 `origin` 為 `decoy:<名稱>` 的告警規則，只能在設定檔中修改，不能透過 API 修改。比對不分大小寫。有問題的誘餌（過短的文字值、無法解析的位址、名稱或值重複）會讓伺服器帶著說明停止啟動，因為永遠不會觸發的誘餌看起來就跟平靜無事一樣。請把誘餌放在只有入侵者才會去看的地方（設定檔、沒人讀的資料表、假的 `~/.aws/credentials`），不要放在自己的工具會掃描的地方，否則掃描器會觸發它。能讀取告警規則的帳號都看得到規則，告警及其資料列也可能送給 AI 服務商，因此請使用在其他地方毫無價值的值。詳見 ADR 0024。
 
 ### 分诊与案件
 
@@ -570,6 +628,8 @@ cargo run -p soc-server -- --config config/soc.example.toml
 **引用證據。** 每項發現都以 `[evt:<uid>]` 結尾，列出能證明它的事件；rust-soc 不經模型核驗每個引用：該 ID 必須曾出示給模型，而且 rust-soc 自己組成的查詢必須能在儲存中找到它（模型自己寫查詢，結果中可能含有它任意選擇的文字）。報告把每項發現標為 ✓（已核驗）、✗（引用核驗失敗）或 ?（未引用，僅為假設）。「正常」或「誤報」結論必須有已核驗的發現引用告警本身以外、與其使用者、位址或主機相同的事件（只引用告警本身等於重述），否則會改為「無法判斷」，因為「什麼都沒找到」正是真實攻擊被放過的方式。告警本身資料列中試圖向 AI 下指令的文字會觸發升級；出現在模型自選查詢結果中的，只會阻止駁回。
 
 **兩位調查者與升級。** 在自動研判中，當告警涉及使用者或工作階段、或主調查者提出要求時，身份與業務調查者會再看一次：它追蹤登入、MFA、工作階段、授權與完成的操作，日誌無法判斷時回答「無法判斷」。它只在其結果仍可能改變結論時執行，而且只能提高、不能降低結論。當某位調查者以自己對告警事件或相關事件的已核驗發現支持、以至少中等置信度認定為真實威脅，或告警本身的資料列中有試圖向 AI 下指令的文字時，由 rust-soc（而非模型）升級，每個告警一次：告警放入案件，嚴重度比告警高一級且至少為高，並以已儲存的事件作為評論，同時以已儲存的事件內容（時間、來源、操作、使用者、位址、主機）通知 `escalate_notify` 頻道，絕不含模型寫的文字。發送失敗會在之後的檢查中重試，最長一天，重啟後也不會遺失。升級不會關閉、駁回或調低任何項目；告警維持 `new`，分析師已關閉的案件保持關閉。首次告警從不等待模型。設定方式見英文部分，詳見 ADR 0022。
+
+**AI 威脅狩獵。** 狩獵尋找目前還沒有規則能抓到的活動。每個狩獵是一段由團隊寫在設定檔中的白話假設，狩獵者把它當成任務（放在資料標記之外，因為它不是來自日誌），並搭配一段時間範圍。當狩獵者回報真實威脅、且至少一項發現的引用核驗通過時，rust-soc 會建立一條**線索**：名為「AI hunt lead」、嚴重度為 `low` 或 `medium` 的告警，其資料列是儲存中所引用事件的內容（絕不含模型寫的文字），狩獵報告則作為備註。線索之後像其他告警一樣進入佇列：自動研判會以自己的檢查決定是否升級；不會只因狩獵者的說法就發出通知。同一狩獵先前線索中已有的事件會被略過，因此不會每天重複建立同樣的線索。排程的狩獵與分析師和自動研判共用調查者：每小時最多 `per_hour` 次，且絕不占用最後一個空閒名額。分析師可用 `GET /api/v1/hunts` 列出狩獵，用 `POST /api/v1/hunts/{name}/run` 立即執行（計入自己的額度）。設定方式見英文部分（`[hunting]` 與 `[[hunting.hunts]]`），詳見 ADR 0024。
 
 ### 网页设置
 
@@ -614,6 +674,8 @@ Web shell、持久化和資料外洩都是以指令執行，網站和登入記�
 
 設定 `format = "auditd"` 後，代理會把同一個稽核事件的記錄（SYSCALL、EXECVE、CWD、PATH、PROCTITLE，共用同一個序號）放在同一行送出，伺服器把它們合成一個事件：`source_type` 為 `linux:auditd`，程式啟動屬於 OCSF Process Activity，指令列放在 `message`，使用者放在 `actor_user_name`（auditd 預設 `log_format = ENRICHED` 時為名稱，否則為 uid），主機取自 `node=`。auditd 只有在 `/etc/audit/auditd.conf` 設定了 `name_format` 時才會寫入 `node=`（預設為 `NONE`），因此代理會在以 `type=` 開頭的原始記錄前加上自己的主機名稱（可用 `host` 選項覆寫；經 syslog 轉送的記錄保留其標頭，標頭中已有主機名稱）；沒有主機名稱時，依主機分組（`ComputerName`）的規則（例如 `linux_command_burst`）無法觸發。解析器也能讀取單筆記錄、原始 `audit.log` 行和經 syslog（`audisp-syslog`）轉送的記錄，每筆記錄一個事件。十六進位編碼的參數會被解碼。`raw_data` 是 JSON 物件，因此 `logsource: {product: linux, category: process_creation}` 的 Sigma 規則可使用 `Image`、`CommandLine`、`User`、`CurrentDirectory`、`ProcessId`、`ParentProcessId`，`{product: linux, service: auditd}` 的規則可使用任何稽核欄位（`exe`、`key`、`a0`、`syscall`、`name` 等）。在建置或 CI 主機上記錄每次執行會很頻繁，可用 auditd 自己的 `-F exe!=` 篩選排除吵雜的程式。
 
+有兩項設定會影響內建規則。`linux_web_user_shell` 比對帳號名稱（`www-data`、`nginx` 等），稽核記錄只有在 auditd 預設的 `log_format = ENRICHED` 下才帶名稱；設為 `RAW` 時只有 uid，規則無法觸發。另外，auditd 的監看不支援萬用字元，規則檔只監看 `/root/.ssh/`：請為每個能登入的帳號加一行，例如 `-w /home/deploy/.ssh/ -p wa -k rust-soc-persist`，否則 `linux_ssh_key_file_written` 看不到他們的金鑰。這條規則能抓到指令規則看不到的金鑰變更，例如 `echo key >> ~/.ssh/authorized_keys`：shell 直接寫檔，沒有啟動任何程式。
+
 #### 網路與資料庫記錄
 
 另外五個解析器讀取網路和資料庫已知的資訊。都不新增欄位：來源和目的是端點欄位，其餘是 `raw_data` 中的 JSON 物件，由 `content/sigma/mappings.yml` 中 `json: true` 的對應交給 Sigma 讀取。
@@ -624,7 +686,7 @@ Web shell、持久化和資料外洩都是以指令執行，網站和登入記�
 - **PostgreSQL**（`parser = "pgaudit"`，`postgresql:pgaudit`）。`pgaudit` 擴充套件的記錄行。在 `postgresql.conf` 設定：`shared_preload_libraries = 'pgaudit'`、`pgaudit.log = 'ddl, role, write, misc'`（若能承受資料量再加 `read`），以及 `log_line_prefix = '%m [%p] user=%u,db=%d,client=%h '`，讓每一行都註明是誰、從哪裡。沒有 `user=...` 部分時，事件就沒有使用者和客戶端；單純的 `'%m [%p] '` 前綴和經 syslog 轉送的行也能解析。陳述式在 `message`，指令在 `api_operation`。
 - **MySQL / Percona**（`parser = "mysql_audit"`，`mysql:audit`）。`audit_log` 外掛的 JSON 格式（`audit_log_format = JSON`）。查詢屬於 Datastore Activity（`status` 為 0 即 `Success`）；`Connect` 和 `Quit` 記錄是登入和登出。
 
-兩種資料庫的 Sigma 規則都使用 `logsource: {category: database}` 和相同的欄位名稱：`user`、`client`、`database`、`command`、`statement`、`class`；PostgreSQL 另有 `object_type`、`object_name`、`parameter`。內建規則：查詢外洩服務的 DNS、內網網頁上傳、`COPY ... PROGRAM`、讀寫伺服器檔案的函式、權限變更。`content/sigma/correlation/` 有一條針對 VPC 流量的掃描規則（`event_count`，一分鐘內 50 筆被拒絕的流量），待 Sigma 支援關聯規則後啟用。
+兩種資料庫的 Sigma 規則都使用 `logsource: {category: database}` 和相同的欄位名稱：`user`、`client`、`database`、`command`、`statement`、`class`；PostgreSQL 另有 `object_type`、`object_name`、`parameter`。內建規則：查詢外洩服務的 DNS、內網網頁上傳、`COPY ... PROGRAM`、讀寫伺服器檔案的函式、權限變更，以及 VPC 流量掃描關聯規則（同一位址一分鐘內 50 筆被拒絕的流量；其基礎規則「每筆被拒絕的流量」本身不告警）。
 
 ### 附加组件：Lua 脚本
 

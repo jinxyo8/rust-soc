@@ -12,7 +12,7 @@ Status: accepted, 2026-12-03
 
 **Who ran the statement.** pgaudit lines carry no user unless `log_line_prefix` has one, so the docs recommend `%m [%p] user=%u,db=%d,client=%h `. Without it the event is still stored, just without user and client.
 
-**Sigma limits.** `cidr` is not supported, so the internal-upload rule lists the RFC 1918 prefixes (`10.`, `192.168.`, `172.16.` to `172.31.`), which is exact for dotted IPv4. Correlation rules are not supported either: the scan rule over rejected VPC flows (`event_count`, 50 in a minute, grouped by `srcaddr`) and its base rule are kept in `content/sigma/correlation/`, tested to be valid, and not bundled, because the base rule alone would alert on every rejected flow.
+**Sigma limits.** `cidr` is not supported, so the internal-upload rule lists the RFC 1918 prefixes (`10.`, `192.168.`, `172.16.` to `172.31.`), which is exact for dotted IPv4. The scan rule over rejected VPC flows (`event_count`, 50 in a minute, grouped by `srcaddr`) waited for correlation support (ADR 0020) and is now bundled (`content/sigma/correlation/`); its base rule (`content/sigma/network/net_vpcflow_rejected.yml`) is referenced with `generate: false`, so it does not alert on every rejected flow.
 
 **Not included.** Custom VPC flow formats, Zeek TSV logs, other Zeek logs (files, notice, ...), MySQL Enterprise's own JSON, and agent-side formats; lines are sent as they are.
 
@@ -26,6 +26,6 @@ Status: accepted, 2026-12-03
 
 **誰執行了陳述式。** 除非 `log_line_prefix` 有使用者，否則 pgaudit 記錄行沒有使用者，所以文件建議使用 `%m [%p] user=%u,db=%d,client=%h `。沒有時事件仍會儲存，只是沒有使用者與客戶端。
 
-**Sigma 的限制。** 不支援 `cidr`，所以內網上傳規則列出 RFC 1918 前綴（`10.`、`192.168.`、`172.16.` 至 `172.31.`），對點分十進位 IPv4 是精確的。也不支援關聯規則：針對被拒絕 VPC 流量的掃描規則（`event_count`，一分鐘 50 筆，依 `srcaddr` 分組）及其基礎規則放在 `content/sigma/correlation/`，測試確認格式有效，但不內建，因為只有基礎規則會對每一筆被拒絕的流量告警。
+**Sigma 的限制。** 不支援 `cidr`，所以內網上傳規則列出 RFC 1918 前綴（`10.`、`192.168.`、`172.16.` 至 `172.31.`），對點分十進位 IPv4 是精確的。針對被拒絕 VPC 流量的掃描規則（`event_count`，一分鐘 50 筆，依 `srcaddr` 分組）原本等待關聯規則支援（ADR 0020），現在已內建（`content/sigma/correlation/`）；其基礎規則（`content/sigma/network/net_vpcflow_rejected.yml`）以 `generate: false` 引用，因此不會對每一筆被拒絕的流量告警。
 
 **未包含。** 自訂的 VPC 流量格式、Zeek TSV 記錄、其他 Zeek 記錄（files、notice 等）、MySQL Enterprise 自己的 JSON，以及代理端的格式；記錄行原樣傳送。
