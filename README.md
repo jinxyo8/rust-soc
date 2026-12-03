@@ -183,6 +183,8 @@ The **Alerts** page lists fired alerts, newest first, filtered by status, severi
 
 Select related alerts and choose **New case from selected** to start a case. A case has a title, severity (by default the highest of its alerts), status (`open`, `in_progress`, `closed`), assignee, its alerts and a timeline of every change and comment, each with who made it and when. An alert is in at most one case. Closing a case needs a disposition, which its alerts that are still open get as well.
 
+**Automatic cases.** Alerts about the same subject within an hour go into one case on their own, opened by "auto grouping" when the second alert arrives. The subject is the first found in the alert's rows: host (`device_hostname`, or a correlation's `ComputerName`), session, user, then source address; host comes first because users like `root` exist everywhere. The case takes the highest severity of its alerts, one level higher once they come from three different rules, so three medium signals on one host make one high case. Grouped alerts stay `new` in the queue, analysts can move them in and out as usual, and a closed case is never reopened. Set `[cases] auto_group = false` to turn it off; `group_window_mins` and `escalate_after_rules` tune it.
+
 Viewers can read everything; analysts and admins make changes. Assignees must be existing, enabled accounts. Every change is in the audit log. API: `GET /api/v1/alerts/fired`, `POST /api/v1/alerts/fired/{id}/triage`, `GET /api/v1/alerts/summary`, and `/api/v1/cases` (list, open, `PATCH`, `/comments`, `/alerts`); see `crates/soc-api/src/cases.rs`.
 
 ### Dashboards
@@ -514,6 +516,8 @@ cargo run -p soc-server -- --config config/soc.example.toml
 **告警**页面按时间倒序列出已触发的告警，可按状态、级别和负责人筛选；标签上显示新告警数量。选中一条告警可查看样例数据行，分配、确认、添加备注、在搜索中打开其查询，或将其关闭为**真实威胁**、**正常行为**或**误报**（关闭时必须选择其一）。重新打开会清除处置结论。
 
 选择相关告警后点击**用所选创建案件**即可创建案件。案件包含标题、级别（默认取其告警中的最高级别）、状态（`open`、`in_progress`、`closed`）、负责人、所含告警，以及记录每次修改和评论的时间线（含操作人和时间）。一条告警最多属于一个案件。关闭案件时必须给出处置结论，案件中仍未关闭的告警也会以该结论关闭。
+
+**自動案件。** 一小時內關於同一對象的告警會自動歸入同一案件，在第二條告警出現時由「auto grouping」建立。對象取告警資料列中最先找到的：主機（`device_hostname`，或關聯規則的 `ComputerName`）、session、使用者，最後是來源位址；主機優先，因為 `root` 這類帳號到處都有。案件等級取其告警中的最高等級，當告警來自三條不同規則時再提高一級，因此同一主機上三個 medium 訊號會成為一個 high 案件。被歸入的告警在佇列中仍維持 `new`，分析員可照常移入移出，已關閉的案件不會重新開啟。設定 `[cases] auto_group = false` 可關閉；`group_window_mins` 與 `escalate_after_rules` 可調整。
 
 查看者可以阅读全部内容；分析员和管理员可以修改。负责人必须是已存在且已启用的账号。所有修改都记录在审计日志中。API 见英文部分及 `crates/soc-api/src/cases.rs`。
 

@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use soc_detect::{AlertHistory, HistoryEntry};
 use soc_notify::Severity;
 
+pub mod grouping;
 #[cfg(test)]
 mod tests;
 
@@ -180,6 +181,10 @@ pub struct Case {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assignee: Option<String>,
     pub alerts: Vec<CaseAlert>,
+    /// What the case is about, as `kind:value` (`host:web01`,
+    /// `user:alice`); set by automatic grouping.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entities: Vec<String>,
     pub created: DateTime<Utc>,
     pub created_by: String,
     pub updated: DateTime<Utc>,
@@ -472,6 +477,7 @@ impl CaseService {
             disposition: None,
             assignee: n.assignee.clone(),
             alerts: Vec::new(),
+            entities: Vec::new(),
             created: now,
             created_by: by.to_string(),
             updated: now,
@@ -676,6 +682,19 @@ fn attach(
     now: DateTime<Utc>,
     by: &str,
 ) -> Result<()> {
+    attach_as(case, alerts, triage, now, by, true)
+}
+
+/// [`attach`]; with `acknowledge` false, new alerts stay new (automatic
+/// grouping must not take alerts off the analysts' queue).
+fn attach_as(
+    case: &mut Case,
+    alerts: Vec<HistoryEntry>,
+    triage: &mut BTreeMap<String, Triage>,
+    now: DateTime<Utc>,
+    by: &str,
+    acknowledge: bool,
+) -> Result<()> {
     let mut added = Vec::new();
     for e in alerts {
         let a = &e.alert;
@@ -690,7 +709,7 @@ fn attach(
             )));
         }
         t.case_id = Some(case.id.clone());
-        if t.status == AlertStatus::New {
+        if acknowledge && t.status == AlertStatus::New {
             t.status = AlertStatus::Acknowledged;
         }
         t.updated = Some(now);

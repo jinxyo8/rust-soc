@@ -18,6 +18,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 - **soc-agent puts the host on audit records.** auditd writes `node=` only with `name_format` set (default `NONE`), so inputs with `format = "auditd"` now add `node=<this host>` to records that have none, or the new top-level `host` option. Before, agent-sent audit events had no `device_hostname`, and rules grouped by host never fired.
 - **soc-agent 為稽核記錄加上主機名稱。** auditd 只有在設定 `name_format` 時才寫入 `node=`（預設 `NONE`），因此 `format = "auditd"` 的 input 現在會在沒有 `node=` 的記錄前加上 `node=<本機名稱>`，或新的最上層 `host` 選項。之前經代理送出的稽核事件沒有 `device_hostname`，依主機分組的規則從不觸發。
 - **管理後台試點：問題得到回答。** 試點的關聯規則現在可以載入並執行。以 session ID 串接（`pilot_session_reached_admin`）可正確回答 11 個情境中 11 個的「這個帳號是否真的進入了管理後台？」（原本為 0），請求 ID 則把 17 個管理操作在 WAF、源站與應用日誌之間串起來。升級結果為 4 TP、2 FN、3 FP、2 TN（原為 3、3、2、3）：試點自己的「登入後執行管理操作」規則對每次管理員登入都是 critical，下一步把告警合併成案件後應可緩和。
+- **Related alerts become one case.** Alerts about the same host, session, user or source within an hour go into one case, opened by "auto grouping" when the second alert arrives. The case takes the highest severity of its alerts and is raised one level once they come from three different rules, so three medium signals on one host make one high case. Grouped alerts stay `new`. `[cases] auto_group` (on by default), `group_window_mins` (60), `escalate_after_rules` (3). Sigma alerts now include `device_hostname` and the event `uid`. See ADR 0021.
+- **相關告警合併成一個案件。** 一小時內關於同一主機、session、使用者或來源的告警會歸入同一案件，在第二條告警出現時由「auto grouping」建立。案件取其告警的最高等級，當告警來自三條不同規則時再提高一級，因此同一主機上三個 medium 訊號會成為一個 high 案件。被歸入的告警仍維持 `new`。設定：`[cases] auto_group`（預設開啟）、`group_window_mins`（60）、`escalate_after_rules`（3）。Sigma 告警現在包含 `device_hostname` 與事件 `uid`。見 ADR 0021。
 
 ### Fixed
 

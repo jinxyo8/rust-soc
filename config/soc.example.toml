@@ -105,6 +105,15 @@ tick_secs = 10           # how often to look for due rules / 检查到期规则�
 settle_secs = 60         # $window_end lags now by this much / $window_end 比当前时间晚多少
 max_catch_up_hours = 24  # longest backlog a rule catches up on / 规则最多补跑多长时间
 
+# Related alerts into cases: alerts about the same host, session, user or
+# source within the window go into one case, raised a level once 3 rules agree.
+# 相關告警合併成案件：視窗內關於同一主機、session、使用者或來源的告警歸入同一案件，
+# 有 3 條不同規則命中時案件等級提高一級。
+[cases]
+auto_group = true
+group_window_mins = 60
+escalate_after_rules = 3   # 0 = never raise / 0 表示不提高
+
 # Sigma detections, run as alert rules. The bundled cloud pack is on by default;
 # rules stay in step with these files at every start and can only be switched
 # on or off through the API.

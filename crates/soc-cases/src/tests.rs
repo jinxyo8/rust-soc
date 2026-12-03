@@ -285,3 +285,176 @@ fn state_survives_reopen() {
         1
     );
 }
+
+mod grouping_tests {
+    use super::*;
+    use crate::grouping::{ACTOR, GroupOptions, Grouped, Grouper, subject};
+
+    fn on(id: &str, rule: &str, sev: Severity, cols: &[&str], row: &[&str]) -> HistoryEntry {
+        let mut e = alert(id, sev);
+        e.alert.rule_id = rule.into();
+        e.alert.columns = cols.iter().map(|c| c.to_string()).collect();
+        e.alert.rows = vec![row.iter().map(|v| serde_json::json!(v)).collect()];
+        e
+    }
+
+    #[test]
+    fn subjects_prefer_host_then_session_user_ip() {
+        let e = on(
+            "x",
+            "r",
+            Severity::Low,
+            &["actor_user_name", "device_hostname"],
+            &["root", "web01"],
+        );
+        assert_eq!(subject(&e.alert).as_deref(), Some("host:web01"));
+        let e = on(
+            "x",
+            "r",
+            Severity::Low,
+            &["actor_user_name", "src_endpoint_ip"],
+            &["alice", "10.0.0.1"],
+        );
+        assert_eq!(subject(&e.alert).as_deref(), Some("user:alice"));
+        // Correlation alerts name their group-by column.
+        let e = on(
+            "x",
+            "r",
+            Severity::Low,
+            &["ComputerName", "events"],
+            &["web02", "3"],
+        );
+        assert_eq!(subject(&e.alert).as_deref(), Some("host:web02"));
+        let e = on("x", "r", Severity::Low, &["message"], &["hello"]);
+        assert_eq!(subject(&e.alert), None);
+    }
+
+    #[test]
+    fn related_alerts_become_one_case_that_escalates() {
+        let h = AlertHistory::in_memory();
+        let s = CaseService::in_memory(h.clone());
+        let mut g = Grouper::new(s.clone(), h.clone(), GroupOptions::default());
+        let cols = ["time", "device_hostname", "message"];
+        // One alert alone: no case.
+        h.append(&on(
+            "a1",
+            "web_user_shell",
+            Severity::Medium,
+            &cols,
+            &["t", "web01", "sh -c id"],
+        ))
+        .unwrap();
+        // Another host: separate.
+        h.append(&on(
+            "b1",
+            "web_user_shell",
+            Severity::Medium,
+            &cols,
+            &["t", "web09", "sh"],
+        ))
+        .unwrap();
+        assert_eq!(g.tick().unwrap(), vec![Grouped::Alone, Grouped::Alone]);
+        assert!(
+            s.cases(&CaseFilter {
+                limit: 10,
+                ..Default::default()
+            })
+            .is_empty()
+        );
+
+        // A second alert about web01 opens a case with both.
+        h.append(&on(
+            "a2",
+            "authorized_keys",
+            Severity::Medium,
+            &cols,
+            &["t", "web01", "echo >> authorized_keys"],
+        ))
+        .unwrap();
+        let out = g.tick().unwrap();
+        let Grouped::Opened { case_id } = &out[0] else {
+            panic!("{out:?}")
+        };
+        let c = s.case(case_id).unwrap();
+        assert_eq!(c.created_by, ACTOR);
+        assert_eq!(c.entities, vec!["host:web01".to_string()]);
+        assert_eq!(
+            c.alerts.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
+            ["a1", "a2"]
+        );
+        assert_eq!(c.severity, Severity::Medium);
+        // Grouped alerts stay new for the analysts.
+        assert_eq!(s.alert("a1").unwrap().triage.status, AlertStatus::New);
+        assert_eq!(
+            s.alert("a1").unwrap().triage.case_id.as_deref(),
+            Some(case_id.as_str())
+        );
+
+        // A third rule raises the case one level: three mediums make a high.
+        h.append(&on(
+            "a3",
+            "suid_search",
+            Severity::Medium,
+            &cols,
+            &["t", "web01", "find / -perm -4000"],
+        ))
+        .unwrap();
+        assert_eq!(
+            g.tick().unwrap(),
+            vec![Grouped::Joined {
+                case_id: case_id.clone(),
+                raised: true
+            }]
+        );
+        assert_eq!(s.case(case_id).unwrap().severity, Severity::High);
+        // The same rule again does not raise it further.
+        h.append(&on(
+            "a4",
+            "suid_search",
+            Severity::Medium,
+            &cols,
+            &["t", "web01", "find"],
+        ))
+        .unwrap();
+        assert_eq!(
+            g.tick().unwrap(),
+            vec![Grouped::Joined {
+                case_id: case_id.clone(),
+                raised: false
+            }]
+        );
+
+        // A closed case is not reopened: the next alerts start a new one.
+        s.update_case(
+            case_id,
+            serde_json::from_value(
+                serde_json::json!({"status": "closed", "disposition": "true_positive"}),
+            )
+            .unwrap(),
+            "alice",
+        )
+        .unwrap();
+        h.append(&on(
+            "a5",
+            "web_user_shell",
+            Severity::Medium,
+            &cols,
+            &["t", "web01", "sh"],
+        ))
+        .unwrap();
+        // a5's only recent peers are in the closed case, so it waits alone.
+        assert_eq!(g.tick().unwrap(), vec![Grouped::Alone]);
+    }
+
+    #[test]
+    fn old_alerts_and_alerts_without_subject_are_left_alone() {
+        let h = AlertHistory::in_memory();
+        let s = CaseService::in_memory(h.clone());
+        let mut old = on("o", "r", Severity::High, &["device_hostname"], &["web01"]);
+        old.alert.fired_at = Utc::now() - chrono::TimeDelta::hours(3);
+        h.append(&old).unwrap();
+        h.append(&alert("n", Severity::High)).unwrap();
+        let mut g = Grouper::new(s, h, GroupOptions::default());
+        assert_eq!(g.tick().unwrap(), vec![Grouped::Skipped, Grouped::Skipped]);
+    }
+}
