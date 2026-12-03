@@ -1,0 +1,13 @@
+title: Admin backend access allowed
+id: 7d0c4f0e-5a41-4b8e-9f0a-000000000008
+status: experimental
+logsource:
+  product: pilot
+  service: app_audit
+detection:
+  selection:
+    event: authz.check
+    outcome: allow
+    resource: admin-backend
+  condition: selection
+level: informational

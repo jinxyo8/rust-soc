@@ -54,6 +54,13 @@ pub struct Config {
     /// travel in clear text; use only on a network you trust.
     #[serde(default)]
     pub allow_insecure_http: bool,
+    /// The host name put on audit records that name none, for
+    /// `format = "auditd"` inputs. auditd writes `node=` only when
+    /// `name_format` is set in auditd.conf (the default is `NONE`), and
+    /// without it the server cannot tell which machine ran a command, so
+    /// rules grouped by host never fire. Default: this machine's name.
+    #[serde(default)]
+    pub host: Option<String>,
     pub inputs: Vec<Input>,
 }
 
@@ -132,22 +139,48 @@ fn audit_stamp(line: &str) -> Option<(&str, &str)> {
 /// Joins consecutive audit records of the same event into one line.
 /// auditd writes an event's records together, so they arrive in a row; an
 /// event cut by a batch boundary is sent as two parts, and the server makes
-/// an event of each.
-pub fn group_audit(lines: &[String]) -> Vec<String> {
+/// an event of each. Records without `node=` get `node=<host>` when `host`
+/// is given, so the server knows the machine.
+pub fn group_audit(lines: &[String], host: Option<&str>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut last: Option<(String, String)> = None;
     for line in lines {
-        let stamp = audit_stamp(line).map(|(n, s)| (n.to_string(), s.to_string()));
+        let line = match host {
+            Some(h) if !line.starts_with("node=") && audit_stamp(line).is_some() => {
+                format!("node={h} {line}")
+            }
+            _ => line.clone(),
+        };
+        let stamp = audit_stamp(&line).map(|(n, s)| (n.to_string(), s.to_string()));
         match (&stamp, &last, out.last_mut()) {
             (Some(s), Some(l), Some(prev)) if s == l => {
                 prev.push(AUDIT_RECORD_SEPARATOR);
-                prev.push_str(line);
+                prev.push_str(&line);
             }
-            _ => out.push(line.clone()),
+            _ => out.push(line),
         }
         last = stamp;
     }
     out
+}
+
+/// A host name that can go into `node=`: letters, digits, `-`, `.`, `_`.
+fn is_host_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 253
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+}
+
+/// This machine's host name, as the kernel has it.
+fn local_host_name() -> Option<String> {
+    ["/proc/sys/kernel/hostname", "/etc/hostname"]
+        .iter()
+        .find_map(|p| {
+            let s = std::fs::read_to_string(p).ok()?;
+            let s = s.trim();
+            is_host_name(s).then(|| s.to_string())
+        })
 }
 
 /// Rotated logs that were compressed are never followed.
@@ -187,6 +220,12 @@ impl Config {
             c.server.starts_with("http://") || c.server.starts_with("https://"),
             "server must start with http:// or https://"
         );
+        if let Some(h) = &c.host {
+            anyhow::ensure!(
+                is_host_name(h),
+                "host `{h}` must be letters, digits, -, . or _ (at most 253)"
+            );
+        }
         for i in &c.inputs {
             for p in &i.exclude {
                 glob::Pattern::new(p).map_err(|e| anyhow::anyhow!("exclude pattern `{p}`: {e}"))?;
@@ -209,6 +248,22 @@ impl Config {
             );
         }
         Ok(c)
+    }
+
+    /// The host name for audit records without `node=`: `host`, or this
+    /// machine's name. `None` when no input reads audit logs.
+    pub fn audit_host(&self) -> anyhow::Result<Option<String>> {
+        if !self.inputs.iter().any(|i| i.format == Format::Auditd) {
+            return Ok(None);
+        }
+        match &self.host {
+            Some(h) => Ok(Some(h.clone())),
+            None => local_host_name().map(Some).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "cannot read this machine's host name for audit records; set host = \"<name>\" in the agent config"
+                )
+            }),
+        }
     }
 }
 
@@ -331,6 +386,8 @@ pub struct Agent {
     /// Inputs the server refused (4xx), paused until a time, with the
     /// current wait.
     paused: HashMap<usize, (std::time::Instant, Duration)>,
+    /// Put on audit records without `node=`.
+    audit_host: Option<String>,
     pub stats: Stats,
 }
 
@@ -384,7 +441,9 @@ impl Agent {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (HashMap::new(), true),
             Err(e) => return Err(e.into()),
         };
+        let audit_host = cfg.audit_host()?;
         Ok(Self {
+            audit_host,
             cfg,
             http,
             tokens,
@@ -676,7 +735,7 @@ impl Agent {
             }
             let mut body = match self.cfg.inputs[input].format {
                 Format::Lines => batch.lines.join("\n"),
-                Format::Auditd => group_audit(&batch.lines).join("\n"),
+                Format::Auditd => group_audit(&batch.lines, self.audit_host.as_deref()).join("\n"),
             };
             body.push('\n');
             let result = if down {

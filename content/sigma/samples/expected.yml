@@ -30,3 +30,9 @@ linux_exec_authorized_keys.yml: 1
 linux_exec_exfil_webhook.yml: 1
 linux_pkexec_refused.yml: 1
 linux_suid_search.yml: 1
+linux_process_start.yml: 31
+# Correlation rules: groups (hosts) that meet the rule.
+# 關聯規則：符合規則的群組（主機）數。
+linux_command_burst.yml: 1
+linux_web_shell_then_ssh_key.yml: 1
+linux_web_shell_then_exfil.yml: 1

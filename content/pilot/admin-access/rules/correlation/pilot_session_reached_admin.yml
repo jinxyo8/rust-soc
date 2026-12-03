@@ -1,0 +1,17 @@
+title: Session reached the admin backend
+id: 7d0c4f0e-5a41-4b8e-9f0a-000000000104
+status: experimental
+description: >
+  The pilot question, answered per session: the admin backend allowed a
+  session in, and the same session then performed an admin action. Linking
+  by the session ID rather than the account or source keeps NAT and shared
+  addresses apart, and covers service tokens as well as password logins.
+correlation:
+  type: temporal_ordered
+  rules:
+    - 7d0c4f0e-5a41-4b8e-9f0a-000000000008
+    - 7d0c4f0e-5a41-4b8e-9f0a-000000000004
+  group-by:
+    - session_id
+  timespan: 1h
+level: informational

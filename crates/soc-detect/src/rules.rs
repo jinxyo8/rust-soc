@@ -36,6 +36,11 @@ pub struct AlertRule {
     /// switched on or off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    /// For a Sigma correlation rule: the query returns the base rules'
+    /// events and this plan decides which groups alert (see
+    /// `soc_sigma::correlation`). Managed rules only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation: Option<soc_sigma::correlation::Plan>,
 }
 
 /// Fields a client sends to create or replace a rule.

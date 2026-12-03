@@ -4522,6 +4522,7 @@ dependencies = [
  "soc-notify",
  "soc-query",
  "soc-schema",
+ "soc-sigma",
  "soc-store",
  "tempfile",
  "thiserror",

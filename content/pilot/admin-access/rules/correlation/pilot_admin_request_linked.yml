@@ -1,0 +1,22 @@
+title: Admin action linked from edge to app by request ID
+id: 7d0c4f0e-5a41-4b8e-9f0a-000000000105
+status: experimental
+description: >
+  The same request ID in the WAF log, the origin access log and the app's
+  admin action: proof that the action came through the edge and was served,
+  and a way to find the edge record of any admin action.
+correlation:
+  type: temporal
+  rules:
+    - 7d0c4f0e-5a41-4b8e-9f0a-000000000009
+    - 7d0c4f0e-5a41-4b8e-9f0a-000000000010
+    - 7d0c4f0e-5a41-4b8e-9f0a-000000000004
+  group-by:
+    - request_id
+  aliases:
+    request_id:
+      7d0c4f0e-5a41-4b8e-9f0a-000000000009: httpRequest.requestId
+      7d0c4f0e-5a41-4b8e-9f0a-000000000010: request_id
+      7d0c4f0e-5a41-4b8e-9f0a-000000000004: request_id
+  timespan: 5m
+level: informational

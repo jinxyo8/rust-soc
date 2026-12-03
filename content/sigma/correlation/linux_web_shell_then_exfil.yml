@@ -1,0 +1,22 @@
+title: Web Server Shell Followed by Data Sent Out
+id: 5d363cbb-352c-5125-8464-2c834d642731
+status: experimental
+description: On one host, the web server account started a shell and then a command sent data to a notification, webhook or file drop service within ten minutes.
+author: rust-soc
+date: 2026-12-03
+tags:
+  - attack.exfiltration
+  - attack.t1567.004
+  - attack.t1505.003
+correlation:
+  type: temporal_ordered
+  rules:
+    - linux_web_user_shell
+    - linux_exec_exfil_webhook
+  group-by:
+    - ComputerName
+  timespan: 10m
+  generate: true
+falsepositives:
+  - Unlikely
+level: critical

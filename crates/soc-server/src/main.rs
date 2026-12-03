@@ -177,8 +177,13 @@ fn sigma_test(cfg: &Config, files: &[String]) -> anyhow::Result<()> {
             std::fs::read_to_string(f).with_context(|| format!("reading {f}"))?,
         ));
     }
-    let (ok, bad) = soc_sigma::load(texts, &mappings);
-    for l in &ok {
+    // Bundled rules too, so a correlation can name them as base rules.
+    let given: std::collections::HashSet<String> = files.iter().cloned().collect();
+    let bundled = soc_sigma::BUNDLED_RULES
+        .iter()
+        .map(|(n, t)| (format!("bundled/{n}"), t.to_string()));
+    let loaded = soc_sigma::load_all(bundled.chain(texts), &mappings);
+    for l in loaded.rules.iter().filter(|l| given.contains(&l.origin)) {
         let m = soc_server::detections::managed_rule(l, &cfg.detections);
         println!(
             "# {} ({})\n# id {}  severity {:?}  sources {}",
@@ -190,6 +195,27 @@ fn sigma_test(cfg: &Config, files: &[String]) -> anyhow::Result<()> {
         );
         println!("{}\n", m.sql);
     }
+    for c in loaded
+        .correlations
+        .iter()
+        .filter(|c| given.contains(&c.origin))
+    {
+        let m = soc_server::detections::managed_correlation(c, &cfg.detections);
+        println!(
+            "# {} ({})\n# id {}  severity {:?}  correlation {}",
+            c.origin,
+            m.name,
+            m.id,
+            m.severity,
+            serde_json::to_string(&c.translated.plan)?
+        );
+        println!("{}\n", m.sql);
+    }
+    let bad: Vec<_> = loaded
+        .failed
+        .iter()
+        .filter(|(o, _)| given.contains(o))
+        .collect();
     for (origin, e) in &bad {
         eprintln!("{origin}: {e}");
     }

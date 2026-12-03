@@ -1,0 +1,12 @@
+title: Request seen by AWS WAF
+id: 7d0c4f0e-5a41-4b8e-9f0a-000000000009
+status: experimental
+description: Every request the edge WAF logged; a building block for linking by request ID.
+logsource:
+  product: aws
+  service: waf
+detection:
+  selection:
+    httpRequest.requestId|exists: true
+  condition: selection
+level: informational

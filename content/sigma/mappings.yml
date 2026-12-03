@@ -5,10 +5,18 @@
 # `fields` maps Sigma field names to event columns. With `json: true` the
 # original record is JSON, so any other field is read from it by path
 # (for example userIdentity.type), using the vendor's own field names.
+# `delay` is how late these logs can arrive after they happen: minutes for
+# agents and syslog, up to an hour for logs read from buckets or APIs.
+# Correlation rules look this far back for events a late one completes
+# (default 1h).
+# `delay` 是這類日誌最晚可能延遲多久到達：代理與 syslog 為數分鐘，從儲存桶
+# 或 API 讀取的日誌最多一小時。關聯規則會往前回溯這段時間，讓延遲到達的事件
+# 仍能促成群組（預設 1h）。
 sources:
   - product: aws
     service: cloudtrail
     source_types: [aws:cloudtrail]
+    delay: 1h
     json: true
     fields:
       eventName: api_operation
@@ -21,6 +29,7 @@ sources:
   - product: aws
     service: waf
     source_types: [aws:waf]
+    delay: 1h
     json: true
     fields:
       action: action
@@ -31,6 +40,7 @@ sources:
   - product: gcp
     service: gcp.audit
     source_types: [gcp:audit]
+    delay: 1h
     json: true
     fields:
       protoPayload.methodName: api_operation
@@ -41,6 +51,7 @@ sources:
   - product: gcp
     service: cloud_armor
     source_types: [gcp:cloud_armor]
+    delay: 1h
     json: true
     fields:
       httpRequest.remoteIp: src_endpoint_ip
@@ -50,6 +61,7 @@ sources:
   - product: m365
     service: audit
     source_types: [m365:audit]
+    delay: 1h
     json: true
     fields:
       Operation: api_operation
@@ -60,6 +72,7 @@ sources:
   # Web server access logs (Sigma's webserver taxonomy).
   - category: webserver
     source_types: [nginx:access]
+    delay: 5m
     fields:
       c-uri: http_request_url
       cs-uri-query: http_request_url
@@ -75,6 +88,7 @@ sources:
   - product: linux
     service: auditd
     source_types: [linux:auditd]
+    delay: 5m
     json: true
     fields:
       uid: actor_user_uid
@@ -84,6 +98,7 @@ sources:
   - product: linux
     category: process_creation
     source_types: [linux:auditd]
+    delay: 5m
     json: true
     fields:
       ComputerName: device_hostname
@@ -91,5 +106,6 @@ sources:
   - product: linux
     service: auth
     source_types: [syslog]
+    delay: 5m
     fields:
       user: actor_user_name

@@ -23,43 +23,51 @@ Stored events found per stage, out of the events the ground truth lists. `missin
 | ben-automation | 36/36 | 36/36 | 12/12 | n/a | n/a | 12/12 | 12/12 |
 | ben-waf-false-block | 23/23 | 3/3 | 3/3 | n/r | n/r | n/r | n/r |
 
-## Detection today / 目前的检测结果
+## Detection / 檢測結果
 
-*Escalated* means a single-event Sigma rule at medium or above, or a hand-written entity-counting SQL rule, fired on the scenario's events. *Reach answered* means rust-soc linked the stages of one subject and concluded whether the admin backend was reached.
+*Escalated* means a single-event or correlation Sigma rule at medium or above fired on the scenario's events. *Reach answer* is rust-soc's answer to the pilot question, from the `pilot_session_reached_admin` correlation: `yes` when the admin backend allowed a session in and the same session then performed an admin action; `no` otherwise. *Linked* counts admin actions whose request ID was found in the WAF, origin and app logs.
 
-| Scenario | Label | Reached admin | Should escalate | Escalated today | Result | Reach answered | Why it escalated |
-|---|---|---|---|---|---|---|---|
-| atk-stuffing-mfa-fatigue | attack | yes | yes | yes | TP | no | pilot_mfa_push_denied (medium); accounts per source: 203.0.113.66 |
-| atk-distributed-spray | attack | yes | yes | yes | TP | no | sources per account: finance.admin@corp.example |
-| atk-blocked-at-waf | attack | no | yes | no | FN | no | - |
-| atk-session-but-denied | attack | no | yes | no | FN | no | - |
-| atk-session-replay | attack | yes | yes | yes | TP | no | accounts per source: 192.0.2.10 |
-| atk-gaps-in-telemetry | attack | yes | yes | no | FN | no | - |
-| ben-office-nat | benign | yes | no | yes | FP | no | accounts per source: 192.0.2.10 |
-| ben-mobile-network | benign | yes | no | no | TN | no | - |
-| ben-sso-retries | benign | no | no | no | TN | no | - |
-| ben-automation | benign | yes | no | no | TN | no | - |
-| ben-waf-false-block | benign | no | no | yes | FP | no | pilot_cloud_armor_deny_login (medium) |
+| Scenario | Label | Reached admin | Should escalate | Escalated | Result | Reach answer | Linked | Why it escalated |
+|---|---|---|---|---|---|---|---|---|
+| atk-stuffing-mfa-fatigue | attack | yes | yes | yes | TP | yes (right) | 1 | pilot_accounts_per_source (high): 203.0.113.66; pilot_mfa_push_denied (medium); pilot_new_session_then_admin_action (critical): ops.intern@corp.example |
+| atk-distributed-spray | attack | yes | yes | yes | TP | yes (right) | 1 | pilot_new_session_then_admin_action (critical): finance.admin@corp.example; pilot_sources_per_account (high): finance.admin@corp.example |
+| atk-blocked-at-waf | attack | no | yes | no | FN | no (right) | 0 | - |
+| atk-session-but-denied | attack | no | yes | no | FN | no (right) | 0 | - |
+| atk-session-replay | attack | yes | yes | yes | TP | yes (right) | 1 | pilot_new_session_then_admin_action (critical): carol@corp.example |
+| atk-gaps-in-telemetry | attack | yes | yes | yes | TP | yes (right) | 0 | pilot_new_session_then_admin_action (critical): helpdesk.lead@corp.example |
+| ben-office-nat | benign | yes | no | yes | FP | yes (right) | 1 | pilot_accounts_per_source (high): 192.0.2.10; pilot_new_session_then_admin_action (critical): erin.it@corp.example |
+| ben-mobile-network | benign | yes | no | yes | FP | yes (right) | 1 | pilot_new_session_then_admin_action (critical): frank.ops@corp.example |
+| ben-sso-retries | benign | no | no | no | TN | no (right) | 0 | - |
+| ben-automation | benign | yes | no | no | TN | yes (right) | 12 | - |
+| ben-waf-false-block | benign | no | no | yes | FP | no (right) | 0 | pilot_cloud_armor_deny_login (medium) |
 
-Escalation: 3 TP, 3 FN, 2 FP, 3 TN. The pilot question was answered for 0 of 11 scenarios.
+Escalation: 4 TP, 2 FN, 3 FP, 2 TN. The pilot question was answered correctly for 11 of 11 scenarios.
 
-## Rules that fired / 触发的规则
+## Rules that fired / 觸發的規則
 
 | Rule | Level | Events | Scenarios |
 |---|---|---|---|
 | pilot_admin_action | informational | 18 | atk-stuffing-mfa-fatigue, atk-distributed-spray, atk-session-replay, atk-gaps-in-telemetry, ben-office-nat, ben-mobile-network, ben-automation |
+| pilot_authz_allowed | informational | 19 | atk-stuffing-mfa-fatigue, atk-distributed-spray, atk-session-replay, atk-gaps-in-telemetry, ben-office-nat, ben-mobile-network, ben-automation |
 | pilot_cloud_armor_deny_login | medium | 20 | ben-waf-false-block |
 | pilot_login_attempt | informational | 103 | atk-stuffing-mfa-fatigue, atk-distributed-spray, atk-session-but-denied, atk-session-replay, atk-gaps-in-telemetry, ben-office-nat, ben-mobile-network, ben-sso-retries, ben-waf-false-block |
 | pilot_login_success | informational | 29 | atk-stuffing-mfa-fatigue, atk-distributed-spray, atk-session-but-denied, atk-session-replay, atk-gaps-in-telemetry, ben-office-nat, ben-mobile-network, ben-sso-retries, ben-waf-false-block |
 | pilot_mfa_push_denied | medium | 3 | atk-stuffing-mfa-fatigue |
+| pilot_origin_admin_request | informational | 38 | atk-stuffing-mfa-fatigue, atk-distributed-spray, atk-session-but-denied, atk-session-replay, atk-gaps-in-telemetry, ben-office-nat, ben-mobile-network, ben-automation |
 | pilot_waf_block_login | medium | 0 | none |
-| SQL: accounts per source ≥ 10 | high | - | flagged 192.0.2.10, 203.0.113.66 |
-| SQL: sources per account ≥ 10 | high | - | flagged finance.admin@corp.example |
+| pilot_waf_request | informational | 211 | atk-stuffing-mfa-fatigue, atk-distributed-spray, atk-blocked-at-waf, atk-session-but-denied, atk-session-replay, atk-gaps-in-telemetry, ben-office-nat, ben-mobile-network, ben-sso-retries, ben-automation |
+| pilot_accounts_per_source (correlation) | high | 2 groups | atk-stuffing-mfa-fatigue, ben-office-nat |
+| pilot_admin_request_linked (correlation) | informational | 17 groups | atk-stuffing-mfa-fatigue, atk-distributed-spray, atk-session-replay, ben-office-nat, ben-mobile-network, ben-automation |
+| pilot_new_session_then_admin_action (correlation) | critical | 6 groups | atk-stuffing-mfa-fatigue, atk-distributed-spray, atk-session-replay, atk-gaps-in-telemetry, ben-office-nat, ben-mobile-network |
+| pilot_session_reached_admin (correlation) | informational | 18 groups | atk-stuffing-mfa-fatigue, atk-distributed-spray, atk-session-replay, atk-gaps-in-telemetry, ben-office-nat, ben-mobile-network, ben-automation |
+| pilot_sources_per_account (correlation) | high | 1 groups | atk-distributed-spray |
 
-## Correlation rules / 关联规则
+## Correlation rules / 關聯規則
 
-| Rule | Result |
-|---|---|
-| pilot_accounts_per_source | rejected: correlation rules are not supported yet |
-| pilot_new_session_then_admin_action | rejected: correlation rules are not supported yet |
-| pilot_sources_per_account | rejected: correlation rules are not supported yet |
+| Rule | Type | Group by | Timespan | Groups that matched |
+|---|---|---|---|---|
+| pilot_accounts_per_source | ValueCount | src_ip | 900 s | 192.0.2.10, 203.0.113.66 |
+| pilot_admin_request_linked | Temporal | request_id | 300 s | req-00032, req-00067, req-00097, req-00171, req-00176, req-00187, req-00190, req-00193 and 9 more |
+| pilot_new_session_then_admin_action | TemporalOrdered | user | 3600 s | carol@corp.example, erin.it@corp.example, finance.admin@corp.example, frank.ops@corp.example, helpdesk.lead@corp.example, ops.intern@corp.example |
+| pilot_session_reached_admin | TemporalOrdered | session_id | 3600 s | s-084ccd47f6e2, s-0b74c8a994c8, s-1209a87a7519, s-1762174d3ff8, s-261366e04144, s-317b77b2e519, s-3908bd01a138, s-3fd4712a5139 and 10 more |
+| pilot_sources_per_account | ValueCount | user | 3600 s | finance.admin@corp.example |

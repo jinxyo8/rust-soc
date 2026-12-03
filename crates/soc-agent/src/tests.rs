@@ -551,11 +551,49 @@ fn audit_records_of_one_event_go_on_one_line() {
         l("node=b type=EXECVE msg=audit(1796180521.000:9912): argc=1 a0=\"w\""),
         l("not an audit line"),
     ];
-    let g = group_audit(&lines);
+    let g = group_audit(&lines, None);
     assert_eq!(g.len(), 4, "{g:?}");
     assert_eq!(g[0].matches('\u{1e}').count(), 2);
     assert!(g[0].starts_with("type=SYSCALL") && g[0].contains("a0=\"id\""));
     assert_eq!(g[3], "not an audit line");
+
+    // auditd's default name_format (NONE) writes no node=: the agent's host
+    // goes on every record, so the server knows the machine. Records that
+    // name a node keep it, and other lines stay as they are.
+    let g = group_audit(&lines, Some("web01"));
+    assert_eq!(g.len(), 4, "{g:?}");
+    assert_eq!(
+        g[0],
+        "node=web01 type=SYSCALL msg=audit(1796180520.101:9911): syscall=59 uid=33\u{1e}\
+         node=web01 type=EXECVE msg=audit(1796180520.101:9911): argc=1 a0=\"id\"\u{1e}\
+         node=web01 type=EOE msg=audit(1796180520.101:9911): "
+    );
+    assert!(g[1].starts_with("node=web01 type=EXECVE"));
+    assert!(g[2].starts_with("node=b type=EXECVE"), "{}", g[2]);
+    assert_eq!(g[3], "not an audit line");
+}
+
+#[test]
+fn the_audit_host_is_checked_and_defaults_to_this_machine() {
+    let cfg = |extra: &str, format: &str| {
+        Config::from_toml(&format!(
+            "server = \"https://soc.example.com\"\n{extra}\n[[inputs]]\nsource = \"audit\"\npaths = [\"/x\"]\n{format}\n"
+        ))
+    };
+    assert!(cfg("host = \"web 01\"", "").is_err());
+    assert!(cfg("host = \"web01;x\"", "").is_err());
+    let c = cfg("host = \"web01.example.com\"", "format = \"auditd\"").unwrap();
+    assert_eq!(
+        c.audit_host().unwrap().as_deref(),
+        Some("web01.example.com")
+    );
+    // No audit input: no host needed.
+    assert_eq!(cfg("", "").unwrap().audit_host().unwrap(), None);
+    // Default: the kernel's host name (Linux test hosts have one).
+    if std::path::Path::new("/proc/sys/kernel/hostname").exists() {
+        let c = cfg("", "format = \"auditd\"").unwrap();
+        assert!(!c.audit_host().unwrap().unwrap().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -569,6 +607,7 @@ async fn auditd_input_sends_one_line_per_event() {
         r#"
 server = "{url}"
 state_file = "{state}"
+host = "web01"
 [[inputs]]
 source = "audit"
 paths = ["{dir}/audit.log"]
@@ -590,8 +629,8 @@ format = "auditd"
     assert_eq!(
         got,
         [
-            "audit:type=SYSCALL msg=audit(1.0:1): uid=33\u{1e}type=EXECVE msg=audit(1.0:1): argc=1 a0=\"id\"",
-            "audit:type=EXECVE msg=audit(2.0:2): argc=1 a0=\"w\""
+            "audit:node=web01 type=SYSCALL msg=audit(1.0:1): uid=33\u{1e}node=web01 type=EXECVE msg=audit(1.0:1): argc=1 a0=\"id\"",
+            "audit:node=web01 type=EXECVE msg=audit(2.0:2): argc=1 a0=\"w\""
         ]
     );
 }

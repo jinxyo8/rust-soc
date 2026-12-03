@@ -67,7 +67,8 @@ async fn bundled_sigma_rules_run_as_managed_alert_rules() {
     let health = get(&http, format!("{base}/health")).await;
     assert_eq!(
         health["detections"]["rules"],
-        json!(soc_sigma::BUNDLED_RULES.len()),
+        // All but linux_process_start, a quiet building block for a correlation.
+        json!(soc_sigma::BUNDLED_RULES.len() - 1),
         "{health}"
     );
     assert_eq!(health["detections"]["failed"], json!([]));

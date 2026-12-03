@@ -1,0 +1,22 @@
+title: Web Server Shell Followed by an SSH Key Change
+id: 21bf108a-cc73-5a95-b523-8bdd5ac8b05b
+status: experimental
+description: On one host, the web server account started a shell and then a command changed an SSH authorized_keys file within ten minutes. This is a web shell being turned into lasting SSH access.
+author: rust-soc
+date: 2026-12-03
+tags:
+  - attack.persistence
+  - attack.t1505.003
+  - attack.t1098.004
+correlation:
+  type: temporal_ordered
+  rules:
+    - linux_web_user_shell
+    - linux_exec_authorized_keys
+  group-by:
+    - ComputerName
+  timespan: 10m
+  generate: true
+falsepositives:
+  - Unlikely
+level: critical

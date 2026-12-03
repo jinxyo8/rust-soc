@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+chrono.workspace = true
 soc-schema.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -16,7 +17,6 @@ serde_yaml_ng = "0.10"
 thiserror.workspace = true
 
 [dev-dependencies]
-chrono.workspace = true
 soc-ingest.workspace = true
 soc-query.workspace = true
 soc-store.workspace = true

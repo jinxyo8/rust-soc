@@ -16,7 +16,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use soc_ingest::parsers::ParserRegistry;
 use soc_query::{QueryEngine, QueryLimits};
-use soc_sigma::{BUNDLED_RULES, Mappings, SourceMap, load, parse_rule, read_dir};
+use soc_sigma::correlation::evaluate;
+use soc_sigma::{BUNDLED_RULES, Mappings, SourceMap, load_all, read_dir};
 use soc_store::Store;
 use soc_store::local::LocalStore;
 
@@ -29,9 +30,6 @@ const RANGE: &str =
     "time >= TIMESTAMP '2026-11-19 00:00:00' AND time < TIMESTAMP '2026-11-22 00:00:00'";
 /// Alerts at this level or above count as escalation.
 const ESCALATING: &[&str] = &["medium", "high", "critical"];
-/// Entity-counting thresholds for the hand-written SQL checks.
-const ACCOUNTS_PER_SOURCE: usize = 10;
-const SOURCES_PER_ACCOUNT: usize = 10;
 const STAGES: &[&str] = &[
     "waf",
     "origin",
@@ -97,6 +95,16 @@ fn pilot_mappings() -> Mappings {
             ("src_ip".to_string(), "src_endpoint_ip".to_string()),
         ]
         .into(),
+        delay: None,
+    });
+    m.sources.push(SourceMap {
+        product: Some("pilot".into()),
+        service: Some("origin".into()),
+        category: None,
+        source_types: vec!["json".into()],
+        json: true,
+        fields: Default::default(),
+        delay: None,
     });
     m
 }
@@ -113,19 +121,6 @@ async fn refs(engine: &QueryEngine, sql: &str) -> Vec<String> {
         .collect()
 }
 
-/// Values of the first column.
-async fn keys(engine: &QueryEngine, sql: &str) -> Vec<String> {
-    let out = engine
-        .run(sql)
-        .await
-        .unwrap_or_else(|e| panic!("{sql}: {e}"));
-    out.result
-        .rows
-        .iter()
-        .filter_map(|r| r[0].as_str().map(str::to_string))
-        .collect()
-}
-
 /// `dir/rule.yml` -> `rule`.
 fn base_name(path: &str) -> String {
     path.rsplit('/')
@@ -133,12 +128,6 @@ fn base_name(path: &str) -> String {
         .unwrap_or(path)
         .trim_end_matches(".yml")
         .to_string()
-}
-
-fn app_field(path: &str) -> String {
-    format!(
-        "CASE WHEN source_type = 'json' THEN json_get_string(parse_json(raw_data), '{path}') END"
-    )
 }
 
 async fn build_report() -> String {
@@ -195,20 +184,26 @@ async fn build_report() -> String {
     let unlabelled: Vec<_> = stored.iter().filter(|r| !owner.contains_key(*r)).collect();
     assert!(unlabelled.is_empty(), "unlabelled events: {unlabelled:?}");
 
-    // Single-event rules: the bundled ones plus the pilot's own.
+    // Rules: the bundled ones plus the pilot's own, single-event and
+    // correlation, loaded together so correlations find their base rules.
     let mappings = pilot_mappings();
     let mut files: Vec<(String, String)> = BUNDLED_RULES
         .iter()
         .map(|(n, y)| (n.to_string(), y.to_string()))
         .collect();
     files.extend(read_dir(std::path::Path::new(&format!("{DIR}rules"))).unwrap());
-    let (rules, bad) = load(files, &mappings);
-    assert!(bad.is_empty(), "single-event rules must load: {bad:?}");
+    files.extend(read_dir(std::path::Path::new(&format!("{DIR}rules/correlation"))).unwrap());
+    let loaded = load_all(files, &mappings);
+    assert!(
+        loaded.failed.is_empty(),
+        "rules must load: {:?}",
+        loaded.failed
+    );
     // alerts[scenario] = rule names (level) that matched its events
     let mut alerts: Vec<BTreeSet<String>> = vec![BTreeSet::new(); truth.scenarios.len()];
     let mut escalated = vec![false; truth.scenarios.len()];
     let mut rule_hits = Vec::new();
-    for r in &rules {
+    for r in &loaded.rules {
         let hits = refs(
             &engine,
             &format!(
@@ -232,60 +227,89 @@ async fn build_report() -> String {
                 escalated[*i] = true;
             }
         }
-        rule_hits.push((name, level, hits.len(), by_scn));
+        rule_hits.push((name, level, hits.len().to_string(), by_scn));
     }
 
-    // Entity counting with hand-written SQL, as a scheduled alert rule can
-    // run it today (an alert rule fires when its query returns rows).
-    let event = app_field("event");
-    let outcome = app_field("outcome");
-    let per_source_sql = format!(
-        "SELECT src_endpoint_ip, count(DISTINCT actor_user_name) AS n FROM events \
-         WHERE {RANGE} AND source_name = 'app' AND {event} = 'auth.login' \
-         GROUP BY src_endpoint_ip HAVING count(DISTINCT actor_user_name) >= {ACCOUNTS_PER_SOURCE} ORDER BY src_endpoint_ip"
-    );
-    let per_account_sql = format!(
-        "SELECT actor_user_name, count(DISTINCT src_endpoint_ip) AS n FROM events \
-         WHERE {RANGE} AND source_name = 'app' AND {event} = 'auth.login' AND {outcome} = 'failure' \
-         GROUP BY actor_user_name HAVING count(DISTINCT src_endpoint_ip) >= {SOURCES_PER_ACCOUNT} ORDER BY actor_user_name"
-    );
-    let mut counting: Vec<BTreeSet<String>> = vec![BTreeSet::new(); truth.scenarios.len()];
-    let mut counting_keys = Vec::new();
-    for (check, sql, column) in [
-        ("accounts per source", &per_source_sql, "src_endpoint_ip"),
-        ("sources per account", &per_account_sql, "actor_user_name"),
-    ] {
-        let flagged = keys(&engine, sql).await;
-        for k in &flagged {
-            let hits = refs(
-                &engine,
-                &format!(
-                    "SELECT source_name, raw_data FROM events WHERE {RANGE} AND source_name = 'app' \
-                     AND {event} = 'auth.login' AND {column} = '{}'",
-                    k.replace('\'', "''")
-                ),
-            )
-            .await;
-            for h in hits {
-                let (i, _) = &owner[&h];
-                counting[*i].insert(format!("{check}: {k}"));
-                escalated[*i] = true;
+    // Correlation rules, evaluated the way the alert scheduler does.
+    let by_uid: BTreeMap<String, String> = {
+        let out = engine
+            .run(&format!(
+                "SELECT uid, source_name, raw_data FROM events WHERE {RANGE}"
+            ))
+            .await
+            .unwrap();
+        out.result
+            .rows
+            .iter()
+            .filter_map(|r| {
+                Some((
+                    r[0].as_str()?.to_string(),
+                    event_ref(r[1].as_str()?, r[2].as_str()?)?,
+                ))
+            })
+            .collect()
+    };
+    // reached[scenario]: a session chain completed on its events.
+    let mut reached = vec![false; truth.scenarios.len()];
+    // linked[scenario]: admin actions linked edge-to-app by request ID.
+    let mut linked = vec![0usize; truth.scenarios.len()];
+    let mut correlation = Vec::new();
+    for c in loaded
+        .correlations
+        .iter()
+        .filter(|c| c.origin.contains("/pilot/"))
+    {
+        let out = engine
+            .run(&c.translated.sql(RANGE))
+            .await
+            .unwrap_or_else(|e| panic!("{}: {e}", c.origin));
+        assert!(
+            !out.result.truncated,
+            "{}: input cut at the row limit",
+            c.origin
+        );
+        let matches = evaluate(&c.translated.plan, &out.result.rows, None);
+        let level = c.rule.level.clone().unwrap_or_else(|| "-".into());
+        let name = base_name(&c.origin);
+        let mut by_scn = BTreeSet::new();
+        let mut groups = Vec::new();
+        for m in &matches {
+            groups.push(
+                m.group
+                    .iter()
+                    .flatten()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("/"),
+            );
+            let scns: BTreeSet<usize> = m
+                .uids
+                .iter()
+                .filter_map(|u| by_uid.get(u))
+                .map(|r| owner[r].0)
+                .collect();
+            for i in scns {
+                by_scn.insert(i);
+                if ESCALATING.contains(&level.as_str()) {
+                    alerts[i].insert(format!("{name} ({level}): {}", groups.last().unwrap()));
+                    escalated[i] = true;
+                }
+                if name == "pilot_session_reached_admin" {
+                    reached[i] = true;
+                }
+                if name == "pilot_admin_request_linked" {
+                    linked[i] += 1;
+                }
             }
         }
-        counting_keys.push((check, flagged));
+        rule_hits.push((
+            format!("{name} (correlation)"),
+            level,
+            format!("{} groups", matches.len()),
+            by_scn,
+        ));
+        correlation.push((name, c.translated.plan.clone(), groups));
     }
-
-    // Correlation rules: what the pilot actually needs.
-    let mut correlation = Vec::new();
-    for (name, yaml) in read_dir(std::path::Path::new(&format!("{DIR}rules/correlation"))).unwrap()
-    {
-        let res = match parse_rule(&yaml) {
-            Ok(_) => "loads".to_string(),
-            Err(e) => format!("rejected: {e}"),
-        };
-        correlation.push((base_name(&name), res));
-    }
-    let correlation_works = correlation.iter().all(|(_, r)| r == "loads");
 
     // ---------------------------------------------------------------- report
     let mut out = String::new();
@@ -351,24 +375,27 @@ async fn build_report() -> String {
     }
     writeln!(w).unwrap();
 
-    writeln!(w, "## Detection today / 目前的检测结果").unwrap();
+    writeln!(w, "## Detection / 檢測結果").unwrap();
     writeln!(w).unwrap();
     writeln!(
         w,
-        "*Escalated* means a single-event Sigma rule at medium or above, or a hand-written \
-         entity-counting SQL rule, fired on the scenario's events. *Reach answered* means \
-         rust-soc linked the stages of one subject and concluded whether the admin backend \
-         was reached."
+        "*Escalated* means a single-event or correlation Sigma rule at medium or above \
+         fired on the scenario's events. *Reach answer* is rust-soc's answer to the pilot \
+         question, from the `pilot_session_reached_admin` correlation: `yes` when the admin backend \
+         allowed a session in and the same session then performed an admin action; `no` \
+         otherwise. *Linked* counts admin actions whose request ID was found in the WAF, \
+         origin and app logs."
     )
     .unwrap();
     writeln!(w).unwrap();
     writeln!(
         w,
-        "| Scenario | Label | Reached admin | Should escalate | Escalated today | Result | Reach answered | Why it escalated |"
+        "| Scenario | Label | Reached admin | Should escalate | Escalated | Result | Reach answer | Linked | Why it escalated |"
     )
     .unwrap();
-    writeln!(w, "|---|---|---|---|---|---|---|---|").unwrap();
+    writeln!(w, "|---|---|---|---|---|---|---|---|---|").unwrap();
     let mut tally: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut answered_right = 0;
     for (i, s) in truth.scenarios.iter().enumerate() {
         let result = match (s.should_escalate, escalated[i]) {
             (true, true) => "TP",
@@ -377,18 +404,21 @@ async fn build_report() -> String {
             (false, false) => "TN",
         };
         *tally.entry(result).or_default() += 1;
-        let mut why: Vec<String> = alerts[i].iter().cloned().collect();
-        why.extend(counting[i].iter().cloned());
+        let right = reached[i] == s.reached_admin;
+        answered_right += usize::from(right);
+        let why: Vec<String> = alerts[i].iter().cloned().collect();
         writeln!(
             w,
-            "| {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} {} | {} | {} |",
             s.id,
             s.label,
             if s.reached_admin { "yes" } else { "no" },
             if s.should_escalate { "yes" } else { "no" },
             if escalated[i] { "yes" } else { "no" },
             result,
-            if correlation_works { "?" } else { "no" },
+            if reached[i] { "yes" } else { "no" },
+            if right { "(right)" } else { "(wrong)" },
+            linked[i],
             if why.is_empty() {
                 "-".into()
             } else {
@@ -400,7 +430,7 @@ async fn build_report() -> String {
     writeln!(w).unwrap();
     writeln!(
         w,
-        "Escalation: {} TP, {} FN, {} FP, {} TN. The pilot question was answered for 0 of {} scenarios.",
+        "Escalation: {} TP, {} FN, {} FP, {} TN. The pilot question was answered correctly for {answered_right} of {} scenarios.",
         tally.get("TP").unwrap_or(&0),
         tally.get("FN").unwrap_or(&0),
         tally.get("FP").unwrap_or(&0),
@@ -410,7 +440,7 @@ async fn build_report() -> String {
     .unwrap();
     writeln!(w).unwrap();
 
-    writeln!(w, "## Rules that fired / 触发的规则").unwrap();
+    writeln!(w, "## Rules that fired / 觸發的規則").unwrap();
     writeln!(w).unwrap();
     writeln!(w, "| Rule | Level | Events | Scenarios |").unwrap();
     writeln!(w, "|---|---|---|---|").unwrap();
@@ -426,31 +456,37 @@ async fn build_report() -> String {
         };
         writeln!(w, "| {name} | {level} | {n} | {ids} |").unwrap();
     }
-    for (check, flagged) in &counting_keys {
+    writeln!(w).unwrap();
+
+    writeln!(w, "## Correlation rules / 關聯規則").unwrap();
+    writeln!(w).unwrap();
+    writeln!(
+        w,
+        "| Rule | Type | Group by | Timespan | Groups that matched |"
+    )
+    .unwrap();
+    writeln!(w, "|---|---|---|---|---|").unwrap();
+    for (name, plan, groups) in &correlation {
+        let shown: Vec<&str> = groups.iter().take(8).map(String::as_str).collect();
+        let more = groups.len().saturating_sub(shown.len());
         writeln!(
             w,
-            "| SQL: {check} ≥ {} | high | - | flagged {} |",
-            if *check == "accounts per source" {
-                ACCOUNTS_PER_SOURCE
+            "| {name} | {:?} | {} | {} s | {}{} |",
+            plan.kind,
+            plan.group_by.join(", "),
+            plan.timespan_secs,
+            if shown.is_empty() {
+                "none".to_string()
             } else {
-                SOURCES_PER_ACCOUNT
+                shown.join(", ")
             },
-            if flagged.is_empty() {
-                "none".into()
+            if more > 0 {
+                format!(" and {more} more")
             } else {
-                flagged.join(", ")
+                String::new()
             }
         )
         .unwrap();
-    }
-    writeln!(w).unwrap();
-
-    writeln!(w, "## Correlation rules / 关联规则").unwrap();
-    writeln!(w).unwrap();
-    writeln!(w, "| Rule | Result |").unwrap();
-    writeln!(w, "|---|---|").unwrap();
-    for (name, res) in &correlation {
-        writeln!(w, "| {name} | {res} |").unwrap();
     }
     out
 }
