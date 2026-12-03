@@ -99,10 +99,6 @@ pub fn load(cfg: &DetectionsConfig) -> anyhow::Result<(Vec<ManagedRule>, Vec<Ski
     Ok((rules, failed))
 }
 
-/// How far back, beyond the timespan, a correlation looks for events that
-/// arrived late (bucket logs often lag by minutes).
-pub const CORRELATION_LAG_SECS: u64 = 3600;
-
 /// One translated correlation rule as an alert rule.
 pub fn managed_correlation(
     c: &soc_sigma::LoadedCorrelation,
@@ -147,7 +143,7 @@ pub fn managed_correlation(
         origin: c.origin.clone(),
         name: c.rule.title.clone(),
         description: Some(description),
-        sql: c.translated.detection_sql(CORRELATION_LAG_SECS),
+        sql: c.translated.detection_sql(),
         severity: severity(c.rule.level.as_deref()),
         interval_secs: cfg.interval_secs,
         channels: cfg.channels.clone(),

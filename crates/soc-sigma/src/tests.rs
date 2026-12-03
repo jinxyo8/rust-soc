@@ -401,7 +401,7 @@ mod content_pack {
             let now = chrono::Utc::now();
             let sql = c
                 .translated
-                .detection_sql(3600)
+                .detection_sql()
                 .replace("$window_start", &lit(now - chrono::Duration::days(2)))
                 .replace("$window_end", &lit(now + chrono::Duration::minutes(1)));
             let out = engine
@@ -439,6 +439,125 @@ mod content_pack {
             expected.len(),
             rules.len() + all.correlations.len(),
             "every rule has an expected count"
+        );
+    }
+
+    #[test]
+    fn correlations_look_back_as_far_as_their_logs_can_be_late() {
+        let all = load_all(
+            BUNDLED_RULES
+                .iter()
+                .map(|(n, y)| (n.to_string(), y.to_string())),
+            &Mappings::bundled(),
+        );
+        let burst = all
+            .correlations
+            .iter()
+            .find(|c| c.origin == "linux_command_burst.yml")
+            .unwrap();
+        // auditd through the agent: minutes, not the one-hour default.
+        assert_eq!(burst.translated.lag_secs, 300);
+        let sql = burst.translated.detection_sql();
+        assert!(sql.contains("INTERVAL '360 seconds'"), "{sql}");
+        assert!(sql.ends_with("ORDER BY time DESC"), "{sql}");
+        // A mapping without a delay keeps one hour; a bad one is refused.
+        let m = Mappings::from_yaml("sources:\n  - product: x\n    source_types: [x]\n").unwrap();
+        assert_eq!(m.sources[0].delay_secs().unwrap(), 3600);
+        assert!(
+            Mappings::from_yaml("sources:\n  - product: x\n    source_types: [x]\n    delay: 5x\n")
+                .is_err()
+        );
+    }
+
+    /// The row limit cuts the oldest events, not the new ones that complete
+    /// a group; and audit records without a host are counted as left out.
+    #[tokio::test]
+    async fn a_cut_correlation_input_keeps_the_newest_events() {
+        let parsers = ParserRegistry::with_builtins();
+        let audit = parsers.get("auditd").unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let exec = |host: Option<&str>, t: i64, n: usize, cmd: &str| {
+            let node = host.map(|h| format!("node={h} ")).unwrap_or_default();
+            format!(
+                "{node}type=SYSCALL msg=audit({t}.{n:03}:{n}): syscall=59 success=yes ppid=1 pid={n} uid=0 comm=\"x\" exe=\"/usr/bin/x\" key=\"rust-soc-exec\"\x1e\
+                 {node}type=EXECVE msg=audit({t}.{n:03}:{n}): argc=2 a0=\"x\" a1=\"{cmd}\""
+            )
+        };
+        let mut lines = Vec::new();
+        // Context: ten commands on another host eight minutes ago.
+        for i in 0..10 {
+            lines.push(exec(
+                Some("build01"),
+                now - 480,
+                i,
+                &format!("make step{i}"),
+            ));
+        }
+        // The burst: twenty different commands on web01 in the last minute.
+        for i in 0..20 {
+            lines.push(exec(
+                Some("web01"),
+                now - 60 + i as i64,
+                100 + i,
+                &format!("probe{i}"),
+            ));
+        }
+        // A raw audit.log line without node=, as auditd writes by default.
+        lines.push(exec(None, now - 30, 999, "whoami"));
+        let mut events = Vec::new();
+        for l in &lines {
+            events.extend(audit.parse("audit", l).unwrap());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(LocalStore::new(dir.path().join("store")));
+        store.init().await.unwrap();
+        store
+            .write(soc_schema::to_record_batch(&events).unwrap())
+            .await
+            .unwrap();
+        let engine = QueryEngine::new(
+            store,
+            QueryLimits {
+                max_rows: 21,
+                ..Default::default()
+            },
+        );
+        let all = load_all(
+            BUNDLED_RULES
+                .iter()
+                .map(|(n, y)| (n.to_string(), y.to_string())),
+            &Mappings::bundled(),
+        );
+        let c = all
+            .correlations
+            .iter()
+            .find(|c| c.origin == "linux_command_burst.yml")
+            .unwrap();
+        let lit =
+            |t: chrono::DateTime<chrono::Utc>| format!("'{}'", t.format("%Y-%m-%dT%H:%M:%S%.3fZ"));
+        let start = chrono::Utc::now() - chrono::Duration::minutes(5);
+        let sql = c
+            .translated
+            .detection_sql()
+            .replace("$window_start", &lit(start))
+            .replace(
+                "$window_end",
+                &lit(chrono::Utc::now() + chrono::Duration::minutes(1)),
+            );
+        let out = engine
+            .run(&sql)
+            .await
+            .unwrap_or_else(|e| panic!("{e}\n{sql}"));
+        assert!(out.result.truncated, "31 events, 21 rows: the input is cut");
+        // Oldest first, the cut would keep build01's ten and lose the burst.
+        let found = correlation::evaluate(&c.translated.plan, &out.result.rows, Some(start));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].group, vec![Some("web01".to_string())]);
+        assert_eq!(found[0].distinct, Some(20));
+        // The record without a host cannot join a group: it is counted.
+        assert_eq!(
+            correlation::ungrouped(&c.translated.plan, &out.result.rows),
+            1
         );
     }
 

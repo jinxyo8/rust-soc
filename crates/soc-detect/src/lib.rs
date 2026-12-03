@@ -616,9 +616,20 @@ impl AlertService {
             .map(|c| c.name)
             .collect();
         if let Some(plan) = &rule.correlation {
-            use soc_sigma::correlation::{evaluate as correlate, match_columns, match_row};
+            use soc_sigma::correlation::{
+                evaluate as correlate, match_columns, match_row, ungrouped,
+            };
             if output.result.truncated {
-                tracing::warn!(rule = %rule.name, "correlation input was cut at the row limit; some groups may be missed");
+                tracing::warn!(rule = %rule.name, "correlation input was cut at the row limit; the oldest events were left out, so groups that need them may be missed");
+            }
+            let skipped = ungrouped(plan, &output.result.rows);
+            if skipped > 0 {
+                tracing::warn!(
+                    rule = %rule.name,
+                    events = skipped,
+                    group_by = ?plan.group_by,
+                    "correlation events without a group-by value were left out; audit records need a host (node=, which soc-agent adds)"
+                );
             }
             let matches = correlate(plan, &output.result.rows, uses_window.then_some(from));
             columns = match_columns(plan);

@@ -95,6 +95,7 @@ fn pilot_mappings() -> Mappings {
             ("src_ip".to_string(), "src_endpoint_ip".to_string()),
         ]
         .into(),
+        delay: None,
     });
     m.sources.push(SourceMap {
         product: Some("pilot".into()),
@@ -103,6 +104,7 @@ fn pilot_mappings() -> Mappings {
         source_types: vec!["json".into()],
         json: true,
         fields: Default::default(),
+        delay: None,
     });
     m
 }

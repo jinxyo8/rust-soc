@@ -161,26 +161,36 @@ pub struct Plan {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TranslatedCorrelation {
     pub plan: Plan,
+    /// How late the base rules' logs can arrive: the longest
+    /// [`SourceMap::delay`](crate::SourceMap::delay) of their log sources.
+    pub lag_secs: u64,
     /// `SELECT ... FROM events WHERE <base conditions>`; add bounds with
     /// [`TranslatedCorrelation::sql`].
     select: String,
 }
 
+/// How late logs can arrive when their mapping does not say.
+pub const DEFAULT_DELAY_SECS: u64 = 3600;
+
 /// Columns of the correlation query, before the group-by columns.
 pub const FIXED_COLUMNS: &[&str] = &["time", "received_time", "uid", "sigma_rules"];
 
 impl TranslatedCorrelation {
-    /// The query with extra `AND` bounds (time range, window).
+    /// The query with extra `AND` bounds (time range, window). Newest
+    /// first: when the row limit cuts the result, the oldest events (the
+    /// context) are the ones left out, never the new ones that complete a
+    /// group. [`evaluate`] puts each group back in time order.
     pub fn sql(&self, bounds: &str) -> String {
-        format!("{} AND {bounds} ORDER BY time", self.select)
+        format!("{} AND {bounds} ORDER BY time DESC", self.select)
     }
 
     /// The query for the alert scheduler. It reads events received before
     /// the window's end whose time reaches back one timespan, plus
-    /// `lag_secs` for logs that arrive late, before the window's start;
-    /// [`evaluate`] then only reports groups with an event from this window.
-    pub fn detection_sql(&self, lag_secs: u64) -> String {
-        let back = self.plan.timespan_secs + lag_secs;
+    /// [`lag_secs`](Self::lag_secs) for logs that arrive late, before the
+    /// window's start; [`evaluate`] then only reports groups with an event
+    /// from this window.
+    pub fn detection_sql(&self) -> String {
+        let back = self.plan.timespan_secs + self.lag_secs;
         self.sql(&format!(
             "time > now() - INTERVAL '8 days' AND received_time < $window_end \
              AND time >= CAST($window_start AS TIMESTAMP) - INTERVAL '{back} seconds'"
@@ -238,8 +248,10 @@ pub fn translate_correlation(
     let mut when_rule = Vec::new();
     let mut groups: Vec<Vec<String>> = vec![Vec::new(); spec.group_by.len()];
     let mut values = Vec::new();
+    let mut lag_secs = 0;
     for (i, (rule_ref, r)) in base.iter().enumerate() {
         let map = mappings.find(&r.rule.logsource)?;
+        lag_secs = lag_secs.max(map.delay_secs()?);
         let cx = Ctx { map };
         let cond = &r.translated.condition;
         // A bit per base rule: one event can match several.
@@ -282,6 +294,7 @@ pub fn translate_correlation(
             field,
             condition,
         },
+        lag_secs,
         select: format!("SELECT {} FROM events WHERE ({any})", cols.join(", ")),
     })
 }
@@ -462,6 +475,26 @@ pub fn evaluate(
         }
     }
     out
+}
+
+/// Rows of a base rule's event that [`evaluate`] leaves out because a
+/// group-by value is empty: such events cannot be joined. Audit records
+/// without a host (`node=`) are the usual cause.
+pub fn ungrouped(plan: &Plan, rows: &[Vec<serde_json::Value>]) -> usize {
+    let ng = plan.group_by.len();
+    if ng == 0 {
+        return 0;
+    }
+    rows.iter()
+        .filter(|r| r.get(3).and_then(|v| v.as_u64()).is_some_and(|b| b != 0))
+        .filter(|r| {
+            (0..ng).any(|g| match r.get(4 + g) {
+                None | Some(serde_json::Value::Null) => true,
+                Some(serde_json::Value::String(s)) => s.is_empty(),
+                Some(_) => false,
+            })
+        })
+        .count()
 }
 
 fn is_new(rows: &[Row], idx: &[usize], new_since: Option<DateTime<Utc>>) -> bool {

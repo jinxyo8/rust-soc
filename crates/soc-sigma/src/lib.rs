@@ -116,6 +116,23 @@ pub struct SourceMap {
     /// Sigma field name → event column.
     #[serde(default)]
     pub fields: BTreeMap<String, String>,
+    /// How late these logs can arrive after they happen (`5m`, `1h`):
+    /// minutes for agents and syslog, up to an hour for logs read from
+    /// buckets. A correlation looks this far back for events that a late
+    /// one completes. Default: one hour.
+    #[serde(default)]
+    pub delay: Option<String>,
+}
+
+impl SourceMap {
+    /// [`delay`](Self::delay) in seconds, or the one-hour default.
+    pub fn delay_secs(&self) -> Result<u64> {
+        match &self.delay {
+            Some(d) => correlation::timespan_secs(d)
+                .map_err(|e| SigmaError::Invalid(format!("mappings: delay: {e}"))),
+            None => Ok(correlation::DEFAULT_DELAY_SECS),
+        }
+    }
 }
 
 impl SourceMap {
@@ -158,6 +175,7 @@ impl Mappings {
                     )));
                 }
             }
+            s.delay_secs()?;
         }
         Ok(m)
     }
