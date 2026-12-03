@@ -413,3 +413,169 @@ async fn managed_rules_sync_keep_enabled_state_and_refuse_edits() {
     assert!(matches!(s.svc.delete("a"), Err(DetectError::Invalid(_))));
     assert!(s.svc.set_enabled("a", true).unwrap().enabled);
 }
+
+/// A channel that looks at the history while it is being delivered to.
+struct Peek {
+    history: std::sync::OnceLock<AlertHistory>,
+    seen: Mutex<Vec<Vec<HistoryEntry>>>,
+}
+
+#[async_trait]
+impl Notifier for Peek {
+    fn name(&self) -> &str {
+        "peek"
+    }
+    fn kind(&self) -> &'static str {
+        "test"
+    }
+    async fn send(&self, _: &Alert) -> std::result::Result<(), NotifyError> {
+        let h = self.history.get().unwrap().recent(10, None).unwrap();
+        self.seen.lock().unwrap().push(h);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn alert_is_in_history_before_delivery() {
+    let store = Arc::new(FakeStore::default());
+    let engine = QueryEngine::new(store.clone(), QueryLimits::default());
+    let peek = Arc::new(Peek {
+        history: Default::default(),
+        seen: Default::default(),
+    });
+    let mut ch = Channels::default();
+    ch.insert(peek.clone());
+    let svc = AlertService::in_memory(engine, ch, DetectOptions::default());
+    peek.history.set(svc.history().clone()).ok().unwrap();
+    let mut i = input(WINDOWED);
+    i.channels = vec!["peek".into()];
+    svc.create(i).await.unwrap();
+    *store.rows.lock().unwrap() = 1;
+    let o = svc.run_due(t("2026-11-27T03:00:00Z")).await;
+    assert!(matches!(o[0].1, Outcome::Fired { .. }), "{o:?}");
+
+    // While delivering, the alert was already there, marked as in progress.
+    let during = peek.seen.lock().unwrap().clone();
+    assert_eq!(during[0].len(), 1);
+    assert_eq!(
+        during[0][0].deliveries[0].error.as_deref(),
+        Some(DELIVERING)
+    );
+    // Afterwards it carries the result.
+    let after = svc.history().recent(10, None).unwrap();
+    assert!(after[0].deliveries[0].ok, "{after:?}");
+}
+
+#[test]
+fn file_history_merges_delivery_results_and_readers_see_each_alert_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = AlertHistory::open(dir.path().join("alert_history.jsonl"));
+    let now = Utc::now();
+    let alert = Alert {
+        id: "a1".into(),
+        rule_id: "r".into(),
+        rule_name: "R".into(),
+        severity: Severity::Low,
+        description: None,
+        fired_at: now,
+        window_from: now,
+        window_to: now,
+        row_count: 1,
+        truncated: false,
+        columns: vec![],
+        rows: vec![],
+        sql: "SELECT 1".into(),
+    };
+    let pending = Delivery {
+        channel: "c".into(),
+        ok: false,
+        attempts: 0,
+        error: Some(DELIVERING.into()),
+    };
+    h.append(&HistoryEntry {
+        alert,
+        deliveries: vec![pending],
+    })
+    .unwrap();
+    let (first, pos) = h.read_since(None).unwrap();
+    assert_eq!(first.len(), 1);
+    let done = Delivery {
+        channel: "c".into(),
+        ok: true,
+        attempts: 1,
+        error: None,
+    };
+    h.update_deliveries("a1", std::slice::from_ref(&done))
+        .unwrap();
+    // The update line is not a new alert.
+    let (more, _) = h.read_since(Some(pos)).unwrap();
+    assert!(more.is_empty());
+    let all = h.recent(10, None).unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].deliveries, vec![done.clone()]);
+    assert_eq!(h.find("a1").unwrap().unwrap().deliveries, vec![done]);
+}
+
+#[tokio::test]
+async fn windows_wait_for_the_store_to_catch_up() {
+    let store = Arc::new(FakeStore::default());
+    let engine = QueryEngine::new(store.clone(), QueryLimits::default());
+    // None until the pipeline first catches up.
+    let stored: Arc<Mutex<Option<DateTime<Utc>>>> = Arc::default();
+    let opts = DetectOptions {
+        stored_through: Some(StoredThrough::new({
+            let s = stored.clone();
+            move || *s.lock().unwrap()
+        })),
+        ..Default::default()
+    };
+    let mut ch = Channels::default();
+    ch.insert(Arc::new(Recorder::default()));
+    let svc = AlertService::in_memory(engine, ch, opts);
+    let r = svc.create(input(WINDOWED)).await.unwrap();
+    let lookback = svc
+        .create(input(
+            "SELECT 1 FROM events WHERE time > now() - INTERVAL '15 minutes'",
+        ))
+        .await
+        .unwrap();
+
+    // Nothing stored yet: the windowed rule waits, the lookback rule runs.
+    let o = svc.run_due(t("2026-11-27T03:00:00Z")).await;
+    let outcome =
+        |id: &str, o: &[(String, Outcome)]| o.iter().find(|(i, _)| i == id).unwrap().1.clone();
+    assert_eq!(outcome(&r.id, &o), Outcome::Waiting);
+    assert!(matches!(outcome(&lookback.id, &o), Outcome::NoMatch { .. }));
+    assert_eq!(svc.get(&r.id).unwrap().state.last_window_end, None);
+
+    // Caught up at 03:00: the window ends at 03:00 minus the settle delay.
+    *stored.lock().unwrap() = Some(t("2026-11-27T03:00:00Z"));
+    svc.run_due(t("2026-11-27T03:00:10Z")).await;
+    assert_eq!(
+        svc.get(&r.id).unwrap().state.last_window_end,
+        Some(t("2026-11-27T02:59:00Z"))
+    );
+
+    // The store stalls. Later runs wait instead of closing windows over
+    // events that are accepted but not stored.
+    let o = svc.run_due(t("2026-11-27T03:20:00Z")).await;
+    assert_eq!(outcome(&r.id, &o), Outcome::Waiting);
+    assert_eq!(
+        svc.get(&r.id).unwrap().state.last_window_end,
+        Some(t("2026-11-27T02:59:00Z"))
+    );
+
+    // It recovers: the next window starts where the last one ended.
+    *stored.lock().unwrap() = Some(t("2026-11-27T03:20:30Z"));
+    svc.run_due(t("2026-11-27T03:20:40Z")).await;
+    let seen = store.seen.lock().unwrap().clone();
+    let last = seen
+        .iter()
+        .rev()
+        .find(|q| q.contains("received_time"))
+        .unwrap();
+    assert!(
+        last.contains("received_time >= '2026-11-27T02:59:00.000Z' AND received_time < '2026-11-27T03:19:30.000Z'"),
+        "{last}"
+    );
+}

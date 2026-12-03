@@ -15,6 +15,16 @@ pub struct HistoryEntry {
     pub deliveries: Vec<Delivery>,
 }
 
+/// A later line that replaces the deliveries of an alert written earlier.
+/// The alert is written before it is delivered, so readers (triage, the
+/// responder) start at once; the results follow in one of these lines.
+/// Readers of new alerts skip it, since it does not parse as an entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DeliveryUpdate {
+    deliveries_for: String,
+    deliveries: Vec<Delivery>,
+}
+
 /// Rotate the history file when it grows past this size (one old file kept).
 const ROTATE_BYTES: u64 = 20 * 1024 * 1024;
 
@@ -60,10 +70,35 @@ impl AlertHistory {
     }
 
     pub fn append(&self, e: &HistoryEntry) -> std::io::Result<()> {
-        let Some(path) = &self.path else {
+        if self.path.is_none() {
             self.memory.lock().expect("history lock").push(e.clone());
             return Ok(());
+        }
+        self.append_line(serde_json::to_vec(e).map_err(std::io::Error::other)?)
+    }
+
+    /// Records the delivery results of an alert already appended.
+    pub fn update_deliveries(
+        &self,
+        alert_id: &str,
+        deliveries: &[Delivery],
+    ) -> std::io::Result<()> {
+        if self.path.is_none() {
+            let mut mem = self.memory.lock().expect("history lock");
+            if let Some(e) = mem.iter_mut().rev().find(|e| e.alert.id == alert_id) {
+                e.deliveries = deliveries.to_vec();
+            }
+            return Ok(());
+        }
+        let u = DeliveryUpdate {
+            deliveries_for: alert_id.to_string(),
+            deliveries: deliveries.to_vec(),
         };
+        self.append_line(serde_json::to_vec(&u).map_err(std::io::Error::other)?)
+    }
+
+    fn append_line(&self, mut line: Vec<u8>) -> std::io::Result<()> {
+        let path = self.path.as_ref().expect("file history");
         let _g = self.memory.lock().expect("history lock");
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -79,7 +114,6 @@ impl AlertHistory {
             .create(true)
             .append(true)
             .open(path)?;
-        let mut line = serde_json::to_vec(e).map_err(std::io::Error::other)?;
         line.push(b'\n');
         f.write_all(&line)
     }
@@ -146,11 +180,24 @@ impl AlertHistory {
         let all: Vec<HistoryEntry> = match &self.path {
             None => self.memory.lock().expect("history lock").clone(),
             Some(path) => match std::fs::File::open(path) {
-                Ok(f) => std::io::BufReader::new(f)
-                    .lines()
-                    .map_while(Result::ok)
-                    .filter_map(|l| serde_json::from_str(&l).ok())
-                    .collect(),
+                Ok(f) => {
+                    let mut all: Vec<HistoryEntry> = Vec::new();
+                    let mut updates: std::collections::HashMap<String, Vec<Delivery>> =
+                        Default::default();
+                    for l in std::io::BufReader::new(f).lines().map_while(Result::ok) {
+                        if let Ok(e) = serde_json::from_str::<HistoryEntry>(&l) {
+                            all.push(e);
+                        } else if let Ok(u) = serde_json::from_str::<DeliveryUpdate>(&l) {
+                            updates.insert(u.deliveries_for, u.deliveries);
+                        }
+                    }
+                    for e in &mut all {
+                        if let Some(d) = updates.remove(&e.alert.id) {
+                            e.deliveries = d;
+                        }
+                    }
+                    all
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
                 Err(e) => return Err(e),
             },

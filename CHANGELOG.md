@@ -4,6 +4,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。1.0 之前，次版本号的升级可能改变 API、配置或存储格式，这类变化会列在"升级说明"中。
 
+## [Unreleased]
+
+### Fixed
+
+- **Detections no longer skip events while storage is behind.** A windowed rule's `$window_end` was "now minus 60 s", so if the store was slow or down for longer than that, the window closed over events the WAL had accepted but the pipeline had not stored yet, and those events were never checked. The pipeline now records the last moment it had stored everything, and windows never end past it: while storage is behind, windowed rules wait and then cover the whole gap. Lookback rules without `$window_start` are unchanged.
+- **偵測不再在儲存落後時漏掉事件。** 帶視窗規則的 `$window_end` 原本是「現在減 60 秒」，若儲存變慢或停擺超過這段時間，視窗會在事件已寫入 WAL、但管線尚未存進儲存時就關閉，這些事件永遠不會被檢查。現在管線會記錄最後一次全部存完的時間點，視窗結束時間不會超過它：儲存落後時，帶視窗規則會等待，之後一次涵蓋整段空檔。不使用 `$window_start` 的回溯規則不變。
+- **Alerts reach the history before their notifications are sent.** The history was written only after every channel finished, including retries, so AI triage and response playbooks started late when a channel was slow. The alert is now written first, with each delivery shown as `delivering`, and the results are added when they are known.
+- **告警會先寫入歷史，再送出通知。** 以前要等所有通知管道（含重試）完成才寫入告警歷史，管道很慢時，AI 研判和回應劇本也跟著延遲。現在先寫入告警，每個通知顯示為 `delivering`，結果出來後再補上。
+
 ## [0.3.1] - 2026-12-01
 
 A redesigned web UI, and CSV exports that no longer turn log text into spreadsheet formulas. / 重新设计的 Web 界面，CSV 导出不再把日志文本变成电子表格公式。

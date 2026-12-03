@@ -15,7 +15,15 @@
 //! looks at every newly arrived event exactly once, with no gaps or overlaps,
 //! across restarts and for logs that arrive late (bucket logs often lag by
 //! minutes). The settle delay leaves time for events the WAL accepted to
-//! reach storage. Rules still need a bound on `time`, like every query.
+//! reach storage, and with [`DetectOptions::stored_through`] set (the server
+//! sets it) `$window_end` also never passes the point the pipeline has
+//! stored: while the store is slow or down, windowed rules wait
+//! ([`Outcome::Waiting`]) instead of closing windows over events that are
+//! not stored yet. Rules still need a bound on `time`, like every query.
+//!
+//! A fired alert goes into the history before it is delivered, so triage
+//! and the responder start without waiting for slow channels; the delivery
+//! results are added when they are known.
 //!
 //! Without placeholders a rule is a plain lookback search, such as
 //! `time > now() - INTERVAL '15 minutes'`; use `throttle_secs` to avoid
@@ -24,6 +32,7 @@
 pub mod history;
 pub mod rules;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -39,6 +48,8 @@ use rules::{MAX_INTERVAL_SECS, MAX_THROTTLE_SECS, MIN_INTERVAL_SECS, Rules, Stat
 
 pub const WINDOW_START: &str = "$window_start";
 pub const WINDOW_END: &str = "$window_end";
+/// The delivery error shown while an alert is still being delivered.
+pub const DELIVERING: &str = "delivering";
 
 #[derive(Debug, thiserror::Error)]
 pub enum DetectError {
@@ -63,6 +74,11 @@ pub struct DetectOptions {
     /// A rule that was down longer than this resumes from `now - max_catch_up`.
     pub max_catch_up: Duration,
     pub retry: RetryPolicy,
+    /// How far the store is complete. When set, `$window_end` never passes
+    /// it (minus `settle`), so a window does not close over events that the
+    /// WAL accepted but the pipeline has not stored yet (a slow or failing
+    /// store). `None` trusts `settle` alone.
+    pub stored_through: Option<StoredThrough>,
 }
 
 impl Default for DetectOptions {
@@ -72,7 +88,30 @@ impl Default for DetectOptions {
             settle: Duration::from_secs(60),
             max_catch_up: Duration::from_secs(86_400),
             retry: RetryPolicy::default(),
+            stored_through: None,
         }
+    }
+}
+
+/// Reports the time up to which every received event is in the store, or
+/// `None` while that is not known yet (the pipeline has not caught up since
+/// start). The server wires it to the pipeline.
+#[derive(Clone)]
+pub struct StoredThrough(Arc<dyn Fn() -> Option<DateTime<Utc>> + Send + Sync>);
+
+impl StoredThrough {
+    pub fn new(f: impl Fn() -> Option<DateTime<Utc>> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    pub fn get(&self) -> Option<DateTime<Utc>> {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for StoredThrough {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("StoredThrough").field(&self.get()).finish()
     }
 }
 
@@ -138,6 +177,9 @@ pub enum Outcome {
     Suppressed {
         rows: usize,
     },
+    /// The store is behind (see [`DetectOptions::stored_through`]); the
+    /// window did not move and the rule runs again on the next tick.
+    Waiting,
     Error(String),
 }
 
@@ -430,30 +472,49 @@ impl AlertService {
         Ok(report)
     }
 
-    /// The window the next run of `rule` covers.
+    /// The window the next run of `rule` covers, or `None` when it cannot
+    /// move yet: the store has not caught up past where the last window
+    /// ended (see [`DetectOptions::stored_through`]).
     fn window(
         &self,
         rule: &AlertRule,
         state: &RuleState,
         now: DateTime<Utc>,
-    ) -> (DateTime<Utc>, DateTime<Utc>) {
-        let end = now - chrono::Duration::from_std(self.opts.settle).unwrap_or_default();
+    ) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+        let settle = chrono::Duration::from_std(self.opts.settle).unwrap_or_default();
+        let mut end = now - settle;
+        // Never close a window over events that may not be stored yet.
+        if let Some(st) = &self.opts.stored_through {
+            // Before the pipeline first catches up nothing is known to be stored.
+            end = end.min(st.get()?.checked_sub_signed(settle)?);
+        }
         let earliest = end - chrono::Duration::from_std(self.opts.max_catch_up).unwrap_or_default();
         let start = match state.last_window_end {
+            // Nothing new is known to be stored. Moving the end back would
+            // re-check events, so wait instead.
+            Some(prev) if end <= prev => return None,
             Some(prev) if prev < earliest => {
                 tracing::warn!(rule = %rule.name, missed_from = %prev, "alert rule was behind by more than the catch-up limit; skipping ahead");
                 earliest
             }
-            Some(prev) => prev.min(end),
+            Some(prev) => prev,
             None => end - chrono::Duration::seconds(rule.interval_secs as i64),
         };
-        (start, end)
+        Some((start, end))
     }
 
     /// Runs a rule once without notifying or changing its state.
     pub async fn test(&self, id: &str) -> Result<TestResult> {
         let v = self.get(id)?;
-        let (from, to) = self.window(&v.rule, &v.state, Utc::now());
+        // A test while the store is behind checks the last interval instead.
+        let now = Utc::now();
+        let (from, to) = self.window(&v.rule, &v.state, now).unwrap_or_else(|| {
+            let end = v.state.last_window_end.unwrap_or(now);
+            (
+                end - chrono::Duration::seconds(v.rule.interval_secs as i64),
+                end,
+            )
+        });
         let sql = fill_window(&v.rule.sql, from, to);
         let out = self.engine.run(&sql).await?;
         Ok(TestResult {
@@ -495,7 +556,13 @@ impl AlertService {
         now: DateTime<Utc>,
     ) -> Outcome {
         let uses_window = rule.sql.contains(WINDOW_START);
-        let (from, to) = self.window(rule, &state, now);
+        let (from, to) = match self.window(rule, &state, now) {
+            Some(w) => w,
+            // A lookback rule does not use the window; it runs regardless.
+            None if !uses_window => (now, now),
+            // last_run stays, so the rule is due again on the next tick.
+            None => return Outcome::Waiting,
+        };
         let sql = fill_window(&rule.sql, from, to);
         state.last_run = Some(now);
         state.runs += 1;
@@ -567,12 +634,29 @@ impl AlertService {
         state.fires += 1;
         self.save_state(&rule.id, state);
 
-        let deliveries = self.deliver_all(&alert, &rule.channels).await;
+        // Into the history before delivering: triage and the responder read
+        // it, and should not wait for slow channels and their retries.
+        let pending: Vec<Delivery> = rule
+            .channels
+            .iter()
+            .map(|c| Delivery {
+                channel: c.clone(),
+                ok: false,
+                attempts: 0,
+                error: Some(DELIVERING.into()),
+            })
+            .collect();
         if let Err(e) = self.history.append(&HistoryEntry {
             alert: alert.clone(),
-            deliveries: deliveries.clone(),
+            deliveries: pending,
         }) {
             tracing::error!(error = %e, "writing alert history");
+        }
+        let deliveries = self.deliver_all(&alert, &rule.channels).await;
+        if !rule.channels.is_empty()
+            && let Err(e) = self.history.update_deliveries(&alert.id, &deliveries)
+        {
+            tracing::error!(error = %e, "writing alert delivery results");
         }
         tracing::info!(rule = %rule.name, rows, alert = %alert.id, "alert fired");
         Outcome::Fired {

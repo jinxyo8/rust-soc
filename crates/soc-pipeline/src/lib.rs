@@ -7,7 +7,7 @@
 //! store write is retried with backoff and never skipped.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
 use soc_schema::{Event, decode_event, to_record_batch};
@@ -52,6 +52,23 @@ pub struct PipelineMetrics {
     pub store_failing: std::sync::atomic::AtomicBool,
     /// The last write error, for the health page.
     pub last_store_error: std::sync::Mutex<Option<String>>,
+    /// Milliseconds since the epoch of the latest moment the pipeline was
+    /// caught up: every record that was durable in the WAL at that moment is
+    /// now in the store. 0 until the first time it catches up.
+    pub caught_up_ms: AtomicI64,
+}
+
+impl PipelineMetrics {
+    /// The latest moment every record then in the WAL had reached the store,
+    /// or `None` before the pipeline first caught up. Detections must not
+    /// look at events received after this, because they may not be stored
+    /// yet (see `soc_detect::DetectOptions::stored_through`).
+    pub fn caught_up(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        match self.caught_up_ms.load(Ordering::Acquire) {
+            0 => None,
+            ms => chrono::DateTime::from_timestamp_millis(ms),
+        }
+    }
 }
 
 /// The WAL-to-store pipeline.
@@ -94,9 +111,19 @@ impl Pipeline {
         let mut reader = self.wal.reader();
         tracing::info!(from = reader.position(), "pipeline started");
         'run: loop {
+            // Everything durable at `sampled` has a sequence number up to
+            // `target`. Once the reader is past it and the batch is stored,
+            // the store holds every event received before `sampled`.
+            let sampled = chrono::Utc::now();
+            let target = self.wal.last_seq();
             let records = self.collect(&mut reader, &shutdown).await;
             if !records.is_empty() && self.flush(records, &shutdown).await == Flush::Stopped {
                 break;
+            }
+            if reader.position() > target {
+                self.metrics
+                    .caught_up_ms
+                    .fetch_max(sampled.timestamp_millis(), Ordering::AcqRel);
             }
             if shutdown.is_cancelled() {
                 // Drain what is already durable, then stop.
@@ -595,6 +622,44 @@ mod tests {
         let h = tokio::spawn(p.run(stop.clone()));
         wait_until(|| wal.committed() == 3).await;
         assert_eq!(store.rows.lock().unwrap().iter().sum::<usize>(), 3);
+        stop.cancel();
+        h.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn caught_up_moves_only_while_the_store_keeps_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = Wal::open(
+            dir.path(),
+            WalOptions {
+                sync: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        wal.append(&events(3)).unwrap();
+        let store = Arc::new(FakeStore::default());
+        store.fail.store(usize::MAX, Ordering::SeqCst);
+        let p = Pipeline::new(wal.clone(), store.clone(), opts());
+        let m = p.metrics();
+        let stop = CancellationToken::new();
+        let h = tokio::spawn(p.run(stop.clone()));
+        // The store is down: the backlog is not stored, so not caught up.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(m.caught_up(), None);
+        // It recovers: once the backlog is stored the mark is set, and it
+        // keeps moving while the pipeline is idle.
+        let before = chrono::Utc::now();
+        store.fail.store(0, Ordering::SeqCst);
+        wait_until(|| wal.committed() == 3).await;
+        wait_until(|| m.caught_up().is_some()).await;
+        let first = m.caught_up().unwrap();
+        assert!(
+            first >= before - chrono::Duration::seconds(1),
+            "{first} {before}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(m.caught_up().unwrap() > first);
         stop.cancel();
         h.await.unwrap();
     }
