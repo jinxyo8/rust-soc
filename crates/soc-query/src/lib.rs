@@ -15,10 +15,15 @@
 //!   `time`, and the range may not exceed [`QueryLimits::max_range`].
 //! - **Budget.** Results are capped at [`QueryLimits::max_rows`] and queries
 //!   time out after [`QueryLimits::timeout`].
+//! - **Size.** SQL longer than [`MAX_SQL_LEN`], or with expressions nested
+//!   deeper than [`MAX_EXPR_DEPTH`], is refused before it is planned. The
+//!   planner walks expressions recursively: a chain of a few hundred
+//!   `OR`s overflowed a thread's stack and aborted the whole server.
 //!
 //! Saved searches, dashboards and detection rules store the checked SQL,
 //! never the natural-language question, so results are repeatable.
 
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -38,9 +43,17 @@ use serde::{Deserialize, Serialize};
 use soc_schema::{EVENTS_TABLE, FIELDS, FieldDef, arrow_schema};
 use soc_store::functions::{BACKEND_FUNCTIONS, FnKind};
 use soc_store::{QueryResult, SqlFunction, Store};
-use sqlparser::ast::Statement;
+use sqlparser::ast::{Statement, Visit, Visitor};
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
+
+/// SQL longer than this (in bytes) is refused before it is parsed.
+pub const MAX_SQL_LEN: usize = 256 * 1024;
+
+/// Expressions nested deeper than this are refused before planning. Long
+/// lists belong in `IN (...)`; the pipe and Sigma compilers nest theirs in
+/// balanced halves.
+pub const MAX_EXPR_DEPTH: usize = 128;
 
 /// Query errors. Messages are written for analysts.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -63,6 +76,8 @@ pub enum QueryError {
     Execution(String),
     #[error("{0}")]
     Frontend(String),
+    #[error("the query is too complex: {0}")]
+    TooComplex(String),
 }
 
 pub type Result<T> = std::result::Result<T, QueryError>;
@@ -257,10 +272,23 @@ impl QueryEngine {
     /// Parses and plans `sql` without running it.
     pub async fn check(&self, sql: &str) -> Result<CheckedQuery> {
         let sql = sql.trim().trim_end_matches(';').trim().to_string();
+        if sql.len() > MAX_SQL_LEN {
+            return Err(QueryError::TooComplex(format!(
+                "{} KiB of SQL, at most {} KiB",
+                sql.len().div_ceil(1024),
+                MAX_SQL_LEN / 1024
+            )));
+        }
         let stmts = Parser::parse_sql(&GenericDialect {}, &sql)
             .map_err(|e| QueryError::Syntax(e.to_string()))?;
         if stmts.len() != 1 || !matches!(stmts[0], Statement::Query(_)) {
             return Err(QueryError::NotReadOnly);
+        }
+        if expr_depth(&stmts[0]) > MAX_EXPR_DEPTH {
+            return Err(QueryError::TooComplex(format!(
+                "expressions nest more than {MAX_EXPR_DEPTH} deep; \
+                 put long lists of values in IN (...) instead of chains of OR"
+            )));
         }
         let state = self.catalog.ctx.state();
         let plan = state
@@ -357,6 +385,34 @@ fn clean_df_error(s: &str) -> String {
     s.trim_start_matches("Error during planning: ")
         .trim_start_matches("Schema error: ")
         .to_string()
+}
+
+/// How deep expressions nest in `stmt`, counted up to just past
+/// [`MAX_EXPR_DEPTH`]. sqlparser's visitor grows its stack as it needs, so
+/// this is safe on any input the parser accepted.
+fn expr_depth(stmt: &Statement) -> usize {
+    struct Depth {
+        now: usize,
+        max: usize,
+    }
+    impl Visitor for Depth {
+        type Break = ();
+        fn pre_visit_expr(&mut self, _: &sqlparser::ast::Expr) -> ControlFlow<()> {
+            self.now += 1;
+            self.max = self.max.max(self.now);
+            if self.max > MAX_EXPR_DEPTH {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+        fn post_visit_expr(&mut self, _: &sqlparser::ast::Expr) -> ControlFlow<()> {
+            self.now -= 1;
+            ControlFlow::Continue(())
+        }
+    }
+    let mut d = Depth { now: 0, max: 0 };
+    let _ = stmt.visit(&mut d);
+    d.max
 }
 
 fn is_read_only(plan: &LogicalPlan) -> bool {
@@ -561,6 +617,37 @@ mod tests {
     use chrono::Duration as CDuration;
     use soc_schema::{Event, ocsf, to_record_batch};
     use soc_store::local::LocalStore;
+
+    #[tokio::test]
+    async fn long_chains_and_huge_sql_are_refused_not_a_stack_overflow() {
+        let (q, _dir) = engine().await;
+        let with = |cond: &str| {
+            format!("SELECT time FROM events WHERE time > now() - INTERVAL '1 hour' AND ({cond})")
+        };
+        // A few hundred ORs overflowed the planner's stack (2 MiB, like a
+        // server thread) and aborted the whole process.
+        for n in [400, 10_000] {
+            let chain = vec!["message = 'x'"; n].join(" OR ");
+            let e = q.check(&with(&chain)).await.unwrap_err();
+            assert!(
+                matches!(&e, QueryError::TooComplex(m) if m.contains("IN (...)")),
+                "{n}: {e}"
+            );
+        }
+        // Long lists belong in IN (...), and chains within the limit plan.
+        let list: Vec<String> = (0..5_000).map(|i| format!("'u{i}'")).collect();
+        q.run(&with(&format!("actor_user_name IN ({})", list.join(", "))))
+            .await
+            .unwrap();
+        q.run(&with(&vec!["message = 'x'"; 100].join(" OR ")))
+            .await
+            .unwrap();
+        let big = with(&format!("message = '{}'", "x".repeat(MAX_SQL_LEN)));
+        assert!(matches!(
+            q.check(&big).await,
+            Err(QueryError::TooComplex(m)) if m.contains("KiB")
+        ));
+    }
 
     async fn engine() -> (QueryEngine, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();

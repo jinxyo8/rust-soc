@@ -162,9 +162,14 @@ impl CaseService {
             if triage.get(&a.id).is_some_and(|t| t.case_id.is_some()) {
                 return Ok(Grouped::Skipped);
             }
-            // An open automatic case about this subject, recently active.
+            // An open automatic case about this subject, recently active:
+            // one grouping opened, or one an escalation opened.
+            let escalated: std::collections::BTreeSet<String> = triage
+                .values()
+                .filter_map(|t| t.escalation.as_ref().map(|r| r.case_id.clone()))
+                .collect();
             if let Some(case) = cases.iter_mut().find(|c| {
-                c.created_by == ACTOR
+                (c.created_by == ACTOR || escalated.contains(&c.id))
                     && c.status != CaseStatus::Closed
                     && c.entities.contains(&key)
                     && a.fired_at - c.updated <= opts.window

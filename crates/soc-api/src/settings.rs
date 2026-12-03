@@ -342,6 +342,14 @@ impl AiRuntime {
         Some((live.built.investigator.clone()?, live.built.auto.clone()?))
     }
 
+    /// The escalation channels of the settings in use, and where those
+    /// settings come from (`file` or `web`); `None` when AI is off.
+    pub fn escalate_notify(&self) -> Option<(&'static str, Vec<String>)> {
+        let live = self.live();
+        let (source, settings) = self.effective(live.stored.as_ref());
+        settings.map(|s| (source, s.escalate_notify))
+    }
+
     fn provider(&self) -> Option<Arc<dyn LlmProvider>> {
         self.live().built.provider.clone()
     }
@@ -470,7 +478,12 @@ impl AiRuntime {
                 identity: ai.auto_identity,
                 identity_steps: ai.identity_steps.clamp(1, 20),
                 escalate: ai.auto_escalate,
-                notify: ai.escalate_notify.clone(),
+                notify: ai.escalate_notify.iter().fold(Vec::new(), |mut v, c| {
+                    if !v.contains(c) {
+                        v.push(c.clone());
+                    }
+                    v
+                }),
             });
         Ok(Built {
             provider: Some(provider),
@@ -612,12 +625,15 @@ fn check(a: &AiSettings, key_env: &str) -> Result<(), ApiError> {
         }
     }
     if a.escalate_notify.len() > 10
-        || a.escalate_notify
-            .iter()
-            .any(|n| n.is_empty() || n.len() > 100 || n.chars().any(char::is_control))
+        || a.escalate_notify.iter().any(|n| {
+            n.trim().is_empty()
+                || n.len() > 100
+                || n.contains(',')
+                || n.chars().any(char::is_control)
+        })
     {
         return Err(bad(
-            "escalate_notify takes up to 10 channel names of 1 to 100 characters",
+            "escalate_notify takes up to 10 channel names of 1 to 100 characters, without commas",
         ));
     }
     Ok(())

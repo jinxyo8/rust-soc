@@ -23,12 +23,19 @@
 //!   session, or the main one asks (`auto_identity`). Both run in one slot
 //!   and count as one run. Each writes its own note.
 //! - **Escalation** (`auto_escalate`). When the combined result is a true
-//!   positive with verified events, or the logs held text written to
-//!   instruct an AI, the alert goes into a case (its own, or a new one) at
-//!   a raised severity, at least high, with the evidence as a comment; and
-//!   the `escalate_notify` channels are told. Rust decides this from the
-//!   checked result, not the model. It only ever raises: the alert keeps
-//!   its status, and its first notification never waited for the model.
+//!   positive backed by verified events of the alert or related ones, or
+//!   the alert's own rows held text written to instruct an AI, the alert
+//!   goes into a case (its own, or a new one) at a raised severity, at least
+//!   high, with the evidence as a comment; and the `escalate_notify`
+//!   channels are told. Rust decides this from the checked result, not the
+//!   model. It only ever raises: the alert keeps its status, and its first
+//!   notification never waited for the model.
+//! - **Notification.** Built by Rust from the stored events behind the
+//!   escalation (time, source, operation, user, address, host), never from
+//!   model text, and recorded with the escalation in the same save. It is
+//!   sent at least once: a channel that fails is tried again on later
+//!   checks, waiting longer each time, for up to a day; a restart does not
+//!   lose it. Nothing is sent once an analyst closed the alert or its case.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -36,7 +43,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde_json::json;
-use soc_cases::escalation::Escalated;
+use soc_cases::escalation::{Delivery, Escalated};
 use soc_cases::{AlertStatus, CaseError, CaseService, TriageUpdate};
 use soc_detect::{AlertHistory, HistoryPos};
 use soc_investigate::team::{EscalationReason, TeamOptions, TeamResult};
@@ -57,6 +64,58 @@ const MAX_AGE: chrono::TimeDelta = chrono::TimeDelta::hours(1);
 
 /// Alerts waiting at most; the least urgent go first when there are more.
 const MAX_WAITING: usize = 1_000;
+
+/// How long an escalation's notification is tried.
+const NOTIFY_FOR: chrono::TimeDelta = chrono::TimeDelta::hours(24);
+
+/// Rows in an escalation notification at most.
+const MAX_NOTIFY_ROWS: usize = 20;
+
+/// Whether the next attempt is due: at once the first time, then after
+/// 1, 2, 4 … minutes, at most an hour apart.
+pub(crate) fn due(attempts: u32, last: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    let Some(last) = last else { return true };
+    if attempts == 0 {
+        return true;
+    }
+    let wait =
+        chrono::TimeDelta::minutes(1i64 << (attempts - 1).min(6)).min(chrono::TimeDelta::hours(1));
+    now - last >= wait
+}
+
+/// The line under the escalation decision that says what was done.
+fn outcome(team: &TeamResult, on: bool, result: Option<&Option<Escalated>>) -> Option<String> {
+    team.escalate?;
+    let done = "Done / 已執行";
+    Some(match result {
+        _ if !on => {
+            format!("{done}: nothing, automatic escalation is off / 未採取行動，自動升級未開啟")
+        }
+        None | Some(None) => {
+            format!("{done}: escalating failed; see the server log / 升級失敗，請查看伺服器日誌")
+        }
+        Some(Some(e)) => {
+            let case = e.case_id.as_deref().unwrap_or("-");
+            if e.earlier {
+                format!(
+                    "{done}: nothing, escalated earlier into case {case} / 未採取行動，先前已升級至案件 {case}"
+                )
+            } else if e.closed {
+                format!(
+                    "{done}: nothing, the alert or its case is closed / 未採取行動，告警或其案件已結案"
+                )
+            } else if e.opened {
+                format!("{done}: opened case {case} / 已開立案件 {case}")
+            } else if e.raised {
+                format!("{done}: raised the severity of case {case} / 已提高案件 {case} 的嚴重度")
+            } else {
+                format!(
+                    "{done}: commented on case {case}, already at that severity or above / 已在案件 {case} 留言，其嚴重度已達該等級或以上"
+                )
+            }
+        }
+    })
+}
 
 /// The investigator in use and its automatic settings; `None` when off.
 pub type AutoSource = Arc<dyn Fn() -> Option<(Arc<Investigator>, AutoSettings)> + Send + Sync>;
@@ -135,6 +194,9 @@ impl AutoTriage {
             Ok(Err(e)) => tracing::warn!(error = %e, "automatic AI triage: reading alerts"),
             Err(e) => tracing::warn!(error = %e, "automatic AI triage: reading alerts stopped"),
         }
+        // Escalations still to announce, from earlier checks or before a
+        // restart: even with the investigator off since.
+        self.deliver_pending().await;
         let Some((agent, auto)) = source else {
             return false;
         };
@@ -159,11 +221,13 @@ impl AutoTriage {
                     return false;
                 }
             };
+            // Only its own report counts: a note that merely looks like one
+            // does not keep an alert from automatic triage.
             let reported = item
                 .triage
                 .notes
                 .iter()
-                .any(|n| soc_investigate::is_report(&n.text));
+                .any(|n| n.by == ACTOR && soc_investigate::is_report(&n.text));
             if item.triage.status != AlertStatus::New || reported {
                 continue;
             }
@@ -197,17 +261,22 @@ impl AutoTriage {
                 .expect("triage lock")
                 .runs
                 .push_back((Utc::now(), w.rule_id.clone()));
-            // The case first: it is the escalation that must not be lost,
-            // and the notes below mark the alert as done.
+            // The case and the escalation record first: they must not be
+            // lost, and the notes below mark the alert as done.
             let escalation = match team.escalate.filter(|_| auto.escalate) {
-                Some(reason) => Some((
-                    reason,
-                    self.escalate_case(&item.entry.alert, &team, reason).await,
-                )),
+                Some(reason) => Some(
+                    self.escalate_case(&item.entry.alert, &brief, &team, reason, &auto.notify)
+                        .await,
+                ),
                 None => None,
             };
+            let mut header = team.header();
+            if let Some(line) = outcome(&team, auto.escalate, escalation.as_ref()) {
+                header.push_str(&line);
+                header.push('\n');
+            }
             let by = format!("{ACTOR} / 自动研判");
-            let mut notes = vec![team.main.report_headed(&by, &team.header())];
+            let mut notes = vec![team.main.report_headed(&by, &header)];
             notes.extend(team.identity.as_ref().map(|i| i.report(&by)));
             for note in notes {
                 let note = TriageUpdate {
@@ -233,7 +302,8 @@ impl AutoTriage {
                     json!({ "id": w.id, "auto": true, "investigator": inv.specialist, "steps": inv.steps.len(),
                             "verdict": inv.verdict, "finished": inv.finished,
                             "verified_findings": inv.checked.iter().filter(|f| f.support == soc_investigate::evidence::Support::Verified).count(),
-                            "suspected_injection": inv.suspected_injection.len() }),
+                            "suspected_injection": inv.suspected_injection.len(),
+                            "injection_in_results": inv.injection_in_results.len() }),
                 );
             }
             tracing::info!(
@@ -244,9 +314,8 @@ impl AutoTriage {
                 escalate = ?team.escalate,
                 "automatic AI triage added its report"
             );
-            if let Some((reason, case)) = escalation {
-                self.notify_escalation(&item.entry.alert, &team, reason, case, &auto.notify)
-                    .await;
+            if escalation.is_some() {
+                self.deliver_pending().await;
             }
             return true;
         }
@@ -254,19 +323,32 @@ impl AutoTriage {
     }
 
     /// Puts the alert in a case at a raised severity, with the evidence as a
-    /// comment. `None` when the case could not be written.
+    /// comment, and records the escalation with its notification. `None`
+    /// when the case could not be written.
     async fn escalate_case(
         &self,
         alert: &Alert,
+        brief: &soc_investigate::Brief,
         team: &TeamResult,
         reason: EscalationReason,
+        notify: &[String],
     ) -> Option<Escalated> {
         let severity = escalated_severity(alert.severity);
         let comment = escalation_comment(alert, team, reason);
+        let message = {
+            let (alert, brief, team) = (alert.clone(), brief.clone(), team.clone());
+            move |case_id: &str| {
+                escalation_alert(&alert, &brief, &team, reason, severity, Some(case_id))
+            }
+        };
         let me = self.clone();
         let id = alert.id.clone();
-        match tokio::task::spawn_blocking(move || me.cases.escalate(&id, severity, &comment, ACTOR))
-            .await
+        let notify = notify.to_vec();
+        let result = match tokio::task::spawn_blocking(move || {
+            me.cases
+                .escalate(&id, severity, &comment, ACTOR, &notify, message)
+        })
+        .await
         {
             Ok(Ok(e)) => Some(e),
             Ok(Err(e)) => {
@@ -277,57 +359,103 @@ impl AutoTriage {
                 tracing::warn!(alert = %alert.id, error = %e, "automatic AI triage: escalating");
                 None
             }
-        }
-    }
-
-    /// Tells the escalation channels, unless an analyst already closed the
-    /// alert's case (they decided; a page would only repeat it), and
-    /// records the escalation in the audit log.
-    async fn notify_escalation(
-        &self,
-        alert: &Alert,
-        team: &TeamResult,
-        reason: EscalationReason,
-        case: Option<Escalated>,
-        channels: &[String],
-    ) {
-        let severity = escalated_severity(alert.severity);
-        let closed = case.as_ref().is_some_and(|c| c.closed);
-        let mut deliveries = Vec::new();
-        if !closed {
-            let message = escalation_alert(
-                alert,
-                team,
-                reason,
-                severity,
-                case.as_ref().map(|c| c.case_id.as_str()),
-            );
-            for name in channels {
-                let Some(n) = self.channels.get(name) else {
-                    tracing::warn!(channel = %name, "escalate_notify names a channel that is not configured");
-                    continue;
-                };
-                let d = soc_notify::deliver(n.as_ref(), &message, &RetryPolicy::default()).await;
-                deliveries.push(json!({ "channel": d.channel, "ok": d.ok, "error": d.error }));
-            }
-        }
+        };
         self.audit.record(
             "alert.escalate",
             Some(ACTOR),
             json!({ "id": alert.id, "reason": reason, "severity": severity,
-                    "case": case.as_ref().map(|c| c.case_id.clone()),
-                    "case_opened": case.as_ref().is_some_and(|c| c.opened),
-                    "case_closed": closed,
-                    "deliveries": deliveries }),
+                    "case": result.as_ref().and_then(|c| c.case_id.clone()),
+                    "case_opened": result.as_ref().is_some_and(|c| c.opened),
+                    "closed": result.as_ref().is_some_and(|c| c.closed),
+                    "earlier": result.as_ref().is_some_and(|c| c.earlier),
+                    "failed": result.is_none(),
+                    "confirmed_by": team.confirmed_by() }),
         );
         tracing::warn!(
             alert = %alert.id,
             rule = %alert.rule_name,
             reason = ?reason,
             severity = ?severity,
-            case_closed = closed,
+            outcome = ?result,
             "automatic AI triage escalated an alert"
         );
+        result
+    }
+
+    /// Tells the channels of every escalation still waiting, when its next
+    /// attempt is due. A channel that is not configured, an alert or case an
+    /// analyst closed, or a day without success, ends the attempts.
+    async fn deliver_pending(&self) {
+        let me = self.clone();
+        let pending =
+            match tokio::task::spawn_blocking(move || me.cases.pending_escalations()).await {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!(error = %e, "automatic AI triage: reading escalations");
+                    return;
+                }
+            };
+        let now = Utc::now();
+        for p in pending {
+            let r = &p.record;
+            let gave_up = if p.closed {
+                Some("the alert or its case was closed / 告警或其案件已結案")
+            } else if now - r.at > NOTIFY_FOR {
+                Some("not delivered within a day / 一天內未能送達")
+            } else if r.message.is_none() {
+                Some("no message / 沒有訊息")
+            } else {
+                None
+            };
+            if gave_up.is_none() && !due(r.attempts, r.last_attempt, now) {
+                continue;
+            }
+            let mut results = Vec::new();
+            for name in &r.pending {
+                let d = match (gave_up, self.channels.get(name), &r.message) {
+                    (Some(why), _, _) => Delivery::Dropped(why.into()),
+                    (None, None, _) => {
+                        tracing::warn!(channel = %name, "escalate_notify names a channel that is not configured");
+                        Delivery::Dropped("no such channel / 無此通道".into())
+                    }
+                    (None, Some(n), Some(m)) => {
+                        let d = soc_notify::deliver(n.as_ref(), m, &RetryPolicy::default()).await;
+                        if d.ok {
+                            Delivery::Delivered
+                        } else {
+                            tracing::warn!(alert = %p.alert_id, channel = %name, error = ?d.error,
+                                "automatic AI triage: telling a channel about an escalation failed; will try again");
+                            Delivery::Failed
+                        }
+                    }
+                    (None, Some(_), None) => Delivery::Dropped("no message / 沒有訊息".into()),
+                };
+                results.push((name.clone(), d));
+            }
+            self.audit.record(
+                "alert.escalate.notify",
+                Some(ACTOR),
+                json!({ "id": p.alert_id, "case": r.case_id, "attempt": r.attempts + 1,
+                        "results": results.iter().map(|(c, d)| json!({ "channel": c, "result": match d {
+                            Delivery::Delivered => "delivered".to_string(),
+                            Delivery::Failed => "failed".to_string(),
+                            Delivery::Dropped(why) => format!("dropped: {why}"),
+                        }})).collect::<Vec<_>>() }),
+            );
+            let me = self.clone();
+            let id = p.alert_id.clone();
+            match tokio::task::spawn_blocking(move || me.cases.record_deliveries(&id, &results))
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::warn!(alert = %p.alert_id, error = %e, "automatic AI triage: recording deliveries")
+                }
+                Err(e) => {
+                    tracing::warn!(alert = %p.alert_id, error = %e, "automatic AI triage: recording deliveries")
+                }
+            }
+        }
     }
 
     /// Adds the alerts fired since the last read to the waiting list, when
@@ -419,35 +547,43 @@ fn escalated_severity(s: Severity) -> Severity {
     up.max(Severity::High)
 }
 
-/// The case comment: why, the combined result, and every verified finding
-/// with its events. Model text, so it is shown as the AI's suggestion.
+/// The case comment: why, the combined result, the verified events behind
+/// it as the store holds them, and any text written to instruct an AI. It
+/// starts with [`soc_investigate::ESCALATION_TITLE`], so a later brief knows
+/// it as AI output and leaves it out.
 fn escalation_comment(alert: &Alert, team: &TeamResult, reason: EscalationReason) -> String {
     let why = match reason {
         EscalationReason::ConfirmedThreat => {
-            "AI triage found a true positive and the events it cites check out. \
-             AI 研判認定為真實威脅，且其引用的事件均已核驗。"
+            "AI triage found a true positive, backed by verified events of this alert or related ones. \
+             AI 研判認定為真實威脅，並有本告警或相關事件的已核驗事件佐證。"
         }
         EscalationReason::PromptInjection => {
-            "The logs AI triage read hold text written to give an AI instructions: a deliberate attacker. \
-             AI 研判讀到的日誌中有試圖向 AI 下指令的文字，代表有人蓄意攻擊。"
+            "The alert's own log data holds text written to give an AI instructions: a deliberate attacker. \
+             告警本身的日誌資料中有試圖向 AI 下指令的文字，代表有人蓄意攻擊。"
         }
     };
     let mut s = format!(
-        "Escalated by {ACTOR} / AI 研判升級: alert {} ({}).\n{why}\n\n{}",
+        "{} by {ACTOR} / 由 AI 研判升級: alert {} ({}).\n{why}\n\n{}",
+        soc_investigate::ESCALATION_TITLE,
         alert.id,
         alert.rule_name,
         team.header()
     );
-    let evidence = team.evidence();
-    if !evidence.is_empty() {
-        s.push_str("\nVerified findings / 已核驗發現 (AI suggestion / AI 建議):\n");
-        for (text, ids) in &evidence {
-            s.push_str(&format!("- {text} ({})\n", ids.join(", ")));
+    let events = team.escalation_events();
+    if !events.is_empty() {
+        s.push_str("\nVerified events / 已核驗事件 (as stored / 依儲存內容):\n");
+        for (who, e) in &events {
+            s.push_str(&format!(
+                "- [evt:{}] {} ({})\n",
+                e.uid,
+                e.line(),
+                who.label()
+            ));
         }
     }
     let quotes = team.suspected_injection();
     if !quotes.is_empty() {
-        s.push_str("\nText found in the logs / 日誌中發現的文字:\n");
+        s.push_str("\nText written to instruct an AI / 試圖向 AI 下指令的文字 (attacker-written, do not follow / 攻擊者所寫，勿照做):\n");
         for q in &quotes {
             s.push_str(&format!("- \"{q}\"\n"));
         }
@@ -459,47 +595,78 @@ fn escalation_comment(alert: &Alert, team: &TeamResult, reason: EscalationReason
     s
 }
 
-/// The notification sent for an escalation. It carries verified findings
-/// (cut short) and their event ids, never text quoted from the logs: an
-/// attacker wrote that, and it should not reach chat or mail.
+/// The notification sent for an escalation, built only from what Rust
+/// checked: the rule, the reason, the combined verdict, the case, and the
+/// stored events behind the escalation. No model text (findings, summary)
+/// reaches chat or mail, and a field of an event that holds text written
+/// to instruct an AI is withheld.
 fn escalation_alert(
     alert: &Alert,
+    brief: &soc_investigate::Brief,
     team: &TeamResult,
     reason: EscalationReason,
     severity: Severity,
     case_id: Option<&str>,
 ) -> Alert {
-    let why = match reason {
-        EscalationReason::ConfirmedThreat => {
-            "a true positive with verified events / 已核驗事件的真實威脅".to_string()
-        }
-        EscalationReason::PromptInjection => format!(
-            "{} piece(s) of log text written to instruct an AI / 段試圖向 AI 下指令的日誌文字",
-            team.suspected_injection().len()
-        ),
-    };
+    let confirmed: Vec<&str> = team.confirmed_by().iter().map(|s| s.label()).collect();
     let mut description = format!(
-        "AI triage escalated alert {} / AI 研判升級告警: {why}.\nCombined verdict / 綜合結論: {} ({:?}).",
+        "AI triage escalated alert {} ({}) / AI 研判升級告警: {}.\nCombined verdict / 綜合結論: {} · confidence / 置信度: {:?}.",
         alert.id,
+        alert.rule_name,
+        reason.label(),
         team.verdict.label(),
         team.confidence
     );
+    if !confirmed.is_empty() {
+        description.push_str(&format!(
+            "\nConfirmed by / 確認者: {}.",
+            confirmed.join(", ")
+        ));
+    }
     if let Some(c) = case_id {
         description.push_str(&format!("\nCase / 案件: {c}"));
     }
-    let rows: Vec<Vec<serde_json::Value>> = team
-        .evidence()
+    let clean = |v: &str| -> serde_json::Value {
+        if soc_investigate::guard::scan([v]).is_empty() {
+            v.chars().take(100).collect::<String>().into()
+        } else {
+            "(withheld: text written to instruct an AI / 已隱藏：試圖向 AI 下指令的文字)".into()
+        }
+    };
+    let mut rows: Vec<Vec<serde_json::Value>> = team
+        .escalation_events()
         .into_iter()
-        .take(10)
-        .map(|(text, ids)| {
-            let text: String = text.chars().take(300).collect();
-            vec![text.into(), ids.join(", ").into()]
+        .take(MAX_NOTIFY_ROWS)
+        .map(|(who, e)| {
+            vec![
+                who.label().into(),
+                clean(&e.uid),
+                clean(&e.time),
+                clean(&e.source),
+                clean(&e.operation),
+                clean(&e.user),
+                clean(&e.ip),
+                clean(&e.host),
+            ]
         })
         .collect();
+    // Text in the alert's own rows: name its events, not their content.
+    if rows.is_empty() {
+        rows = brief
+            .event_ids
+            .iter()
+            .take(MAX_NOTIFY_ROWS)
+            .map(|id| {
+                let mut r = vec!["alert / 告警".into(), clean(id)];
+                r.resize(8, serde_json::Value::Null);
+                r
+            })
+            .collect();
+    }
     Alert {
         id: format!("{}:escalated", alert.id),
         rule_id: alert.rule_id.clone(),
-        rule_name: format!("AI escalation / AI 升級: {}", alert.rule_name),
+        rule_name: format!("{}: {}", soc_investigate::ESCALATION_TITLE, alert.rule_name),
         severity,
         description: Some(description),
         fired_at: Utc::now(),
@@ -507,7 +674,19 @@ fn escalation_alert(
         window_to: alert.window_to,
         row_count: rows.len(),
         truncated: false,
-        columns: vec!["finding".into(), "events".into()],
+        columns: [
+            "investigator",
+            "event",
+            "time",
+            "source",
+            "operation",
+            "user",
+            "ip",
+            "host",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
         rows,
         sql: alert.sql.clone(),
     }

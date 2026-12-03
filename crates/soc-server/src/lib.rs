@@ -322,14 +322,23 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
     // Alerts.
     let channels = soc_notify::Channels::build(&cfg.notify, secrets.as_ref())
         .context("notification channels")?;
-    // A channel that does not exist is found now, not during an incident.
-    if let Some(c) = cfg
-        .ai
-        .iter()
-        .flat_map(|a| a.escalate_notify.iter())
-        .find(|c| !channels.contains(c))
+    // A channel that does not exist is found now, not during an incident:
+    // in the config file, a reason not to start; in settings saved on the
+    // web (checked when saved, but a channel may have left [[notify]]
+    // since), a warning, so the server still starts.
+    if let Some((source, names)) = ai.escalate_notify()
+        && let Some(c) = names.iter().find(|c| !channels.contains(c))
     {
-        anyhow::bail!("[ai] escalate_notify: no notification channel named `{c}` in [[notify]]");
+        if source == "file" {
+            anyhow::bail!(
+                "[ai] escalate_notify: no notification channel named `{c}` in [[notify]]"
+            );
+        }
+        tracing::warn!(
+            channel = %c,
+            "AI settings saved on the web name an escalation channel that is not in [[notify]]; \
+             escalations will not reach it until the settings are fixed"
+        );
     }
     let alerts = soc_detect::AlertService::open(
         engine.clone(),

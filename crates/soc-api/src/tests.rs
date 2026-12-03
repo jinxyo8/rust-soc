@@ -1938,6 +1938,11 @@ async fn ai_settings_change_on_the_web_and_keep_the_key_to_its_address() {
             json!({"enabled": true, "settings": {"base_url": b, "model": "m", "identity_steps": 0}}),
             "identity_steps",
         ),
+        // A comma would be split into two names in the settings form.
+        (
+            json!({"enabled": true, "settings": {"base_url": b, "model": "m", "escalate_notify": ["ops,mail"]}}),
+            "without commas",
+        ),
     ] {
         let (st, v) = call(&f.app, Method::PUT, "/api/v1/settings/ai", Some(body), t).await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
@@ -1956,6 +1961,11 @@ async fn ai_settings_change_on_the_web_and_keep_the_key_to_its_address() {
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["settings"]["escalate_notify"], json!(["ops"]));
     assert_eq!(v["settings"]["auto_escalate"], true);
+    // The settings in use, for the server's start-up check.
+    assert_eq!(
+        open().escalate_notify(),
+        Some(("web", vec!["ops".to_string()]))
+    );
 
     // Saved settings survive a restart.
     let again = open();
@@ -2419,8 +2429,10 @@ async fn auto_triage_investigates_new_serious_alerts_once() {
     assert!(!t.triage.tick(&stop).await);
     assert!(notes_of(&t.cases, "high").is_empty());
 
-    // An alert an analyst already took, or one with a report, is left alone;
-    // an alert is investigated once.
+    // An alert an analyst already took is left alone; an alert is
+    // investigated once. A note that only looks like a report (anyone who
+    // can write a note could add one) does not keep it from triage: only
+    // triage's own report does.
     t.history.append(&fired_at("taken", "r5", High, 0)).unwrap();
     t.cases
         .triage(
@@ -2448,9 +2460,10 @@ async fn auto_triage_investigates_new_serious_alerts_once() {
         .unwrap();
     t.history.append(&fired_at("fresh", "r7", High, 0)).unwrap();
     assert!(t.triage.tick(&stop).await);
+    assert!(t.triage.tick(&stop).await);
     assert!(!t.triage.tick(&stop).await, "nothing new");
     assert!(notes_of(&t.cases, "taken").is_empty());
-    assert_eq!(notes_of(&t.cases, "done").len(), 1);
+    assert_eq!(notes_of(&t.cases, "done").len(), 2);
     assert_eq!(notes_of(&t.cases, "fresh").len(), 1);
 }
 
@@ -2732,7 +2745,10 @@ async fn auto_triage_escalates_a_verified_true_positive_into_a_case() {
     assert_eq!(notes.len(), 1, "{notes:?}");
     assert!(
         notes[0].text.contains("Combined result")
-            && notes[0].text.contains("Escalated / 升級: yes")
+            && notes[0]
+                .text
+                .contains("Escalation decision / 升級判定: escalate")
+            && notes[0].text.contains("Done / 已執行: opened case")
             && notes[0]
                 .text
                 .contains(&format!("✓ Root signed in [evt:{}]", t.event_uid))
@@ -2751,17 +2767,137 @@ async fn auto_triage_escalates_a_verified_true_positive_into_a_case() {
     assert_eq!(case.severity, High);
     assert!(case.timeline.iter().any(|e| matches!(
         &e.event,
-        soc_cases::CaseEvent::Comment { text } if text.contains(&t.event_uid) && text.contains("Escalated by AI triage")
+        soc_cases::CaseEvent::Comment { text }
+            if text.starts_with(soc_investigate::ESCALATION_TITLE) && text.contains(&format!("[evt:{}]", t.event_uid))
     )));
+    assert!(
+        notes[0].text.contains(&case.id),
+        "the outcome names the case"
+    );
 
-    // On-call was told, with the verified finding and its event only.
+    // On-call was told, with the stored event and no model text.
     let sent = recorder.0.lock().unwrap().clone();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].severity, High);
     assert!(sent[0].rule_name.starts_with("AI escalation"));
+    assert_eq!(sent[0].columns[1], "event");
     assert_eq!(sent[0].rows.len(), 1);
     assert_eq!(sent[0].rows[0][1], json!(t.event_uid));
+    assert_eq!(sent[0].rows[0][5], json!("root"));
+    let all = serde_json::to_string(&sent[0]).unwrap();
+    assert!(
+        !all.contains("Root signed in")
+            && !all.contains("Probably stolen")
+            && !all.contains("Root used"),
+        "{all}"
+    );
     assert!(sent[0].description.as_deref().unwrap().contains(&case.id));
+    // The record: told once; the unknown channel given up on.
+    let r = item.triage.escalation.clone().unwrap();
+    assert_eq!(r.delivered, vec!["oncall"]);
+    assert_eq!(r.dropped.len(), 1, "{:?}", r.dropped);
+    assert!(r.dropped[0].starts_with("missing: "));
+    assert!(r.pending.is_empty());
+    // Later checks send nothing more.
+    assert!(!t.triage.tick(&stop).await);
+    assert_eq!(recorder.0.lock().unwrap().len(), 1);
+}
+
+/// Fails until told to work.
+#[derive(Default)]
+struct Flaky {
+    up: std::sync::atomic::AtomicBool,
+    sent: std::sync::atomic::AtomicUsize,
+    tries: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl soc_notify::Notifier for Flaky {
+    fn name(&self) -> &str {
+        "oncall"
+    }
+    fn kind(&self) -> &'static str {
+        "test"
+    }
+    async fn send(&self, _: &soc_notify::Alert) -> Result<(), soc_notify::NotifyError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.tries.fetch_add(1, SeqCst);
+        if self.up.load(SeqCst) {
+            self.sent.fetch_add(1, SeqCst);
+            Ok(())
+        } else {
+            Err(soc_notify::NotifyError::Permanent("down".into()))
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_escalation_notice_is_kept_and_retried_later() {
+    use soc_notify::Severity::*;
+    use std::sync::atomic::Ordering::SeqCst;
+    let flaky = Arc::new(Flaky::default());
+    let mut channels = Channels::default();
+    channels.insert(flaky.clone());
+    let auto = settings::AutoSettings {
+        min_severity: Medium,
+        per_hour: 10,
+        identity: true,
+        identity_steps: 2,
+        escalate: true,
+        notify: vec!["oncall".into()],
+    };
+    let t = triage_fixture_with(None, Arc::new(ConfirmingLlm), Some(auto), channels).await;
+    let stop = tokio_util::sync::CancellationToken::new();
+    *t.level.lock().unwrap() = Some((Medium, 10));
+    let mut e = fired_at("m", "r1", Medium, 1);
+    e.alert.columns = vec!["actor_user_name".into(), "uid".into()];
+    e.alert.rows = vec![vec![json!("root"), json!(t.event_uid)]];
+    t.history.append(&e).unwrap();
+    assert!(t.triage.tick(&stop).await);
+    assert_eq!(flaky.tries.load(SeqCst), 1);
+    let r = t.cases.alert("m").unwrap().triage.escalation.unwrap();
+    assert_eq!(
+        (r.pending.clone(), r.attempts),
+        (vec!["oncall".to_string()], 1)
+    );
+    let first = r.message.clone().unwrap();
+    // Not due yet: the next check does not try again.
+    flaky.up.store(true, SeqCst);
+    assert!(!t.triage.tick(&stop).await);
+    assert_eq!(flaky.tries.load(SeqCst), 1);
+    // The schedule: at once, then 1, 2, 4 … minutes, at most an hour.
+    let now = chrono::Utc::now();
+    let ago = |m: i64| Some(now - chrono::TimeDelta::minutes(m));
+    assert!(autotriage::due(0, None, now));
+    assert!(!autotriage::due(1, ago(0), now) && autotriage::due(1, ago(1), now));
+    assert!(!autotriage::due(3, ago(3), now) && autotriage::due(3, ago(4), now));
+    assert!(!autotriage::due(30, ago(59), now) && autotriage::due(30, ago(60), now));
+    // The same message is kept for the retry, so it does not depend on the
+    // model running again.
+    assert_eq!(first.columns[1], "event");
+    // An analyst closing the alert ends the attempts.
+    t.cases
+        .triage(
+            "m",
+            soc_cases::TriageUpdate {
+                status: Some(soc_cases::AlertStatus::Closed),
+                disposition: Some(soc_cases::Disposition::TruePositive),
+                ..Default::default()
+            },
+            "ann",
+        )
+        .unwrap();
+    assert!(!t.triage.tick(&stop).await);
+    let r = t.cases.alert("m").unwrap().triage.escalation.unwrap();
+    assert!(
+        r.pending.is_empty()
+            && r.dropped[0].starts_with("oncall: the alert or its case was closed")
+    );
+    assert_eq!(
+        flaky.sent.load(SeqCst),
+        0,
+        "nothing sent after it was closed"
+    );
 }
 
 #[tokio::test]

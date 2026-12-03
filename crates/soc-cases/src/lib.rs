@@ -86,6 +86,9 @@ pub struct Triage {
     pub updated: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_by: Option<String>,
+    /// Set once automatic triage escalated the alert.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation: Option<escalation::EscalationRecord>,
 }
 
 /// A fired alert with its triage record.

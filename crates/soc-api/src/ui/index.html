@@ -889,9 +889,9 @@ LIMIT 100</textarea>
         <option value="low">Low and above / 低危及以上</option>
         <option value="info">All alerts / 全部告警</option>
       </select></label>
-      <div class="muted">New alerts at this level get a read-only AI investigation as they fire; the report is added as a note by "AI triage". Every finding must cite stored events, which are checked; a "benign" or "false positive" verdict without one checked event becomes "unknown". Each run sends log data to the provider and costs a few requests on a paid API. / 達到此級別的新告警在觸發時會自動進行唯讀的 AI 調查，報告以"AI triage"的名義加為備註。每項發現都必須引用已儲存的事件並經核驗；沒有任何已核驗事件的"正常"或"誤報"結論會改為"無法判斷"。每次調查都會把日誌資料傳給服務商，並在付費 API 上產生數次請求。</div>
+      <div class="muted">New alerts at this level get a read-only AI investigation as they fire; the report is added as a note by "AI triage". Every finding must cite stored events, which are checked; a "benign" or "false positive" verdict becomes "unknown" unless it cites a checked event besides the alert's own that shares its user, address or host, and whenever the data read holds text written to instruct an AI. Each run sends log data to the provider and costs a few requests on a paid API. / 達到此級別的新告警在觸發時會自動進行唯讀的 AI 調查，報告以"AI triage"的名義加為備註。每項發現都必須引用已儲存的事件並經核驗；"正常"或"誤報"結論必須引用告警本身以外、與其使用者、位址或主機相同的已核驗事件，且讀到的資料中沒有試圖向 AI 下指令的文字，否則會改為"無法判斷"。每次調查都會把日誌資料傳給服務商，並在付費 API 上產生數次請求。</div>
       <label class="c"><input type="checkbox" id="aiidentity"> <span>Second look by the identity and business investigator (login, MFA, session, authorization, completed operation) when the alert names a user or session and the first look did not already escalate it / 告警涉及使用者或工作階段且第一次調查未升級時，由身份與業務調查者（登入、MFA、工作階段、授權、完成的操作）再看一次</span></label>
-      <label class="c"><input type="checkbox" id="aiescalate"> <span>Escalate confirmed threats: a true positive backed by checked events, or log text written to instruct the AI, puts the alert in a case at high or above. Nothing is ever closed, dismissed or lowered. / 升級已確認的威脅：有已核驗事件支持的真實威脅，或日誌中有試圖向 AI 下指令的文字時，告警會放入嚴重度至少為高的案件。不會關閉、駁回或調低任何項目。</span></label>
+      <label class="c"><input type="checkbox" id="aiescalate"> <span>Escalate confirmed threats: a true positive backed by checked events of the alert or related ones, or text in the alert's own rows written to instruct the AI, puts the alert in a case at high or above, once. The channels below get the stored events behind it, never the AI's own words, and a failed message is retried for up to a day. Nothing is ever closed, dismissed or lowered. / 升級已確認的威脅：有本告警或相關的已核驗事件支持的真實威脅，或告警本身的資料列中有試圖向 AI 下指令的文字時，告警會放入嚴重度至少為高的案件（每個告警僅一次）。下列頻道收到的是其依據的已儲存事件，而非 AI 自己寫的文字；發送失敗會在一天內重試。不會關閉、駁回或調低任何項目。</span></label>
       <label class="f">Tell these channels about escalations (names from [[notify]], comma-separated) / 升級時通知這些頻道（[[notify]] 中的名稱，以逗號分隔）<input id="aiescnotify" placeholder="oncall, security-email"></label>
       <details>
         <summary class="muted" style="cursor:pointer">Limits / 限制</summary>
@@ -3275,7 +3275,7 @@ $("aiform").onsubmit = async (e) => {
       auto_identity: $("aiidentity").checked,
       identity_steps: +$("aiidsteps").value,
       auto_escalate: $("aiescalate").checked,
-      escalate_notify: $("aiescnotify").value.split(",").map((x) => x.trim()).filter(Boolean),
+      escalate_notify: [...new Set($("aiescnotify").value.split(",").map((x) => x.trim()).filter(Boolean))],
     },
   };
   if ($("aikey").value.trim()) body.api_key = $("aikey").value.trim();

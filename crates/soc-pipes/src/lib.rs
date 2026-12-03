@@ -445,6 +445,11 @@ fn s_at(chars: &[char], i: usize, pat: &str) -> bool {
         .all(|(k, p)| chars.get(i + k) == Some(&p))
 }
 
+/// Parentheses and `NOT`s nested deeper than this are refused: the parser
+/// recurses on them, and a search nested thousands deep would overflow the
+/// stack and abort the server.
+const MAX_NESTING: usize = 32;
+
 struct SearchParser<'a> {
     toks: Vec<Tok>,
     pos: usize,
@@ -453,11 +458,24 @@ struct SearchParser<'a> {
     kql: bool,
     earliest: Option<String>,
     latest: Option<String>,
+    /// Parentheses and `NOT`s open around the current position.
+    depth: usize,
 }
 
 impl SearchParser<'_> {
     fn peek(&self) -> Option<&Tok> {
         self.toks.get(self.pos)
+    }
+
+    /// One level deeper, unless that is too deep.
+    fn nest(&mut self) -> Result<()> {
+        self.depth += 1;
+        if self.depth > MAX_NESTING {
+            return err(format!(
+                "the search nests parentheses or NOT more than {MAX_NESTING} deep"
+            ));
+        }
+        Ok(())
     }
 
     fn keyword(&self, kw: &str) -> bool {
@@ -491,7 +509,10 @@ impl SearchParser<'_> {
     fn not(&mut self) -> Result<Option<String>> {
         if self.keyword("NOT") {
             self.pos += 1;
-            return Ok(self.not()?.map(|e| format!("NOT COALESCE({e}, FALSE)")));
+            self.nest()?;
+            let inner = self.not()?;
+            self.depth -= 1;
+            return Ok(inner.map(|e| format!("NOT COALESCE({e}, FALSE)")));
         }
         self.atom()
     }
@@ -503,11 +524,13 @@ impl SearchParser<'_> {
         self.pos += 1;
         match tok {
             Tok::Open => {
+                self.nest()?;
                 let e = self.or()?;
                 if self.peek() != Some(&Tok::Close) {
                     return err("missing `)`");
                 }
                 self.pos += 1;
+                self.depth -= 1;
                 Ok(e)
             }
             Tok::Close => err("unexpected `)`"),
@@ -596,14 +619,14 @@ impl SearchParser<'_> {
                 if g.len() == 1 {
                     g.into_iter().next().unwrap()
                 } else {
-                    format!("({})", g.join(" AND "))
+                    balanced(&g, " AND ")
                 }
             })
             .collect();
         Ok(Some(if ors.len() == 1 {
             ors.into_iter().next().unwrap()
         } else {
-            format!("({})", ors.join(" OR "))
+            balanced(&ors, " OR ")
         }))
     }
 
@@ -695,12 +718,25 @@ impl SearchParser<'_> {
     }
 }
 
+/// The parts joined by `sep` (` AND ` or ` OR `), in parentheses.
 fn join(parts: Vec<Option<String>>, sep: &str) -> Option<String> {
     let parts: Vec<String> = parts.into_iter().flatten().collect();
     match parts.len() {
         0 => None,
         1 => parts.into_iter().next(),
-        _ => Some(format!("({})", parts.join(sep))),
+        _ => Some(balanced(&parts, sep)),
+    }
+}
+
+/// `(a OR b OR c)`, with a long list nested in balanced halves, so the SQL
+/// never holds a chain hundreds of terms long: the query planner walks
+/// expressions recursively, and the engine refuses deep ones.
+fn balanced(parts: &[String], sep: &str) -> String {
+    if parts.len() <= 8 {
+        format!("({})", parts.join(sep))
+    } else {
+        let (a, b) = parts.split_at(parts.len() / 2);
+        format!("({}{sep}{})", balanced(a, sep), balanced(b, sep))
     }
 }
 
@@ -792,6 +828,7 @@ pub fn filter_condition(kql: &str, filters: &[Filter], opts: &Options) -> Result
         kql: true,
         earliest: None,
         latest: None,
+        depth: 0,
     };
     let query = if p.toks.is_empty() { None } else { p.or()? };
     if p.pos < p.toks.len() {
@@ -849,6 +886,7 @@ fn base(search: &str, opts: &Options) -> Result<State> {
         kql: false,
         earliest: None,
         latest: None,
+        depth: 0,
     };
     let filter = if p.toks.is_empty() { None } else { p.or()? };
     if p.pos < p.toks.len() {

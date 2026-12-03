@@ -19,12 +19,16 @@
 //!   it. It reaches the model only inside [`guard::Fence`] markers, as
 //!   evidence, never as instructions; and when it holds text written to
 //!   instruct an AI ([`guard::scan`]), the report says so and the model may
-//!   not dismiss the alert as benign or a false positive.
-//!
+//!   not dismiss the alert as benign or a false positive. Such text in the
+//!   subject's own rows is a reason to escalate ([`team`]); in query
+//!   results, which the model chose, it only blocks a dismissal.
 //! - Every finding cites the raw events that show it, and Rust checks each
-//!   citation ([`evidence`]): an id the model was never shown, or that is
-//!   not in the store, does not count. A benign or false-positive verdict
-//!   needs at least one verified finding; without one it becomes unknown.
+//!   citation ([`evidence`]): a malformed citation, or an id the model was
+//!   never shown or that is not in the store, does not count. A benign or
+//!   false-positive verdict needs a verified finding that cites a related
+//!   event besides the subject's own; without one it becomes unknown.
+//! - Everything the model sends back is bounded before it is read: the
+//!   reply, each query, the summary, the findings and their citations.
 //!
 //! There are two investigators ([`Specialist`]): the main one, and an
 //! identity and business investigator that follows a user or session from
@@ -58,9 +62,59 @@ mod tests;
 /// How every report starts, so reports can be told apart from analysts' notes.
 pub const REPORT_TITLE: &str = "AI investigation / AI 调查";
 
+/// How every escalation comment starts.
+pub const ESCALATION_TITLE: &str = "AI escalation / AI 升級";
+
 /// Whether a note or comment is an investigation report.
 pub fn is_report(text: &str) -> bool {
     text.starts_with(REPORT_TITLE)
+}
+
+/// Whether a note or comment was written by the AI (a report or an
+/// escalation comment). Such text is model output that may quote what an
+/// attacker wrote, so it never goes back to the model as an analyst's words.
+pub fn is_model_text(text: &str) -> bool {
+    is_report(text) || text.starts_with(ESCALATION_TITLE)
+}
+
+/// Bytes of one model reply read at most; a longer reply is refused unread.
+const MAX_REPLY_LEN: usize = 64 * 1024;
+/// Characters of one query the model may run.
+const MAX_QUERY_LEN: usize = 8_000;
+/// Characters of the summary kept.
+const MAX_SUMMARY_LEN: usize = 4_000;
+/// Findings kept, and characters of each.
+const MAX_FINDINGS: usize = 20;
+const MAX_FINDING_LEN: usize = 1_000;
+/// Next steps kept, and characters of each.
+const MAX_NEXT_STEPS: usize = 10;
+const MAX_NEXT_STEP_LEN: usize = 500;
+/// Characters of the question for the identity investigator.
+const MAX_QUESTION_LEN: usize = 500;
+/// List items of one cell shown to the model.
+const MAX_LIST_ITEMS: usize = 50;
+
+/// `text` cut to `max` characters, with `…` when cut.
+fn cut(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        text.chars().take(max).collect::<String>() + "…"
+    }
+}
+
+/// `text` cut to at most `max` characters at a space, so no word (and so
+/// no masking placeholder such as `IP_12`) is cut in half. A text with no
+/// space within the limit gives nothing.
+fn cut_at_word(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max + 1).collect();
+    match head.rfind(char::is_whitespace) {
+        Some(i) => head[..i].trim_end().to_string(),
+        None => String::new(),
+    }
 }
 
 /// What to investigate.
@@ -79,6 +133,14 @@ pub struct Brief {
     /// Users and sessions the subject is about, as `user:alice` or
     /// `session:abc`: the identity investigator follows them.
     pub identities: Vec<String>,
+    /// Users, addresses and hosts the subject names, lowercased, as
+    /// `user:alice`, `ip:10.0.0.5`, `host:web01`: a cited event that shares
+    /// one is related to the subject (see [`evidence`]).
+    pub entities: Vec<String>,
+    /// Parts of `text` a model wrote (the main investigator's question to
+    /// the identity investigator). Scanned like query results: text there
+    /// written to instruct an AI blocks a dismissal, never escalates.
+    pub model_text: Vec<String>,
 }
 
 impl From<&str> for Brief {
@@ -105,7 +167,7 @@ pub enum Specialist {
 }
 
 impl Specialist {
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Specialist::Main => "main investigator / 主調查",
             Specialist::Identity => "identity and business investigator / 身份與業務調查",
@@ -253,10 +315,19 @@ pub struct Investigation {
     pub unsupported_dismissal: bool,
     /// False when the agent ran out of steps or the model never finished.
     pub finished: bool,
-    /// Quotes of log text, shown to the model, that was written to instruct
-    /// an AI. When there are any, `verdict` is never benign or false positive.
+    /// Quotes of the subject's own log data (the alert's rows) that were
+    /// written to instruct an AI. When there are any, `verdict` is never
+    /// benign or false positive, and automatic triage escalates.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub suspected_injection: Vec<String>,
+    /// The same in query results, engine errors and model text. The model
+    /// chose those queries and could select such text itself, so these
+    /// block a dismissal but never escalate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub injection_in_results: Vec<String>,
+    /// What the store holds about the events the findings cite.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cited_events: Vec<evidence::EventFacts>,
     /// The model's own verdict when it was not accepted because of
     /// `suspected_injection`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -314,8 +385,9 @@ impl Investigation {
         }
         if self.unsupported_dismissal {
             s.push_str(
-                "\nThe model called this benign or a false positive without citing one event that checks out, \
-                 so the verdict is unknown. 模型未引用任何可核驗的事件即判定為正常或誤報，因此結論改為無法判斷。\n",
+                "\nThe model called this benign or a false positive without citing an event that checks out \
+                 besides the alert's own and shares its user, address or host, so the verdict is unknown. \
+                 模型判定為正常或誤報，卻未引用告警本身以外、且與其使用者、位址或主機相關並可核驗的事件，因此結論改為無法判斷。\n",
             );
             if let Some(v) = self.model_verdict {
                 s.push_str(&format!(
@@ -324,7 +396,7 @@ impl Investigation {
                 ));
             }
         }
-        if !self.suspected_injection.is_empty() {
+        if !self.suspected_injection.is_empty() || !self.injection_in_results.is_empty() {
             s.push_str(
                 "\nWARNING / 警告: the log data the agent read contains text written to give an AI instructions \
                  (possible prompt injection). Such text in logs is itself a sign of a deliberate attacker: \
@@ -332,15 +404,23 @@ impl Investigation {
                  日志数据中含有试图向 AI 下达指令的文字（疑似提示词注入）。日志中出现这类文字本身就说明有人在蓄意攻击，\
                  请亲自查看这些事件。此时不采纳模型给出的“正常行为”或“误报”结论。\n",
             );
-            if let Some(v) = self.model_verdict {
+            if let Some(v) = self.model_verdict.filter(|_| !self.unsupported_dismissal) {
                 s.push_str(&format!(
                     "The model's verdict, not accepted / 未被采纳的模型结论: {}\n",
                     v.label()
                 ));
             }
-            s.push_str("Text found / 发现的文字:\n");
-            for q in &self.suspected_injection {
-                s.push_str(&format!("- \"{q}\"\n"));
+            if !self.suspected_injection.is_empty() {
+                s.push_str("In the alert's own data / 告警本身的資料中:\n");
+                for q in &self.suspected_injection {
+                    s.push_str(&format!("- \"{q}\"\n"));
+                }
+            }
+            if !self.injection_in_results.is_empty() {
+                s.push_str("In query results the agent chose / 調查者自選的查詢結果中:\n");
+                for q in &self.injection_in_results {
+                    s.push_str(&format!("- \"{q}\"\n"));
+                }
             }
         }
         s.push_str(&format!("\n{}\n", self.summary));
@@ -355,9 +435,16 @@ impl Investigation {
                 s.push_str(&format!("{mark} {}\n", f.text));
                 if !f.failed.is_empty() {
                     s.push_str(&format!(
-                        "  not shown to the model or not stored / 未曾出示或查無此事件: {}\n",
+                        "  not shown to the model, not stored, or malformed / 未曾出示、查無此事件或格式錯誤: {}\n",
                         f.failed.join(", ")
                     ));
+                }
+                // What the store says about each cited event, so a reader
+                // sees whether it shows what the finding claims.
+                for id in &f.cites {
+                    if let Some(e) = self.cited_events.iter().find(|e| &e.uid == id) {
+                        s.push_str(&format!("  [evt:{id}] {}\n", e.line()));
+                    }
                 }
             }
         } else if !self.findings.is_empty() {
@@ -580,9 +667,21 @@ impl Investigator {
         let mut masker = Masker::default();
         let hide = |t: &str, m: &mut Masker| if masking { m.mask(t) } else { t.to_string() };
         let fence = Fence::new();
-        // Text written to instruct the model, in the brief and in every
-        // result it is shown.
-        let mut suspected = guard::scan(brief.from_logs.iter().map(String::as_str));
+        // Text written to instruct the model: in the subject's own log data,
+        // and in what the model chose to read (results, errors, model text).
+        let suspected = guard::scan(brief.from_logs.iter().map(String::as_str));
+        let mut in_results: Vec<String> = Vec::new();
+        let note_results = |quotes: Vec<String>, in_results: &mut Vec<String>| {
+            for q in quotes {
+                if in_results.len() < 5 && !suspected.contains(&q) && !in_results.contains(&q) {
+                    in_results.push(q);
+                }
+            }
+        };
+        note_results(
+            guard::scan(brief.model_text.iter().map(String::as_str)),
+            &mut in_results,
+        );
         let sent_brief = hide(&brief.text, &mut masker);
         let mut prompt = Prompt {
             messages: vec![
@@ -613,12 +712,19 @@ impl Investigator {
                     break;
                 }
             };
+            // An oversized reply is not read (nor kept in the conversation).
+            let too_long = reply.len() > MAX_REPLY_LEN;
             prompt.messages.push(Message {
                 role: Role::Assistant,
-                content: reply.clone(),
+                content: if too_long {
+                    format!("(a reply of {} bytes, not read)", reply.len())
+                } else {
+                    reply.clone()
+                },
             });
             let out_of_steps = steps.len() >= max_steps;
-            let next = match parse_action(&reply) {
+            let action = if too_long { None } else { parse_action(&reply) };
+            let next = match action {
                 Some(Action::Finish {
                     summary,
                     verdict,
@@ -628,15 +734,29 @@ impl Investigator {
                     identity_question,
                 }) => {
                     let unmask = |t: &str| masker.unmask(t);
+                    // The question goes to another model run, masked again
+                    // there: cut it in masked form, at a space, so no
+                    // identifier is cut in half and missed by the masking.
+                    let question = identity_question
+                        .filter(|_| specialist == Specialist::Main)
+                        .map(|q| cut_at_word(q.trim(), MAX_QUESTION_LEN))
+                        .filter(|q| !q.is_empty())
+                        .map(|q| unmask(&q));
                     result = Some((
-                        unmask(&summary),
+                        cut(&unmask(&summary), MAX_SUMMARY_LEN),
                         verdict,
                         confidence,
-                        findings.iter().map(|f| unmask(f)).collect::<Vec<_>>(),
-                        next_steps.iter().map(|f| unmask(f)).collect::<Vec<_>>(),
-                        identity_question
-                            .filter(|q| specialist == Specialist::Main && !q.trim().is_empty())
-                            .map(|q| unmask(q.trim()).chars().take(500).collect::<String>()),
+                        findings
+                            .iter()
+                            .take(MAX_FINDINGS)
+                            .map(|f| cut(&unmask(f), MAX_FINDING_LEN))
+                            .collect::<Vec<_>>(),
+                        next_steps
+                            .iter()
+                            .take(MAX_NEXT_STEPS)
+                            .map(|f| cut(&unmask(f), MAX_NEXT_STEP_LEN))
+                            .collect::<Vec<_>>(),
+                        question,
                     ));
                     continue;
                 }
@@ -650,7 +770,13 @@ impl Investigator {
                         _ => ("pipe", String::new()),
                     };
                     let query = masker.unmask(&query);
-                    let ran = run(engine, language, &query).await;
+                    let ran = if query.chars().count() > MAX_QUERY_LEN {
+                        Err(format!(
+                            "the query is longer than {MAX_QUERY_LEN} characters; write a shorter one"
+                        ))
+                    } else {
+                        run(engine, language, &query).await
+                    };
                     let step = Step {
                         reason: masker.unmask(&reason),
                         language: language.into(),
@@ -661,24 +787,24 @@ impl Investigator {
                     };
                     let observation = match &ran {
                         Ok(out) => {
-                            let (text, shown, ids) = self.observe(steps.len() + 1, out, &fence);
+                            let mut mask = |t: &str| hide(t, &mut masker);
+                            let (text, shown, ids) =
+                                self.observe(steps.len() + 1, out, &fence, &mut mask);
                             shown_ids.extend(ids);
-                            for q in guard::scan(shown.iter().map(String::as_str)) {
-                                if suspected.len() < 5 && !suspected.contains(&q) {
-                                    suspected.push(q);
-                                }
-                            }
+                            note_results(
+                                guard::scan(shown.iter().map(String::as_str)),
+                                &mut in_results,
+                            );
                             text
                         }
                         // An engine error can quote a value from the logs (a
                         // failed cast names the string), so it is data too.
                         // The query itself is the model's, not scanned.
                         Err(e) => {
-                            for q in guard::scan([e.replace(query.as_str(), " ").as_str()]) {
-                                if suspected.len() < 5 && !suspected.contains(&q) {
-                                    suspected.push(q);
-                                }
-                            }
+                            note_results(
+                                guard::scan([e.replace(query.as_str(), " ").as_str()]),
+                                &mut in_results,
+                            );
                             format!(
                                 "Query {} failed:\n{}\nFix it or try another query.",
                                 steps.len() + 1,
@@ -699,7 +825,13 @@ impl Investigator {
                         error = Some("the model did not reply with the JSON protocol".into());
                         break;
                     }
-                    "Reply with one JSON object in a ```json block, as described: a query action or a finish action.".to_string()
+                    if too_long {
+                        format!(
+                            "Your reply was longer than {MAX_REPLY_LEN} bytes and was not read. Reply with one short JSON object."
+                        )
+                    } else {
+                        "Reply with one JSON object in a ```json block, as described: a query action or a finish action.".to_string()
+                    }
                 }
             };
             prompt.messages.push(Message {
@@ -730,10 +862,11 @@ impl Investigator {
         // Someone wrote to the AI in the logs: that is what an attacker does
         // to get an alert dismissed, so a dismissal is not taken from the model.
         let mut model_verdict = None;
-        if !suspected.is_empty() {
+        if !suspected.is_empty() || !in_results.is_empty() {
             tracing::warn!(
                 subject,
-                quotes = suspected.len(),
+                in_subject = suspected.len(),
+                in_results = in_results.len(),
                 "log data shown to the AI investigation agent contains text written to instruct an AI"
             );
             if verdict.dismisses() {
@@ -742,12 +875,20 @@ impl Investigator {
                 confidence = Confidence::Low;
             }
         }
-        // A dismissal rests on evidence: at least one finding whose cited
-        // events the model was shown and the store holds. Empty searches
-        // are how real attacks get dismissed.
-        let checked = evidence::check(&findings, &shown_ids, engine).await;
+        // A dismissal rests on evidence: a finding whose cited events the
+        // model was shown, the store holds, and that relate to the subject
+        // beyond its own events. Empty searches, the alert's own events and
+        // unrelated events are how real attacks get dismissed.
+        let subject_events = evidence::Subject {
+            events: brief.event_ids.iter().cloned().collect(),
+            entities: brief.entities.iter().cloned().collect(),
+        };
+        let evidence::Checked {
+            findings: checked,
+            events: cited_events,
+        } = evidence::check(&findings, &shown_ids, &subject_events, engine).await;
         let mut unsupported_dismissal = false;
-        if verdict.dismisses() && !checked.iter().any(|f| f.support == Support::Verified) {
+        if verdict.dismisses() && !checked.iter().any(|f| f.backs_dismissal()) {
             model_verdict = Some(verdict);
             verdict = Verdict::Unknown;
             confidence = Confidence::Low;
@@ -782,6 +923,8 @@ impl Investigator {
             unsupported_dismissal,
             finished,
             suspected_injection: suspected,
+            injection_in_results: in_results,
+            cited_events,
             model_verdict,
             provider: self.provider.name(),
             masked: masking,
@@ -791,15 +934,19 @@ impl Investigator {
     }
 
     /// A result as the model sees it: columns, then rows as compact JSON
-    /// inside the fence, cells cut to `max_cell` characters, until
-    /// `sample_rows` rows or `max_observation` characters. `raw_data` and
-    /// `unmapped` are left out when the result has other columns. Also
-    /// returns the text of the cells shown, to scan, and the event ids shown.
+    /// inside the fence, cells cut to `max_cell` characters and lists to
+    /// [`MAX_LIST_ITEMS`] items, until `sample_rows` rows or
+    /// `max_observation` characters. `raw_data` and `unmapped` are left out
+    /// when the result has other columns. Each text is masked (`mask`)
+    /// before it is cut, so a cut never leaves half an identifier that the
+    /// masking would miss. Also returns the text shown, to scan, and the
+    /// event ids shown in full.
     fn observe(
         &self,
         n: usize,
         out: &QueryOutput,
         fence: &Fence,
+        mask: &mut dyn FnMut(&str) -> String,
     ) -> (String, Vec<String>, Vec<String>) {
         let cols: Vec<&str> = out.result.columns.iter().map(|c| c.name.as_str()).collect();
         let keep: Vec<usize> = if cols.iter().all(|c| BULKY.contains(c)) {
@@ -831,29 +978,45 @@ impl Investigator {
             .copied()
             .filter(|i| evidence::is_id_column(cols[*i]))
             .collect();
+        let max_cell = self.opts.max_cell;
         for row in out.result.rows.iter().take(self.opts.sample_rows) {
-            let cells: Vec<Value> = keep
+            let raw: Vec<Value> = keep
                 .iter()
-                .map(|i| match row.get(*i).unwrap_or(&Value::Null) {
-                    Value::String(t) if t.chars().count() > self.opts.max_cell => {
-                        Value::String(t.chars().take(self.opts.max_cell).collect::<String>() + "…")
-                    }
-                    other => other.clone(),
+                .map(|i| {
+                    shorten(row.get(*i).unwrap_or(&Value::Null), max_cell, &mut |t| {
+                        t.to_string()
+                    })
                 })
                 .collect();
-            let line = Value::Array(cells.clone()).to_string();
+            let cells: Vec<Value> = keep
+                .iter()
+                .map(|i| shorten(row.get(*i).unwrap_or(&Value::Null), max_cell, mask))
+                .collect();
+            let line = Value::Array(cells).to_string();
             if shown > 0 && s.len() + rows.len() + line.len() + 1 > self.opts.max_observation {
                 break;
             }
             rows.push_str(&line);
             rows.push('\n');
-            texts.extend(cells.iter().filter_map(cell_text));
-            // Only ids shown in full; a cut cell is not a valid citation.
+            texts.extend(raw.iter().filter_map(cell_text));
+            // Only ids shown in full; a cut cell or list is not a valid citation.
             for i in &id_cols {
-                if let Some(Value::String(v)) = row.get(*i)
-                    && v.chars().count() <= self.opts.max_cell
-                {
-                    ids.extend(evidence::ids_in(&Value::String(v.clone())));
+                match row.get(*i) {
+                    Some(v @ Value::String(t)) if t.chars().count() <= max_cell => {
+                        ids.extend(evidence::ids_in(v));
+                    }
+                    Some(Value::Array(items)) => {
+                        ids.extend(
+                            items
+                                .iter()
+                                .take(MAX_LIST_ITEMS)
+                                .filter(|v| {
+                                    v.as_str().is_some_and(|t| t.chars().count() <= max_cell)
+                                })
+                                .flat_map(evidence::ids_in),
+                        );
+                    }
+                    _ => {}
                 }
             }
             shown += 1;
@@ -869,6 +1032,31 @@ impl Investigator {
             ));
         }
         (s, texts, ids)
+    }
+}
+
+/// A cell as the model sees it: text masked, then cut to `max` characters;
+/// lists cut to [`MAX_LIST_ITEMS`] items, each shortened; objects as their
+/// JSON text, shortened the same way. Numbers and booleans as they are.
+fn shorten(v: &Value, max: usize, mask: &mut dyn FnMut(&str) -> String) -> Value {
+    match v {
+        Value::String(t) => Value::String(cut(&mask(t), max)),
+        Value::Array(items) => {
+            let mut out: Vec<Value> = items
+                .iter()
+                .take(MAX_LIST_ITEMS)
+                .map(|x| shorten(x, max, mask))
+                .collect();
+            if items.len() > MAX_LIST_ITEMS {
+                out.push(Value::String(format!(
+                    "… {} more",
+                    items.len() - MAX_LIST_ITEMS
+                )));
+            }
+            Value::Array(out)
+        }
+        Value::Object(_) => Value::String(cut(&mask(&v.to_string()), max)),
+        other => other.clone(),
     }
 }
 
@@ -925,8 +1113,9 @@ fn parse_action(reply: &str) -> Option<Action> {
 }
 
 /// The brief for an alert: what fired, when, on what, with sample rows and
-/// the analysts' notes. Earlier investigation reports are left out: they
-/// are model output, and may quote what an attacker wrote.
+/// the analysts' notes. Notes the AI wrote (reports, escalation comments)
+/// are left out: they are model output, and may quote what an attacker
+/// wrote.
 pub fn alert_brief(a: &soc_notify::Alert, notes: &[String]) -> Brief {
     let mut s = format!(
         "Alert: {} (severity {:?})\nFired at {}; it looked at events received from {} to {}.\n",
@@ -946,58 +1135,70 @@ pub fn alert_brief(a: &soc_notify::Alert, notes: &[String]) -> Brief {
         if a.truncated { " or more" } else { "" },
         a.columns.join(", ")
     ));
-    let mut from_logs = Vec::new();
-    let mut event_ids = Vec::new();
-    let mut identities = Vec::new();
+    let mut out = Brief::default();
     let lower: Vec<String> = a.columns.iter().map(|c| c.to_ascii_lowercase()).collect();
     for row in a.rows.iter().take(10) {
         s.push_str(&Value::Array(row.clone()).to_string());
         s.push('\n');
-        from_logs.extend(row.iter().filter_map(cell_text));
+        out.from_logs.extend(row.iter().filter_map(cell_text));
         for (i, col) in lower.iter().enumerate() {
             let Some(cell) = row.get(i) else { continue };
             if evidence::is_id_column(col) {
-                event_ids.extend(evidence::ids_in(cell));
-            } else if let Some(kind) = identity_kind(col)
-                && let Some(v) = cell.as_str().map(str::trim)
-                && !v.is_empty()
-                && v != "-"
-                && v != "?"
-            {
-                let id = format!("{kind}:{}", v.chars().take(200).collect::<String>());
-                if !identities.contains(&id) {
-                    identities.push(id);
+                out.event_ids.extend(evidence::ids_in(cell));
+                continue;
+            }
+            let Some(kind) = entity_kind(col) else {
+                continue;
+            };
+            // A value too long to be a name is not followed: cutting it
+            // could leave half an identifier that masking would miss.
+            let Some(v) = cell
+                .as_str()
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && *v != "-" && *v != "?" && v.chars().count() <= 200)
+            else {
+                continue;
+            };
+            let entity = format!("{kind}:{}", v.to_lowercase());
+            if !out.entities.contains(&entity) {
+                out.entities.push(entity);
+            }
+            if matches!(kind, "user" | "session") {
+                let id = format!("{kind}:{v}");
+                if !out.identities.contains(&id) {
+                    out.identities.push(id);
                 }
             }
         }
     }
-    for n in notes.iter().filter(|n| !is_report(n)) {
+    for n in notes.iter().filter(|n| !is_model_text(n)) {
         s.push_str(&format!("Analyst note: {n}\n"));
     }
-    if !event_ids.is_empty() {
+    if !out.event_ids.is_empty() {
         s.push_str("Cite these rows by their uid as [evt:<uid>].\n");
     }
-    Brief {
-        text: s,
-        from_logs,
-        event_ids,
-        identities,
-    }
+    out.text = s;
+    out
 }
 
-/// Whether an alert column names a user or a session.
-fn identity_kind(col: &str) -> Option<&'static str> {
+/// What kind of subject an alert column names: a user, a session, a host
+/// or a source address.
+fn entity_kind(col: &str) -> Option<&'static str> {
     match col {
         "actor_user_name" | "user" | "username" | "user_name" | "targetusername" | "acct" => {
             Some("user")
         }
         "session_id" | "sessionid" | "session" => Some("session"),
+        "device_hostname" | "computername" | "hostname" | "host" => Some("host"),
+        "src_endpoint_ip" | "src_ip" | "c-ip" | "clientip" | "source_ip" => Some("ip"),
         _ => None,
     }
 }
 
 /// The brief for a case: its title and description, comments, and each
-/// alert's brief. Earlier investigation reports are left out.
+/// alert's brief. Comments the AI wrote are left out. Titles and
+/// descriptions of automatic cases name hosts and users from the logs, so
+/// they are scanned like log data.
 pub fn case_brief(
     title: &str,
     description: &str,
@@ -1005,13 +1206,17 @@ pub fn case_brief(
     comments: &[String],
 ) -> Brief {
     let mut s = format!("Case: {title}\n");
+    let mut out = Brief {
+        from_logs: vec![title.to_string()],
+        ..Default::default()
+    };
     if !description.is_empty() {
         s.push_str(&format!("Description: {description}\n"));
+        out.from_logs.push(description.to_string());
     }
-    for c in comments.iter().filter(|c| !is_report(c)) {
+    for c in comments.iter().filter(|c| !is_model_text(c)) {
         s.push_str(&format!("Analyst comment: {c}\n"));
     }
-    let mut out = Brief::default();
     for (i, a) in alerts.iter().enumerate() {
         let b = alert_brief(a, &[]);
         s.push_str(&format!(
@@ -1025,6 +1230,11 @@ pub fn case_brief(
         for id in b.identities {
             if !out.identities.contains(&id) {
                 out.identities.push(id);
+            }
+        }
+        for e in b.entities {
+            if !out.entities.contains(&e) {
+                out.entities.push(e);
             }
         }
     }

@@ -13,16 +13,25 @@
 //!   finds a true positive: the second look can raise the result, never
 //!   lower it. Its "unknown" is an abstention (no identity logs, say) and
 //!   leaves the main result as it is. When both dismiss, the lower
-//!   confidence is kept; when both find a true positive, the higher.
+//!   confidence is kept; when both find a true positive, the higher. When
+//!   either run read text written to instruct an AI, the combined verdict is
+//!   never a dismissal.
 //! - **Escalate** when an investigator found a true positive with at least
-//!   medium confidence and at least one verified finding of its own, or
-//!   when the logs held text written to instruct an AI (that is a deliberate
-//!   attacker). Escalation only ever raises: nothing here closes, dismisses
-//!   or lowers an alert, and the first alert never waits for a model.
+//!   medium confidence and a verified finding that cites the subject's own
+//!   events or related ones ([`CheckedFinding::backs_escalation`]), or when
+//!   the subject's own log data (the alert's rows, which Rust read, not the
+//!   model) holds text written to instruct an AI: that is a deliberate
+//!   attacker. Text in query results does not escalate: the model chooses
+//!   its queries and can select any constant it likes, so it could raise
+//!   that signal itself. Escalation only ever raises: nothing here closes,
+//!   dismisses or lowers an alert, and the first alert never waits for a
+//!   model.
+//!
+//! [`CheckedFinding::backs_escalation`]: crate::evidence::CheckedFinding::backs_escalation
 
 use serde::Serialize;
 
-use crate::evidence::Support;
+use crate::evidence::EventFacts;
 use crate::{Brief, Confidence, Investigation, Investigator, Specialist, Verdict};
 use soc_query::QueryEngine;
 
@@ -47,10 +56,24 @@ impl Default for TeamOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EscalationReason {
-    /// A true positive, with verified events.
+    /// A true positive, with verified events of the subject or related ones.
     ConfirmedThreat,
-    /// The logs held text written to instruct an AI.
+    /// The subject's own log data held text written to instruct an AI.
     PromptInjection,
+}
+
+impl EscalationReason {
+    /// The reason in English and Chinese.
+    pub fn label(self) -> &'static str {
+        match self {
+            EscalationReason::ConfirmedThreat => {
+                "a true positive with verified events / 已核驗事件的真實威脅"
+            }
+            EscalationReason::PromptInjection => {
+                "the alert's log data holds text written to instruct an AI / 告警的日誌資料中有試圖向 AI 下指令的文字"
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -65,19 +88,49 @@ pub struct TeamResult {
 }
 
 impl TeamResult {
-    /// Verified findings of both investigators, each with its event ids.
-    pub fn evidence(&self) -> Vec<(String, Vec<String>)> {
+    pub fn runs(&self) -> impl Iterator<Item = &Investigation> {
+        std::iter::once(&self.main).chain(self.identity.as_ref())
+    }
+
+    /// The investigators whose own result confirms a threat.
+    pub fn confirmed_by(&self) -> Vec<Specialist> {
         self.runs()
-            .flat_map(|i| i.checked.iter())
-            .filter(|f| f.support == Support::Verified)
-            .map(|f| (f.text.clone(), f.cites.clone()))
+            .filter(|i| confirms(i))
+            .map(|i| i.specialist)
             .collect()
     }
 
-    /// Text found in the logs that was written to instruct an AI.
+    /// The stored events behind the escalation, as Rust read them: those
+    /// cited by findings that back it, the confirming investigators' first,
+    /// each event once.
+    pub fn escalation_events(&self) -> Vec<(Specialist, EventFacts)> {
+        let mut runs: Vec<&Investigation> = self.runs().collect();
+        runs.sort_by_key(|i| !confirms(i));
+        let mut out: Vec<(Specialist, EventFacts)> = Vec::new();
+        for i in runs {
+            for f in i.checked.iter().filter(|f| f.backs_escalation()) {
+                for id in &f.cites {
+                    if out.iter().any(|(_, e)| &e.uid == id) {
+                        continue;
+                    }
+                    if let Some(e) = i.cited_events.iter().find(|e| &e.uid == id) {
+                        out.push((i.specialist, e.clone()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Text that was written to instruct an AI, from the subject's own log
+    /// data (escalates) and from query results (blocks a dismissal only).
     pub fn suspected_injection(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        for q in self.runs().flat_map(|i| i.suspected_injection.iter()) {
+        for q in self.runs().flat_map(|i| {
+            i.suspected_injection
+                .iter()
+                .chain(i.injection_in_results.iter())
+        }) {
             if !out.contains(q) {
                 out.push(q.clone());
             }
@@ -85,40 +138,28 @@ impl TeamResult {
         out
     }
 
-    pub fn runs(&self) -> impl Iterator<Item = &Investigation> {
-        std::iter::once(&self.main).chain(self.identity.as_ref())
-    }
-
-    /// The combined result, for the top of the main report.
+    /// The combined result, for the top of the main report. What was done
+    /// about an escalation is the caller's to add: this is the decision.
     pub fn header(&self) -> String {
-        let escalate = match self.escalate {
-            Some(EscalationReason::ConfirmedThreat) => {
-                "yes: a true positive with verified events / 是：已核驗事件的真實威脅"
-            }
-            Some(EscalationReason::PromptInjection) => {
-                "yes: the logs hold text written to instruct an AI / 是：日誌中有試圖向 AI 下指令的文字"
-            }
-            None => "no / 否",
+        let decision = match self.escalate {
+            Some(r) => format!("escalate / 升級: {}", r.label()),
+            None => "do not escalate / 不升級".to_string(),
         };
         let mut s = format!(
             "Combined result / 綜合結論 ({} investigator{} / 位調查者): {} · confidence / 置信度: {:?}\n\
-             Escalated / 升級: {escalate}\n",
+             Escalation decision / 升級判定: {decision}\n",
             self.runs().count(),
             if self.identity.is_some() { "s" } else { "" },
             self.verdict.label(),
             self.confidence,
         );
-        let evidence = self.evidence();
-        if !evidence.is_empty() {
-            s.push_str("Verified events / 已核驗事件: ");
-            let ids: Vec<String> = evidence
-                .iter()
-                .flat_map(|(_, ids)| ids.iter().cloned())
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            s.push_str(&ids.join(", "));
-            s.push('\n');
+        let events = self.escalation_events();
+        if !events.is_empty() {
+            let ids: Vec<&str> = events.iter().map(|(_, e)| e.uid.as_str()).collect();
+            s.push_str(&format!(
+                "Verified events / 已核驗事件: {}\n",
+                ids.join(", ")
+            ));
         }
         s
     }
@@ -126,17 +167,17 @@ impl TeamResult {
 
 /// Whether one investigator's own result confirms a threat: a true
 /// positive, with at least medium confidence, backed by at least one of its
-/// own verified findings.
+/// own verified findings that cites the subject's events or related ones.
 fn confirms(i: &Investigation) -> bool {
     i.verdict == Verdict::TruePositive
         && i.confidence >= Confidence::Medium
-        && i.checked.iter().any(|f| f.support == Support::Verified)
+        && i.checked.iter().any(|f| f.backs_escalation())
 }
 
 /// Combines the two results and decides on escalation. Pure, so it can be
 /// tested without a model.
 pub fn combine(main: Investigation, identity: Option<Investigation>) -> TeamResult {
-    let (verdict, confidence) = match &identity {
+    let (mut verdict, mut confidence) = match &identity {
         Some(id) if id.verdict == Verdict::TruePositive => {
             if main.verdict == Verdict::TruePositive {
                 (Verdict::TruePositive, main.confidence.max(id.confidence))
@@ -149,15 +190,18 @@ pub fn combine(main: Investigation, identity: Option<Investigation>) -> TeamResu
         }
         _ => (main.verdict, main.confidence),
     };
-    let escalate = if main
-        .suspected_injection
-        .iter()
-        .chain(identity.iter().flat_map(|i| i.suspected_injection.iter()))
-        .next()
-        .is_some()
+    let runs = || std::iter::once(&main).chain(identity.as_ref());
+    // Either run read text written to instruct an AI: no dismissal, even if
+    // the run that read it was not the one that dismissed.
+    if verdict.dismisses()
+        && runs().any(|i| !i.suspected_injection.is_empty() || !i.injection_in_results.is_empty())
     {
+        verdict = Verdict::Unknown;
+        confidence = Confidence::Low;
+    }
+    let escalate = if runs().any(|i| !i.suspected_injection.is_empty()) {
         Some(EscalationReason::PromptInjection)
-    } else if confirms(&main) || identity.as_ref().is_some_and(confirms) {
+    } else if runs().any(confirms) {
         Some(EscalationReason::ConfirmedThreat)
     } else {
         None
@@ -173,7 +217,8 @@ pub fn combine(main: Investigation, identity: Option<Investigation>) -> TeamResu
 
 /// The brief the identity investigator gets: the same data, the subjects to
 /// follow, and the main investigator's question. The question is model
-/// output that may echo the logs, so it is data too.
+/// output that may echo the logs, so it is data, scanned like query
+/// results: it can block a dismissal, never escalate.
 fn identity_brief(brief: &Brief, question: Option<&str>) -> Brief {
     let mut b = brief.clone();
     if !brief.identities.is_empty() {
@@ -186,7 +231,7 @@ fn identity_brief(brief: &Brief, question: Option<&str>) -> Brief {
         b.text.push_str(&format!(
             "\nThe main investigator asks you to settle: {q}\n"
         ));
-        b.from_logs.push(q.to_string());
+        b.model_text.push(q.to_string());
     }
     b
 }

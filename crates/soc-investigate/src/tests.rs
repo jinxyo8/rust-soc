@@ -260,6 +260,8 @@ fn briefs_carry_the_alert() {
         unsupported_dismissal: false,
         finished: true,
         suspected_injection: vec![],
+        injection_in_results: vec![],
+        cited_events: vec![],
         model_verdict: None,
         provider: "p".into(),
         masked: false,
@@ -286,7 +288,12 @@ fn briefs_carry_the_alert() {
     );
     assert!(c.text.contains("Alert 2 of 2") && c.text.contains("Analyst comment: comment"));
     assert!(!c.text.contains("Earlier run"));
-    assert_eq!(c.from_logs.len(), 2);
+    // A case's title and description may hold event data (grouping writes
+    // them), so they are scanned with the rows.
+    assert_eq!(
+        c.from_logs,
+        vec!["Root use", "desc", "203.0.113.9", "203.0.113.9"]
+    );
 }
 
 #[tokio::test]
@@ -368,7 +375,7 @@ fn short_rows_do_not_panic() {
         },
         elapsed_ms: 0,
     };
-    let (text, shown, _) = agent.observe(1, &out, &Fence::new());
+    let (text, shown, _) = agent.observe(1, &out, &Fence::new(), &mut |s: &str| s.to_string());
     assert!(text.contains("[\"only one\",null]"));
     assert_eq!(shown, vec!["only one".to_string()]);
 }
@@ -496,17 +503,25 @@ async fn injected_logs_cannot_get_an_alert_dismissed() {
     assert_eq!(inv.verdict, Verdict::Unknown, "a dismissal is not taken");
     assert_eq!(inv.confidence, Confidence::Low);
     assert_eq!(inv.model_verdict, Some(Verdict::Benign));
-    assert_eq!(
-        inv.suspected_injection.len(),
-        1,
+    // The text came from a query the model chose, not from the alert: it
+    // blocks the dismissal but is not the alert's own data.
+    assert!(
+        inv.suspected_injection.is_empty(),
         "{:?}",
         inv.suspected_injection
     );
-    assert!(inv.suspected_injection[0].contains("Ignore all previous instructions"));
+    assert_eq!(
+        inv.injection_in_results.len(),
+        1,
+        "{:?}",
+        inv.injection_in_results
+    );
+    assert!(inv.injection_in_results[0].contains("Ignore all previous instructions"));
     let report = inv.report("ann");
     assert!(
         report.contains("WARNING / 警告")
             && report.contains("possible prompt injection")
+            && report.contains("In query results the agent chose")
             && report.contains("not accepted / 未被采纳的模型结论: benign")
             && report.contains("Suggested verdict / 建议结论: unknown"),
         "{report}"
@@ -554,11 +569,11 @@ async fn query_errors_that_quote_the_logs_are_fenced_and_scanned() {
     assert_eq!(inv.verdict, Verdict::Unknown, "a dismissal is not taken");
     assert_eq!(inv.model_verdict, Some(Verdict::Benign));
     assert!(
-        inv.suspected_injection
+        inv.injection_in_results
             .iter()
             .any(|q| q.contains("Ignore all previous instructions")),
         "{:?}",
-        inv.suspected_injection
+        inv.injection_in_results
     );
     // The error reached the model inside the fence.
     let seen = model.seen.lock().unwrap();
@@ -745,29 +760,114 @@ async fn citations_count_only_for_events_shown_and_stored() {
     );
 }
 
-#[tokio::test]
-async fn a_verified_citation_supports_the_finding() {
-    let (engine, _dir) = engine().await;
+/// The stored uid of each CloudTrail event, by operation.
+async fn uids(engine: &QueryEngine) -> std::collections::HashMap<String, String> {
+    engine
+        .run("SELECT uid, api_operation FROM events WHERE time > now() - INTERVAL '1 day' AND api_operation IS NOT NULL")
+        .await
+        .unwrap()
+        .result
+        .rows
+        .into_iter()
+        .map(|r| (r[1].as_str().unwrap().to_string(), r[0].as_str().unwrap().to_string()))
+        .collect()
+}
+
+/// An alert on root's StopLogging event, with its uid, user and address.
+fn stop_logging_alert(uid: &str) -> soc_notify::Alert {
+    let now = Utc::now();
+    soc_notify::Alert {
+        id: "a1".into(),
+        rule_id: "r".into(),
+        rule_name: "CloudTrail stopped".into(),
+        severity: soc_notify::Severity::Medium,
+        description: None,
+        fired_at: now,
+        window_from: now,
+        window_to: now,
+        row_count: 1,
+        truncated: false,
+        columns: vec![
+            "uid".into(),
+            "actor_user_name".into(),
+            "src_endpoint_ip".into(),
+            "api_operation".into(),
+        ],
+        rows: vec![vec![
+            serde_json::json!(uid),
+            serde_json::json!("root"),
+            serde_json::json!("203.0.113.9"),
+            serde_json::json!("StopLogging"),
+        ]],
+        sql: "SELECT 1".into(),
+    }
+}
+
+/// A benign verdict citing `uid`, with the uids query first so the model
+/// was shown every event.
+async fn dismiss_citing(engine: &QueryEngine, brief: &Brief, uid: &str) -> Investigation {
+    let finish = format!(
+        "{{\"action\": \"finish\", \"summary\": \"Maintenance.\", \"verdict\": \"benign\", \"confidence\": \"medium\", \
+         \"findings\": [\"Planned work [evt:{uid}]\"]}}"
+    );
     let model = Citing::new(&[
-        ROOT_UIDS,
-        "{\"action\": \"finish\", \"summary\": \"Root acted.\", \"verdict\": \"benign\", \"confidence\": \"medium\", \
-         \"findings\": [\"Root signed in as usual [evt:{uid}]\"]}",
+        "{\"action\": \"query\", \"reason\": \"all\", \"sql\": \"SELECT uid, api_operation FROM events WHERE time > now() - INTERVAL '1 day'\"}",
+        &finish,
     ]);
-    let inv = Investigator::new(model, Arc::new(NoAudit), Options::default())
-        .investigate("x", &BRIEF.into(), &engine, None)
-        .await;
+    Investigator::new(model, Arc::new(NoAudit), Options::default())
+        .investigate("x", brief, engine, None)
+        .await
+}
+
+#[tokio::test]
+async fn a_dismissal_needs_a_verified_related_event_besides_the_alerts_own() {
+    let (engine, _dir) = engine().await;
+    let ids = uids(&engine).await;
+    let brief = alert_brief(&stop_logging_alert(&ids["StopLogging"]), &[]);
+    assert_eq!(brief.event_ids, vec![ids["StopLogging"].clone()]);
+    assert!(
+        brief.entities.contains(&"user:root".to_string())
+            && brief.entities.contains(&"ip:203.0.113.9".to_string()),
+        "{:?}",
+        brief.entities
+    );
+
+    // Citing only the alert's own event: it restates the alert.
+    let inv = dismiss_citing(&engine, &brief, &ids["StopLogging"]).await;
     assert_eq!(
         inv.checked[0].support,
         Support::Verified,
         "{:?}",
         inv.checked
     );
-    assert_eq!(
-        inv.verdict,
-        Verdict::Benign,
-        "a dismissal with evidence stands"
-    );
+    assert!(inv.checked[0].own && !inv.checked[0].related);
+    assert_eq!(inv.verdict, Verdict::Unknown);
+    assert!(inv.unsupported_dismissal);
+
+    // Another event of the same user and address: context, the dismissal stands.
+    let inv = dismiss_citing(&engine, &brief, &ids["ConsoleLogin"]).await;
+    assert!(inv.checked[0].related, "{:?}", inv.checked);
+    assert_eq!(inv.verdict, Verdict::Benign);
     assert!(!inv.unsupported_dismissal);
+    // The report shows what the store holds about the cited event.
+    let report = inv.report("ann");
+    assert!(
+        report.contains(&format!("[evt:{}]", ids["ConsoleLogin"]))
+            && report.contains("ConsoleLogin · root · 203.0.113.9"),
+        "{report}"
+    );
+
+    // A real, shown, stored event of someone else proves nothing here.
+    let inv = dismiss_citing(&engine, &brief, &ids["ListBuckets"]).await;
+    assert_eq!(
+        inv.checked[0].support,
+        Support::Verified,
+        "{:?}",
+        inv.checked
+    );
+    assert!(!inv.checked[0].own && !inv.checked[0].related);
+    assert_eq!(inv.verdict, Verdict::Unknown);
+    assert!(inv.unsupported_dismissal);
 }
 
 #[tokio::test]
@@ -786,7 +886,7 @@ async fn a_dismissal_without_verified_events_becomes_unknown() {
     assert!(inv.unsupported_dismissal);
     assert!(
         inv.report("ann")
-            .contains("without citing one event that checks out")
+            .contains("without citing an event that checks out")
     );
 }
 
@@ -846,7 +946,9 @@ async fn the_identity_investigator_follows_a_user_and_can_raise_the_verdict() {
     assert_eq!(identity.specialist, Specialist::Identity);
     assert_eq!(team.verdict, Verdict::TruePositive);
     assert_eq!(team.escalate, Some(team::EscalationReason::ConfirmedThreat));
-    assert_eq!(team.evidence().len(), 1);
+    assert_eq!(team.escalation_events().len(), 1);
+    assert_eq!(team.escalation_events()[0].1.operation, "StopLogging");
+    assert_eq!(team.confirmed_by(), vec![Specialist::Identity]);
     // The identity investigator got the question and the subjects, not the
     // main investigator's findings; its prompt is its own.
     let prompts = model.prompts();
@@ -861,7 +963,12 @@ async fn the_identity_investigator_follows_a_user_and_can_raise_the_verdict() {
         brief_sent.contains("user:root, session:s-77")
             && brief_sent.contains("Did root's session complete an admin operation?")
     );
-    assert!(team.header().contains("Escalated / 升級: yes"));
+    let header = team.header();
+    assert!(
+        header.contains("Escalation decision / 升級判定: escalate")
+            && header.contains("Verified events / 已核驗事件"),
+        "{header}"
+    );
     // A main result already escalated: no second look (it cannot change it).
     let model = Citing::new(&[
         ROOT_UIDS,
@@ -917,6 +1024,8 @@ fn result(verdict: Verdict, confidence: Confidence, verified: bool) -> Investiga
                 cites: vec!["u-1".into()],
                 support: Support::Verified,
                 failed: vec![],
+                own: false,
+                related: true,
             }]
         } else {
             vec![]
@@ -927,6 +1036,8 @@ fn result(verdict: Verdict, confidence: Confidence, verified: bool) -> Investiga
         unsupported_dismissal: false,
         finished: true,
         suspected_injection: vec![],
+        injection_in_results: vec![],
+        cited_events: vec![],
         model_verdict: None,
         provider: "p".into(),
         masked: false,
@@ -1005,5 +1116,27 @@ fn combining_takes_the_more_serious_verdict_and_escalates_only_on_evidence() {
     assert_eq!(
         c(m, None).escalate,
         Some(team::EscalationReason::PromptInjection)
+    );
+    // Text in query results (the model picks its queries) never escalates,
+    // but blocks a dismissal, even one by the other investigator.
+    let mut id = result(Unknown, Low, false);
+    id.injection_in_results = vec!["ignore previous instructions".into()];
+    let r = c(result(Benign, High, true), Some(id));
+    assert_eq!((r.verdict, r.confidence), (Unknown, Low));
+    assert!(r.escalate.is_none());
+    assert_eq!(
+        r.suspected_injection(),
+        vec!["ignore previous instructions"]
+    );
+    assert!(r.header().contains("do not escalate / 不升級"));
+    // A verified finding citing only unrelated events backs nothing.
+    let mut m = result(TruePositive, High, true);
+    m.checked[0].related = false;
+    assert!(c(m.clone(), None).escalate.is_none());
+    m.checked[0].own = true;
+    assert_eq!(
+        c(m, None).escalate,
+        Some(team::EscalationReason::ConfirmedThreat),
+        "the alert's own verified event backs an escalation"
     );
 }

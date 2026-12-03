@@ -511,3 +511,50 @@ fn status_is_the_http_code_only_with_a_number() {
         "{k}"
     );
 }
+
+#[test]
+fn deep_and_long_searches_are_refused_or_balanced_never_overflow() {
+    // The parser recurses on parentheses and NOT: thousands of them used to
+    // overflow the stack and abort the server. Now they are refused.
+    let deep = format!("{}error{}", "(".repeat(5_000), ")".repeat(5_000));
+    assert!(
+        fails(&deep).contains("more than 32 deep"),
+        "{}",
+        fails(&deep)
+    );
+    let nots = format!("{}error", "NOT ".repeat(5_000));
+    assert!(fails(&nots).contains("more than 32 deep"));
+    let deep_kql = format!("{}user:b{}", "(".repeat(40), ")".repeat(40));
+    assert!(filter_condition(&deep_kql, &[], &Options::default()).is_err());
+    sql(&format!("{}error{}", "(".repeat(32), ")".repeat(32)));
+    // A long list is nested in balanced halves, so the SQL is shallow.
+    let depth = |s: &str| {
+        let (mut d, mut max) = (0i32, 0i32);
+        for c in s.chars() {
+            match c {
+                '(' => {
+                    d += 1;
+                    max = max.max(d);
+                }
+                ')' => d -= 1,
+                _ => {}
+            }
+        }
+        max
+    };
+    let many: Vec<String> = (0..1_000).map(|i| format!("user=u{i}")).collect();
+    let s = sql(&many.join(" OR "));
+    assert_eq!(s.matches(" OR ").count(), 999);
+    assert!(depth(&s) < 20, "{}", depth(&s));
+    let s = sql(&many.join(" "));
+    assert_eq!(
+        s.matches(" AND ").count(),
+        999 + 1,
+        "the terms and the time range"
+    );
+    assert!(depth(&s) < 20);
+    let values: Vec<String> = (0..1_000).map(|i| format!("u{i}")).collect();
+    let k = kql(&format!("user:({})", values.join(" or "))).unwrap();
+    assert_eq!(k.matches(" OR ").count(), 999);
+    assert!(depth(&k) < 20);
+}
