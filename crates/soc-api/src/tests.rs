@@ -2887,7 +2887,10 @@ async fn a_failed_escalation_notice_is_kept_and_retried_later() {
             "ann",
         )
         .unwrap();
+    // Checks do not drain old notices; the notice task does.
     assert!(!t.triage.tick(&stop).await);
+    assert!(!t.cases.pending_escalations().is_empty());
+    t.triage.deliver_pending(None).await;
     let r = t.cases.alert("m").unwrap().triage.escalation.unwrap();
     assert!(
         r.pending.is_empty()
@@ -2935,4 +2938,57 @@ async fn auto_triage_does_not_escalate_without_verified_events() {
     assert_eq!(notes.len(), 2, "{notes:?}");
     assert!(notes[0].text.contains("✗ Root signed in"));
     assert!(notes[1].text.contains("identity and business investigator"));
+}
+
+#[tokio::test]
+async fn escalations_stop_paging_past_the_hourly_limit() {
+    use soc_notify::Severity::*;
+    let recorder = Arc::new(Recorder::default());
+    let mut channels = Channels::default();
+    channels.insert(recorder.clone());
+    let auto = settings::AutoSettings {
+        min_severity: Medium,
+        per_hour: 10,
+        identity: true,
+        identity_steps: 2,
+        escalate: true,
+        notify: vec!["oncall".into()],
+    };
+    let t = triage_fixture_with(None, Arc::new(ConfirmingLlm), Some(auto), channels).await;
+    let stop = tokio_util::sync::CancellationToken::new();
+    *t.level.lock().unwrap() = Some((Medium, 10));
+    // The limit was reached by earlier escalations.
+    for i in 0..autotriage::MAX_PAGES_PER_HOUR {
+        let id = format!("old{i}");
+        t.history.append(&fired_at(&id, "r0", Low, 1)).unwrap();
+        t.cases
+            .escalate(
+                &id,
+                High,
+                "x",
+                autotriage::ACTOR,
+                &["oncall".into()],
+                |_| fired_at("p", "r0", High, 0).alert,
+            )
+            .unwrap();
+    }
+    let mut e = fired_at("m", "r1", Medium, 1);
+    e.alert.columns = vec!["actor_user_name".into(), "uid".into()];
+    e.alert.rows = vec![vec![json!("root"), json!(t.event_uid)]];
+    t.history.append(&e).unwrap();
+    assert!(t.triage.tick(&stop).await);
+    // Escalated into a case, but nobody paged, and the report says why.
+    let item = t.cases.alert("m").unwrap();
+    assert!(item.triage.case_id.is_some());
+    let r = item.triage.escalation.unwrap();
+    assert!(r.pending.is_empty() && r.message.is_none());
+    assert!(recorder.0.lock().unwrap().is_empty());
+    let notes = notes_of(&t.cases, "m");
+    assert!(
+        notes[0]
+            .text
+            .contains("no notification, 20 escalations already paged"),
+        "{}",
+        notes[0].text
+    );
 }

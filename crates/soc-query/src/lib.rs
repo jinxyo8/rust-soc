@@ -48,7 +48,9 @@ use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
 
 /// SQL longer than this (in bytes) is refused before it is parsed.
-pub const MAX_SQL_LEN: usize = 256 * 1024;
+/// Big enough for generated correlation SQL, which repeats each base
+/// rule's condition; depth, not length, is what overflowed the stack.
+pub const MAX_SQL_LEN: usize = 1024 * 1024;
 
 /// Expressions nested deeper than this are refused before planning. Long
 /// lists belong in `IN (...)`; the pipe and Sigma compilers nest theirs in

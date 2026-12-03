@@ -48,6 +48,37 @@ impl Masks {
         out
     }
 
+    /// [`unmask`](Self::unmask), with a space between a restored value and
+    /// a letter, digit or `_` written right next to it, so that masking the
+    /// text again finds the value (its patterns need a word boundary). For
+    /// text that goes on to another model run.
+    pub fn unmask_apart(&self, text: &str) -> String {
+        let mut pairs = self.pairs.clone();
+        pairs.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
+        let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let mut out = text.to_string();
+        for (placeholder, value) in &pairs {
+            let mut next = String::with_capacity(out.len());
+            let mut rest = out.as_str();
+            while let Some(i) = rest.find(placeholder.as_str()) {
+                let before = &rest[..i];
+                let after = &rest[i + placeholder.len()..];
+                next.push_str(before);
+                if word(next.chars().next_back()) {
+                    next.push(' ');
+                }
+                next.push_str(value);
+                if word(after.chars().next()) {
+                    next.push(' ');
+                }
+                rest = after;
+            }
+            next.push_str(rest);
+            out = next;
+        }
+        out
+    }
+
     pub fn is_empty(&self) -> bool {
         self.pairs.is_empty()
     }
@@ -141,6 +172,23 @@ mod tests {
         assert_eq!(m.mask("from 10.0.0.1"), "from IP_1");
         assert_eq!(m.mask("10.0.0.2 then 10.0.0.1"), "IP_2 then IP_1");
         assert_eq!(m.unmask("IP_2,IP_1"), "10.0.0.2,10.0.0.1");
+    }
+
+    #[test]
+    fn restored_values_next_to_words_are_masked_again() {
+        let (masked, masks) = mask("account 123456789012 from 10.0.0.5");
+        let acct = masked.split_whitespace().nth(1).unwrap().to_string();
+        let ip = masked.split_whitespace().last().unwrap().to_string();
+        let model = format!("Did x{acct}y log in from {ip}?");
+        // Restored next to letters, the account would hide from masking.
+        assert!(!mask(&masks.unmask(&model)).0.contains("ACCOUNT"));
+        let apart = masks.unmask_apart(&model);
+        assert_eq!(apart, "Did x 123456789012 y log in from 10.0.0.5?");
+        let again = mask(&apart).0;
+        assert!(
+            !again.contains("123456789012") && !again.contains("10.0.0.5"),
+            "{again}"
+        );
     }
 
     #[test]

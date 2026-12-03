@@ -116,16 +116,13 @@ impl LlmProvider for OpenAiCompatible {
             .map_err(|e| AiError::Provider(e.to_string()))?;
         let status = resp.status();
         if !status.is_success() {
-            let text = resp.text().await.unwrap_or_default();
+            let text = read_capped(resp, 64 * 1024).await.unwrap_or_default();
             return Err(AiError::Provider(format!(
                 "status {status}: {}",
                 text.chars().take(300).collect::<String>()
             )));
         }
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| AiError::Provider(format!("bad response: {e}")))?;
+        let text = read_capped(resp, MAX_RESPONSE_BYTES).await?;
         let start = || text.chars().take(300).collect::<String>();
         let parsed: ChatResponse = serde_json::from_str(&text).map_err(|e| {
             AiError::Provider(format!(
@@ -139,5 +136,84 @@ impl LlmProvider for OpenAiCompatible {
             .next()
             .and_then(|c| c.message.content.as_ref().and_then(content_text))
             .ok_or_else(|| AiError::Provider(format!("no text in the response: {}", start())))
+    }
+}
+
+/// Bytes of a provider response read at most. A reply the investigator
+/// would refuse (64 KiB) fits several times over with its JSON wrapping;
+/// a provider that keeps sending is cut off instead of filling memory.
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// The body as text, refused once it passes `max` bytes.
+async fn read_capped(mut resp: reqwest::Response, max: usize) -> Result<String> {
+    if resp.content_length().is_some_and(|n| n > max as u64) {
+        return Err(AiError::Provider(format!(
+            "the response is larger than {} KiB",
+            max / 1024
+        )));
+    }
+    let mut body: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| AiError::Provider(format!("bad response: {e}")))?
+    {
+        if body.len() + chunk.len() > max {
+            return Err(AiError::Provider(format!(
+                "the response is larger than {} KiB",
+                max / 1024
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Serves one response: a 200 with `body_len` bytes and no length.
+    async fn server(body_len: usize) -> String {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut buf = vec![0u8; 64 * 1024];
+            let _ = s.read(&mut buf).await;
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n")
+                .await;
+            let chunk = vec![b' '; 64 * 1024];
+            let mut sent = 0;
+            while sent < body_len {
+                if s.write_all(&chunk).await.is_err() {
+                    return;
+                }
+                sent += chunk.len();
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    #[tokio::test]
+    async fn an_endless_response_is_cut_off() {
+        let p = OpenAiCompatible::new(OpenAiConfig {
+            base_url: server(8 * 1024 * 1024).await,
+            model: "m".into(),
+            api_key: None,
+            timeout: Duration::from_secs(10),
+            external: false,
+        })
+        .unwrap();
+        let err = p
+            .complete(Prompt {
+                messages: vec![],
+                temperature: 0.0,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("larger than 1024 KiB"), "{err}");
     }
 }

@@ -74,8 +74,14 @@ pub fn is_report(text: &str) -> bool {
 /// escalation comment). Such text is model output that may quote what an
 /// attacker wrote, so it never goes back to the model as an analyst's words.
 pub fn is_model_text(text: &str) -> bool {
-    is_report(text) || text.starts_with(ESCALATION_TITLE)
+    is_report(text)
+        || text.starts_with(ESCALATION_TITLE)
+        // Escalation comments written by 0.3.x builds before the title.
+        || text.starts_with("Escalated by AI triage")
 }
+
+/// Rows of an alert whose event ids count as the alert's own at most.
+const MAX_OWN_ROWS: usize = 10_000;
 
 /// Bytes of one model reply read at most; a longer reply is refused unread.
 const MAX_REPLY_LEN: usize = 64 * 1024;
@@ -130,6 +136,10 @@ pub struct Brief {
     /// Ids of the events in `text` (the alert's `uid` or `event_uids`
     /// column): the model may cite them.
     pub event_ids: Vec<String>,
+    /// Ids of all the subject's events, also those of rows not shown (an
+    /// alert shows ten): a query may return them, and they must count as
+    /// the subject's own, never as independent context for a dismissal.
+    pub own_events: Vec<String>,
     /// Users and sessions the subject is about, as `user:alice` or
     /// `session:abc`: the identity investigator follows them.
     pub identities: Vec<String>,
@@ -741,7 +751,7 @@ impl Investigator {
                         .filter(|_| specialist == Specialist::Main)
                         .map(|q| cut_at_word(q.trim(), MAX_QUESTION_LEN))
                         .filter(|q| !q.is_empty())
-                        .map(|q| unmask(&q));
+                        .map(|q| masker.masks().unmask_apart(&q));
                     result = Some((
                         cut(&unmask(&summary), MAX_SUMMARY_LEN),
                         verdict,
@@ -749,7 +759,9 @@ impl Investigator {
                         findings
                             .iter()
                             .take(MAX_FINDINGS)
-                            .map(|f| cut(&unmask(f), MAX_FINDING_LEN))
+                            // Cut after the citations are checked (below),
+                            // so a bad citation past the cut still counts.
+                            .map(|f| unmask(f))
                             .collect::<Vec<_>>(),
                         next_steps
                             .iter()
@@ -880,13 +892,26 @@ impl Investigator {
         // beyond its own events. Empty searches, the alert's own events and
         // unrelated events are how real attacks get dismissed.
         let subject_events = evidence::Subject {
-            events: brief.event_ids.iter().cloned().collect(),
+            events: brief
+                .event_ids
+                .iter()
+                .chain(&brief.own_events)
+                .cloned()
+                .collect(),
             entities: brief.entities.iter().cloned().collect(),
         };
         let evidence::Checked {
             findings: checked,
             events: cited_events,
         } = evidence::check(&findings, &shown_ids, &subject_events, engine).await;
+        let findings: Vec<String> = findings.iter().map(|f| cut(f, MAX_FINDING_LEN)).collect();
+        let checked: Vec<evidence::CheckedFinding> = checked
+            .into_iter()
+            .map(|mut f| {
+                f.text = cut(&f.text, MAX_FINDING_LEN);
+                f
+            })
+            .collect();
         let mut unsupported_dismissal = false;
         if verdict.dismisses() && !checked.iter().any(|f| f.backs_dismissal()) {
             model_verdict = Some(verdict);
@@ -992,13 +1017,21 @@ impl Investigator {
                 .iter()
                 .map(|i| shorten(row.get(*i).unwrap_or(&Value::Null), max_cell, mask))
                 .collect();
-            let line = Value::Array(cells).to_string();
+            let line = Value::Array(cells.clone()).to_string();
             if shown > 0 && s.len() + rows.len() + line.len() + 1 > self.opts.max_observation {
                 break;
             }
             rows.push_str(&line);
             rows.push('\n');
-            texts.extend(raw.iter().filter_map(cell_text));
+            // Scan both what the logs hold and what the model reads: masking
+            // shortens text, so the masked cut can reach further into a
+            // cell than the raw cut does.
+            for (r, m) in raw.iter().zip(&cells) {
+                texts.extend(cell_text(r));
+                if m != r {
+                    texts.extend(cell_text(m));
+                }
+            }
             // Only ids shown in full; a cut cell or list is not a valid citation.
             for i in &id_cols {
                 match row.get(*i) {
@@ -1137,6 +1170,16 @@ pub fn alert_brief(a: &soc_notify::Alert, notes: &[String]) -> Brief {
     ));
     let mut out = Brief::default();
     let lower: Vec<String> = a.columns.iter().map(|c| c.to_ascii_lowercase()).collect();
+    // Every stored row's ids are the alert's own, shown or not.
+    for row in a.rows.iter().skip(10).take(MAX_OWN_ROWS) {
+        for (i, col) in lower.iter().enumerate() {
+            if evidence::is_id_column(col)
+                && let Some(cell) = row.get(i)
+            {
+                out.own_events.extend(evidence::ids_in(cell));
+            }
+        }
+    }
     for row in a.rows.iter().take(10) {
         s.push_str(&Value::Array(row.clone()).to_string());
         s.push('\n');
@@ -1227,6 +1270,7 @@ pub fn case_brief(
         ));
         out.from_logs.extend(b.from_logs);
         out.event_ids.extend(b.event_ids);
+        out.own_events.extend(b.own_events);
         for id in b.identities {
             if !out.identities.contains(&id) {
                 out.identities.push(id);

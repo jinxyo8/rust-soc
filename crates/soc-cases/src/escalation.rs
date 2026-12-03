@@ -23,6 +23,10 @@ use crate::{
 /// Channels told about one escalation at most.
 pub const MAX_CHANNELS: usize = 10;
 
+/// How recently an automatic case must have changed for an escalated alert
+/// about the same subject to join it.
+const JOIN_WINDOW: chrono::TimeDelta = chrono::TimeDelta::hours(1);
+
 /// What [`CaseService::escalate`] did.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Escalated {
@@ -58,7 +62,7 @@ pub struct EscalationRecord {
     /// Channels given up on, as `name: why`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dropped: Vec<String>,
-    /// Rounds in which a channel failed.
+    /// Failed attempts to tell a channel.
     #[serde(default)]
     pub attempts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -140,7 +144,26 @@ impl CaseService {
             {
                 return Ok(left(Some(cases[i].id.clone())));
             }
-            let (case, opened) = match existing {
+            // No case yet: an open automatic case about the same subject
+            // (grouping's, or an earlier escalation's), recently active,
+            // takes the alert, so one incident does not become two cases.
+            let subject = grouping::subject(&alerts[0].alert);
+            let joined = existing.or_else(|| {
+                let key = subject.as_ref()?;
+                let escalated: std::collections::BTreeSet<&str> = triage
+                    .values()
+                    .filter_map(|t| t.escalation.as_ref().map(|r| r.case_id.as_str()))
+                    .collect();
+                let i = cases.iter().position(|c| {
+                    (c.created_by == grouping::ACTOR || escalated.contains(c.id.as_str()))
+                        && c.status != CaseStatus::Closed
+                        && c.entities.contains(key)
+                        && now - c.updated <= JOIN_WINDOW
+                })?;
+                attach_as(&mut cases[i], alerts.clone(), triage, now, by, false).ok()?;
+                Some(i)
+            });
+            let (case, opened) = match joined {
                 Some(i) => (&mut cases[i], false),
                 None => {
                     let a = &alerts[0].alert;
@@ -158,7 +181,7 @@ impl CaseService {
                         alerts: Vec::new(),
                         // So automatic grouping adds later alerts about the
                         // same subject here, not to a second case.
-                        entities: grouping::subject(a).into_iter().collect(),
+                        entities: subject.clone().into_iter().collect(),
                         created: now,
                         created_by: by.to_string(),
                         updated: now,
@@ -219,6 +242,31 @@ impl CaseService {
                 earlier: false,
             })
         })
+    }
+
+    /// Whether alert `id` or the case it was escalated into is closed now.
+    pub fn escalation_closed(&self, id: &str) -> bool {
+        let db = self.db.get();
+        let Some(t) = db.triage.get(id) else {
+            return false;
+        };
+        t.status == AlertStatus::Closed
+            || t.escalation.as_ref().is_some_and(|r| {
+                db.cases
+                    .iter()
+                    .any(|c| c.id == r.case_id && c.status == CaseStatus::Closed)
+            })
+    }
+
+    /// Escalations since `t` that had channels to tell.
+    pub fn escalations_paged_since(&self, t: DateTime<Utc>) -> usize {
+        self.db
+            .get()
+            .triage
+            .values()
+            .filter_map(|x| x.escalation.as_ref())
+            .filter(|r| r.at >= t && r.message.is_some())
+            .count()
     }
 
     /// Escalations with channels still to tell, oldest first.
