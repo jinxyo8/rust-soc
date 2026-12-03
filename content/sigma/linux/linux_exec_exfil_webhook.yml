@@ -19,7 +19,13 @@ detection:
       - pipedream.net
       - requestbin
       - interact.sh
-      - oast.
+      # interactsh's public OAST domains; a bare `oast.` also matched toast. and roast.
+      - .oast.fun
+      - .oast.me
+      - .oast.pro
+      - .oast.site
+      - .oast.online
+      - .oast.live
       - transfer.sh
       - pastebin.com
       - hooks.slack.com

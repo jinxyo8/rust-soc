@@ -109,3 +109,84 @@ sources:
     delay: 5m
     fields:
       user: actor_user_name
+
+  # AWS VPC flow logs (parser "aws_vpcflow"). AWS field names; the 14 default
+  # fields are in raw_data (`bytes`, `packets`, `protocol`, `interface-id`, ...).
+  - product: aws
+    service: vpcflow
+    source_types: [aws:vpcflow]
+    json: true
+    fields:
+      srcaddr: src_endpoint_ip
+      dstaddr: dst_endpoint_ip
+      srcport: src_endpoint_port
+      dstport: dst_endpoint_port
+      account-id: cloud_account_uid
+      log-status: status
+
+  # Zeek JSON logs (parser "zeek"), one entry per log. Zeek's own field names;
+  # `id.orig_h` and friends are the event's source and destination.
+  - product: zeek
+    service: conn
+    source_types: [zeek]
+    json: true
+    where: {_path: conn}
+    fields: &zeek_endpoints
+      id.orig_h: src_endpoint_ip
+      id.orig_p: src_endpoint_port
+      id.resp_h: dst_endpoint_ip
+      id.resp_p: dst_endpoint_port
+
+  - product: zeek
+    service: dns
+    source_types: [zeek]
+    json: true
+    where: {_path: dns}
+    fields: *zeek_endpoints
+
+  - product: zeek
+    service: http
+    source_types: [zeek]
+    json: true
+    where: {_path: http}
+    fields:
+      id.orig_h: src_endpoint_ip
+      id.orig_p: src_endpoint_port
+      id.resp_h: dst_endpoint_ip
+      id.resp_p: dst_endpoint_port
+      method: http_request_method
+      user_agent: http_request_user_agent
+      status_code: http_response_code
+
+  - product: zeek
+    service: ssl
+    source_types: [zeek]
+    json: true
+    where: {_path: ssl}
+    fields: *zeek_endpoints
+
+  # Linux kernel firewall logs (parser "netfilter"): iptables, nftables, UFW.
+  # KEY=VALUE names as in the log (IN, OUT, SRC, DST, PROTO, SPT, DPT, ...)
+  # plus `prefix`.
+  - product: linux
+    category: firewall
+    source_types: [linux:netfilter]
+    json: true
+    fields:
+      SRC: src_endpoint_ip
+      DST: dst_endpoint_ip
+      SPT: src_endpoint_port
+      DPT: dst_endpoint_port
+      ComputerName: device_hostname
+
+  # Database audit logs: PostgreSQL pgaudit and MySQL/Percona audit_log.
+  # Both have user, client, database, command, statement and class in
+  # raw_data; pgaudit adds object_type, object_name and parameter.
+  - category: database
+    source_types: [postgresql:pgaudit, mysql:audit]
+    json: true
+    fields:
+      user: actor_user_name
+      client: src_endpoint_ip
+      statement: message
+      command: api_operation

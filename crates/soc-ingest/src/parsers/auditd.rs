@@ -404,6 +404,11 @@ fn event(
         .map(|n| n.to_string().into())
         .collect();
     if !names.is_empty() {
+        // Also as one text, one name a line: Sigma reads strings, and the
+        // file a rule is about need not be the first PATH record (the
+        // parent directory often is).
+        let all: Vec<&str> = names.iter().filter_map(Value::as_str).collect();
+        obj.insert("names".into(), all.join("\n").into());
         obj.insert("paths".into(), names.into());
     }
     if let Some(exe) = first("exe") {

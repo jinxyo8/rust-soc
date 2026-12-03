@@ -114,23 +114,22 @@ impl HttpReceiver {
             .bytes
             .fetch_add(body.len() as u64, Ordering::Relaxed);
         let trimmed = body.trim_start();
-        let records: Vec<String> = if trimmed.starts_with('[') {
-            match serde_json::from_str::<Vec<serde_json::Value>>(trimmed) {
-                Ok(items) => items.into_iter().map(|v| v.to_string()).collect(),
-                Err(e) => {
-                    self.ctx
-                        .parse_failed("http", &format!("invalid JSON array: {e}"), body);
-                    return Ok(IngestSummary {
-                        accepted: 0,
-                        rejected: 1,
-                    });
-                }
-            }
-        } else {
+        let lines = || -> Vec<String> {
             body.lines()
                 .filter(|l| !l.trim().is_empty())
                 .map(str::to_string)
                 .collect()
+        };
+        // A body that is not one JSON array is lines, even when its first
+        // line starts with `[` (`[UFW BLOCK] ...`, `[2026-12-03 ...] ...`):
+        // each line then parses, or goes to dead letter, on its own.
+        let records: Vec<String> = if trimmed.starts_with('[') {
+            match serde_json::from_str::<Vec<serde_json::Value>>(trimmed) {
+                Ok(items) => items.into_iter().map(|v| v.to_string()).collect(),
+                Err(_) => lines(),
+            }
+        } else {
+            lines()
         };
         let mut summary = IngestSummary::default();
         let mut events = Vec::new();
@@ -253,7 +252,20 @@ mod tests {
         );
         let s = r.ingest("[{\"msg\":\"c\"},{\"msg\":\"d\"}]").await.unwrap();
         assert_eq!(s.accepted, 2);
-        assert_eq!(wal.last_seq(), 4);
+        // Lines whose first one starts with `[` (UFW, bracketed times) are
+        // lines, not a broken array: the good ones are kept.
+        let s = r
+            .ingest("[UFW BLOCK] not json\n{\"msg\":\"e\"}\n")
+            .await
+            .unwrap();
+        assert_eq!(
+            s,
+            IngestSummary {
+                accepted: 1,
+                rejected: 1
+            }
+        );
+        assert_eq!(wal.last_seq(), 5);
         ctx.shutdown.cancel();
         h.await.unwrap().unwrap();
         assert!(receivers.get("app").is_none());

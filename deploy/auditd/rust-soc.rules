@@ -12,6 +12,9 @@
 ## SSH keys, sudo, cron, accounts and sshd config. Key: rust-soc-persist.
 ## SSH 金鑰、sudo、cron、帳號和 sshd 設定。標籤：rust-soc-persist。
 -w /root/.ssh/ -p wa -k rust-soc-persist
+## Watches take no wildcards: add a line for each account that can log in.
+## 監看不支援萬用字元：請為每個能登入的帳號加一行。
+# -w /home/deploy/.ssh/ -p wa -k rust-soc-persist
 -w /etc/sudoers -p wa -k rust-soc-persist
 -w /etc/sudoers.d/ -p wa -k rust-soc-persist
 -w /etc/crontab -p wa -k rust-soc-persist

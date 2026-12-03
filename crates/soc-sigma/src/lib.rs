@@ -122,6 +122,11 @@ pub struct SourceMap {
     /// one completes. Default: one hour.
     #[serde(default)]
     pub delay: Option<String>,
+    /// Fields of the original record that must have these values, for
+    /// log types that share a `source_type` (Zeek `_path: dns`). JSON
+    /// log types only.
+    #[serde(default, rename = "where")]
+    pub only: BTreeMap<String, String>,
 }
 
 impl SourceMap {
@@ -247,7 +252,7 @@ pub fn translate(rule: &SigmaRule, mappings: &Mappings) -> Result<Translated> {
         ));
     }
     let expr = Condition::parse(&cond, &selections)?;
-    let source = format!(
+    let mut source = format!(
         "source_type IN ({})",
         map.source_types
             .iter()
@@ -255,6 +260,18 @@ pub fn translate(rule: &SigmaRule, mappings: &Mappings) -> Result<Translated> {
             .collect::<Vec<_>>()
             .join(", ")
     );
+    if !map.only.is_empty() && !map.json {
+        return Err(SigmaError::Parse(
+            "a mapping's `where` needs `json: true`".into(),
+        ));
+    }
+    for (field, value) in &map.only {
+        source.push_str(&format!(
+            " AND json_get_string(parse_json(raw_data), {}) = {}",
+            lit(field),
+            lit(value)
+        ));
+    }
     Ok(Translated {
         condition: format!("{source} AND ({expr})"),
         source_types: map.source_types.clone(),
@@ -729,6 +746,10 @@ pub static BUNDLED_RULES: &[(&str, &str)] = &[
         "linux_process_start.yml",
         include_str!("../../../content/sigma/linux/linux_process_start.yml"),
     ),
+    (
+        "linux_ssh_key_file_written.yml",
+        include_str!("../../../content/sigma/linux/linux_ssh_key_file_written.yml"),
+    ),
     // Correlation rules (content/sigma/correlation).
     (
         "linux_command_burst.yml",
@@ -741,6 +762,10 @@ pub static BUNDLED_RULES: &[(&str, &str)] = &[
     (
         "linux_web_shell_then_exfil.yml",
         include_str!("../../../content/sigma/correlation/linux_web_shell_then_exfil.yml"),
+    ),
+    (
+        "net_vpcflow_rejected_scan.yml",
+        include_str!("../../../content/sigma/correlation/net_vpcflow_rejected_scan.yml"),
     ),
     (
         "aws_access_key_created.yml",
@@ -817,6 +842,30 @@ pub static BUNDLED_RULES: &[(&str, &str)] = &[
     (
         "web_sensitive_file_probe.yml",
         include_str!("../../../content/sigma/cloud/web_sensitive_file_probe.yml"),
+    ),
+    (
+        "net_dns_exfil_service.yml",
+        include_str!("../../../content/sigma/network/net_dns_exfil_service.yml"),
+    ),
+    (
+        "net_internal_web_upload.yml",
+        include_str!("../../../content/sigma/network/net_internal_web_upload.yml"),
+    ),
+    (
+        "net_vpcflow_rejected.yml",
+        include_str!("../../../content/sigma/network/net_vpcflow_rejected.yml"),
+    ),
+    (
+        "db_postgres_copy_program.yml",
+        include_str!("../../../content/sigma/database/db_postgres_copy_program.yml"),
+    ),
+    (
+        "db_file_access_functions.yml",
+        include_str!("../../../content/sigma/database/db_file_access_functions.yml"),
+    ),
+    (
+        "db_privilege_change.yml",
+        include_str!("../../../content/sigma/database/db_privilege_change.yml"),
     ),
 ];
 

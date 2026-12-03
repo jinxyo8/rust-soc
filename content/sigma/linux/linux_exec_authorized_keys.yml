@@ -13,15 +13,21 @@ logsource:
 detection:
   keys:
     CommandLine|contains: authorized_keys
-  write:
-    CommandLine|contains:
-      - '>'
-      - 'tee '
-      - 'cp '
-      - 'mv '
-      - 'chattr '
-      - 'sed -i'
-  condition: keys and write
+  # A redirect into the file (`>`, `>>`, `1>>`); `2>/dev/null` elsewhere
+  # on the line does not count.
+  redirect:
+    CommandLine|re: '>>?\s*[^\s;|&<>]*authorized_keys2?(\s|$|[;|&)])'
+  # A tool whose last argument is the file: `cp key.pub ~/.ssh/authorized_keys`,
+  # not `cp authorized_keys /backup/` (and `scp` is not `cp`).
+  copy:
+    CommandLine|re: '(^|[\s;|&(/])(tee|cp|mv|install)\s[^;|&<>]*authorized_keys2?\s*($|[;|&)])'
+  dd:
+    CommandLine|re: '(^|[\s;|&(/])dd\s[^;|&]*of=[^\s;|&]*authorized_keys'
+  attr:
+    CommandLine|re: '(^|[\s;|&(/])chattr\s[^;|&]*authorized_keys'
+  sed:
+    CommandLine|re: '(^|[\s;|&(/])sed\s+(-[a-z]*i|--in-place)[^;|&]*authorized_keys'
+  condition: keys and (redirect or copy or dd or attr or sed)
 falsepositives:
   - Administrators adding keys by hand or with configuration tools; ssh-copy-id
 level: high

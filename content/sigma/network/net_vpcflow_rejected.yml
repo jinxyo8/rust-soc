@@ -1,0 +1,17 @@
+title: VPC Flow Rejected
+id: f23b9cce-3ad0-523a-9c65-522d065b979c
+name: net_vpcflow_rejected
+status: experimental
+description: A flow that security groups or network ACLs rejected. A building block for the net_vpcflow_rejected_scan correlation; it does not alert on its own.
+author: rust-soc
+date: 2026-12-03
+logsource:
+  product: aws
+  service: vpcflow
+detection:
+  selection:
+    action: REJECT
+  condition: selection
+falsepositives:
+  - Normal internet background noise
+level: informational

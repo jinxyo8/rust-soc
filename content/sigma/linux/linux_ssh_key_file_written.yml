@@ -1,0 +1,25 @@
+title: SSH authorized_keys File Written
+id: 569432ac-a0fc-5cdd-8ed4-e0113b11aa2c
+status: experimental
+description: A process opened, created or replaced an SSH authorized_keys file, as recorded by an auditd watch (key rust-soc-persist). This also catches the shell builtin `echo key >> authorized_keys`, which starts no program and so never shows as a command. Any PATH record of the event may name the file (the first is often the parent directory). Failed calls, and attribute changes such as chmod and chown, are left out (x86_64 syscall numbers).
+author: rust-soc
+date: 2026-12-03
+tags:
+  - attack.persistence
+  - attack.t1098.004
+logsource:
+  product: linux
+  service: auditd
+detection:
+  selection:
+    key: rust-soc-persist
+    success: 'yes'
+    names|re: '(^|\n|/)authorized_keys2?(\n|$)'
+  attributes:
+    # chmod, fchmod, fchmodat, chown, fchown, lchown, fchownat,
+    # setxattr, lsetxattr, fsetxattr, removexattr, lremovexattr, fremovexattr
+    syscall: ['90', '91', '268', '92', '93', '94', '260', '188', '189', '190', '197', '198', '199']
+  condition: selection and not attributes
+falsepositives:
+  - Administrators adding keys by hand or with configuration tools; ssh-copy-id
+level: high

@@ -1,0 +1,24 @@
+title: Database Account or Privilege Created
+id: a33b0022-0346-5f54-ab18-4be47a1b1d43
+status: experimental
+description: A database account was created, a role was made superuser, or broad privileges were granted (GRANT ALL, WITH GRANT OPTION). Attackers add accounts and rights to keep access to the data.
+author: rust-soc
+date: 2026-12-03
+tags:
+  - attack.persistence
+  - attack.t1136
+  - attack.privilege_escalation
+  - attack.t1098
+logsource:
+  category: database
+detection:
+  selection:
+    statement|re|i|s:
+      - '\b(create|alter)\s+(role|user)\b.*\bsuperuser\b'
+      - '\bgrant\s+all\b'
+      - '\bgrant\b.*\bwith\s+grant\s+option\b'
+      - '\bcreate\s+user\b'
+  condition: selection
+falsepositives:
+  - Planned account provisioning and schema migrations
+level: medium

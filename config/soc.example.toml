@@ -150,6 +150,29 @@ interval_secs = 300
 throttle_secs = 0
 enable_new = true        # new rules start enabled / 新规则默认启用
 
+# Decoys (honeytokens): any event naming one alerts at once, from any source.
+# 誘餌：任何提及誘餌的事件都會立即告警，不論來源。
+# [decoys]
+# channels = ["soc-webhook"]   # default: [detections] channels / 預設為 [detections] 的頻道
+# severity = "critical"
+# [[decoys.items]]
+# name = "backup key"
+# kind = "text"                # text | ip | user | host
+# value = "AKIA2E0A8F3B244C9986"
+# note = "in /srv/app/.env on web01"
+
+# AI threat hunting: hypotheses the investigator searches for; findings it
+# can back with stored events become low or medium leads in the queue.
+# AI 威脅狩獵：調查者依假設搜尋；能以儲存事件佐證的發現成為佇列中的低或中級線索。
+# [hunting]
+# per_hour = 2
+# [[hunting.hunts]]
+# name = "ssh keys after web shell"
+# hypothesis = "A web server account ran a shell, then an SSH authorized_keys file changed on the same host."
+# every_hours = 24             # 0: only when an analyst runs it / 只在分析師執行時
+# lookback_hours = 24
+# severity = "medium"          # low | medium
+
 # Alert channels. Secrets come from environment variables, never this file.
 # 告警通道。密钥只从环境变量读取，不写在本文件中。
 [[notify]]

@@ -96,6 +96,7 @@ fn pilot_mappings() -> Mappings {
         ]
         .into(),
         delay: None,
+        only: Default::default(),
     });
     m.sources.push(SourceMap {
         product: Some("pilot".into()),
@@ -105,6 +106,7 @@ fn pilot_mappings() -> Mappings {
         json: true,
         fields: Default::default(),
         delay: None,
+        only: Default::default(),
     });
     m
 }

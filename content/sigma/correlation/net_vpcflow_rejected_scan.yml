@@ -1,0 +1,22 @@
+title: Many Rejected Flows from One Source
+id: 6adf697b-8e23-5d5a-877d-de34a4c0cc83
+status: experimental
+description: 50 or more rejected VPC flows from one source address into one AWS account within a minute is a port or host scan. Grouping by account keeps the same private address in two accounts apart.
+author: rust-soc
+date: 2026-12-03
+tags:
+  - attack.discovery
+  - attack.t1046
+correlation:
+  type: event_count
+  rules:
+    - net_vpcflow_rejected
+  group-by:
+    - account-id
+    - srcaddr
+  timespan: 1m
+  condition:
+    gte: 50
+falsepositives:
+  - Vulnerability scanners you run yourself; internet background noise on public addresses (raise the threshold)
+level: medium

@@ -1,0 +1,58 @@
+title: DNS Query for a Data Exfiltration or Out-of-Band Service
+id: e3ab0e6e-1140-5896-98e9-1b3466e91b57
+status: experimental
+description: A host looked up a name of a paste, webhook, file drop or out-of-band testing service (ntfy.sh, webhook.site, oast.*, burpcollaborator.net, ...). Attackers use them to send data out and to confirm blind injection. Reads Zeek dns.log.
+author: rust-soc
+date: 2026-12-03
+tags:
+  - attack.exfiltration
+  - attack.t1567
+  - attack.command_and_control
+logsource:
+  product: zeek
+  service: dns
+detection:
+  selection_subdomain:
+    query|endswith:
+      - '.ntfy.sh'
+      - '.webhook.site'
+      - '.pipedream.net'
+      - '.requestbin.net'
+      - '.requestcatcher.com'
+      - '.transfer.sh'
+      - '.pastebin.com'
+      - '.paste.ee'
+      - '.interact.sh'
+      - '.oast.pro'
+      - '.oast.live'
+      - '.oast.site'
+      - '.oast.online'
+      - '.oast.fun'
+      - '.oast.me'
+      - '.burpcollaborator.net'
+      - '.dnslog.cn'
+      - '.ceye.io'
+  selection_exact:
+    query:
+      - 'ntfy.sh'
+      - 'webhook.site'
+      - 'pipedream.net'
+      - 'requestbin.net'
+      - 'requestcatcher.com'
+      - 'transfer.sh'
+      - 'pastebin.com'
+      - 'paste.ee'
+      - 'interact.sh'
+      - 'oast.pro'
+      - 'oast.live'
+      - 'oast.site'
+      - 'oast.online'
+      - 'oast.fun'
+      - 'oast.me'
+      - 'burpcollaborator.net'
+      - 'dnslog.cn'
+      - 'ceye.io'
+  condition: 1 of selection_*
+falsepositives:
+  - Developers using ntfy.sh, pastebin or transfer.sh on purpose
+level: high

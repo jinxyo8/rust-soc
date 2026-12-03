@@ -156,6 +156,18 @@ fn webserver_rules_use_columns() {
 }
 
 #[test]
+fn zeek_services_are_told_apart_by_path() {
+    let rule = "title: t\nlogsource: {product: zeek, service: dns}\ndetection:\n  sel:\n    id.orig_h: 10.0.0.5\n  condition: sel\n";
+    let t = translate(&parse_rule(rule).unwrap(), &Mappings::bundled()).unwrap();
+    assert!(
+        t.condition
+            .contains("json_get_string(parse_json(raw_data), '_path') = 'dns'"),
+        "{}",
+        t.condition
+    );
+}
+
+#[test]
 fn severities() {
     assert_eq!(severity(Some("critical")), "critical");
     assert_eq!(severity(Some("informational")), "info");
@@ -251,6 +263,76 @@ mod end_to_end {
             .rows
     }
 
+    /// Which commands the bundled `linux_exec_authorized_keys` rule takes
+    /// as a write into the file.
+    #[tokio::test]
+    async fn authorized_keys_rule_needs_a_write_into_the_file() {
+        let cases = [
+            ("echo ssh-ed25519 AAAA >> /root/.ssh/authorized_keys", true),
+            ("echo key 1>> ~/.ssh/authorized_keys", true),
+            (
+                "cat key.pub | tee -a /home/deploy/.ssh/authorized_keys",
+                true,
+            ),
+            ("cp /tmp/k /root/.ssh/authorized_keys", true),
+            ("/usr/bin/mv /tmp/k /root/.ssh/authorized_keys2", true),
+            ("dd if=/tmp/k of=/root/.ssh/authorized_keys", true),
+            ("chattr +i /root/.ssh/authorized_keys", true),
+            ("sed -i s/old/new/ /root/.ssh/authorized_keys", true),
+            ("cat /root/.ssh/authorized_keys 2>/dev/null", false),
+            ("cp /root/.ssh/authorized_keys /backup/", false),
+            ("scp /root/.ssh/authorized_keys host:/tmp/", false),
+            ("grep key /root/.ssh/authorized_keys > /tmp/found", false),
+        ];
+        let parsers = ParserRegistry::with_builtins();
+        let now = chrono::Utc::now().timestamp() - 60;
+        let mut events = Vec::new();
+        for (i, (cmd, _)) in cases.iter().enumerate() {
+            let line = format!(
+                "type=SYSCALL msg=audit({now}.{i:03}:{i}): syscall=59 success=yes ppid=1 pid={i} uid=0 comm=\"sh\" exe=\"/usr/bin/dash\" key=\"rust-soc-exec\"\x1etype=EXECVE msg=audit({now}.{i:03}:{i}): argc=3 a0=\"sh\" a1=\"-c\" a2={}",
+                hex(cmd)
+            );
+            events.extend(
+                parsers
+                    .get("auditd")
+                    .unwrap()
+                    .parse("audit", &line)
+                    .unwrap(),
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(LocalStore::new(dir.path().join("store")));
+        store.init().await.unwrap();
+        store
+            .write(soc_schema::to_record_batch(&events).unwrap())
+            .await
+            .unwrap();
+        let e = QueryEngine::new(store, QueryLimits::default());
+        let rule = BUNDLED_RULES
+            .iter()
+            .find(|(n, _)| n.ends_with("linux_exec_authorized_keys.yml"))
+            .unwrap()
+            .1;
+        let t = translate(&parse_rule(rule).unwrap(), &Mappings::bundled()).unwrap();
+        let sql = format!(
+            "SELECT message FROM events WHERE time > now() - INTERVAL '1 days' AND {}",
+            t.condition
+        );
+        let found: Vec<String> = e
+            .run(&sql)
+            .await
+            .unwrap()
+            .result
+            .rows
+            .iter()
+            .map(|r| r[0].as_str().unwrap_or_default().to_string())
+            .collect();
+        for (cmd, want) in cases {
+            let got = found.iter().any(|m| m.contains(cmd));
+            assert_eq!(got, want, "{cmd}: {found:?}");
+        }
+    }
+
     #[tokio::test]
     async fn rules_match_the_right_events_across_log_types() {
         let dir = tempfile::tempdir().unwrap();
@@ -315,7 +397,7 @@ mod content_pack {
 
     #[test]
     fn every_file_in_content_is_bundled_and_translates() {
-        let mut files: Vec<String> = ["cloud", "linux", "correlation"]
+        let mut files: Vec<String> = ["cloud", "linux", "correlation", "network", "database"]
             .iter()
             .flat_map(|d| {
                 std::fs::read_dir(format!(
@@ -379,6 +461,28 @@ mod content_pack {
         out
     }
 
+    /// VPC flow logs carry epoch seconds in fields 11 and 12: moves
+    /// 2026-11-26 to yesterday, like [`shift`].
+    fn shift_vpcflow(text: &str) -> String {
+        let y = (chrono::Utc::now() - chrono::Duration::days(1)).date_naive();
+        let from = chrono::NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
+        let delta = (y - from).num_days() * 86_400;
+        text.lines()
+            .map(|l| {
+                let mut f: Vec<String> = l.split(' ').map(str::to_string).collect();
+                if f.len() == 14 && f[0] == "2" {
+                    for i in [10, 11] {
+                        if let Ok(n) = f[i].parse::<i64>() {
+                            f[i] = (n + delta).to_string();
+                        }
+                    }
+                }
+                f.join(" ")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     fn sample_events() -> Vec<soc_schema::Event> {
         let parsers = ParserRegistry::with_builtins();
         let samples = concat!(env!("CARGO_MANIFEST_DIR"), "/../../content/sigma/samples/");
@@ -394,9 +498,16 @@ mod content_pack {
             ("nginx_access", "nginx.log"),
             ("syslog", "linux_auth.log"),
             ("auditd", "linux_audit.log"),
+            ("aws_vpcflow", "aws_vpcflow.log"),
+            ("zeek", "zeek.jsonl"),
+            ("netfilter", "netfilter.log"),
+            ("pgaudit", "pgaudit.log"),
+            ("mysql_audit", "mysql_audit.jsonl"),
         ] {
             let text = if parser == "auditd" {
                 shift_audit(&read(file))
+            } else if parser == "aws_vpcflow" {
+                shift_vpcflow(&read(file))
             } else {
                 read(file)
             };
@@ -616,6 +727,33 @@ mod content_pack {
             .await
             .unwrap();
         assert_expected_hits(&QueryEngine::new(store, QueryLimits::default())).await;
+    }
+
+    /// The VPC flow scan rule needs correlation support, which this engine
+    /// does not have yet: its files must stay valid, and the base rule must
+    /// match the rejected flows of the sample.
+    #[test]
+    fn the_vpcflow_scan_is_a_correlation_and_its_base_stays_quiet() {
+        let all = load_all(
+            BUNDLED_RULES
+                .iter()
+                .map(|(n, y)| (n.to_string(), y.to_string())),
+            &Mappings::bundled(),
+        );
+        let scan = all
+            .correlations
+            .iter()
+            .find(|c| c.origin == "net_vpcflow_rejected_scan.yml")
+            .expect("bundled");
+        assert_eq!(scan.rule.correlation.rules, vec!["net_vpcflow_rejected"]);
+        // VPC flow logs come from a bucket: up to an hour late.
+        assert_eq!(scan.translated.lag_secs, 3600);
+        assert!(
+            !all.standalone()
+                .iter()
+                .any(|r| r.origin == "net_vpcflow_rejected.yml"),
+            "every rejected flow is not an alert"
+        );
     }
 
     /// The same against a real GreptimeDB when `SOC_GREPTIME_URL` is set.

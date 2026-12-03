@@ -2,6 +2,7 @@
 //! config section; add-ons register extra sources, parsers or stores here.
 
 pub mod config;
+pub mod decoys;
 pub mod detections;
 
 use std::collections::HashMap;
@@ -370,6 +371,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
     )
     .context("opening alert rules")?;
     let detections = sync_detections(&cfg, &alerts).await;
+    let decoys = sync_decoys(&cfg, &alerts).await?;
     if cfg.alerts.enabled {
         tasks.spawn(alerts.clone().run(shutdown.clone()));
     } else {
@@ -432,6 +434,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
                 "sources": sources,
                 "alerts": alerts_health,
                 "detections": detections,
+                "decoys": decoys,
             })
         })
     };
@@ -529,7 +532,31 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
             shutdown.clone(),
         ));
     }
+    cfg.hunting
+        .check(cfg.query.max_range_days * 24)
+        .map_err(anyhow::Error::msg)
+        .context("checking [hunting]")?;
+    let hunter = soc_api::hunting::Hunter::new(
+        {
+            let ai = ai.clone();
+            move || ai.investigator()
+        },
+        cfg.hunting.clone(),
+        cases.clone(),
+        alerts.history().clone(),
+        engine.clone(),
+        audit.clone(),
+        Some(cfg.data_dir.join("hunts.json")),
+    );
+    if cfg.alerts.enabled {
+        tasks.spawn(
+            hunter
+                .clone()
+                .run(Duration::from_secs(60), shutdown.clone()),
+        );
+    }
     let state = AppState {
+        hunter,
         engine,
         ai,
         http_sources: registry.http_receivers(),
@@ -568,6 +595,55 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         shutdown,
         tasks,
     })
+}
+
+/// Brings the decoy rules in step with `[decoys]`. A bad decoy stops the
+/// server: a decoy that never fires would look like quiet.
+async fn sync_decoys(
+    cfg: &Config,
+    alerts: &soc_detect::AlertService,
+) -> anyhow::Result<serde_json::Value> {
+    let rules = decoys::rules(
+        &cfg.decoys,
+        &cfg.detections.channels,
+        cfg.query.max_range_days,
+    )
+    .context("checking [decoys]")?;
+    // Every decoy is checked before anything changes: a sync that skipped
+    // one would remove its rule and run state, and a fixed config would
+    // start it afresh, missing what happened in between.
+    for r in &rules {
+        if let Err(e) = alerts.check_managed(r).await {
+            anyhow::bail!("checking [decoys]: {}: {e}", r.origin);
+        }
+    }
+    let count = rules.len();
+    let ids: Vec<String> = rules.iter().map(|r| r.id.clone()).collect();
+    let report = alerts
+        .sync_managed(decoys::ORIGIN_PREFIX, rules)
+        .await
+        .context("adding decoy rules")?;
+    if let Some((origin, e)) = report.failed.first() {
+        anyhow::bail!("decoy rule {origin}: {e}");
+    }
+    // Decoys are always on; one switched off by an earlier version is
+    // switched back on.
+    for id in &ids {
+        if alerts.get(id).is_ok_and(|v| !v.rule.enabled) {
+            alerts
+                .set_enabled(id, true)
+                .context("switching a decoy back on")?;
+            tracing::warn!(rule = %id, "a decoy rule was off; decoys are removed in [decoys], so it is on again");
+        }
+    }
+    if count > 0 || report.removed > 0 {
+        tracing::info!(
+            decoys = count,
+            removed = report.removed,
+            "decoy rules synced"
+        );
+    }
+    Ok(json!({ "rules": count }))
 }
 
 /// Brings the Sigma detections in step with the rule files. Problems are

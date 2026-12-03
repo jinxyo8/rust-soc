@@ -17,7 +17,7 @@ use crate::config::DetectionsConfig;
 pub const ORIGIN_PREFIX: &str = "sigma:";
 
 /// Columns a detection returns; enough to triage without opening the event.
-const COLUMNS: &str = "time, source_type, severity_id, device_hostname, actor_user_name, \
+pub(crate) const COLUMNS: &str = "time, source_type, severity_id, device_hostname, actor_user_name, \
                        src_endpoint_ip, api_operation, http_request_url, message, uid";
 
 /// The alert SQL for a translated Sigma condition. The `time` bound lets the
@@ -212,14 +212,13 @@ mod tests {
         let cfg = DetectionsConfig::default();
         let (rules, failed) = load(&cfg).unwrap();
         assert!(failed.is_empty(), "{failed:?}");
-        // Every bundled file but the quiet building block (linux_process_start).
-        assert_eq!(rules.len(), soc_sigma::BUNDLED_RULES.len() - 1);
-        assert!(
-            !rules
-                .iter()
-                .any(|r| r.origin.ends_with("/linux_process_start.yml"))
-        );
-        assert_eq!(rules.iter().filter(|r| r.correlation.is_some()).count(), 3);
+        // Every bundled file but the quiet building blocks.
+        assert_eq!(rules.len(), soc_sigma::BUNDLED_RULES.len() - 2);
+        assert!(!rules.iter().any(|r| {
+            r.origin.ends_with("/linux_process_start.yml")
+                || r.origin.ends_with("/net_vpcflow_rejected.yml")
+        }));
+        assert_eq!(rules.iter().filter(|r| r.correlation.is_some()).count(), 4);
         assert!(rules.iter().all(|r| r.origin.starts_with("sigma:bundled/")));
         assert!(rules.iter().all(|r| r.sql.contains("$window_start")));
     }

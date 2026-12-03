@@ -8,7 +8,9 @@ pub mod class {
     pub const ACCOUNT_CHANGE: u32 = 3001;
     pub const NETWORK_ACTIVITY: u32 = 4001;
     pub const HTTP_ACTIVITY: u32 = 4002;
+    pub const DNS_ACTIVITY: u32 = 4003;
     pub const API_ACTIVITY: u32 = 6003;
+    pub const DATASTORE_ACTIVITY: u32 = 6005;
 }
 
 /// Common activity ids.
@@ -31,6 +33,13 @@ pub mod activity {
     pub const HTTP_POST: i32 = 6;
     pub const HTTP_PUT: i32 = 7;
     pub const HTTP_TRACE: i32 = 8;
+    // Network Activity
+    pub const NETWORK_REFUSE: i32 = 5;
+    pub const NETWORK_TRAFFIC: i32 = 6;
+    // DNS Activity
+    pub const DNS_QUERY: i32 = 1;
+    // Datastore Activity
+    pub const DATASTORE_QUERY: i32 = 4;
     pub const OTHER: i32 = 99;
 
     /// OCSF HTTP Activity id for an HTTP method.

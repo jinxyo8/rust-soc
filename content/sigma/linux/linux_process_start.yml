@@ -2,7 +2,7 @@ title: Program Started
 id: 57345ad0-4461-552e-a4e4-b4cce3ff45dc
 name: linux_process_start
 status: experimental
-description: Every program start recorded by auditd. A building block for correlation rules (command bursts); it does not alert on its own.
+description: Every program start (an EXECVE record) recorded by auditd; file watches and other syscalls with an exe= field are not starts. A building block for correlation rules (command bursts); it does not alert on its own.
 author: rust-soc
 date: 2026-12-03
 logsource:
@@ -10,6 +10,7 @@ logsource:
   category: process_creation
 detection:
   selection:
+    type: EXECVE
     Image|exists: true
   condition: selection
 level: informational
