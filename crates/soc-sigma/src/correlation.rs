@@ -479,14 +479,22 @@ pub fn evaluate(
 
 /// Rows of a base rule's event that [`evaluate`] leaves out because a
 /// group-by value is empty: such events cannot be joined. Audit records
-/// without a host (`node=`) are the usual cause.
-pub fn ungrouped(plan: &Plan, rows: &[Vec<serde_json::Value>]) -> usize {
+/// without a host (`node=`) are the usual cause. With `new_since`, only
+/// events received at or after it count, so each run reports its own.
+pub fn ungrouped(
+    plan: &Plan,
+    rows: &[Vec<serde_json::Value>],
+    new_since: Option<DateTime<Utc>>,
+) -> usize {
     let ng = plan.group_by.len();
     if ng == 0 {
         return 0;
     }
     rows.iter()
         .filter(|r| r.get(3).and_then(|v| v.as_u64()).is_some_and(|b| b != 0))
+        .filter(|r| {
+            new_since.is_none_or(|t| r.get(1).and_then(parse_time).is_some_and(|rt| rt >= t))
+        })
         .filter(|r| {
             (0..ng).any(|g| match r.get(4 + g) {
                 None | Some(serde_json::Value::Null) => true,

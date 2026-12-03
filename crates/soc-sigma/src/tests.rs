@@ -554,10 +554,19 @@ mod content_pack {
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].group, vec![Some("web01".to_string())]);
         assert_eq!(found[0].distinct, Some(20));
-        // The record without a host cannot join a group: it is counted.
+        // The record without a host cannot join a group: it is counted, by
+        // the run whose window received it and not again by later runs.
         assert_eq!(
-            correlation::ungrouped(&c.translated.plan, &out.result.rows),
+            correlation::ungrouped(&c.translated.plan, &out.result.rows, Some(start)),
             1
+        );
+        assert_eq!(
+            correlation::ungrouped(
+                &c.translated.plan,
+                &out.result.rows,
+                Some(chrono::Utc::now() + chrono::Duration::minutes(1))
+            ),
+            0
         );
     }
 
