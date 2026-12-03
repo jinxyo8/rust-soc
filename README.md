@@ -119,7 +119,7 @@ For keyword search in `message` and `raw_data`, use `matches_term(message, 'fail
 
 ### Parsers
 
-Built-in parsers: `json`, `syslog`, `cloudtrail`, `aws_waf`, `gcp_audit`, `gcp_cloud_armor`, `m365`, and `nginx_access` (nginx "combined" access logs, written in VRL: `content/parsers/nginx_access.vrl`).
+Built-in parsers: `json`, `syslog`, `auditd` (Linux audit records, see [Commands on Linux hosts](#commands-on-linux-hosts-auditd)), `cloudtrail`, `aws_waf`, `gcp_audit`, `gcp_cloud_armor`, `m365`, and `nginx_access` (nginx "combined" access logs, written in VRL: `content/parsers/nginx_access.vrl`).
 
 New log formats are VRL programs ([Vector Remap Language](https://vrl.dev)), added in config without code:
 
@@ -288,6 +288,16 @@ SOC_WEB_TOKEN=... soc-agent --config soc-agent.toml
 Delivery is at least once: the server answers only after the events are in its write-ahead log, and the agent saves its position only after that answer, so a stopped server or network loses nothing (the agent retries with backoff up to a minute). A file renamed by log rotation to a name that still matches (`access.log.1`) keeps its position, so nothing is sent twice; files that no longer match are read to the end before they are let go; compressed files and `exclude` patterns are skipped; files truncated in place are read again from the start; new files matching a pattern are picked up. If the server refuses one source (wrong token, unknown name), only that source pauses, with growing waits, and the others go on. The server address must be `https://` unless it is on the same host or `allow_insecure_http = true`. On its first start the agent sends only new lines unless `from_beginning = true`. Build it with `cargo build --release -p soc-agent`; `deploy/soc-agent.service` is a systemd unit that runs it as an unprivileged user.
 
 The positions of files that were let go are kept for seven days, across restarts, in case a file comes back. To tell a returning file from a new file that reuses a deleted file's inode, the agent compares creation times. On file systems that do not report one (some NFS mounts, older kernels), only the file's length is checked, so a new file that gets the old inode and is at least as long could start at the old position. On such hosts, make the patterns match rotated names until the files are deleted (`access.log*`), so the agent sees the deletion and forgets the position; files deleted while the agent is stopped can still leave one behind.
+
+#### Commands on Linux hosts (auditd)
+
+Web shells, persistence and data theft run as commands, which no web or auth log shows. To see them, let auditd record every `execve` and send `/var/log/audit/audit.log` with the agent:
+
+1. Install the rules: copy `deploy/auditd/rust-soc.rules` to `/etc/audit/rules.d/` and run `augenrules --load`. They record every program started (key `rust-soc-exec`) and writes to SSH keys, sudoers, cron, accounts, sshd config and systemd units (key `rust-soc-persist`).
+2. Let the agent read the log: `log_group = adm` in `/etc/audit/auditd.conf`, then restart auditd (the systemd unit runs the agent in group `adm`).
+3. On the server, an HTTP source with `parser = "auditd"`; in the agent, an input with `format = "auditd"` (see `config/soc-agent.example.toml`).
+
+With `format = "auditd"` the agent sends the records of one audit event (SYSCALL, EXECVE, CWD, PATH, PROCTITLE, which share a serial number) on one line, and the server makes one event of them: `source_type` `linux:auditd`, OCSF Process Activity for program starts, the command line in `message`, the user in `actor_user_name` (the name with auditd's default `log_format = ENRICHED`, otherwise the uid), the host from `node=`. The parser also reads single records, raw `audit.log` lines and records forwarded through syslog (`audisp-syslog`), one event per record. Hex-encoded arguments are decoded. `raw_data` is a JSON object, so Sigma rules with `logsource: {product: linux, category: process_creation}` use `Image`, `CommandLine`, `User`, `CurrentDirectory`, `ProcessId`, `ParentProcessId`, and rules with `{product: linux, service: auditd}` use any audit field (`exe`, `key`, `a0`, `syscall`, `name`, ...). Recording every exec is busy on build or CI hosts; exclude noisy programs there with auditd's own `-F exe!=` filters.
 
 ### Add-ons: Lua scripts
 
@@ -473,7 +483,7 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 ### 解析器
 
-内置解析器：`json`、`syslog`、`cloudtrail`、`aws_waf`、`gcp_audit`、`gcp_cloud_armor`、`m365`，以及 `nginx_access`（nginx "combined" 格式访问日志，用 VRL 编写：`content/parsers/nginx_access.vrl`）。
+内置解析器：`json`、`syslog`、`auditd`（Linux 稽核記錄，見「Linux 主機上的指令」）、`cloudtrail`、`aws_waf`、`gcp_audit`、`gcp_cloud_armor`、`m365`，以及 `nginx_access`（nginx "combined" 格式访问日志，用 VRL 编写：`content/parsers/nginx_access.vrl`）。
 
 新的日志格式用 VRL 程序（[Vector Remap Language](https://vrl.dev)）编写，在配置中添加，无需改代码（配置示例见英文部分）。程序把每条记录作为 `.` 接收（JSON 对象，或文本行的 `{"message": "<行>"}`），并设置与事件表列同名的字段：`.time`、`.class_uid`、`.activity_id`、`.severity_id`、`.actor_user_name`、`.src_endpoint_ip`、`.http_response_code` 等；其他字段保存在 `unmapped` 中。`abort` 丢弃该记录；把 `.` 设为数组会生成多个事件。数据源通过名称使用解析器（`parser = "my_app"`）。程序无法编译时，服务会拒绝启动并显示 VRL 的错误信息。网络、环境变量、系统和加密函数均未编译进来，因此解析器无法发起请求或读取密钥。
 
@@ -561,6 +571,16 @@ cargo run -p soc-server -- --config config/soc.example.toml
 投递语义为至少一次：服务器在事件写入预写日志后才应答，代理收到应答后才保存位置，因此服务器或网络中断都不会丢数据（代理会重试，退避间隔最长一分钟）。日志轮转后改名但仍匹配通配符的文件（如 `access.log.1`）会保留读取位置，因此不会重复发送；不再匹配的文件会读完再释放；压缩文件和 `exclude` 中的文件会被跳过；原地截断的文件会从头重新读取；匹配通配符的新文件会被自动发现。如果服务器拒绝某个数据源（令牌错误、名称不存在），只暂停该数据源（等待时间逐步增加），其他数据源照常工作。服务器地址必须使用 `https://`，除非在本机或设置了 `allow_insecure_http = true`。首次启动时只发送新行，除非设置 `from_beginning = true`。用 `cargo build --release -p soc-agent` 构建；`deploy/soc-agent.service` 是一个以非特权用户运行它的 systemd 单元。
 
 已释放文件的位置会保留七天（重启后仍保留），以防文件再次出现。为了区分重新出现的文件和复用了已删除文件 inode 的新文件，代理会比较文件的创建时间。在不提供创建时间的文件系统上（部分 NFS 挂载、较旧的内核），只能比较文件长度，因此得到旧 inode 且长度不小于旧位置的新文件可能会从旧位置开始读取。在这类主机上，模式应在文件被删除之前一直匹配其轮转后的名称（如 `access.log*`），这样代理能看到删除并清除位置；代理停止期间被删除的文件仍可能留下位置记录。
+
+#### Linux 主機上的指令（auditd）
+
+Web shell、持久化和資料外洩都是以指令執行，網站和登入記錄看不到。要看見它們，讓 auditd 記錄每個 `execve`，再用代理傳送 `/var/log/audit/audit.log`：
+
+1. 安裝規則：把 `deploy/auditd/rust-soc.rules` 複製到 `/etc/audit/rules.d/`，執行 `augenrules --load`。規則會記錄每個被啟動的程式（標籤 `rust-soc-exec`），以及對 SSH 金鑰、sudoers、cron、帳號、sshd 設定和 systemd 單元的寫入（標籤 `rust-soc-persist`）。
+2. 讓代理能讀取記錄：在 `/etc/audit/auditd.conf` 設定 `log_group = adm`，然後重新啟動 auditd（systemd 單元以 `adm` 群組執行代理）。
+3. 伺服器上建立 `parser = "auditd"` 的 HTTP 數據源；代理中加入 `format = "auditd"` 的 input（見 `config/soc-agent.example.toml`）。
+
+設定 `format = "auditd"` 後，代理會把同一個稽核事件的記錄（SYSCALL、EXECVE、CWD、PATH、PROCTITLE，共用同一個序號）放在同一行送出，伺服器把它們合成一個事件：`source_type` 為 `linux:auditd`，程式啟動屬於 OCSF Process Activity，指令列放在 `message`，使用者放在 `actor_user_name`（auditd 預設 `log_format = ENRICHED` 時為名稱，否則為 uid），主機取自 `node=`。解析器也能讀取單筆記錄、原始 `audit.log` 行和經 syslog（`audisp-syslog`）轉送的記錄，每筆記錄一個事件。十六進位編碼的參數會被解碼。`raw_data` 是 JSON 物件，因此 `logsource: {product: linux, category: process_creation}` 的 Sigma 規則可使用 `Image`、`CommandLine`、`User`、`CurrentDirectory`、`ProcessId`、`ParentProcessId`，`{product: linux, service: auditd}` 的規則可使用任何稽核欄位（`exe`、`key`、`a0`、`syscall`、`name` 等）。在建置或 CI 主機上記錄每次執行會很頻繁，可用 auditd 自己的 `-F exe!=` 篩選排除吵雜的程式。
 
 ### 附加组件：Lua 脚本
 

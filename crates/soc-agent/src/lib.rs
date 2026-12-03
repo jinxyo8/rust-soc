@@ -95,6 +95,59 @@ pub struct Input {
     /// `.xz`, `.zst`, `.zip`, `.lz4`) are always left out.
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// How lines are sent. `auditd` joins the records of one audit event
+    /// (same `msg=audit(time:serial)`) into one line, for the server's
+    /// `auditd` parser.
+    #[serde(default)]
+    pub format: Format,
+}
+
+/// How an input's lines are sent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Format {
+    /// One line, one record.
+    #[default]
+    Lines,
+    /// `/var/log/audit/audit.log`: the records of one event on one line.
+    Auditd,
+}
+
+/// Joins the records of one audit event (separated by 0x1E).
+const AUDIT_RECORD_SEPARATOR: char = '\u{1e}';
+
+/// The event stamp of an audit record: `audit(1796180520.101:9911)`, with
+/// the `node=` prefix if any, so two hosts' events never merge.
+fn audit_stamp(line: &str) -> Option<(&str, &str)> {
+    let node = line
+        .strip_prefix("node=")
+        .and_then(|n| n.split(' ').next())
+        .unwrap_or("");
+    let i = line.find("msg=audit(")?;
+    let rest = &line[i + 4..];
+    let end = rest.find(')')?;
+    Some((node, &rest[..=end]))
+}
+
+/// Joins consecutive audit records of the same event into one line.
+/// auditd writes an event's records together, so they arrive in a row; an
+/// event cut by a batch boundary is sent as two parts, and the server makes
+/// an event of each.
+pub fn group_audit(lines: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut last: Option<(String, String)> = None;
+    for line in lines {
+        let stamp = audit_stamp(line).map(|(n, s)| (n.to_string(), s.to_string()));
+        match (&stamp, &last, out.last_mut()) {
+            (Some(s), Some(l), Some(prev)) if s == l => {
+                prev.push(AUDIT_RECORD_SEPARATOR);
+                prev.push_str(line);
+            }
+            _ => out.push(line.clone()),
+        }
+        last = stamp;
+    }
+    out
 }
 
 /// Rotated logs that were compressed are never followed.
@@ -621,7 +674,10 @@ impl Agent {
                 }
                 continue;
             }
-            let mut body = batch.lines.join("\n");
+            let mut body = match self.cfg.inputs[input].format {
+                Format::Lines => batch.lines.join("\n"),
+                Format::Auditd => group_audit(&batch.lines).join("\n"),
+            };
             body.push('\n');
             let result = if down {
                 Err(SendError {

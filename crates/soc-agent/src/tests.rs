@@ -538,3 +538,60 @@ async fn old_let_go_positions_are_forgotten() {
         "not found again: let go from now"
     );
 }
+
+#[test]
+fn audit_records_of_one_event_go_on_one_line() {
+    let l = |s: &str| s.to_string();
+    let lines = vec![
+        l("type=SYSCALL msg=audit(1796180520.101:9911): syscall=59 uid=33"),
+        l("type=EXECVE msg=audit(1796180520.101:9911): argc=1 a0=\"id\""),
+        l("type=EOE msg=audit(1796180520.101:9911): "),
+        l("type=EXECVE msg=audit(1796180521.000:9912): argc=1 a0=\"w\""),
+        // Same stamp from another host stays apart.
+        l("node=b type=EXECVE msg=audit(1796180521.000:9912): argc=1 a0=\"w\""),
+        l("not an audit line"),
+    ];
+    let g = group_audit(&lines);
+    assert_eq!(g.len(), 4, "{g:?}");
+    assert_eq!(g[0].matches('\u{1e}').count(), 2);
+    assert!(g[0].starts_with("type=SYSCALL") && g[0].contains("a0=\"id\""));
+    assert_eq!(g[3], "not an audit line");
+}
+
+#[tokio::test]
+async fn auditd_input_sends_one_line_per_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Server::default();
+    let url = start(s.clone()).await;
+    // SAFETY: test-only variable, set before any agent reads it.
+    unsafe { std::env::set_var("SOC_AGENT_TEST_TOKEN", "t0ken") };
+    let cfg = Config::from_toml(&format!(
+        r#"
+server = "{url}"
+state_file = "{state}"
+[[inputs]]
+source = "audit"
+paths = ["{dir}/audit.log"]
+token_env = "SOC_AGENT_TEST_TOKEN"
+from_beginning = true
+format = "auditd"
+"#,
+        state = dir.path().join("state.json").display(),
+        dir = dir.path().display(),
+    ))
+    .unwrap();
+    append(
+        &dir.path().join("audit.log"),
+        "type=SYSCALL msg=audit(1.0:1): uid=33\ntype=EXECVE msg=audit(1.0:1): argc=1 a0=\"id\"\ntype=EXECVE msg=audit(2.0:2): argc=1 a0=\"w\"\n",
+    );
+    let mut a = Agent::new(cfg).unwrap();
+    drain(&mut a).await;
+    let got = sent(&s);
+    assert_eq!(
+        got,
+        [
+            "audit:type=SYSCALL msg=audit(1.0:1): uid=33\u{1e}type=EXECVE msg=audit(1.0:1): argc=1 a0=\"id\"",
+            "audit:type=EXECVE msg=audit(2.0:2): argc=1 a0=\"w\""
+        ]
+    );
+}

@@ -5,6 +5,7 @@
 //! versioned with sample files); these built-in Rust parsers cover the Phase 1
 //! log types and implement the same [`Parser`] trait a VRL runner will.
 
+pub mod auditd;
 mod aws;
 mod gcp;
 mod json;
@@ -19,6 +20,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use soc_schema::Event;
 
+pub use auditd::AuditdParser;
 pub use aws::{AwsWafParser, CloudTrailParser};
 pub use gcp::{GcpAuditParser, GcpCloudArmorParser};
 pub use json::JsonParser;
@@ -231,6 +233,7 @@ impl ParserRegistry {
         };
         r.register("json", JsonParser);
         r.register("syslog", SyslogParser);
+        r.register("auditd", AuditdParser);
         r.register("cloudtrail", CloudTrailParser);
         r.register("aws_waf", AwsWafParser);
         r.register("gcp_audit", GcpAuditParser);
@@ -338,6 +341,7 @@ mod tests {
         for n in [
             "json",
             "syslog",
+            "auditd",
             "cloudtrail",
             "aws_waf",
             "gcp_audit",
