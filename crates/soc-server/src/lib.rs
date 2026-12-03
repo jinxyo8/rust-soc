@@ -330,6 +330,12 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
             tick: Duration::from_secs(cfg.alerts.tick_secs.max(1)),
             settle: Duration::from_secs(cfg.alerts.settle_secs),
             max_catch_up: Duration::from_secs(cfg.alerts.max_catch_up_hours.max(1) * 3600),
+            // Windows stop at what the pipeline has stored, so a slow store
+            // delays detections instead of skipping events.
+            stored_through: Some({
+                let pm = pipeline_metrics.clone();
+                soc_detect::StoredThrough::new(move || pm.caught_up())
+            }),
             ..Default::default()
         },
     )
