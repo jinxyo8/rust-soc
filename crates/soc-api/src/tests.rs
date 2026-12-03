@@ -6,6 +6,7 @@ use axum::http::{Method, Request, StatusCode};
 use serde_json::{Value, json};
 use soc_ai::{AskMode, AskOptions, LlmProvider, NoAudit, Prompt};
 use soc_ingest::{Source, SourceContext, SourceRegistry};
+use soc_notify::Channels;
 use soc_store::Store;
 use soc_store::local::LocalStore;
 use tower::ServiceExt;
@@ -1371,7 +1372,10 @@ async fn ai_investigation_adds_a_report_without_changing_triage() {
     assert_eq!(s, StatusCode::OK, "{v}");
     let inv = &v["investigation"];
     assert_eq!(inv["finished"], true);
-    assert_eq!(inv["verdict"], "benign");
+    // A dismissal with no cited event that checks out is not taken.
+    assert_eq!(inv["verdict"], "unknown");
+    assert_eq!(inv["model_verdict"], "benign");
+    assert_eq!(inv["unsupported_dismissal"], true);
     assert_eq!(inv["steps"][0]["rows"], 1);
     assert_eq!(inv["summary"], "Root logged in from 203.0.113.9.");
     // The report is a note by the analyst who asked; nothing else changed.
@@ -1926,11 +1930,32 @@ async fn ai_settings_change_on_the_web_and_keep_the_key_to_its_address() {
             "timeout_secs",
         ),
         (ai_body(&b, "m", json!({"api_key": "a\nb"})), "api_key"),
+        (
+            json!({"enabled": true, "settings": {"base_url": b, "model": "m", "escalate_notify": ["nope"]}}),
+            "no notification channel named `nope`",
+        ),
+        (
+            json!({"enabled": true, "settings": {"base_url": b, "model": "m", "identity_steps": 0}}),
+            "identity_steps",
+        ),
     ] {
         let (st, v) = call(&f.app, Method::PUT, "/api/v1/settings/ai", Some(body), t).await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{v}");
         assert!(v["error"].as_str().unwrap().contains(msg), "{v}");
     }
+
+    // A configured channel is accepted, and kept in the settings.
+    let (st, v) = call(
+        &f.app,
+        Method::PUT,
+        "/api/v1/settings/ai",
+        Some(json!({"enabled": true, "settings": {"base_url": b, "model": "m3", "escalate_notify": ["ops"]}})),
+        t,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["settings"]["escalate_notify"], json!(["ops"]));
+    assert_eq!(v["settings"]["auto_escalate"], true);
 
     // Saved settings survive a restart.
     let again = open();
@@ -2228,6 +2253,8 @@ struct Triage {
     agent: Arc<soc_investigate::Investigator>,
     /// Severity investigated automatically; `None` is off.
     level: Arc<std::sync::Mutex<Option<(soc_notify::Severity, usize)>>>,
+    /// The one stored event.
+    event_uid: String,
     _dir: tempfile::TempDir,
 }
 
@@ -2237,11 +2264,22 @@ async fn triage_fixture() -> Triage {
 
 /// With `history`, the alert history is kept in that file.
 async fn triage_fixture_at(history: Option<std::path::PathBuf>) -> Triage {
+    triage_fixture_with(history, Arc::new(AgentLlm), None, Channels::default()).await
+}
+
+/// With a model, full settings (`auto`, else basic ones) and channels.
+async fn triage_fixture_with(
+    history: Option<std::path::PathBuf>,
+    llm: Arc<dyn LlmProvider>,
+    auto: Option<settings::AutoSettings>,
+    channels: Channels,
+) -> Triage {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(LocalStore::new(dir.path().join("store")));
     store.init().await.unwrap();
     let mut e = soc_schema::Event::new(chrono::Utc::now(), "t", "aws:cloudtrail");
     e.actor_user_name = Some("root".into());
+    let event_uid = e.uid.clone();
     store
         .write(soc_schema::to_record_batch(&[e]).unwrap())
         .await
@@ -2253,7 +2291,7 @@ async fn triage_fixture_at(history: Option<std::path::PathBuf>) -> Triage {
     };
     let cases = soc_cases::CaseService::in_memory(history.clone());
     let agent = Arc::new(soc_investigate::Investigator::new(
-        Arc::new(AgentLlm),
+        llm,
         Arc::new(NoAudit),
         Default::default(),
     ));
@@ -2264,13 +2302,15 @@ async fn triage_fixture_at(history: Option<std::path::PathBuf>) -> Triage {
             let agent = agent.clone();
             move || {
                 level.lock().unwrap().map(|(min_severity, per_hour)| {
-                    (
-                        agent.clone(),
-                        settings::AutoSettings {
+                    let mut s = settings::AutoSettings::basic(min_severity, per_hour);
+                    if let Some(a) = &auto {
+                        s = settings::AutoSettings {
                             min_severity,
                             per_hour,
-                        },
-                    )
+                            ..a.clone()
+                        };
+                    }
+                    (agent.clone(), s)
                 })
             }
         },
@@ -2278,6 +2318,7 @@ async fn triage_fixture_at(history: Option<std::path::PathBuf>) -> Triage {
         history.clone(),
         engine,
         AuditLog::disabled(),
+        channels,
     );
     Triage {
         triage,
@@ -2285,6 +2326,7 @@ async fn triage_fixture_at(history: Option<std::path::PathBuf>) -> Triage {
         cases,
         agent,
         level,
+        event_uid,
         _dir: dir,
     }
 }
@@ -2606,4 +2648,155 @@ async fn the_settings_file_leaves_out_automatic_triage_while_it_is_off() {
     let (_, auto) = again.auto_triage().expect("on after a restart");
     assert_eq!(auto.min_severity, soc_notify::Severity::High);
     assert_eq!(auto.per_hour, 10);
+}
+
+/// Finds a true positive citing the alert's event; the identity
+/// investigator cannot tell.
+struct ConfirmingLlm;
+
+#[async_trait]
+impl LlmProvider for ConfirmingLlm {
+    fn name(&self) -> String {
+        "confirming".into()
+    }
+    fn is_external(&self) -> bool {
+        false
+    }
+    async fn complete(&self, p: Prompt) -> soc_ai::Result<String> {
+        if p.messages[0]
+            .content
+            .contains("identity and business investigator")
+        {
+            return Ok("{\"action\": \"finish\", \"summary\": \"No login records.\", \"verdict\": \"unknown\", \"confidence\": \"low\"}".into());
+        }
+        // The alert row is ["root","<uid>"].
+        let uid: String = p.messages[1]
+            .content
+            .split("[\"root\",\"")
+            .nth(1)
+            .unwrap_or_default()
+            .chars()
+            .take_while(|c| *c != '"')
+            .collect();
+        Ok(format!(
+            "{{\"action\": \"finish\", \"summary\": \"Root used the console.\", \"verdict\": \"true_positive\", \
+             \"confidence\": \"high\", \"findings\": [\"Root signed in [evt:{uid}]\", \"Probably stolen\"]}}"
+        ))
+    }
+}
+
+/// Keeps what it was sent.
+#[derive(Default)]
+struct Recorder(std::sync::Mutex<Vec<soc_notify::Alert>>);
+
+#[async_trait]
+impl soc_notify::Notifier for Recorder {
+    fn name(&self) -> &str {
+        "oncall"
+    }
+    fn kind(&self) -> &'static str {
+        "test"
+    }
+    async fn send(&self, a: &soc_notify::Alert) -> Result<(), soc_notify::NotifyError> {
+        self.0.lock().unwrap().push(a.clone());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn auto_triage_escalates_a_verified_true_positive_into_a_case() {
+    use soc_notify::Severity::*;
+    let recorder = Arc::new(Recorder::default());
+    let mut channels = Channels::default();
+    channels.insert(recorder.clone());
+    let auto = settings::AutoSettings {
+        min_severity: Medium,
+        per_hour: 10,
+        identity: true,
+        identity_steps: 2,
+        escalate: true,
+        notify: vec!["oncall".into(), "missing".into()],
+    };
+    let t = triage_fixture_with(None, Arc::new(ConfirmingLlm), Some(auto), channels).await;
+    let stop = tokio_util::sync::CancellationToken::new();
+    *t.level.lock().unwrap() = Some((Medium, 10));
+    let mut e = fired_at("m", "r1", Medium, 1);
+    e.alert.columns = vec!["actor_user_name".into(), "uid".into()];
+    e.alert.rows = vec![vec![json!("root"), json!(t.event_uid)]];
+    t.history.append(&e).unwrap();
+    assert!(t.triage.tick(&stop).await);
+
+    // One note: the main report with the combined result. The main result
+    // is already escalated, so the identity investigator does not run.
+    let notes = notes_of(&t.cases, "m");
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].text.contains("Combined result")
+            && notes[0].text.contains("Escalated / 升級: yes")
+            && notes[0]
+                .text
+                .contains(&format!("✓ Root signed in [evt:{}]", t.event_uid))
+            && notes[0].text.contains("? Probably stolen"),
+        "{}",
+        notes[0].text
+    );
+
+    // The alert is in a case raised to high; it is still new.
+    let item = t.cases.alert("m").unwrap();
+    assert_eq!(item.triage.status, soc_cases::AlertStatus::New);
+    let case = t
+        .cases
+        .case(item.triage.case_id.as_deref().unwrap())
+        .unwrap();
+    assert_eq!(case.severity, High);
+    assert!(case.timeline.iter().any(|e| matches!(
+        &e.event,
+        soc_cases::CaseEvent::Comment { text } if text.contains(&t.event_uid) && text.contains("Escalated by AI triage")
+    )));
+
+    // On-call was told, with the verified finding and its event only.
+    let sent = recorder.0.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].severity, High);
+    assert!(sent[0].rule_name.starts_with("AI escalation"));
+    assert_eq!(sent[0].rows.len(), 1);
+    assert_eq!(sent[0].rows[0][1], json!(t.event_uid));
+    assert!(sent[0].description.as_deref().unwrap().contains(&case.id));
+}
+
+#[tokio::test]
+async fn auto_triage_does_not_escalate_without_verified_events() {
+    use soc_notify::Severity::*;
+    let recorder = Arc::new(Recorder::default());
+    let mut channels = Channels::default();
+    channels.insert(recorder.clone());
+    let auto = settings::AutoSettings {
+        min_severity: Medium,
+        per_hour: 10,
+        identity: true,
+        identity_steps: 2,
+        escalate: true,
+        notify: vec!["oncall".into()],
+    };
+    let t = triage_fixture_with(None, Arc::new(ConfirmingLlm), Some(auto), channels).await;
+    let stop = tokio_util::sync::CancellationToken::new();
+    *t.level.lock().unwrap() = Some((Medium, 10));
+    // The alert's rows name an event the store does not hold.
+    let mut e = fired_at("m", "r1", Medium, 1);
+    e.alert.columns = vec!["actor_user_name".into(), "uid".into()];
+    e.alert.rows = vec![vec![
+        json!("root"),
+        json!("0190aaaa-0000-7000-8000-000000000000"),
+    ]];
+    t.history.append(&e).unwrap();
+    assert!(t.triage.tick(&stop).await);
+    let item = t.cases.alert("m").unwrap();
+    assert!(item.triage.case_id.is_none(), "no case");
+    assert!(recorder.0.lock().unwrap().is_empty(), "nobody told");
+    // The main investigator's citation fails, so the identity investigator
+    // takes a second look (and abstains).
+    let notes = &item.triage.notes;
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert!(notes[0].text.contains("✗ Root signed in"));
+    assert!(notes[1].text.contains("identity and business investigator"));
 }

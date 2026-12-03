@@ -43,8 +43,25 @@ investigate_per_user_hour = 20  # per user per hour / 每用户每小时
 # become notes by "AI triage". Each run sends log data to the provider.
 # 自动调查新告警（触发时），从该级别起："off"（默认）、"critical"、"high"、
 # "medium"、"low" 或 "info"。报告以"AI triage"的名义写入备注。每次调查都会把日志数据发送给服务商。
-# auto_investigate = "high"
+# auto_investigate = "medium"
 # auto_investigate_per_hour = 10  # all rules together / 所有规则合计
+# Each finding must cite stored events as [evt:<uid>]; rust-soc checks them.
+# A "benign" or "false_positive" verdict without one checked event becomes
+# "unknown". 每項發現都必須以 [evt:<uid>] 引用已儲存的事件，由 rust-soc 核驗；
+# 沒有任何已核驗事件的"benign"或"false_positive"結論會改為"unknown"。
+# A second look by the identity and business investigator (login, MFA,
+# session, authorization, completed operation) when an alert names a user or
+# session and the first look did not already escalate it.
+# 告警涉及使用者或工作階段且第一次調查未升級時，由身份與業務調查者再看一次。
+# auto_identity = true
+# identity_steps = 4
+# Escalate a true positive backed by checked events (or log text written to
+# instruct the AI): the alert goes into a case at high or above, and these
+# channels are told. Nothing is ever closed, dismissed or lowered.
+# 升級有已核驗事件支持的真實威脅（或日誌中試圖向 AI 下指令的文字）：告警放入嚴重度
+# 至少為高的案件，並通知以下頻道。不會關閉、駁回或調低任何項目。
+# auto_escalate = true
+# escalate_notify = ["oncall"]   # names from [[notify]] / [[notify]] 中的名稱
 # mask_fields hides IPs, emails and 12-digit account ids only; user names,
 # host names, URLs and message text are sent as they are.
 # mask_fields 只隐藏 IP、邮箱和 12 位账号 ID；用户名、主机名、URL 和消息文本会原样发送。

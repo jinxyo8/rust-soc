@@ -73,6 +73,21 @@ pub struct AiSettings {
     /// Automatic investigations per hour, all rules together.
     #[serde(default = "default_auto_per_hour")]
     pub auto_investigate_per_hour: usize,
+    /// In automatic triage, also run the identity and business investigator
+    /// when the alert names a user or session, or the main one asks.
+    #[serde(default = "yes")]
+    pub auto_identity: bool,
+    /// Queries the identity investigator may run.
+    #[serde(default = "default_identity_steps")]
+    pub identity_steps: usize,
+    /// Escalate what automatic triage confirms with verified events (or
+    /// finds prompt injection in): the alert goes into a case at a raised
+    /// severity. Never lowers, closes or dismisses anything.
+    #[serde(default = "yes")]
+    pub auto_escalate: bool,
+    /// Notification channels (names from `[[notify]]`) told of escalations.
+    #[serde(default)]
+    pub escalate_notify: Vec<String>,
 }
 
 /// Which new alerts the investigation agent looks at on its own.
@@ -103,12 +118,33 @@ impl AutoInvestigate {
 }
 
 /// Automatic investigation in effect: see [`crate::autotriage`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutoSettings {
     /// Alerts of this severity and above.
     pub min_severity: Severity,
     /// Runs per hour, all rules together.
     pub per_hour: usize,
+    /// Run the identity investigator when it is needed.
+    pub identity: bool,
+    pub identity_steps: usize,
+    /// Escalate confirmed results.
+    pub escalate: bool,
+    /// Channels told of escalations.
+    pub notify: Vec<String>,
+}
+
+impl AutoSettings {
+    /// Settings for tests and embedders: no identity run, no escalation.
+    pub fn basic(min_severity: Severity, per_hour: usize) -> Self {
+        Self {
+            min_severity,
+            per_hour,
+            identity: false,
+            identity_steps: default_identity_steps(),
+            escalate: false,
+            notify: Vec::new(),
+        }
+    }
 }
 
 fn yes() -> bool {
@@ -116,6 +152,9 @@ fn yes() -> bool {
 }
 fn default_auto_per_hour() -> usize {
     10
+}
+fn default_identity_steps() -> usize {
+    4
 }
 fn default_key_env() -> String {
     "SOC_AI_API_KEY".into()
@@ -300,7 +339,7 @@ impl AiRuntime {
     /// investigation is on.
     pub fn auto_triage(&self) -> Option<(Arc<Investigator>, AutoSettings)> {
         let live = self.live();
-        Some((live.built.investigator.clone()?, live.built.auto?))
+        Some((live.built.investigator.clone()?, live.built.auto.clone()?))
     }
 
     fn provider(&self) -> Option<Arc<dyn LlmProvider>> {
@@ -428,6 +467,10 @@ impl AiRuntime {
             .map(|min_severity| AutoSettings {
                 min_severity,
                 per_hour: ai.auto_investigate_per_hour.max(1),
+                identity: ai.auto_identity,
+                identity_steps: ai.identity_steps.clamp(1, 20),
+                escalate: ai.auto_escalate,
+                notify: ai.escalate_notify.clone(),
             });
         Ok(Built {
             provider: Some(provider),
@@ -489,6 +532,10 @@ fn leave_out_defaults(body: &mut Value) {
     let defaults = [
         ("auto_investigate", json!(AutoInvestigate::Off)),
         ("auto_investigate_per_hour", json!(default_auto_per_hour())),
+        ("auto_identity", json!(true)),
+        ("identity_steps", json!(default_identity_steps())),
+        ("auto_escalate", json!(true)),
+        ("escalate_notify", json!([])),
     ];
     for (key, default) in defaults {
         if s.get(key) == Some(&default) {
@@ -557,11 +604,21 @@ fn check(a: &AiSettings, key_env: &str) -> Result<(), ApiError> {
             1,
             1000,
         ),
+        ("identity_steps", a.identity_steps, 1, 20),
     ];
     for (name, v, lo, hi) in ranges {
         if !(lo..=hi).contains(&v) {
             return Err(bad(format!("{name} must be {lo} to {hi}")));
         }
+    }
+    if a.escalate_notify.len() > 10
+        || a.escalate_notify
+            .iter()
+            .any(|n| n.is_empty() || n.len() > 100 || n.chars().any(char::is_control))
+    {
+        return Err(bad(
+            "escalate_notify takes up to 10 channel names of 1 to 100 characters",
+        ));
     }
     Ok(())
 }
@@ -580,6 +637,16 @@ async fn put_ai(
     };
     let key_env = rt.key_env();
     check(&b.settings, &key_env)?;
+    if let Some(c) = b
+        .settings
+        .escalate_notify
+        .iter()
+        .find(|c| !s.alerts.channels().contains(c))
+    {
+        return Err(bad(format!(
+            "escalate_notify: no notification channel named `{c}`"
+        )));
+    }
     b.settings.model = b.settings.model.trim().to_string();
     let key = b
         .api_key
@@ -627,6 +694,8 @@ async fn put_ai(
             "external": b.settings.external,
             "investigate": b.settings.investigate,
             "auto_investigate": b.settings.auto_investigate,
+            "auto_escalate": b.settings.auto_escalate,
+            "escalate_notify": b.settings.escalate_notify,
             "key_changed": key.is_some(),
         }),
     );

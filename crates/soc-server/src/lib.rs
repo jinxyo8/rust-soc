@@ -322,6 +322,15 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
     // Alerts.
     let channels = soc_notify::Channels::build(&cfg.notify, secrets.as_ref())
         .context("notification channels")?;
+    // A channel that does not exist is found now, not during an incident.
+    if let Some(c) = cfg
+        .ai
+        .iter()
+        .flat_map(|a| a.escalate_notify.iter())
+        .find(|c| !channels.contains(c))
+    {
+        anyhow::bail!("[ai] escalate_notify: no notification channel named `{c}` in [[notify]]");
+    }
     let alerts = soc_detect::AlertService::open(
         engine.clone(),
         channels,
@@ -493,6 +502,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
             alerts.history().clone(),
             engine.clone(),
             audit.clone(),
+            alerts.channels().clone(),
         );
         tasks.spawn(triage.run(
             Duration::from_secs(cfg.alerts.tick_secs.max(1)),

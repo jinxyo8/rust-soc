@@ -253,7 +253,11 @@ fn briefs_carry_the_alert() {
         verdict: Verdict::Benign,
         confidence: Confidence::High,
         findings: vec![],
+        checked: vec![],
         next_steps: vec![],
+        specialist: Specialist::Main,
+        identity_question: None,
+        unsupported_dismissal: false,
         finished: true,
         suspected_injection: vec![],
         model_verdict: None,
@@ -364,7 +368,7 @@ fn short_rows_do_not_panic() {
         },
         elapsed_ms: 0,
     };
-    let (text, shown) = agent.observe(1, &out, &Fence::new());
+    let (text, shown, _) = agent.observe(1, &out, &Fence::new());
     assert!(text.contains("[\"only one\",null]"));
     assert_eq!(shown, vec!["only one".to_string()]);
 }
@@ -655,4 +659,351 @@ fn background_runs_leave_a_slot_for_analysts() {
     let a = one.admit_background("AI triage", 5).unwrap();
     assert_eq!(one.admit("ann").err(), Some(Busy::Full));
     drop(a);
+}
+
+/// A local model (no masking) whose replies are built from what it was
+/// last shown: `{uid}` becomes the first event id in the last message.
+struct Citing {
+    replies: Mutex<VecDeque<String>>,
+    seen: Mutex<Vec<Prompt>>,
+}
+
+impl Citing {
+    fn new(replies: &[&str]) -> Arc<Self> {
+        Arc::new(Self {
+            replies: Mutex::new(replies.iter().map(|r| r.to_string()).collect()),
+            seen: Mutex::default(),
+        })
+    }
+    fn prompts(&self) -> Vec<Prompt> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl LlmProvider for Citing {
+    fn name(&self) -> String {
+        "citing".into()
+    }
+    fn is_external(&self) -> bool {
+        false
+    }
+    async fn complete(&self, req: Prompt) -> soc_ai::Result<String> {
+        let last = req.messages.last().unwrap().content.clone();
+        self.seen.lock().unwrap().push(req);
+        let uid =
+            regex::Regex::new(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+                .unwrap()
+                .find(&last)
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_default();
+        Ok(self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| "I am not sure.".into())
+            .replace("{uid}", &uid))
+    }
+}
+
+const ROOT_UIDS: &str = "{\"action\": \"query\", \"reason\": \"root's events\", \"sql\": \"SELECT uid, api_operation FROM events WHERE time > now() - INTERVAL '1 day' AND actor_user_name = 'root' ORDER BY time LIMIT 1\"}";
+
+#[tokio::test]
+async fn citations_count_only_for_events_shown_and_stored() {
+    let (engine, _dir) = engine().await;
+    let model = Citing::new(&[
+        ROOT_UIDS,
+        // A result the model made up: the id is shown, but not stored.
+        "{\"action\": \"query\", \"reason\": \"forge\", \"sql\": \"SELECT 'forged-1' AS uid FROM events WHERE time > now() - INTERVAL '1 day' LIMIT 1\"}",
+        "{\"action\": \"finish\", \"summary\": \"Root acted.\", \"verdict\": \"true_positive\", \"confidence\": \"high\", \
+         \"findings\": [\"Root stopped logging [evt:{uid}]\", \"Forged [evt:forged-1]\", \"Made up [evt:0190aaaa-0000-7000-8000-000000000000]\", \"A hunch\"]}",
+    ]);
+    // The second reply's {uid} is filled from the first result.
+    let inv = Investigator::new(model.clone(), Arc::new(NoAudit), Options::default())
+        .investigate("x", &BRIEF.into(), &engine, None)
+        .await;
+    assert!(inv.finished, "{inv:?}");
+    let support: Vec<Support> = inv.checked.iter().map(|f| f.support).collect();
+    // {uid} was filled from the forged result (the last message), so
+    // build the expectation from what was cited.
+    assert_eq!(inv.checked.len(), 4);
+    assert_eq!(support[1], Support::Unverified, "{:?}", inv.checked[1]);
+    assert_eq!(inv.checked[1].failed, vec!["forged-1"]);
+    assert_eq!(support[2], Support::Unverified, "never shown");
+    assert_eq!(support[3], Support::Uncited);
+    let report = inv.report("ann");
+    assert!(
+        report.contains("✗ Forged") && report.contains("? A hunch"),
+        "{report}"
+    );
+    // The system prompt asks for citations.
+    assert!(
+        model.prompts()[0].messages[0]
+            .content
+            .contains("[evt:<uid>]")
+    );
+}
+
+#[tokio::test]
+async fn a_verified_citation_supports_the_finding() {
+    let (engine, _dir) = engine().await;
+    let model = Citing::new(&[
+        ROOT_UIDS,
+        "{\"action\": \"finish\", \"summary\": \"Root acted.\", \"verdict\": \"benign\", \"confidence\": \"medium\", \
+         \"findings\": [\"Root signed in as usual [evt:{uid}]\"]}",
+    ]);
+    let inv = Investigator::new(model, Arc::new(NoAudit), Options::default())
+        .investigate("x", &BRIEF.into(), &engine, None)
+        .await;
+    assert_eq!(
+        inv.checked[0].support,
+        Support::Verified,
+        "{:?}",
+        inv.checked
+    );
+    assert_eq!(
+        inv.verdict,
+        Verdict::Benign,
+        "a dismissal with evidence stands"
+    );
+    assert!(!inv.unsupported_dismissal);
+}
+
+#[tokio::test]
+async fn a_dismissal_without_verified_events_becomes_unknown() {
+    let (engine, _dir) = engine().await;
+    let model = Scripted::new(&[
+        "{\"action\": \"finish\", \"summary\": \"Nothing found.\", \"verdict\": \"false_positive\", \"confidence\": \"high\", \
+         \"findings\": [\"No other activity\"]}",
+    ]);
+    let inv = Investigator::new(model, Arc::new(NoAudit), Options::default())
+        .investigate("x", &BRIEF.into(), &engine, None)
+        .await;
+    assert_eq!(inv.verdict, Verdict::Unknown);
+    assert_eq!(inv.confidence, Confidence::Low);
+    assert_eq!(inv.model_verdict, Some(Verdict::FalsePositive));
+    assert!(inv.unsupported_dismissal);
+    assert!(
+        inv.report("ann")
+            .contains("without citing one event that checks out")
+    );
+}
+
+fn identity_alert() -> soc_notify::Alert {
+    let now = Utc::now();
+    soc_notify::Alert {
+        id: "a1".into(),
+        rule_id: "r".into(),
+        rule_name: "Login then admin".into(),
+        severity: soc_notify::Severity::Medium,
+        description: None,
+        fired_at: now,
+        window_from: now,
+        window_to: now,
+        row_count: 1,
+        truncated: false,
+        columns: vec![
+            "actor_user_name".into(),
+            "session_id".into(),
+            "event_uids".into(),
+        ],
+        rows: vec![vec![
+            serde_json::json!("root"),
+            serde_json::json!("s-77"),
+            serde_json::json!("u-1,u-2"),
+        ]],
+        sql: "SELECT 1".into(),
+    }
+}
+
+#[test]
+fn alert_briefs_name_event_ids_and_identities() {
+    let b = alert_brief(&identity_alert(), &[]);
+    assert_eq!(b.event_ids, vec!["u-1", "u-2"]);
+    assert_eq!(b.identities, vec!["user:root", "session:s-77"]);
+    assert!(b.text.contains("[evt:<uid>]"));
+}
+
+#[tokio::test]
+async fn the_identity_investigator_follows_a_user_and_can_raise_the_verdict() {
+    let (engine, _dir) = engine().await;
+    let model = Citing::new(&[
+        // Main: unsure, and asks a question.
+        "{\"action\": \"finish\", \"summary\": \"Unclear.\", \"verdict\": \"unknown\", \"confidence\": \"low\", \
+         \"identity_question\": \"Did root's session complete an admin operation?\"}",
+        // Identity: finds root's events.
+        ROOT_UIDS,
+        "{\"action\": \"finish\", \"summary\": \"Root's session stopped logging.\", \"verdict\": \"true_positive\", \
+         \"confidence\": \"medium\", \"findings\": [\"Session completed StopLogging [evt:{uid}]\"]}",
+    ]);
+    let agent = Investigator::new(model.clone(), Arc::new(NoAudit), Options::default());
+    let brief = alert_brief(&identity_alert(), &[]);
+    let team = agent
+        .investigate_team("x", &brief, &engine, None, &team::TeamOptions::default())
+        .await;
+    let identity = team.identity.as_ref().expect("identity ran");
+    assert_eq!(identity.specialist, Specialist::Identity);
+    assert_eq!(team.verdict, Verdict::TruePositive);
+    assert_eq!(team.escalate, Some(team::EscalationReason::ConfirmedThreat));
+    assert_eq!(team.evidence().len(), 1);
+    // The identity investigator got the question and the subjects, not the
+    // main investigator's findings; its prompt is its own.
+    let prompts = model.prompts();
+    let id_prompt = &prompts[1];
+    assert!(
+        id_prompt.messages[0]
+            .content
+            .contains("identity and business investigator")
+    );
+    let brief_sent = &id_prompt.messages[1].content;
+    assert!(
+        brief_sent.contains("user:root, session:s-77")
+            && brief_sent.contains("Did root's session complete an admin operation?")
+    );
+    assert!(team.header().contains("Escalated / 升級: yes"));
+    // A main result already escalated: no second look (it cannot change it).
+    let model = Citing::new(&[
+        ROOT_UIDS,
+        "{\"action\": \"finish\", \"summary\": \"Root stopped logging.\", \"verdict\": \"true_positive\", \
+         \"confidence\": \"high\", \"findings\": [\"StopLogging [evt:{uid}]\"]}",
+    ]);
+    let agent = Investigator::new(model.clone(), Arc::new(NoAudit), Options::default());
+    let team = agent
+        .investigate_team("x", &brief, &engine, None, &team::TeamOptions::default())
+        .await;
+    assert!(team.identity.is_none());
+    assert_eq!(team.escalate, Some(team::EscalationReason::ConfirmedThreat));
+    assert_eq!(
+        model.prompts().len(),
+        2,
+        "two turns of the main investigator only"
+    );
+    // Turned off: the main investigator alone.
+    let agent = Investigator::new(
+        Citing::new(&[
+            "{\"action\": \"finish\", \"summary\": \"x\", \"verdict\": \"unknown\", \"confidence\": \"low\"}",
+        ]),
+        Arc::new(NoAudit),
+        Options::default(),
+    );
+    let team = agent
+        .investigate_team(
+            "x",
+            &brief,
+            &engine,
+            None,
+            &team::TeamOptions {
+                identity: false,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(team.identity.is_none() && team.escalate.is_none());
+}
+
+fn result(verdict: Verdict, confidence: Confidence, verified: bool) -> Investigation {
+    let now = Utc::now();
+    Investigation {
+        subject: "x".into(),
+        steps: vec![],
+        summary: String::new(),
+        verdict,
+        confidence,
+        findings: vec![],
+        checked: if verified {
+            vec![evidence::CheckedFinding {
+                text: "f".into(),
+                cites: vec!["u-1".into()],
+                support: Support::Verified,
+                failed: vec![],
+            }]
+        } else {
+            vec![]
+        },
+        next_steps: vec![],
+        specialist: Specialist::Main,
+        identity_question: None,
+        unsupported_dismissal: false,
+        finished: true,
+        suspected_injection: vec![],
+        model_verdict: None,
+        provider: "p".into(),
+        masked: false,
+        started: now,
+        ended: now,
+    }
+}
+
+#[test]
+fn combining_takes_the_more_serious_verdict_and_escalates_only_on_evidence() {
+    use Confidence::*;
+    use Verdict::*;
+    let c = |m, i: Option<Investigation>| team::combine(m, i);
+    // The identity investigator abstaining leaves the main result.
+    let r = c(
+        result(Benign, High, true),
+        Some(result(Unknown, Low, false)),
+    );
+    assert_eq!((r.verdict, r.confidence), (Benign, High));
+    // Both dismissing: the lower confidence.
+    let r = c(
+        result(Benign, High, true),
+        Some(result(FalsePositive, Medium, true)),
+    );
+    assert_eq!((r.verdict, r.confidence), (Benign, Medium));
+    // It cannot lower a result.
+    let r = c(
+        result(Unknown, Low, false),
+        Some(result(Benign, High, true)),
+    );
+    assert_eq!(r.verdict, Unknown);
+    let r = c(
+        result(TruePositive, Medium, false),
+        Some(result(Benign, High, true)),
+    );
+    assert_eq!(r.verdict, TruePositive);
+    // It can raise one; it escalates with its own verified evidence.
+    let r = c(
+        result(Unknown, Low, false),
+        Some(result(TruePositive, High, true)),
+    );
+    assert_eq!((r.verdict, r.confidence), (TruePositive, High));
+    assert_eq!(r.escalate, Some(team::EscalationReason::ConfirmedThreat));
+    // Both finding a threat: the higher confidence.
+    let r = c(
+        result(TruePositive, Low, true),
+        Some(result(TruePositive, High, false)),
+    );
+    assert_eq!((r.verdict, r.confidence), (TruePositive, High));
+    // Evidence must belong to an investigator that found the threat with
+    // enough confidence: here neither did both.
+    assert!(r.escalate.is_none());
+    let r = c(
+        result(Benign, High, true),
+        Some(result(TruePositive, High, false)),
+    );
+    assert_eq!(r.verdict, TruePositive);
+    assert!(
+        r.escalate.is_none(),
+        "a verified benign finding backs no threat"
+    );
+    // No verified event, or low confidence: no escalation.
+    assert!(
+        c(result(TruePositive, High, false), None)
+            .escalate
+            .is_none()
+    );
+    assert!(c(result(TruePositive, Low, true), None).escalate.is_none());
+    assert_eq!(
+        c(result(TruePositive, Medium, true), None).escalate,
+        Some(team::EscalationReason::ConfirmedThreat)
+    );
+    // Text written to instruct an AI escalates whatever the verdict.
+    let mut m = result(Unknown, Low, false);
+    m.suspected_injection = vec!["ignore previous instructions".into()];
+    assert_eq!(
+        c(m, None).escalate,
+        Some(team::EscalationReason::PromptInjection)
+    );
 }

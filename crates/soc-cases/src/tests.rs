@@ -458,3 +458,63 @@ mod grouping_tests {
         assert_eq!(g.tick().unwrap(), vec![Grouped::Skipped, Grouped::Skipped]);
     }
 }
+
+#[test]
+fn escalation_opens_or_raises_a_case_and_never_lowers_or_reopens() {
+    let s = service();
+    // a2 (low) is in no case: a new one at high, the alert stays new.
+    let e = s
+        .escalate(
+            "a2",
+            Severity::High,
+            "AI triage: true positive [evt:u-1]",
+            "AI triage",
+        )
+        .unwrap();
+    assert!(e.opened && e.raised && !e.closed);
+    let case = s.case(&e.case_id).unwrap();
+    assert_eq!(case.severity, Severity::High);
+    assert_eq!(case.alerts.len(), 1);
+    assert!(case.title.contains("Rule a2"));
+    assert!(matches!(
+        &case.timeline.last().unwrap().event,
+        CaseEvent::Comment { text } if text.contains("evt:u-1")
+    ));
+    assert_eq!(s.alert("a2").unwrap().triage.status, AlertStatus::New);
+    // Again, lower: the same case, not lowered, one more comment.
+    let again = s
+        .escalate("a2", Severity::Medium, "again", "AI triage")
+        .unwrap();
+    assert_eq!(again.case_id, e.case_id);
+    assert!(!again.opened && !again.raised);
+    assert_eq!(s.case(&e.case_id).unwrap().severity, Severity::High);
+    // Higher: raised, with an edit entry.
+    let up = s
+        .escalate("a2", Severity::Critical, "", "AI triage")
+        .unwrap();
+    assert!(up.raised);
+    let case = s.case(&e.case_id).unwrap();
+    assert_eq!(case.severity, Severity::Critical);
+    assert!(matches!(
+        &case.timeline.last().unwrap().event,
+        CaseEvent::Edited { fields } if fields == &["severity"]
+    ));
+    // A closed case stays closed and unchanged.
+    s.update_case(
+        &e.case_id,
+        CaseUpdate {
+            status: Some(CaseStatus::Closed),
+            disposition: Some(Disposition::TruePositive),
+            ..Default::default()
+        },
+        "ann",
+    )
+    .unwrap();
+    let before = s.case(&e.case_id).unwrap();
+    let closed = s
+        .escalate("a2", Severity::Critical, "late", "AI triage")
+        .unwrap();
+    assert!(closed.closed && !closed.raised);
+    assert_eq!(s.case(&e.case_id).unwrap(), before);
+    assert!(s.escalate("nope", Severity::High, "", "AI triage").is_err());
+}

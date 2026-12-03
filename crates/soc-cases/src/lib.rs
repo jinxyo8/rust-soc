@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use soc_detect::{AlertHistory, HistoryEntry};
 use soc_notify::Severity;
 
+pub mod escalation;
 pub mod grouping;
 #[cfg(test)]
 mod tests;
