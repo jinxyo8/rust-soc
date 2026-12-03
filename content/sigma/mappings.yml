@@ -69,6 +69,24 @@ sources:
       sc-status: http_response_code
       c-ip: src_endpoint_ip
 
+  # Linux audit (parser "auditd"). Any audit field by name (exe, key, a0,
+  # syscall, ...); process_creation adds Image, CommandLine, User,
+  # CurrentDirectory, ProcessId, ParentProcessId and LogonUser.
+  - product: linux
+    service: auditd
+    source_types: [linux:auditd]
+    json: true
+    fields:
+      uid: actor_user_uid
+      hostname: device_hostname
+
+  - product: linux
+    category: process_creation
+    source_types: [linux:auditd]
+    json: true
+    fields:
+      ComputerName: device_hostname
+
   - product: linux
     service: auth
     source_types: [syslog]

@@ -1,0 +1,23 @@
+## Audit rules for rust-soc: command execution and changes to files that
+## attackers use for persistence. Install as /etc/audit/rules.d/rust-soc.rules
+## and load with `augenrules --load`.
+## rust-soc 的稽核規則：記錄指令執行，以及攻擊者常用來持久化的檔案變更。
+## 安裝到 /etc/audit/rules.d/rust-soc.rules，再執行 `augenrules --load`。
+
+## Every program started (execve), 64- and 32-bit. Key: rust-soc-exec.
+## 每個被啟動的程式（execve），64 位元與 32 位元。標籤：rust-soc-exec。
+-a always,exit -F arch=b64 -S execve,execveat -k rust-soc-exec
+-a always,exit -F arch=b32 -S execve,execveat -k rust-soc-exec
+
+## SSH keys, sudo, cron, accounts and sshd config. Key: rust-soc-persist.
+## SSH 金鑰、sudo、cron、帳號和 sshd 設定。標籤：rust-soc-persist。
+-w /root/.ssh/ -p wa -k rust-soc-persist
+-w /etc/sudoers -p wa -k rust-soc-persist
+-w /etc/sudoers.d/ -p wa -k rust-soc-persist
+-w /etc/crontab -p wa -k rust-soc-persist
+-w /etc/cron.d/ -p wa -k rust-soc-persist
+-w /var/spool/cron/ -p wa -k rust-soc-persist
+-w /etc/passwd -p wa -k rust-soc-persist
+-w /etc/shadow -p wa -k rust-soc-persist
+-w /etc/ssh/sshd_config -p wa -k rust-soc-persist
+-w /etc/systemd/system/ -p wa -k rust-soc-persist

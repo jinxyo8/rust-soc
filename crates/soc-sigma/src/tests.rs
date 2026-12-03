@@ -166,6 +166,27 @@ mod end_to_end {
                     .unwrap(),
             );
         }
+        // Linux audit: one grouped exec event by the web server user, and
+        // one by root; times are recent so the 30-day bound keeps them.
+        let now = chrono::Utc::now().timestamp() - 3600;
+        let audit = [
+            format!(
+                "type=SYSCALL msg=audit({now}.100:7): syscall=59 success=yes ppid=812 pid=900 uid=33 comm=\"sh\" exe=\"/usr/bin/dash\" key=\"rust-soc-exec\"\x1dUID=\"www-data\"\x1etype=EXECVE msg=audit({now}.100:7): argc=3 a0=\"sh\" a1=\"-c\" a2={}",
+                hex("echo key >> /var/www/.ssh/authorized_keys")
+            ),
+            format!(
+                "type=SYSCALL msg=audit({now}.200:8): syscall=59 success=yes ppid=1 pid=901 uid=0 comm=\"ls\" exe=\"/usr/bin/ls\" key=\"rust-soc-exec\"\x1dUID=\"root\"\x1etype=EXECVE msg=audit({now}.200:8): argc=1 a0=\"ls\""
+            ),
+        ];
+        for line in audit {
+            events.extend(
+                parsers
+                    .get("auditd")
+                    .unwrap()
+                    .parse("audit", &line)
+                    .unwrap(),
+            );
+        }
         let store = Arc::new(LocalStore::new(dir.join("store")));
         store.init().await.unwrap();
         store
@@ -173,6 +194,10 @@ mod end_to_end {
             .await
             .unwrap();
         QueryEngine::new(store, QueryLimits::default())
+    }
+
+    fn hex(s: &str) -> String {
+        s.bytes().map(|b| format!("{b:02X}")).collect()
     }
 
     async fn hits(engine: &QueryEngine, yaml: &str) -> Vec<Vec<serde_json::Value>> {
@@ -223,6 +248,18 @@ mod end_to_end {
         let r = hits(&e, "title: t\nlogsource: {category: webserver}\ndetection:\n  sel:\n    c-uri|endswith: ['/.env', '/.git/config']\n  ua:\n    c-useragent|contains: [sqlmap, nikto]\n  condition: sel or ua\n").await;
         assert_eq!(r.len(), 1);
         assert_eq!(r[0][3], "/.env");
+
+        // Linux audit: Sigma process_creation fields, and raw audit fields.
+        let r = hits(&e, "title: t\nlogsource: {product: linux, category: process_creation}\ndetection:\n  sel:\n    User: www-data\n    Image|endswith: [/sh, /dash, /bash]\n    CommandLine|contains: authorized_keys\n  condition: sel\n").await;
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!(r[0][0], "linux:auditd");
+        assert_eq!(r[0][2], "www-data");
+        let r = hits(&e, "title: t\nlogsource: {product: linux, service: auditd}\ndetection:\n  sel:\n    key: rust-soc-exec\n    uid: '0'\n  condition: sel\n").await;
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!(r[0][2], "root");
+        // Keywords still see the original records.
+        let r = hits(&e, "title: t\nlogsource: {product: linux, service: auditd}\ndetection:\n  kw: ['type=EXECVE']\n  condition: kw\n").await;
+        assert_eq!(r.len(), 2, "{r:?}");
 
         // `not` with a missing JSON field counts as "not matched", not unknown.
         let r = hits(&e, &format!("title: t\n{CT}detection:\n  sel: {{eventSource: signin.amazonaws.com}}\n  f: {{errorCode: AccessDenied}}\n  condition: sel and not f\n")).await;
@@ -277,6 +314,28 @@ mod content_pack {
             .replace("26/Nov/2026", &y.format("%d/%b/%Y").to_string())
     }
 
+    /// Audit records carry epoch seconds (`audit(1795687200.100:1)`): moves
+    /// 2026-11-26 to yesterday, like [`shift`].
+    fn shift_audit(text: &str) -> String {
+        let y = (chrono::Utc::now() - chrono::Duration::days(1)).date_naive();
+        let from = chrono::NaiveDate::from_ymd_opt(2026, 11, 26).unwrap();
+        let delta = (y - from).num_days() * 86_400;
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(i) = rest.find("audit(") {
+            let (head, tail) = rest.split_at(i + 6);
+            out.push_str(head);
+            let end = tail.find('.').unwrap_or(0);
+            match tail[..end].parse::<i64>() {
+                Ok(secs) => out.push_str(&(secs + delta).to_string()),
+                Err(_) => out.push_str(&tail[..end]),
+            }
+            rest = &tail[end..];
+        }
+        out.push_str(rest);
+        out
+    }
+
     fn sample_events() -> Vec<soc_schema::Event> {
         let parsers = ParserRegistry::with_builtins();
         let samples = concat!(env!("CARGO_MANIFEST_DIR"), "/../../content/sigma/samples/");
@@ -291,8 +350,14 @@ mod content_pack {
             ("m365", "m365_audit.jsonl"),
             ("nginx_access", "nginx.log"),
             ("syslog", "linux_auth.log"),
+            ("auditd", "linux_audit.log"),
         ] {
-            for line in read(file).lines().filter(|l| !l.is_empty()) {
+            let text = if parser == "auditd" {
+                shift_audit(&read(file))
+            } else {
+                read(file)
+            };
+            for line in text.lines().filter(|l| !l.is_empty()) {
                 events.extend(
                     parsers
                         .get(parser)

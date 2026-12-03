@@ -31,3 +31,15 @@ from_beginning = false                           # first start: only new lines /
 source = "auth"
 paths = ["/var/log/auth.log"]
 token_env = "SOC_AUTH_TOKEN"
+
+# Commands run on this host, from auditd (rules: deploy/auditd/rust-soc.rules).
+# The server source uses parser = "auditd". Let the agent read the log: set
+# log_group = adm in /etc/audit/auditd.conf and restart auditd.
+# 本機執行的指令，來自 auditd（規則見 deploy/auditd/rust-soc.rules）。
+# 伺服器端的數據源使用 parser = "auditd"。讓代理能讀取記錄：在
+# /etc/audit/auditd.conf 設定 log_group = adm，然後重新啟動 auditd。
+# [[inputs]]
+# source = "audit"
+# paths = ["/var/log/audit/audit.log*"]
+# token_env = "SOC_AUDIT_TOKEN"
+# format = "auditd"     # one line per audit event / 每個稽核事件一行
