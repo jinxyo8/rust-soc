@@ -644,6 +644,26 @@ pub static BUNDLED_RULES: &[(&str, &str)] = &[
         include_str!("../../../content/sigma/linux/linux_sudo_shadow_access.yml"),
     ),
     (
+        "linux_web_user_shell.yml",
+        include_str!("../../../content/sigma/linux/linux_web_user_shell.yml"),
+    ),
+    (
+        "linux_exec_authorized_keys.yml",
+        include_str!("../../../content/sigma/linux/linux_exec_authorized_keys.yml"),
+    ),
+    (
+        "linux_exec_exfil_webhook.yml",
+        include_str!("../../../content/sigma/linux/linux_exec_exfil_webhook.yml"),
+    ),
+    (
+        "linux_pkexec_refused.yml",
+        include_str!("../../../content/sigma/linux/linux_pkexec_refused.yml"),
+    ),
+    (
+        "linux_suid_search.yml",
+        include_str!("../../../content/sigma/linux/linux_suid_search.yml"),
+    ),
+    (
         "aws_access_key_created.yml",
         include_str!("../../../content/sigma/cloud/aws_access_key_created.yml"),
     ),
@@ -702,6 +722,10 @@ pub static BUNDLED_RULES: &[(&str, &str)] = &[
     (
         "web_path_traversal.yml",
         include_str!("../../../content/sigma/cloud/web_path_traversal.yml"),
+    ),
+    (
+        "web_shell_in_upload_dir.yml",
+        include_str!("../../../content/sigma/cloud/web_shell_in_upload_dir.yml"),
     ),
     (
         "web_prompt_injection.yml",

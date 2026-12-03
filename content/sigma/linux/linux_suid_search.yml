@@ -1,0 +1,27 @@
+title: Search for SUID Programs
+id: f75c2aa7-a1c7-5f50-a79b-c9beef93b4fd
+status: experimental
+description: A command searched the file system for set-user-ID programs, a common first step to find a way to root.
+author: rust-soc
+date: 2026-12-03
+tags:
+  - attack.discovery
+  - attack.t1083
+  - attack.privilege_escalation
+  - attack.t1548.001
+logsource:
+  product: linux
+  category: process_creation
+detection:
+  perm:
+    CommandLine|contains: '-perm'
+  suid:
+    CommandLine|contains:
+      - '4000'
+      - 'u=s'
+      - 'u+s'
+      - '-4000'
+  condition: perm and suid
+falsepositives:
+  - Security audits and hardening scripts
+level: high

@@ -1,0 +1,33 @@
+title: Web Server Account Started a Shell
+id: 4e69efc9-072d-58a1-87f8-964b49942535
+status: experimental
+description: A shell was started by the account a web server or PHP runs as. Web applications rarely need a shell, so this often means commands run through a web shell or an injection flaw.
+author: rust-soc
+date: 2026-12-03
+tags:
+  - attack.execution
+  - attack.t1059.004
+  - attack.t1505.003
+logsource:
+  product: linux
+  category: process_creation
+detection:
+  user:
+    User:
+      - www-data
+      - nginx
+      - apache
+      - httpd
+      - http
+      - php-fpm
+  shell:
+    Image|endswith:
+      - /sh
+      - /bash
+      - /dash
+      - /zsh
+      - /ksh
+  condition: user and shell
+falsepositives:
+  - Applications that call shell commands on purpose (image tools, mailers); exclude them by CommandLine
+level: high

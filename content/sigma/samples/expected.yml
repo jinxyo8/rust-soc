@@ -24,3 +24,9 @@ linux_user_created.yml: 1
 linux_user_added_to_admin_group.yml: 1
 linux_sudo_failed.yml: 1
 linux_sudo_shadow_access.yml: 1
+web_shell_in_upload_dir.yml: 1
+linux_web_user_shell.yml: 2
+linux_exec_authorized_keys.yml: 1
+linux_exec_exfil_webhook.yml: 1
+linux_pkexec_refused.yml: 1
+linux_suid_search.yml: 1

@@ -8,3 +8,4 @@
 <86>1 2026-11-26T10:02:00Z web01 sudo - - - alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/bin/cat /etc/shadow
 <86>1 2026-11-26T10:03:00Z web01 useradd 1006 - - new user: name=backdoor, UID=1002, GID=1002, home=/home/backdoor, shell=/bin/bash, from=/dev/pts/0
 <86>1 2026-11-26T10:03:01Z web01 usermod 1007 - - add 'backdoor' to group 'sudo'
+<85>1 2026-11-26T10:11:00Z web01 pkexec 4300 - - www-data: Error executing command as another user: Not authorized [USER=root] [TTY=unknown] [CWD=/tmp] [COMMAND=/bin/sh]
