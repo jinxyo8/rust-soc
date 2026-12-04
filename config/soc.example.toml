@@ -185,6 +185,16 @@ enable_new = true        # new rules start enabled / 新规则默认启用
 # agent_tools = ["list_log_entries"]
 # [mcp.servers.fixed_args.list_log_entries]
 # resourceNames = ["projects/my-project"]
+# [mcp.servers.allow_args.list_log_entries]
+# filter = '[^\n]{1,2000}'     # required on every investigator call / 調查者每次呼叫都必須提供
+#
+# A local server runs as its own user, pinned to a version (it could read
+# rust-soc's files otherwise). 本機伺服器以獨立使用者執行並固定版本（否則可讀取 rust-soc 的檔案）。
+# [[mcp.servers]]
+# name = "aws"
+# command = "sudo"
+# args = ["-n", "-u", "soc-mcp", "--", "/usr/bin/env", "AWS_PROFILE=soc-readonly", "uvx", "awslabs.cloudtrail-mcp-server@0.1.2"]
+# tools = ["lookup_events"]    # check with / 以此確認：soc-server mcp tools aws
 #
 # [[sources]]
 # name = "gcp-audit"
@@ -193,7 +203,7 @@ enable_new = true        # new rules start enabled / 新规则默认启用
 # tool = "list_log_entries"
 # parser = "gcp_audit"
 # records = "/entries"
-# id = "/insertId"
+# id = ["/logName", "/timestamp", "/insertId"]   # Google's duplicate rule / Google 的重複判定
 # next_token = "/nextPageToken"
 # next_token_arg = "pageToken"
 # [sources.arguments]
