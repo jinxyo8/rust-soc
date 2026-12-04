@@ -758,6 +758,30 @@ pub static BUNDLED_RULES: &[(&str, &str)] = &[
         "linux_web_user_ssh.yml",
         include_str!("../../../content/sigma/linux/linux_web_user_ssh.yml"),
     ),
+    (
+        "linux_discovery_command.yml",
+        include_str!("../../../content/sigma/linux/linux_discovery_command.yml"),
+    ),
+    (
+        "linux_shell_from_daemon.yml",
+        include_str!("../../../content/sigma/linux/linux_shell_from_daemon.yml"),
+    ),
+    (
+        "linux_cloud_metadata_credentials.yml",
+        include_str!("../../../content/sigma/linux/linux_cloud_metadata_credentials.yml"),
+    ),
+    (
+        "linux_credential_file_search.yml",
+        include_str!("../../../content/sigma/linux/linux_credential_file_search.yml"),
+    ),
+    (
+        "linux_k8s_service_account_token.yml",
+        include_str!("../../../content/sigma/linux/linux_k8s_service_account_token.yml"),
+    ),
+    (
+        "linux_network_scanner.yml",
+        include_str!("../../../content/sigma/linux/linux_network_scanner.yml"),
+    ),
     // Correlation rules (content/sigma/correlation).
     (
         "web_post_burst_one_page.yml",
@@ -766,6 +790,14 @@ pub static BUNDLED_RULES: &[(&str, &str)] = &[
     (
         "linux_command_burst.yml",
         include_str!("../../../content/sigma/correlation/linux_command_burst.yml"),
+    ),
+    (
+        "linux_discovery_burst.yml",
+        include_str!("../../../content/sigma/correlation/linux_discovery_burst.yml"),
+    ),
+    (
+        "linux_daemon_shell_commands.yml",
+        include_str!("../../../content/sigma/correlation/linux_daemon_shell_commands.yml"),
     ),
     (
         "linux_web_shell_then_ssh_key.yml",

@@ -1,0 +1,27 @@
+title: One Background Process Ran Many Different Shell Commands
+id: aa2ac474-7838-5ea8-8a43-9c79ea337f4c
+status: experimental
+description: One process with no login session (a service, a web server worker, a container) started eight or more different shell commands (sh -c ...) on one host within 30 minutes. Remote-access implants, emulation agents such as Caldera's sandcat and web shells work this way - one parent that runs whatever it is told, one command at a time, often a minute or more apart, too slow for the one-minute command burst rule. Services repeat the same few commands, so different command lines are counted.
+author: rust-soc
+date: 2026-12-04
+tags:
+  - attack.execution
+  - attack.t1059.004
+  - attack.command_and_control
+  - attack.t1071
+  - attack.t1505.003
+correlation:
+  type: value_count
+  rules:
+    - linux_shell_from_daemon
+  group-by:
+    - ComputerName
+    - ParentProcessId
+  timespan: 30m
+  condition:
+    field: CommandLine
+    gte: 8
+falsepositives:
+  - CI agents (Jenkins, GitLab Runner) and monitoring agents with many custom checks (Zabbix user parameters) run varied shell commands from one process; exclude their hosts or accounts
+  - Package upgrades run by unattended-upgrades call many maintainer script commands
+level: medium

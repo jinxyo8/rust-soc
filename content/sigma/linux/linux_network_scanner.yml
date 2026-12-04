@@ -1,0 +1,47 @@
+title: Network Scanner Started
+id: 89cc78d7-0dfd-5be9-87f5-f7daf45a854f
+status: experimental
+description: A port or host scanner was started (nmap, masscan, zmap, rustscan, naabu, fscan), or netcat was used to probe ports (nc -z). After getting into one host an intruder maps what else it can reach. Servers almost never run these; security staff do, from known hosts.
+author: rust-soc
+date: 2026-12-04
+references:
+  - https://attack.mitre.org/techniques/T1046/
+tags:
+  - attack.discovery
+  - attack.t1046
+  - attack.t1018
+logsource:
+  product: linux
+  category: process_creation
+detection:
+  scanner:
+    Image|endswith:
+      - /nmap
+      - /masscan
+      - /zmap
+      - /rustscan
+      - /naabu
+      - /fscan
+      - /unicornscan
+  netcat:
+    Image|endswith:
+      - /nc
+      - /ncat
+      - /netcat
+      - /nc.openbsd
+      - /nc.traditional
+    CommandLine|contains:
+      - ' -z'
+      - ' -vz'
+      - ' -zv'
+      - ' -nzv'
+      - ' -nvz'
+  local:
+    CommandLine|contains:
+      - ' localhost'
+      - ' 127.0.0.1'
+      - ' ::1'
+  condition: scanner or (netcat and not local)
+falsepositives:
+  - Vulnerability scanning from security hosts; scripts that wait for a service with nc -z on another host (checks of the local host are left out)
+level: medium

@@ -128,6 +128,11 @@ pub fn markdown(card: &Scorecard, source: Source) -> String {
         "| Alerts tied to no step / 未對應任何步驟的告警 | {} |",
         card.unexplained.len()
     );
+    let _ = writeln!(
+        w,
+        "| Evidence rows tied to no step, in alerts that tie to one / 已對應告警中未對應步驟的證據列 | {} |",
+        card.stray_hits.len()
+    );
     match source {
         Source::Live => {
             let mut lat: Vec<i64> = ran.iter().filter_map(|s| s.latency_secs()).collect();
@@ -284,6 +289,34 @@ pub fn markdown(card: &Scorecard, source: Source) -> String {
                 first.map_or("?".into(), |h| opt(&h.host)),
                 first
                     .and_then(|h| h.text.as_deref())
+                    .map_or("-".into(), |t| format!("`{}`", cell(t, 60))),
+            );
+        }
+    }
+    if !card.stray_hits.is_empty() {
+        let _ = writeln!(w);
+        let _ = writeln!(
+            w,
+            "Evidence rows tied to no step, in alerts that tie to one / 已對應告警中未對應步驟的證據列:"
+        );
+        let _ = writeln!(w);
+        let _ = writeln!(
+            w,
+            "| Rule | Severity | Event or span start (UTC) | Host | Sample |"
+        );
+        let _ = writeln!(w, "|---|---|---|---|---|");
+        for (i, j) in &card.stray_hits {
+            let d = &card.detections[*i];
+            let h = &d.hits[*j];
+            let _ = writeln!(
+                w,
+                "| {} | {} | {} | {} | {} |",
+                cell(&d.rule, 60),
+                format!("{:?}", d.severity).to_lowercase(),
+                h.from.format("%Y-%m-%d %H:%M:%S"),
+                opt(&h.host),
+                h.text
+                    .as_deref()
                     .map_or("-".into(), |t| format!("`{}`", cell(t, 60))),
             );
         }

@@ -1,0 +1,27 @@
+title: Many Discovery Tools Run by One Account
+id: 7379dcd9-85fd-5d7d-b071-76da4217bb06
+status: experimental
+description: One account, in one login (the same audit login uid), ran five or more different discovery programs (whoami, id, uname, ps, ip, ss, getent, ...) on one host within ten minutes. This is how an intruder or an emulation agent looks around after getting in, but administrators troubleshooting a host do the same, so it is a weak signal - a low alert to read together with others on the same host or account, not a page.
+author: rust-soc
+date: 2026-12-04
+tags:
+  - attack.discovery
+  - attack.t1033
+  - attack.t1082
+  - attack.t1016
+  - attack.t1057
+correlation:
+  type: value_count
+  rules:
+    - linux_discovery_command
+  group-by:
+    - ComputerName
+    - User
+    - LogonUser
+  timespan: 10m
+  condition:
+    field: Image
+    gte: 5
+falsepositives:
+  - Administrators troubleshooting a host, configuration management fact gathering, support scripts that collect system information
+level: low

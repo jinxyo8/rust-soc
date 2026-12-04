@@ -1,0 +1,31 @@
+title: Shell Command Started Outside Any Login Session
+id: 925fb113-5118-5fda-90f3-e743d481b29f
+name: linux_shell_from_daemon
+status: experimental
+description: A shell ran one command (sh -c ...) for a process that has no login session (the audit login uid is unset), such as a service, a web server worker or a container. Services do this for their own scripts; this rule is a building block for the rule that counts how many different commands one such process runs.
+author: rust-soc
+date: 2026-12-04
+tags:
+  - attack.execution
+  - attack.t1059.004
+logsource:
+  product: linux
+  category: process_creation
+detection:
+  shell:
+    Image|endswith:
+      - /sh
+      - /bash
+      - /dash
+      - /zsh
+      - /ksh
+      - /busybox
+    CommandLine|contains: ' -c '
+  no_login:
+    LogonUser:
+      - unset
+      - '4294967295'
+  condition: shell and no_login
+falsepositives:
+  - Services that run their own scripts; this rule is a building block and stays quiet
+level: informational

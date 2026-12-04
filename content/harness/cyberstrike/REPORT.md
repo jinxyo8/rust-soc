@@ -17,6 +17,7 @@ Operation `cyberstrike-replay`, adversary `CyberStrike-like intrusion (synthetic
 | Missed / 漏掉 | 0 |
 | ATT&CK techniques detected / 偵測到的 ATT&CK 技術 | 11 of 14 |
 | Alerts tied to no step / 未對應任何步驟的告警 | 0 |
+| Evidence rows tied to no step, in alerts that tie to one / 已對應告警中未對應步驟的證據列 | 0 |
 | Time to first alert / 首個告警延遲 | n/a in a replay / 重播無此數據 |
 
 ## Steps / 各步驟
