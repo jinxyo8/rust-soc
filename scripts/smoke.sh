@@ -110,7 +110,7 @@ step "search page"
 # Read the whole page first: `curl | grep -q` fails under pipefail when grep
 # stops at the first match and curl cannot write the rest (exit 23).
 page=$(curl -sf "$URL/") || fail "the search page did not load"
-grep -q "Source / 源代码" <<<"$page" || fail "the search page has no source link"
+grep -q "Source / 原始碼" <<<"$page" || fail "the search page has no source link"
 echo "loads"
 
 printf '\nSMOKE TEST PASSED / 冒烟测试通过 (%s)\n' "$RUN"
