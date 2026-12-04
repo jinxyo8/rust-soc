@@ -1,0 +1,15 @@
+title: POST to a Server-Side Script Page
+id: ce27b06a-1eb1-5328-8601-ea1a07fcd429
+name: web_post_to_server_page
+status: experimental
+description: A POST request to a page that runs code on the server (PHP, ASP, JSP, CGI). A building block for the burst rule (web_post_burst_one_page); it does not alert on its own.
+author: rust-soc
+date: 2026-12-04
+logsource:
+  category: webserver
+detection:
+  selection:
+    cs-method: POST
+    c-uri|re: '(?i)\.(php\d?|phtml|asp|aspx|jsp|jspx|cgi|pl)(\?|$)'
+  condition: selection
+level: informational

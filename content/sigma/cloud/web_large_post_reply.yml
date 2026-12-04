@@ -1,0 +1,19 @@
+title: Large Reply to a POST Request
+id: 4de2c412-32b4-5c41-b3fa-80632b4caeae
+status: experimental
+description: The server sent 50 KB or more in reply to a POST request. Form posts usually get small replies; a large one can be a web shell or an injection flaw handing back a file or a database dump. Reads the reply size from the access log line (nginx and Apache combined format).
+author: rust-soc
+date: 2026-12-04
+tags:
+  - attack.exfiltration
+  - attack.t1041
+  - attack.collection
+logsource:
+  category: webserver
+detection:
+  selection:
+    raw_data|re: '"POST [^"]*" [0-9]{3} ([5-9][0-9]{4}|[0-9]{6,}) '
+  condition: selection
+falsepositives:
+  - Report or export pages that answer a POST with a file; search pages with large result lists
+level: low

@@ -1,0 +1,24 @@
+title: Burst of POSTs from One Client to One Script Page
+id: 9e1f9483-6589-5f98-8c59-3f97ef8666f0
+status: experimental
+description: Six or more POST requests from one client address to the same server-side script page within two minutes. People fill in a form once; a run of POSTs to one PHP or CGI page is usually someone driving a web shell or testing a command injection one command at a time. The page is the full request URL, query string included.
+author: rust-soc
+date: 2026-12-04
+tags:
+  - attack.initial_access
+  - attack.t1190
+  - attack.execution
+  - attack.t1505.003
+correlation:
+  type: event_count
+  rules:
+    - web_post_to_server_page
+  group-by:
+    - c-ip
+    - cs-uri-stem
+  timespan: 2m
+  condition:
+    gte: 6
+falsepositives:
+  - Login pages under password guessing (worth a look too); API clients and forms that save as you type; raise the threshold or exclude those pages
+level: medium
