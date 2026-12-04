@@ -12,6 +12,7 @@ publish.workspace = true
 soc-schema.workspace = true
 soc-wal.workspace = true
 soc-secrets.workspace = true
+soc-mcp.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 chrono.workspace = true
@@ -22,6 +23,7 @@ object_store = { workspace = true, features = ["aws", "gcp", "fs"] }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

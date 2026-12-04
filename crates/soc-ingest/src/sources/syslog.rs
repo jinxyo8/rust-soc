@@ -224,6 +224,7 @@ mod tests {
         let env = BuildEnv {
             parsers: crate::parsers::ParserRegistry::with_builtins(),
             http: Default::default(),
+            mcp: Default::default(),
         };
         Arc::new(SyslogSource::from_config(&cfg, &env).unwrap())
     }

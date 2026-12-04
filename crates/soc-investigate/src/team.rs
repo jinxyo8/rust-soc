@@ -168,10 +168,14 @@ impl TeamResult {
 
 /// Whether one investigator's own result confirms a threat: a true
 /// positive, with at least medium confidence, backed by at least one of its
-/// own verified findings that cites the subject's events or related ones.
+/// own verified findings that cites the subject's events or related ones,
+/// from a run that read no live cloud data.
 fn confirms(i: &Investigation) -> bool {
     i.verdict == Verdict::TruePositive
         && i.confidence >= Confidence::Medium
+        // A finding may cite a real event yet rest on live tool data that
+        // the store cannot confirm: that goes to an analyst as it is.
+        && !i.live_data
         && i.checked.iter().any(|f| f.backs_escalation())
 }
 

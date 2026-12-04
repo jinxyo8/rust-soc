@@ -140,6 +140,7 @@ fn source(base: &str, secret_env: &str, extra: Value) -> Result<M365Source> {
     let env = BuildEnv {
         parsers: ParserRegistry::with_builtins(),
         http: Default::default(),
+        mcp: Default::default(),
     };
     M365Source::from_config(&cfg, &env)
 }

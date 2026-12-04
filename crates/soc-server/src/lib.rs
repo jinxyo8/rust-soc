@@ -1,6 +1,7 @@
 //! Wires the modules into one server. Each module is switched on by its
 //! config section; add-ons register extra sources, parsers or stores here.
 
+pub mod cloud;
 pub mod config;
 pub mod decoys;
 pub mod detections;
@@ -208,7 +209,17 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
     // Secrets first: everything below may need one.
     let secrets = Arc::new(open_secrets(&cfg)?);
     // Parsers next, so a VRL program that does not compile stops startup early.
-    let registry = build_registry(&cfg)?;
+    let mut registry = build_registry(&cfg)?;
+    // MCP servers: started on first use, by a source or an investigator.
+    let mcp = soc_mcp::Servers::new(&cfg.mcp, secrets.clone()).context("[mcp]")?;
+    for s in mcp.all().filter(|s| s.config().runs_as_soc_user()) {
+        tracing::warn!(
+            server = %s.name(),
+            "MCP server program runs as the rust-soc user and can read its files, the master key included; \
+             start it as its own user (for example through sudo -u or systemd-run), see ADR 0025"
+        );
+    }
+    registry.set_mcp(mcp.clone());
 
     // Storage.
     let store = build_store(&cfg, secrets.as_ref())?;
@@ -269,6 +280,15 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
     let sink = EventSink::new(wal.clone());
     let mut source_metrics: Vec<(String, Arc<SourceMetrics>)> = Vec::new();
     let mut source_tasks = JoinSet::new();
+    // A source keeps its position and seen records under its name: two
+    // with one name would move each other's position.
+    let mut names = std::collections::HashSet::new();
+    if let Some(sc) = cfg.sources.iter().find(|s| !names.insert(s.name.as_str())) {
+        anyhow::bail!(
+            "source {} is configured twice; each source needs its own name",
+            sc.name
+        );
+    }
     for sc in cfg.sources.iter().filter(|s| s.enabled) {
         let source = registry
             .build(sc)
@@ -319,6 +339,14 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         Arc::new(audit.clone()),
     )
     .map_err(|e| anyhow::anyhow!("AI settings: {e}"))?;
+
+    // Cloud tools for the investigators.
+    let tools = cloud::McpTools::new(mcp.clone());
+    if tools.any() {
+        ai.set_tools(tools.clone())
+            .map_err(|e| anyhow::anyhow!("AI settings: {e}"))?;
+        tasks.spawn(tools.clone().run(shutdown.clone()));
+    }
 
     // Alerts.
     let channels = soc_notify::Channels::build(&cfg.notify, secrets.as_ref())

@@ -30,6 +30,7 @@ soc-pipes = { path = "crates/soc-pipes" }
 soc-investigate = { path = "crates/soc-investigate" }
 soc-respond = { path = "crates/soc-respond" }
 soc-script = { path = "crates/soc-script" }
+soc-mcp = { path = "crates/soc-mcp" }
 
 anyhow = "1"
 async-trait = "0.1"

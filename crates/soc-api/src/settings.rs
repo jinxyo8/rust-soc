@@ -255,6 +255,8 @@ struct Inner {
     /// `None` for [`AiRuntime::fixed`], which cannot be changed.
     secrets: Option<SecretStore>,
     audit: Arc<dyn AiAudit>,
+    /// Read-only cloud tools for the investigators (`[[mcp.servers]]`).
+    tools: RwLock<Option<Arc<dyn soc_investigate::Tools>>>,
     live: RwLock<Live>,
     write: Mutex<()>,
 }
@@ -292,6 +294,7 @@ impl AiRuntime {
             path,
             secrets: Some(secrets),
             audit,
+            tools: RwLock::new(None),
             live: RwLock::new(Live {
                 stored: stored.ai,
                 built: Built::default(),
@@ -313,6 +316,7 @@ impl AiRuntime {
                 path: None,
                 secrets: None,
                 audit: Arc::new(soc_ai::NoAudit),
+                tools: RwLock::new(None),
                 live: RwLock::new(Live {
                     stored: None,
                     built: Built {
@@ -325,6 +329,21 @@ impl AiRuntime {
                 write: Mutex::new(()),
             }),
         }
+    }
+
+    /// Gives the investigators read-only cloud tools, now and after every
+    /// settings change.
+    /// A [`fixed`](Self::fixed) runtime holds a built investigator that
+    /// cannot take tools: give it tools with `Investigator::with_tools`
+    /// before fixing it.
+    pub fn set_tools(&self, tools: Arc<dyn soc_investigate::Tools>) -> SettingsResult<()> {
+        if self.inner.secrets.is_none() {
+            return Err(
+                "a fixed AI runtime cannot take tools; build its investigator with_tools".into(),
+            );
+        }
+        *self.inner.tools.write().unwrap_or_else(|e| e.into_inner()) = Some(tools);
+        self.reload()
     }
 
     pub fn ask(&self) -> Option<Arc<AskMode>> {
@@ -448,17 +467,26 @@ impl AiRuntime {
         let provider: Arc<dyn LlmProvider> = Arc::new(provider);
         let audit = self.inner.audit.clone();
         let investigator = ai.investigate.then(|| {
-            Arc::new(Investigator::new(
-                provider.clone(),
-                audit.clone(),
-                soc_investigate::Options {
-                    max_steps: ai.investigate_steps.clamp(1, 20),
-                    mask_fields: ai.mask_fields,
-                    max_concurrent: ai.investigate_concurrent.max(1),
-                    per_user_per_hour: ai.investigate_per_user_hour.max(1),
-                    ..Default::default()
-                },
-            ))
+            Arc::new(
+                Investigator::new(
+                    provider.clone(),
+                    audit.clone(),
+                    soc_investigate::Options {
+                        max_steps: ai.investigate_steps.clamp(1, 20),
+                        mask_fields: ai.mask_fields,
+                        max_concurrent: ai.investigate_concurrent.max(1),
+                        per_user_per_hour: ai.investigate_per_user_hour.max(1),
+                        ..Default::default()
+                    },
+                )
+                .with_tools(
+                    self.inner
+                        .tools
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone(),
+                ),
+            )
         });
         let ask = Arc::new(AskMode::new(
             provider.clone(),

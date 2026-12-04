@@ -520,6 +520,7 @@ mod tests {
         let env = BuildEnv {
             parsers: ParserRegistry::with_builtins(),
             http: Default::default(),
+            mcp: Default::default(),
         };
         ObjectStoreSource::from_config(&cfg, &env).unwrap()
     }
@@ -716,6 +717,7 @@ mod tests {
         let env = BuildEnv {
             parsers: ParserRegistry::with_builtins(),
             http: Default::default(),
+            mcp: Default::default(),
         };
         ObjectStoreSource::from_config(&cfg, &env).unwrap()
     }
@@ -839,6 +841,7 @@ mod tests {
         let env = BuildEnv {
             parsers: ParserRegistry::with_builtins(),
             http: Default::default(),
+            mcp: Default::default(),
         };
         for extra in [
             serde_json::json!({"notify": "sqs"}),

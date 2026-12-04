@@ -3,6 +3,7 @@
 pub mod bucket_events;
 pub mod http;
 pub mod m365;
+pub mod mcp;
 pub mod object_store;
 pub mod syslog;
 

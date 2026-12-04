@@ -173,6 +173,44 @@ enable_new = true        # new rules start enabled / 新规则默认启用
 # lookback_hours = 24
 # severity = "medium"          # low | medium
 
+# Cloud data through MCP servers (ADR 0025): `mcp` sources poll a tool; AI
+# investigators may call `agent_tools`. Give the server a read-only account.
+# 透過 MCP 伺服器取得雲端資料（ADR 0025）：`mcp` 來源輪詢工具；AI 調查者可呼叫
+# `agent_tools`。請讓伺服器使用唯讀帳號。
+# [[mcp.servers]]
+# name = "gcp"
+# url = "https://logging.googleapis.com/mcp"
+# token_command = ["gcloud", "auth", "print-access-token"]
+# tools = ["list_log_entries"]
+# agent_tools = ["list_log_entries"]
+# [mcp.servers.fixed_args.list_log_entries]
+# resourceNames = ["projects/my-project"]
+# [mcp.servers.allow_args.list_log_entries]
+# filter = '[^\n]{1,2000}'     # required on every investigator call / 調查者每次呼叫都必須提供
+#
+# A local server runs as its own user, pinned to a version (it could read
+# rust-soc's files otherwise). 本機伺服器以獨立使用者執行並固定版本（否則可讀取 rust-soc 的檔案）。
+# [[mcp.servers]]
+# name = "aws"
+# command = "sudo"
+# args = ["-n", "-u", "soc-mcp", "--", "/usr/bin/env", "AWS_PROFILE=soc-readonly", "uvx", "awslabs.cloudtrail-mcp-server@0.1.2"]
+# tools = ["lookup_events"]    # check with / 以此確認：soc-server mcp tools aws
+#
+# [[sources]]
+# name = "gcp-audit"
+# type = "mcp"
+# server = "gcp"
+# tool = "list_log_entries"
+# parser = "gcp_audit"
+# records = "/entries"
+# id = ["/logName", "/timestamp", "/insertId"]   # Google's duplicate rule / Google 的重複判定
+# next_token = "/nextPageToken"
+# next_token_arg = "pageToken"
+# [sources.arguments]
+# resourceNames = ["projects/my-project"]
+# filter = 'logName:"cloudaudit.googleapis.com" AND timestamp>="{from}" AND timestamp<"{to}"'
+# pageSize = 500
+
 # Alert channels. Secrets come from environment variables, never this file.
 # 告警通道。密钥只从环境变量读取，不写在本文件中。
 [[notify]]
