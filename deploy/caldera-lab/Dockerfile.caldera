@@ -1,0 +1,26 @@
+# Caldera for the rust-soc lab, built for the host's CPU (x86_64 or arm64).
+# The published Caldera images are x86_64 only. This build leaves out the
+# atomic plugin's data and the Windows toolchain to stay small (about 1.7 GB).
+# Context: a folder holding the Caldera source in caldera/ (caldera-lab.sh).
+# 依主機 CPU 建置的 Caldera 映像（官方映像只有 x86_64），省略 atomic 資料與 Windows 工具鏈。
+FROM node:23-slim AS ui-build
+WORKDIR /usr/src/app
+COPY caldera/plugins/magma plugins/magma
+RUN cd plugins/magma && npm install && npm run build && rm -rf node_modules
+
+FROM python:3.11-slim-bookworm
+WORKDIR /usr/src/app
+COPY caldera/ .
+COPY --from=ui-build /usr/src/app/plugins/magma/dist plugins/magma/dist
+# golang: sandcat agents are compiled on download for the platform asked for.
+RUN apt-get update && apt-get --no-install-recommends -y install golang-go gcc libc6-dev git curl \
+ && rm -rf /var/lib/apt/lists/* \
+ && pip install --no-cache-dir -r requirements.txt \
+ && sed -i "/^- atomic$/d" conf/default.yml \
+ && find . -type d -name .git -prune -exec rm -rf {} + \
+ && cd plugins/sandcat/gocat && go mod download
+STOPSIGNAL SIGINT
+EXPOSE 8888
+# Without --insecure, Caldera writes conf/local.yml with random logins and API keys on first start.
+# 不加 --insecure，Caldera 首次啟動時會在 conf/local.yml 產生隨機帳密與 API 金鑰。
+ENTRYPOINT ["python3", "server.py"]

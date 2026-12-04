@@ -15,6 +15,8 @@ never production. Remove the agents when the run is over.
 
 ### 1. Prepare the hosts
 
+On one fresh VM, `deploy/caldera-lab/caldera-lab.sh install` does all of this, and sets up Caldera, its agent and (by default) rust-soc too; see `deploy/caldera-lab/README.md`.
+
 - Install `soc-agent` on each target host and send its logs to rust-soc
   (README, "Collection agent"): an `auditd` input with
   `deploy/auditd/rust-soc.rules` loaded (every program start and writes to
@@ -110,6 +112,8 @@ MITRE Caldera（現在也稱 Apache Caldera）透過代理程式在主機上執�
 演練結束後移除代理程式。
 
 ### 1. 準備主機
+
+在一台全新的 VM 上，`deploy/caldera-lab/caldera-lab.sh install` 會完成以下全部步驟，並一併建立 Caldera、其代理以及（預設）rust-soc；見 `deploy/caldera-lab/README.md`。
 
 - 在每台目標主機安裝 `soc-agent`，把記錄送到 rust-soc（README「採集代理」）：
   載入 `deploy/auditd/rust-soc.rules` 的 `auditd` input（記錄每次程式啟動，

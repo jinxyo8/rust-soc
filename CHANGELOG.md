@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-04
+
+Checked against a real Caldera operation: a one-script Caldera lab, steps timed from when the agent fetched each command, and an English / 中文 switch in the web UI. / 以真實 Caldera 演練核對：一鍵建立 Caldera 實驗環境、步驟改以代理取得指令的時間計算，以及網頁介面的 English / 中文 切換。
+
+### Added
+
+- **Web UI language switch.** An EN / 中文 button shows the interface in one language at a time instead of both side by side; the choice is remembered in the browser. Only the page's own labels change: they are marked with a key that is new on every page load, so event data that happens to contain "text / 中文" is never rewritten. The page is served with `Cache-Control: no-store`.
+- **網頁介面語言切換。** EN / 中文 按鈕讓介面一次只顯示一種語言（原本兩種並列），選擇會記在瀏覽器中。只有頁面本身的標籤會切換：這些標籤以每次載入都不同的金鑰標記，因此剛好含有「text / 中文」的事件資料不會被改寫。頁面以 `Cache-Control: no-store` 送出。
+- **One-command Caldera lab.** `deploy/caldera-lab/caldera-lab.sh install` turns a fresh Ubuntu or Debian VM (x86_64 or arm64) into a scoring lab: auditd with the rust-soc rules, auth messages rewritten in RFC 5424 for the `syslog` parser, `soc-agent` with a token per source, rust-soc with GreptimeDB (or an existing rust-soc through `SOC_URL`), Caldera built for the host's CPU, and a Caldera agent on the host or in a container. Every port stays on 127.0.0.1 and every credential is generated and kept root-only. `operation`, `score`, `remove-agent` and `uninstall` cover the rest of a run.
+- **一鍵建立 Caldera 實驗環境。** `deploy/caldera-lab/caldera-lab.sh install` 把全新的 Ubuntu 或 Debian VM（x86_64 或 arm64）變成評分實驗環境：載入 rust-soc 規則的 auditd、改寫為 RFC 5424 供 `syslog` 解析器使用的登入訊息、每個來源各有令牌的 `soc-agent`、搭配 GreptimeDB 的 rust-soc（或透過 `SOC_URL` 使用既有的 rust-soc）、依主機 CPU 建置的 Caldera，以及在主機或容器中執行的 Caldera 代理。所有連接埠只綁定 127.0.0.1，所有帳密都隨機產生且只有 root 可讀。`operation`、`score`、`remove-agent` 與 `uninstall` 涵蓋演練的其餘步驟。
+
 ### Fixed
 
 - **Caldera scorecard: steps start when the agent fetched the command.** Checked against a real Caldera 5.3.0 export (a Discovery operation on an arm64 lab host): `delegated_timestamp` is when the planner queued the command, and the agent only fetches it on its next beacon (`collected_timestamp`), up to a minute later, then runs it at once. Steps now start at the collection time when it is no later than the finish, so each step's window is seconds wide instead of up to a minute, and busy hosts tie fewer unrelated "host and time" alerts to it. Exports without a usable collection time read as before. The rest of the export (plaintext `command` and `plaintext_command`, `agent_reported_time`, `platform`, `executor` and the extra agent fields) was already read correctly.
@@ -202,6 +213,7 @@ The first release. / 首个版本。
 - HTTP 数据源需要令牌：数据源自己的令牌（`token_secret`）或 API 令牌。之前向没有令牌的数据源推送数据的发送方，现在必须发送 API 令牌，除非该数据源设置了 `allow_anonymous = true`。没有用户也没有 API 令牌的服务器保持开放。
 - 搜索：`status` 与数字比较时表示 HTTP 状态码（`status>=400`，`| where` 中也一样）；否则表示事件自身的 `status` 列（`status=Failure`、`stats by status`）。
 
+[0.4.1]: https://github.com/jinxyo8/rust-soc/releases/tag/v0.4.1
 [0.4.0]: https://github.com/jinxyo8/rust-soc/releases/tag/v0.4.0
 [0.3.1]: https://github.com/jinxyo8/rust-soc/releases/tag/v0.3.1
 [0.3.0]: https://github.com/jinxyo8/rust-soc/releases/tag/v0.3.0
