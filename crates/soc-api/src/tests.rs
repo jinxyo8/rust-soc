@@ -385,7 +385,9 @@ async fn serves_search_page() {
         .and_then(|r| r.split('"').next())
         .unwrap();
     assert_eq!(key.len(), 32, "the key is a random uuid: {key}");
-    assert!(html.contains(&format!("Ask /{key} 提問")) && html.contains(&format!("Cases /{key} 案件")));
+    assert!(
+        html.contains(&format!("Ask /{key} 提問")) && html.contains(&format!("Cases /{key} 案件"))
+    );
     assert!(html.contains("id=\"langbtn\"") && html.contains("soc_lang"));
     assert!(!html.contains("__I18N_KEY__"));
     // No unkeyed label pair is left: every " / " followed by Chinese on the same line is keyed.
@@ -395,7 +397,10 @@ async fn serves_search_page() {
         while let Some(i) = rest.find(" / ") {
             let after = &rest[i + 3..];
             let near: String = after.chars().take(24).collect();
-            assert!(!near.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)), "unkeyed label: {line}");
+            assert!(
+                !near.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                "unkeyed label: {line}"
+            );
             rest = after;
         }
     }

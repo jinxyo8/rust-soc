@@ -211,7 +211,11 @@ fn mark_labels(src: &str, key: &str) -> String {
         let mut rest = line;
         while let Some(i) = rest.find(" / ") {
             let after = &rest[i + 3..];
-            let labelled = after.chars().take(24).take_while(|c| *c != '\n').any(is_cjk);
+            let labelled = after
+                .chars()
+                .take(24)
+                .take_while(|c| *c != '\n')
+                .any(is_cjk);
             out.push_str(&rest[..i]);
             if labelled {
                 out.push_str(" /");
