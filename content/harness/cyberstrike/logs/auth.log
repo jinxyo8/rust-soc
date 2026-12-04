@@ -1,0 +1,5 @@
+<86>1 2026-12-02T03:00:30Z web01 sudo - - - www-data : user NOT in sudoers ; TTY=unknown ; PWD=/var/www/portal ; USER=root ; COMMAND=list
+<85>1 2026-12-02T03:00:33Z web01 pkexec 4410 - - www-data: Error executing command as another user: Not authorized [USER=root] [TTY=unknown] [CWD=/var/www/portal] [COMMAND=/bin/sh]
+<78>1 2026-12-02T03:14:10Z web01 crontab 4802 - - (www-data) REPLACE (www-data)
+<38>1 2026-12-02T03:15:02Z web02 sshd 2201 - - Accepted publickey for deploy from 10.0.0.5 port 50122 ssh2: ED25519 SHA256:cccc
+<86>1 2026-12-02T03:15:40Z web02 sudo - - - deploy : TTY=pts/0 ; PWD=/home/deploy ; USER=root ; COMMAND=/usr/bin/find / -perm -4000 -type f

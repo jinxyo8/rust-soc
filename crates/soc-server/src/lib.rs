@@ -5,6 +5,7 @@ pub mod cloud;
 pub mod config;
 pub mod decoys;
 pub mod detections;
+pub mod harness;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;

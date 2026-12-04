@@ -397,7 +397,8 @@ pub struct Investigation {
     /// What the store holds about the events the findings cite.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cited_events: Vec<evidence::EventFacts>,
-    /// The run read live cloud data through a tool. Such data cannot be
+    /// The run sent a call to a cloud tool, and its answer (a result or an
+    /// error, both provider text) reached the model. Such data cannot be
     /// checked against the store, so the run's verdict never dismisses an
     /// alert nor escalates one on its own: it goes to an analyst.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -963,7 +964,10 @@ impl Investigator {
                             )),
                         },
                     };
-                    live_data |= call.sent.is_some() && call.result.is_ok();
+                    // A sent call's answer reaches the model whether it is a
+                    // result or an error: a tool that fails (`isError`) or a
+                    // provider's error page carries provider text too.
+                    live_data |= call.sent.is_some();
                     // Results and errors are the provider's data, which
                     // attackers can write into (resource names, tags).
                     let text = match &call.result {

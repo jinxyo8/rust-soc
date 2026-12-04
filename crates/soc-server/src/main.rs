@@ -2,7 +2,7 @@ use anyhow::Context;
 use soc_server::{Config, start};
 use tracing_subscriber::EnvFilter;
 
-const USAGE: &str = "usage:\n  soc-server [--config <path>]\n  soc-server create-admin <username> [--config <path>]\n  soc-server secret set <name> | list | delete <name> [--config <path>]\n  soc-server parser test <name> [file] [--config <path>]\n  soc-server sigma test <file>... [--config <path>]\n  soc-server mcp tools <server> [--config <path>]\n  soc-server mcp call <server> <tool> [<arguments as JSON>] [--config <path>]\n\n\
+const USAGE: &str = "usage:\n  soc-server [--config <path>]\n  soc-server create-admin <username> [--config <path>]\n  soc-server secret set <name> | list | delete <name> [--config <path>]\n  soc-server parser test <name> [file] [--config <path>]\n  soc-server sigma test <file>... [--config <path>]\n  soc-server mcp tools <server> [--config <path>]\n  soc-server mcp call <server> <tool> [<arguments as JSON>] [--config <path>]\n  soc-server harness caldera <event-logs.json> [--alerts <file>] [--skew <seconds>] [--tail <minutes>] [--min-severity <level>] [--json <file>] [--config <path>]\n\n\
 Starts rust-soc. Without --config, ./soc.toml is used if it exists, \
 otherwise built-in defaults (local store, API on 127.0.0.1:8080, no sources).\n\n\
 create-admin adds an admin account and exits. The password is read from \
@@ -17,6 +17,10 @@ mcp tools connects to an MCP server from [[mcp.servers]] and prints its \
 tools, their arguments and whether rust-soc would call them. mcp call \
 calls one of the server's listed `tools` and prints the result, to see \
 its shape before writing a source.\n\n\
+harness caldera scores a Caldera operation: it ties each step of the \
+operation's event logs (downloaded from Caldera) to the alerts in this \
+server's alert history, and prints which steps and ATT&CK techniques were \
+detected and how long the alerts took, as Markdown.\n\n\
 Run create-admin and secret while the server is stopped.";
 
 /// One-shot commands that edit stored state and exit.
@@ -29,6 +33,7 @@ enum Command {
     SigmaTest(Vec<String>),
     McpTools(String),
     McpCall(String, String, Option<String>),
+    HarnessCaldera(soc_server::harness::Args),
 }
 
 #[tokio::main]
@@ -127,6 +132,38 @@ async fn main() -> anyhow::Result<()> {
                     _ => anyhow::bail!("{usage}"),
                 });
             }
+            "harness" => {
+                anyhow::ensure!(
+                    args.next().as_deref() == Some("caldera"),
+                    "usage: harness caldera <event-logs.json> [options]"
+                );
+                let mut h = soc_server::harness::Args {
+                    event_logs: args
+                        .next()
+                        .context("harness caldera needs the operation's event logs")?
+                        .into(),
+                    ..Default::default()
+                };
+                while let Some(a) = args.next() {
+                    let mut value = || args.next().with_context(|| format!("{a} needs a value"));
+                    match a.as_str() {
+                        "--config" | "-c" => path = Some(value()?),
+                        "--alerts" => h.alerts = Some(value()?.into()),
+                        "--json" => h.json = Some(value()?.into()),
+                        "--skew" => {
+                            h.skew_secs = Some(value()?.parse().context("--skew is seconds")?)
+                        }
+                        "--tail" => {
+                            h.tail_mins = Some(value()?.parse().context("--tail is minutes")?)
+                        }
+                        "--min-severity" => {
+                            h.min_severity = Some(soc_server::harness::parse_severity(&value()?)?)
+                        }
+                        other => anyhow::bail!("unknown argument {other}\n\n{USAGE}"),
+                    }
+                }
+                command = Some(Command::HarnessCaldera(h));
+            }
             other => anyhow::bail!("unknown argument {other}\n\n{USAGE}"),
         }
     }
@@ -173,6 +210,10 @@ async fn main() -> anyhow::Result<()> {
         Some(Command::McpTools(name)) => return mcp_tools(&cfg, &name).await,
         Some(Command::McpCall(server, tool, json)) => {
             return mcp_call(&cfg, &server, &tool, json.as_deref()).await;
+        }
+        Some(Command::HarnessCaldera(h)) => {
+            print!("{}", soc_server::harness::caldera(&cfg, &h)?);
+            return Ok(());
         }
         None => {}
     }

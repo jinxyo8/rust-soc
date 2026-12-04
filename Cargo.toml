@@ -31,6 +31,7 @@ soc-investigate = { path = "crates/soc-investigate" }
 soc-respond = { path = "crates/soc-respond" }
 soc-script = { path = "crates/soc-script" }
 soc-mcp = { path = "crates/soc-mcp" }
+soc-harness = { path = "crates/soc-harness" }
 
 anyhow = "1"
 async-trait = "0.1"

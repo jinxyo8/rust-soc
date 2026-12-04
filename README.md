@@ -40,6 +40,7 @@ An open-source security operations platform written in Rust: a SIEM first, growi
 | `soc-auth` | Local accounts: Argon2id passwords, TOTP MFA, recovery codes, sessions, roles |
 | `soc-secrets` | `Secrets` trait; master key and encrypted secret store (XChaCha20-Poly1305) |
 | `soc-api` | REST API under `/api/v1` |
+| `soc-harness` | Scores detection against an adversary emulation run (MITRE Caldera event logs) |
 | `soc-server` | The server binary |
 
 ```
@@ -425,7 +426,21 @@ pageSize = 500
 
 **The source** calls the tool once per time window and page: `{from}` and `{to}` in `arguments` become RFC 3339 times (`{from_epoch}` and `{to_epoch}` seconds), `records` points at the array of records, `record` at the record within each item when it is nested (a string holding JSON, as CloudTrail's `CloudTrailEvent`, is taken as it is), `id` at what identifies a record (one pointer, or several whose values together are unique; without it, or when a value is missing, a hash of the record), and `next_token`/`next_token_arg` follow pages. Both ends of the time range must be in `arguments`. Each poll (`poll_interval_secs`, 300) reads from the last position minus `overlap_minutes` (15) up to now minus `lag_minutes` (5), in windows of `window_minutes` (60), and a window with more than `max_pages` (50) pages is halved. Records already stored are skipped, page by page once each page is in the WAL, so a failed page or a split window stores nothing twice; the position moves once a window is read in full. A result without the `records` array counts as an empty page only when it holds no arrays or objects, and a page token that is not a string is an error: either way the window is read again, so a renamed field cannot hide records. The CloudTrail server does not document the shape of its results; run `soc-server mcp tools aws`, then `soc-server mcp call aws lookup_events '{...}'` to see one result, before writing `records` and `record` for it.
 
-**AI investigators** see the `agent_tools` as `<server>.<tool>` with the description and arguments the server gives, and may call one in place of a query. `fixed_args` are set over what the model sends, the arguments must fit the tool's schema (no undeclared fields at any level), every `allow_args` argument must be present and match, and `agent_calls_per_hour` caps the calls. Descriptions and results are treated like log rows: shown as data (never in the system message), masked for external providers, scanned for text written to instruct an AI, and never citable. A run that read live cloud data neither closes nor escalates an alert by itself; its report goes to an analyst. The AI audit log shows each call's arguments as sent and its outcome. `soc-server mcp tools <server>` prints a server's tools and arguments and whether rust-soc would call each; `soc-server mcp call <server> <tool> '<JSON>'` calls one of its `tools` and prints the result. See ADR 0025.
+**AI investigators** see the `agent_tools` as `<server>.<tool>` with the description and arguments the server gives, and may call one in place of a query. `fixed_args` are set over what the model sends, the arguments must fit the tool's schema (no undeclared fields at any level), every `allow_args` argument must be present and match, and `agent_calls_per_hour` caps the calls. Descriptions and results are treated like log rows: shown as data (never in the system message), masked for external providers, scanned for text written to instruct an AI, and never citable. A run that called a cloud tool (data or an error came back) neither closes nor escalates an alert by itself; its report goes to an analyst. The AI audit log shows each call's arguments as sent and its outcome. `soc-server mcp tools <server>` prints a server's tools and arguments and whether rust-soc would call each; `soc-server mcp call <server> <tool> '<JSON>'` calls one of its `tools` and prints the result. See ADR 0025.
+
+### Measuring detection (Caldera)
+
+`soc-server harness caldera <event-logs.json>` scores a MITRE Caldera
+operation: it ties each command of the operation's event logs (downloaded
+from Caldera) to the alerts in this server's history, by command line, by
+host and time, or by time alone for logs that name no host, and prints
+which steps and ATT&CK techniques were detected and how long the alerts
+took, as Markdown (`--json` for the full scorecard). Run Caldera only in a
+lab. See `docs/caldera-lab.md` and ADR 0026.
+
+A replay of a CyberStrike-like intrusion in the same format
+(`content/harness/cyberstrike/`) runs in CI and keeps a scorecard,
+`REPORT.md`: 9 of 14 steps detected today, against one on 2026-12-03.
 
 ### Add-ons: Lua scripts
 
@@ -549,6 +564,7 @@ Security problems: see [SECURITY.md](SECURITY.md).
 | `soc-auth` | 本地账号：Argon2id 密码、TOTP 多因素登录、恢复码、会话、角色 |
 | `soc-secrets` | `Secrets` trait；主密钥与加密密钥存储（XChaCha20-Poly1305） |
 | `soc-api` | `/api/v1` 下的 REST API |
+| `soc-harness` | 以攻擊模擬演練（MITRE Caldera 事件紀錄）為偵測評分 |
 | `soc-server` | 服务端可执行程序 |
 
 ### 快速开始
@@ -748,7 +764,18 @@ Web shell、持久化和資料外洩都是以指令執行，網站和登入記�
 
 **來源** 依時間視窗與分頁呼叫工具：`arguments` 中的 `{from}`、`{to}` 會換成 RFC 3339 時間（`{from_epoch}`、`{to_epoch}` 為秒數），`records` 指向記錄陣列，`record` 指向每個項目中的記錄（若為巢狀；內含 JSON 的字串，例如 CloudTrail 的 `CloudTrailEvent`，會直接採用），`id` 指向可識別記錄的值（一個 pointer，或多個合起來唯一的 pointer；未設定或缺值時改用整筆記錄的雜湊），`next_token`／`next_token_arg` 用來翻頁。`arguments` 中必須有時間範圍的兩端。每次輪詢（`poll_interval_secs`，300）從上次位置減去 `overlap_minutes`（15）讀到現在減去 `lag_minutes`（5），以 `window_minutes`（60）為視窗；超過 `max_pages`（50）頁的視窗會對半切分。已儲存的記錄會被略過：每頁寫入 WAL 後即記錄，因此頁面失敗或視窗切分都不會重複儲存；整個視窗讀完後才移動位置。結果中沒有 `records` 陣列時，只有在其中沒有任何陣列或物件時才算空白頁，分頁權杖不是字串則視為錯誤：兩種情況都會重讀該視窗，因此改名的欄位無法藏住記錄。CloudTrail 伺服器未說明其結果的結構；為它撰寫 `records` 與 `record` 之前，請先執行 `soc-server mcp tools aws`，再以 `soc-server mcp call aws lookup_events '{...}'` 查看一筆結果。
 
-**AI 調查者** 以 `<伺服器>.<工具>` 的名稱看到 `agent_tools`，附上伺服器提供的說明與參數，可用它取代一次查詢。`fixed_args` 會覆蓋模型送出的值，參數必須符合工具的結構描述（任何一層都不得有未宣告的欄位），`allow_args` 列出的參數都必須存在且符合樣式，`agent_calls_per_hour` 限制呼叫次數。說明與結果與日誌資料列同等看待：以資料形式顯示（絕不放在系統訊息中）、對外部 AI 服務遮罩、掃描是否有試圖向 AI 下指令的文字，而且不能被引用。讀取過即時雲端資料的調查不會自行關閉或升級告警，其報告交由分析師處理。AI 稽核日誌記錄每次呼叫實際送出的參數與結果。`soc-server mcp tools <伺服器>` 會印出伺服器的工具與參數，以及 rust-soc 是否會呼叫每個工具；`soc-server mcp call <伺服器> <工具> '<JSON>'` 會呼叫其 `tools` 之一並印出結果。詳見 ADR 0025。
+**AI 調查者** 以 `<伺服器>.<工具>` 的名稱看到 `agent_tools`，附上伺服器提供的說明與參數，可用它取代一次查詢。`fixed_args` 會覆蓋模型送出的值，參數必須符合工具的結構描述（任何一層都不得有未宣告的欄位），`allow_args` 列出的參數都必須存在且符合樣式，`agent_calls_per_hour` 限制呼叫次數。說明與結果與日誌資料列同等看待：以資料形式顯示（絕不放在系統訊息中）、對外部 AI 服務遮罩、掃描是否有試圖向 AI 下指令的文字，而且不能被引用。呼叫過雲端工具的調查（無論回傳資料或錯誤）不會自行關閉或升級告警，其報告交由分析師處理。AI 稽核日誌記錄每次呼叫實際送出的參數與結果。`soc-server mcp tools <伺服器>` 會印出伺服器的工具與參數，以及 rust-soc 是否會呼叫每個工具；`soc-server mcp call <伺服器> <工具> '<JSON>'` 會呼叫其 `tools` 之一並印出結果。詳見 ADR 0025。
+
+### 衡量偵測能力（Caldera）
+
+`soc-server harness caldera <event-logs.json>` 為一次 MITRE Caldera 演練評分：
+把演練事件紀錄（從 Caldera 下載）中的每個指令，依指令列、主機與時間，或對
+沒有主機名稱的記錄僅依時間，對應到本伺服器告警歷史中的告警，並以 Markdown
+印出偵測到哪些步驟與 ATT&CK 技術、告警花了多久（`--json` 輸出完整評分表）。
+Caldera 只能在實驗環境執行。詳見 `docs/caldera-lab.md` 與 ADR 0026。
+
+同格式的 CyberStrike 類入侵重播（`content/harness/cyberstrike/`）在 CI 中執行，
+並保留評分表 `REPORT.md`：目前 14 個步驟偵測到 9 個，2026-12-03 時只有 1 個。
 
 ### 附加组件：Lua 脚本
 
