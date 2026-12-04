@@ -376,6 +376,9 @@ async fn serves_search_page() {
     let html = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
     let html = std::str::from_utf8(&html).unwrap();
     assert!(html.contains("Ask / 提問") && html.contains("Cases / 案件"));
+    // One language at a time: the page ships "English / 中文" labels and a button that switches between them.
+    // 一次只顯示一種語言：頁面內含「English / 中文」標籤與切換按鈕。
+    assert!(html.contains("id=\"langbtn\"") && html.contains("soc_lang"));
     // AGPL: the page links to this server's source.
     assert!(html.contains(&format!("href=\"{}\"", env!("CARGO_PKG_REPOSITORY"))));
     assert!(!html.contains("__SOURCE_URL__") && !html.contains("__VERSION__"));

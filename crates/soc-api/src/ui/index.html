@@ -648,13 +648,14 @@
       <span id="healthdot" class="dot"></span>
       <span id="healthtext">Health / 狀態</span>
     </button>
+    <button id="langbtn" type="button" class="pill-btn" title="Switch language / 切換語言" aria-label="Switch language / 切換語言">中文</button>
     <button id="themebtn" type="button" class="pill-btn" title="Switch theme / 切換主題" aria-label="Switch theme / 切換主題">Theme: Auto / 自動</button>
     <span id="who" hidden>
       <span id="whoname" class="muted"></span>
       <button id="chpwbtn" type="button" class="secondary xs" title="Change password / 修改密碼" aria-label="Change password / 修改密碼" hidden>PW / 改密</button>
       <button id="logout" type="button" class="secondary xs">Sign out / 登出</button>
     </span>
-    <a id="source" href="__SOURCE_URL__" target="_blank" rel="noopener" title="AGPL-3.0: the source of this server / 本服務的原始碼">Source / 原始碼 (v__VERSION__)</a>
+    <a id="source" href="__SOURCE_URL__" target="_blank" rel="noopener" title="AGPL-3.0: the source of this server / 本服務的原始碼">Source / 原始碼<span> (v__VERSION__)</span></a>
   </div>
 </header>
 
@@ -1058,6 +1059,101 @@ LIMIT 100</textarea>
 <div id="toasts" role="status" aria-live="polite"></div>
 
 <script>
+// ---- Language switch / 語言切換 ----
+// Labels are written "English / 中文". Only one language is shown at a time; the choice is kept in localStorage
+// (soc_lang) and defaults to the browser language. / 標籤以「English / 中文」撰寫；一次只顯示一種語言，選擇存於 localStorage（soc_lang），預設依瀏覽器語言。
+const I18N = (() => {
+  const CJK = /[⺀-鿿＀-￯　-〿]/;
+  const NOCJK_TAIL = /[^⺀-鿿＀-￯]*$/;
+  const SEP = " / ", DOT = " · ";
+  const cache = new Map();
+  // A " / " starts a Chinese part when Chinese follows it directly and Latin text precedes it. / 「 / 」後緊接中文且前面有英文時，才視為語言分隔。
+  const isStart = (s, pos, i) => {
+    const r = s.slice(i + 3, i + 24), m = r.search(CJK);
+    return m >= 0 && r.slice(0, m).indexOf(SEP) < 0 && /[A-Za-z]/.test(s.slice(pos, i));
+  };
+  // Split "EN / ZH" (pairs may be chained with " · ") into {en, zh}; null when the text is not bilingual. / 拆成 {en, zh}；非雙語文字回傳 null。
+  function split(s) {
+    if (s.indexOf(SEP) < 0 || !CJK.test(s)) return null;
+    if (cache.has(s)) return cache.get(s);
+    const cands = [];
+    for (let i = s.indexOf(SEP); i >= 0; i = s.indexOf(SEP, i + 1)) cands.push(i);
+    let pos = 0, en = "", zh = "", found = false;
+    for (;;) {
+      const b = cands.find((c) => c >= pos && isStart(s, pos, c));
+      if (b === undefined) { en += s.slice(pos); break; }
+      found = true;
+      en += s.slice(pos, b);
+      const z = b + 3;
+      let end = -1;
+      for (const c of cands) {
+        if (c <= z) continue;
+        const st = s.slice(z, c), k = st.lastIndexOf(DOT);
+        if (k >= 0 && CJK.test(st.slice(0, k)) && !CJK.test(st.slice(k + 3)) && isStart(s, z + k + 3, c)) { end = z + k; break; }
+      }
+      if (end >= 0) { zh += s.slice(z, end) + DOT; en += DOT; pos = end + DOT.length; continue; }
+      // Last pair. A value after "label: " or a trailing "(3)" is shared by both languages. / 最後一組：「標籤: 值」的值與尾端「(3)」兩種語言共用。
+      const rest = s.slice(z), ci = rest.search(/[:：]\s+[^⺀-鿿＀-￯]+$/);
+      const tail = rest.match(NOCJK_TAIL)[0];
+      if (ci > 0 && ci <= 14 && CJK.test(rest.slice(0, ci))) { const sh = rest.slice(ci + 1); en += ":" + sh; zh += rest.slice(0, ci + 1) + sh; }
+      else if (/^[\s(]*\d[\d\s)]*$/.test(tail) && CJK.test(rest.slice(0, rest.length - tail.length))) { en += tail; zh += rest; }
+      else zh += rest;
+      break;
+    }
+    const out = found ? { en, zh } : null;
+    cache.set(s, out);
+    return out;
+  }
+  let lang = "en";
+  try {
+    const saved = localStorage.getItem("soc_lang");
+    lang = saved === "zh" || saved === "en" ? saved : /^zh/i.test((navigator.languages && navigator.languages[0]) || navigator.language || "") ? "zh" : "en";
+  } catch (_) {}
+  const t = (s) => { if (typeof s !== "string") return s; const p = split(s); return p ? p[lang] : s; };
+  // Join bilingual parts: join(": ", "Verdict / 結論", label) -> "Verdict: X / 結論: Y". / 合併雙語片段。
+  function join(sep, ...parts) {
+    const ps = parts.map((x) => split(String(x)) || { en: String(x), zh: String(x) });
+    const en = ps.map((p) => p.en).join(sep), zh = ps.map((p) => p.zh).join(sep);
+    return en === zh ? en : en + SEP + zh;
+  }
+  return {
+    split, t, join,
+    get lang() { return lang; },
+    set lang(v) { lang = v; try { localStorage.setItem("soc_lang", v); } catch (_) {} },
+  };
+})();
+
+// Rewrite the page in place: text nodes and title / aria-label / placeholder attributes. The original bilingual text is
+// remembered so the language can be switched back and forth. Code, pre, textarea and .mono (log data) are never touched.
+// 就地改寫頁面文字與 title / aria-label / placeholder 屬性，並記住原始雙語文字；程式碼、pre、textarea 與 .mono（日誌資料）不會被改動。
+const i18nTexts = new WeakMap(), i18nAttrs = new WeakMap();
+const I18N_ATTR = ["title", "aria-label", "placeholder"];
+const I18N_SKIP = "script,style,textarea,pre,code,.mono,[data-raw]";
+function i18nText(n) {
+  const el = n.parentElement;
+  if (!el || el.closest(I18N_SKIP)) return;
+  const rec = i18nTexts.get(n), cur = n.nodeValue, orig = rec && cur === rec.shown ? rec.orig : cur, shown = I18N.t(orig);
+  if (shown !== cur) n.nodeValue = shown;
+  if (shown !== orig) i18nTexts.set(n, { orig, shown }); else i18nTexts.delete(n);
+}
+function i18nAttr(el, a) {
+  const v = el.getAttribute(a);
+  if (v === null) return;
+  const recs = i18nAttrs.get(el) || {}, rec = recs[a], orig = rec && v === rec.shown ? rec.orig : v, shown = I18N.t(orig);
+  if (shown !== v) el.setAttribute(a, shown);
+  if (shown !== orig) recs[a] = { orig, shown }; else delete recs[a];
+  i18nAttrs.set(el, recs);
+}
+function i18nApply(root) {
+  if (root.nodeType === 3) { i18nText(root); return; }
+  if (root.nodeType !== 1) return;
+  const els = [root, ...root.querySelectorAll("[title],[aria-label],[placeholder]")];
+  for (const el of els) for (const a of I18N_ATTR) if (el.hasAttribute(a)) i18nAttr(el, a);
+  const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  for (let n = w.nextNode(); n; n = w.nextNode()) i18nText(n);
+}
+function i18nTitle() { document.title = I18N.t(document.title); }
+
 const $ = (id) => document.getElementById(id);
 const show = (id, on) => { $(id).hidden = !on; };
 
@@ -1273,7 +1369,7 @@ async function copyText(text, label) {
 
 // ---- Theme / 主題 ----
 const THEMES = ["auto", "light", "dark"];
-const THEME_LABELS = { auto: "◐ Auto / 自動", light: "☀ Light / 淺色", dark: "☾ Dark / 深色" };
+const THEME_LABELS = { auto: "◐ Auto / ◐ 自動", light: "☀ Light / ☀ 淺色", dark: "☾ Dark / ☾ 深色" };
 // Storage can throw in locked-down browsers; the page must still work. / 受限瀏覽器中儲存可能拋出例外，頁面仍需正常運作。
 function loadPref(k, d) { try { return localStorage.getItem(k) || d; } catch (_) { return d; } }
 function savePref(k, v) { try { localStorage.setItem(k, v); } catch (_) {} }
@@ -1867,7 +1963,7 @@ function drawResultTable(out) {
 function render(out) {
   lastOut = out;
   drawResultTable(out);
-  $("status").textContent = `${out.rows.length} rows${out.truncated ? " (truncated / 已截斷)" : ""} · ${out.elapsed_ms} ms`;
+  $("status").textContent = `${out.rows.length} rows${out.truncated ? " (truncated)" : ""} · ${out.elapsed_ms} ms / ${out.rows.length} 列${out.truncated ? "（已截斷）" : ""} · ${out.elapsed_ms} ms`;
   drawChart(out);
 }
 
@@ -2336,7 +2432,7 @@ function renderEntityChip(entityStr, extraNote) {
     entityStr + (extraNote ? " · " + extraNote : ""),
     (e) => { if (e && e.stopPropagation) e.stopPropagation(); openEntityInDiscover(entityStr); },
     "chip",
-    `${kLabel}: ${val} — Search in Discover / 在日誌瀏覽中搜尋`
+    `Search ${kLabel}: ${val} in Discover / 在日誌瀏覽中搜尋 ${kLabel}: ${val}`
   );
   return b;
 }
@@ -2659,10 +2755,10 @@ function summarizeAlertAi(item) {
 function appendAiBadges(container, run, opts) {
   if (run.verdict && VERDICT_META[run.verdict]) {
     const vm = VERDICT_META[run.verdict];
-    h("span", { class: "tag " + vm.cls }, container, "Verdict / 結論: " + vm.label);
+    h("span", { class: "tag " + vm.cls }, container, I18N.join(": ", "Verdict / 結論", vm.label));
   }
   if (run.confidence && CONF_LABELS[run.confidence]) {
-    h("span", { class: "tag neutral" }, container, "Confidence / 信心: " + CONF_LABELS[run.confidence]);
+    h("span", { class: "tag neutral" }, container, I18N.join(": ", "Confidence / 信心", CONF_LABELS[run.confidence]));
   }
   const sp = SPEC_META[run.specialist || "main"] || SPEC_META.main;
   h("span", { class: "tag " + sp.cls }, container, sp.label);
@@ -2681,7 +2777,7 @@ function appendAiBadges(container, run, opts) {
   }
   if (run.citedEvents.length || (run.citedUids && run.citedUids.size)) {
     const cnt = Math.max(run.citedEvents.length, run.citedUids ? run.citedUids.size : 0);
-    h("span", { class: "tag ok" }, container, `${cnt} cited event(s) / 已引用事件`);
+    h("span", { class: "tag ok" }, container, `${cnt} cited event(s) / ${cnt} 筆已引用事件`);
   }
 }
 
@@ -2693,14 +2789,14 @@ function renderAiInvestigationCard(box, runs, opts) {
   const head = h("div", { class: "subcard-head" }, card);
   h("strong", {}, head, (opts && opts.title) || "AI Investigation / AI 調查結論");
   const metaRight = h("span", { class: "muted" }, head);
-  if (runs.length) metaRight.textContent = `${runs.length} run(s) / 次報告`;
+  if (runs.length) metaRight.textContent = `${runs.length} run(s) / ${runs.length} 次報告`;
 
   if (esc) {
     const escRow = h("div", { class: "badge-row" }, card);
     h("span", { class: "tag err" }, escRow, "Escalated / 已升級");
     if (esc.severity) escRow.append(sev(esc.severity));
     if (esc.case_id) {
-      const lk = btn("Case " + esc.case_id.slice(0, 8) + " / 查看案件", () => navigate("casesview", esc.case_id), "secondary xs");
+      const lk = btn(`Case ${esc.case_id.slice(0, 8)} / 查看案件 ${esc.case_id.slice(0, 8)}`, () => navigate("casesview", esc.case_id), "secondary xs");
       escRow.append(lk);
     }
     const delivParts = [];
@@ -2708,7 +2804,7 @@ function renderAiInvestigationCard(box, runs, opts) {
     for (const ch of esc.pending || []) delivParts.push("⏳ " + ch);
     for (const ch of esc.dropped || []) delivParts.push("✗ " + ch);
     if (delivParts.length) {
-      h("span", { class: "muted" }, escRow, "Notify / 通知: " + delivParts.join(", "));
+      h("span", { class: "muted" }, escRow, I18N.join(": ", "Notify / 通知", delivParts.join(", ")));
     }
     if (esc.at) {
       h("span", { class: "muted" }, escRow, (esc.by ? esc.by + " · " : "") + when(esc.at));
@@ -2730,10 +2826,10 @@ function renderAiInvestigationCard(box, runs, opts) {
     }
 
     if (r.escalateOutcome) {
-      h("div", { class: "muted", style: "margin-top:4px" }, sec, "Action / 執行結果: " + r.escalateOutcome);
+      h("div", { class: "muted", style: "margin-top:4px" }, sec, I18N.join(": ", "Action / 執行結果", r.escalateOutcome));
     }
     if (r.identityQuestion) {
-      h("div", { class: "muted", style: "margin-top:4px" }, sec, "Identity question / 身份調查問題: " + r.identityQuestion);
+      h("div", { class: "muted", style: "margin-top:4px" }, sec, I18N.join(": ", "Identity question / 身份調查問題", r.identityQuestion));
     }
     if (r.unsupportedDismissal && r.modelVerdict && VERDICT_META[r.modelVerdict]) {
       h("div", { class: "banner warn", style: "margin-top:6px" }, sec, `Model suggested ${VERDICT_META[r.modelVerdict].label}, but lacked cited supporting events — recorded as Unknown. / 模型原判為「${VERDICT_META[r.modelVerdict].label}」，但缺少已驗證引用事件，系統已維持「無法判斷」。`);
@@ -2801,7 +2897,7 @@ function renderAiInvestigationCard(box, runs, opts) {
         const qBox = h("div", { style: "margin-top:6px; padding-top:6px; border-top:1px solid var(--line)" }, det);
         const qHead = h("div", { class: "badge-row" }, qBox);
         h("span", { class: "tag neutral" }, qHead, (st.language || "sql").toUpperCase());
-        h("span", { class: "muted" }, qHead, `${st.rows ?? 0} rows / 筆` + (st.reason ? " · " + st.reason : ""));
+        h("span", { class: "muted" }, qHead, `${st.rows ?? 0} rows / ${st.rows ?? 0} 筆` + (st.reason ? " · " + st.reason : ""));
         if (st.error) h("div", { class: "err" }, qBox, st.error);
         h("pre", { class: "sql", style: "max-height:140px" }, qBox, st.query || st.sql || "");
         const openQ = st.sql || (st.language === "sql" ? st.query : "");
@@ -2859,9 +2955,9 @@ async function drawResponses(box, alertId) {
     const li = h("li", {}, ul);
     const meta = h("div", { class: "row", style: "margin:0 0 4px" }, li);
     meta.append(h("strong", {}, null, r.playbook), statusTag(RUN_STATUS[r.status] || r.status, r.status));
-    h("div", { class: "muted" }, li, (r.proposed_by === "auto" ? "proposed automatically / 自動提議" : "proposed by / 提議人 " + r.proposed_by) + (r.decided_by ? " · " + r.decided_by : ""));
+    h("div", { class: "muted" }, li, (r.proposed_by === "auto" ? "proposed automatically / 自動提議" : `proposed by ${r.proposed_by} / 提議人 ${r.proposed_by}`) + (r.decided_by ? " · " + r.decided_by : ""));
     const lines = r.results.length ? r.results.map((x) => (x.ok ? "✓ " : "✗ ") + x.step + ": " + x.detail) : r.plan.map((p) => "• " + p);
-    if (r.reason) lines.push("Reason / 原因: " + r.reason);
+    if (r.reason) lines.push(I18N.join(": ", "Reason / 原因", r.reason));
     h("div", { style: "white-space:pre-wrap; margin-top:4px" }, li, lines.join("\n"));
     if (r.status === "pending" && canWrite()) {
       const row = h("div", { class: "row" }, li);
@@ -3190,7 +3286,7 @@ async function showAlert(id) {
   const ruleLink = a.rule_id
     ? isHuntAlert(i)
       ? (() => {
-          const lk = h("a", {}, null, "View hunt / 查看獵捕任務 (" + a.rule_id.slice(5) + ")");
+          const lk = h("a", {}, null, `View hunt (${a.rule_id.slice(5)}) / 查看獵捕任務 (${a.rule_id.slice(5)})`);
           lk.onclick = () => navigate("huntingview", a.rule_id.slice(5));
           return lk;
         })()
@@ -3384,7 +3480,7 @@ function renderCaseTable() {
     const alCell = h("td", {}, tr);
     const alBadge = h("span", { class: "tag neutral", title: `${c.alerts.length} alerts across ${info.distinctRules} rule(s) / 共 ${c.alerts.length} 筆告警、${info.distinctRules} 條規則` }, alCell, `${c.alerts.length}`);
     if (info.distinctRules > 1 || c.alerts.length > 1) {
-      alCell.append(" ", h("span", { class: "muted" }, null, `(${info.distinctRules} rules / 規則)`));
+      alCell.append(" ", h("span", { class: "muted" }, null, `${info.distinctRules} rules / ${info.distinctRules} 條規則`));
     } else if (!c.alerts.length) {
       alBadge.textContent = "0";
     }
@@ -3434,11 +3530,11 @@ function eventText(e) {
   switch (e.event) {
     case "created": return "opened the case / 建立了案件";
     case "comment": return e.text;
-    case "status": return "status / 狀態: " + (STATUS_LABELS[e.from] || e.from) + " → " + (STATUS_LABELS[e.to] || e.to);
-    case "assigned": return "assigned to / 指派給: " + (e.to || "nobody / 無人");
-    case "edited": return "edited / 已編輯: " + e.fields.join(", ");
-    case "alerts_added": return "added alerts / 新增告警: " + e.ids.length;
-    case "alerts_removed": return "removed alerts / 移除告警: " + e.ids.length;
+    case "status": return I18N.join(": ", "status / 狀態", I18N.join(" → ", STATUS_LABELS[e.from] || e.from, STATUS_LABELS[e.to] || e.to));
+    case "assigned": return I18N.join(": ", "assigned to / 指派給", e.to || "nobody / 無人");
+    case "edited": return I18N.join(": ", "edited / 已編輯", e.fields.join(", "));
+    case "alerts_added": return I18N.join(": ", "added alerts / 新增告警", e.ids.length);
+    case "alerts_removed": return I18N.join(": ", "removed alerts / 移除告警", e.ids.length);
     default: return e.event;
   }
 }
@@ -3538,7 +3634,7 @@ async function showCase(id) {
   else if (info.autoJoined) h("span", { class: "tag accent" }, top, "Auto-joined / 自動歸併");
   if (info.aiEscalated) h("span", { class: "tag err" }, top, "AI escalated / AI 升級");
   if (info.autoRaised) h("span", { class: "tag warn" }, top, "Severity raised / 自動升等");
-  h("span", { class: "tag neutral" }, top, `${c.alerts.length} alert(s) / 告警 · ${info.distinctRules} rule(s) / 規則`);
+  h("span", { class: "tag neutral" }, top, `${c.alerts.length} alert(s) / ${c.alerts.length} 筆告警 · ${info.distinctRules} rule(s) / ${info.distinctRules} 條規則`);
 
   h("h3", {}, box, c.title);
   if (c.description) h("div", { style: "white-space:pre-wrap; margin-bottom:6px" }, box, c.description);
@@ -3546,7 +3642,7 @@ async function showCase(id) {
     ["Assignee / 負責人", c.assignee || "—"],
     ["Opened / 建立", c.created_by + " · " + when(c.created)],
     ["Updated / 更新", when(c.updated) + " (" + relTime(c.updated) + ")"],
-    ["Alert counts / 告警統計", `${c.alerts.length} alert(s) / 筆告警 · ${info.distinctRules} distinct rule(s) / 條規則`],
+    ["Alert counts / 告警統計", `${c.alerts.length} alert(s) / ${c.alerts.length} 筆告警 · ${info.distinctRules} distinct rule(s) / ${info.distinctRules} 條規則`],
   ]);
 
   if (info.isGrouped || info.entities.length) {
@@ -3618,7 +3714,7 @@ async function showCase(id) {
     link.onclick = () => { $("fstatus").value = ""; navigate("alertsview", a.id); };
     const matchedItem = alertItemById.get(a.id);
     const subTags = h("div", { class: "badge-row", style: "margin-top:2px" }, left);
-    h("span", { class: "muted" }, subTags, `${a.row_count} row(s) / 筆`);
+    h("span", { class: "muted" }, subTags, `${a.row_count} row(s) / ${a.row_count} 筆`);
     if (matchedItem) {
       if (isDecoyAlert(matchedItem)) h("span", { class: "tag decoy" }, subTags, "Decoy / 誘餌");
       if (isHuntAlert(matchedItem)) h("span", { class: "tag hunt" }, subTags, "Hunt lead / 獵捕線索");
@@ -3630,7 +3726,7 @@ async function showCase(id) {
     }
     const right = h("span", { style: "display:inline-flex; gap:4px; align-items:center; flex-shrink:0" }, li);
     right.append(sev(a.severity));
-    if (canWrite()) right.append(btn("×", () => changeCase(id, "/alerts", "POST", { remove: [a.id] }), "secondary xs", `Remove ${a.rule_name} / 移除告警`));
+    if (canWrite()) right.append(btn("×", () => changeCase(id, "/alerts", "POST", { remove: [a.id] }), "secondary xs", `Remove ${a.rule_name} / 移除告警 ${a.rule_name}`));
   }
   if (!c.alerts.length) h("li", { class: "muted" }, ul, "None / 暫無");
 
@@ -3711,7 +3807,7 @@ function renderHuntTable() {
     const n = (huntLeadsByRule.get(e.hunt.name) || []).length;
     return acc + (n || (e.last_run && e.last_run.lead ? 1 : 0));
   }, 0);
-  $("hstats").textContent = `${huntsCache.length} hunt(s) / 項任務 · ${schedCount} scheduled / 已排程 · ${totalLeads} lead(s) / 線索` + (reviewCount ? ` · ${reviewCount} need review / 待審閱` : "");
+  $("hstats").textContent = `${huntsCache.length} hunt(s) / ${huntsCache.length} 項任務 · ${schedCount} scheduled / ${schedCount} 已排程 · ${totalLeads} lead(s) / ${totalLeads} 線索` + (reviewCount ? ` · ${reviewCount} need review / ${reviewCount} 待審閱` : "");
   if ($("huntreviewcount")) {
     $("huntreviewcount").textContent = reviewCount;
     show("huntreviewcount", reviewCount > 0);
@@ -3730,7 +3826,7 @@ function renderHuntTable() {
     const schRow = h("div", { class: "badge-row", style: "margin-top:2px" }, nameCell);
     h("span", { class: "tag " + (hObj.every_hours > 0 ? "accent" : "neutral") }, schRow,
       hObj.every_hours > 0 ? `Every ${hObj.every_hours}h / 每 ${hObj.every_hours} 小時` : "On request / 僅手動");
-    h("span", { class: "muted" }, schRow, `${hObj.lookback_hours}h lookback / 回溯`);
+    h("span", { class: "muted" }, schRow, `${hObj.lookback_hours}h lookback / 回溯 ${hObj.lookback_hours}h`);
 
     h("td", {}, tr).append(sev(hObj.severity));
     h("td", { title: hObj.hypothesis, style: "white-space:normal; min-width:180px; max-width:340px" }, tr, hObj.hypothesis);
@@ -3755,7 +3851,7 @@ function renderHuntTable() {
     const leadCount = leads.length || (lr && lr.lead ? 1 : 0);
     if (leadCount) {
       const newestLeadId = leads[0] ? leads[0].alert.id : (lr ? lr.lead : null);
-      leadRow.append(btn(`${leadCount} lead(s) / 線索`, (e) => {
+      leadRow.append(btn(`${leadCount} lead(s) / ${leadCount} 條線索`, (e) => {
         e.stopPropagation();
         if (newestLeadId) { $("fstatus").value = ""; navigate("alertsview", newestLeadId); }
       }, "secondary xs", `Open latest lead for ${hObj.name} / 開啟 ${hObj.name} 最新線索`));
@@ -3907,7 +4003,7 @@ async function showHunt(name) {
 
   const pairs = [
     ["Schedule / 排程", hObj.every_hours > 0 ? `Every ${hObj.every_hours} hours / 每 ${hObj.every_hours} 小時` : "On request only / 僅手動執行"],
-    ["Lookback / 回溯視窗", `${hObj.lookback_hours} hours / 小時`],
+    ["Lookback / 回溯視窗", `${hObj.lookback_hours} hours / ${hObj.lookback_hours} 小時`],
     ["Last run / 上次執行", lr ? when(lr.at) + " (" + relTime(lr.at) + ")" : "Never run / 尚未執行"],
     ["Run by / 執行者", lr ? lr.by : "—"],
     ["Verdict / 結論", lr && lr.verdict && VERDICT_META[lr.verdict] ? VERDICT_META[lr.verdict].label : (lr ? "None / 無" : "—")],
@@ -3921,7 +4017,7 @@ async function showHunt(name) {
   kv(box, pairs);
 
   if (lr && lr.error) {
-    h("div", { class: "banner err" }, box, "Last run error / 上次執行錯誤: " + lr.error);
+    h("div", { class: "banner err" }, box, I18N.join(": ", "Last run error / 上次執行錯誤", lr.error));
   }
   if (lr && lr.review) {
     h("div", { class: "banner warn" }, box, "Flagged for human review / 已標記為需人工審閱");
@@ -4017,11 +4113,11 @@ function renderRulesTable() {
   const failCount = rulesCache.filter((r) => r.enabled && r.state.last_error).length;
   const decoyCount = rulesCache.filter(isDecoyRule).length;
   $("rstats").textContent =
-    `${rulesCache.length} rules / 條規則 · ${enabledCount} enabled / 已啟用` +
-    (decoyCount ? ` · ${decoyCount} decoy / 誘餌` : "") +
-    (failCount ? ` · ${failCount} failing / 錯誤` : "");
+    `${rulesCache.length} rules / ${rulesCache.length} 條規則 · ${enabledCount} enabled / ${enabledCount} 已啟用` +
+    (decoyCount ? ` · ${decoyCount} decoy / ${decoyCount} 誘餌` : "") +
+    (failCount ? ` · ${failCount} failing / ${failCount} 錯誤` : "");
 
-  const body = tableHead(t, ["On / 啟用", "Severity / 級別", "Name / 規則名稱", "Origin & Pack / 來源與規則包", "Interval / 週期", "Runs / Fires · 執行與觸發", "Last run / 上次執行"]);
+  const body = tableHead(t, ["On / 啟用", "Severity / 級別", "Name / 規則名稱", "Origin & Pack / 來源與規則包", "Interval / 週期", "Runs · Fires / 執行與觸發", "Last run / 上次執行"]);
   for (const r of items) {
     const tr = makePickRow(body, currentRuleId === r.id, () => showRule(r.id), { "data-id": r.id });
     const dotCell = h("td", {}, tr);
@@ -4054,7 +4150,7 @@ function renderRulesTable() {
 async function loadRules() {
   $("rerror").textContent = "";
   if (!rulesCache.length) {
-    const body = tableHead($("rulelist"), ["On / 啟用", "Severity / 級別", "Name / 規則名稱", "Origin & Pack / 來源與規則包", "Interval / 週期", "Runs / Fires · 執行與觸發", "Last run / 上次執行"]);
+    const body = tableHead($("rulelist"), ["On / 啟用", "Severity / 級別", "Name / 規則名稱", "Origin & Pack / 來源與規則包", "Interval / 週期", "Runs · Fires / 執行與觸發", "Last run / 上次執行"]);
     renderEmptyRow(body, 7, "Loading rules… / 載入規則中…");
   }
   try {
@@ -4163,18 +4259,18 @@ async function showRule(id) {
   }
   h("h3", {}, box, r.name);
   if (r.description) h("div", { class: "muted", style: "white-space:pre-wrap; margin-bottom:6px" }, box, r.description);
-  if (r.state.last_error) h("div", { class: "banner err" }, box, "Last error / 最近錯誤: " + r.state.last_error);
+  if (r.state.last_error) h("div", { class: "banner err" }, box, I18N.join(": ", "Last error / 最近錯誤", r.state.last_error));
 
   const sources = extractSqlSources(r.sql);
   const pairs = [
     ["Interval / 週期", r.interval_secs + "s"],
-    ["Threshold / 閾值", "> " + r.threshold + " row(s) / 筆"],
+    ["Threshold / 閾值", "> " + r.threshold + " row(s) / > " + r.threshold + " 筆"],
     ["Throttle / 抑制", r.throttle_secs + "s"],
     ["Channels / 通知管道", (r.channels || []).join(", ") || "—"],
     ["Sources / 日誌來源", sources.join(", ") || "—"],
     ["Origin / 來源", r.origin || "Custom / 自訂"],
-    ["Runs / 執行次數", `${r.state.runs} (fires / 觸發: ${r.state.fires}, suppressed / 抑制: ${r.state.suppressed})`],
-    ["Last run / 上次執行", r.state.last_run ? when(r.state.last_run) + ` (${r.state.last_row_count ?? 0} rows / 筆)` : "—"],
+    ["Runs / 執行次數", `${r.state.runs} (fires ${r.state.fires}, suppressed ${r.state.suppressed}) / ${r.state.runs}（觸發 ${r.state.fires}，抑制 ${r.state.suppressed}）`],
+    ["Last run / 上次執行", r.state.last_run ? when(r.state.last_run) + ` (${r.state.last_row_count ?? 0} rows / ${r.state.last_row_count ?? 0} 筆)` : "—"],
     ["Last fired / 上次觸發", r.state.last_fired ? when(r.state.last_fired) : "—"],
   ];
   kv(box, pairs);
@@ -4306,7 +4402,7 @@ function drawDashboard() {
   grid.replaceChildren();
   if (d && currentView === "dashview") setHash("dashview", d.id);
   $("dashdesc").textContent = d ? (d.description || "") : "";
-  $("dashupdated").textContent = d && d.updated ? `Updated / 更新: ${d.updated_by || "—"} · ${when(d.updated)}` : "";
+  $("dashupdated").textContent = d && d.updated ? I18N.join(": ", "Updated / 更新", `${d.updated_by || "—"} · ${when(d.updated)}`) : "";
   const editable = !!d && !d.builtin && canWrite();
   show("dashedit", editable);
   show("dashaddpanel", editable);
@@ -4333,12 +4429,12 @@ function drawDashboard() {
       $("sql").value = filled;
       texts.sql = filled;
       navigate("app");
-    }, "secondary xs", `Open ${p.title} in search / 在搜尋中開啟`));
+    }, "secondary xs", `Open ${p.title} in search / 在搜尋中開啟 ${p.title}`));
     if (editable) {
-      if (n > 0) acts.append(btn("←", () => movePanel(d, n, -1), "secondary xs", `Move ${p.title} left / 向左移動`));
-      if (n < d.panels.length - 1) acts.append(btn("→", () => movePanel(d, n, 1), "secondary xs", `Move ${p.title} right / 向右移動`));
-      acts.append(btn("✎", () => panelModal(d, n), "secondary xs", `Edit ${p.title} / 編輯面板`));
-      acts.append(btn("×", () => removePanel(d, n), "secondary xs", `Remove ${p.title} / 移除面板`));
+      if (n > 0) acts.append(btn("←", () => movePanel(d, n, -1), "secondary xs", `Move ${p.title} left / 向左移動 ${p.title}`));
+      if (n < d.panels.length - 1) acts.append(btn("→", () => movePanel(d, n, 1), "secondary xs", `Move ${p.title} right / 向右移動 ${p.title}`));
+      acts.append(btn("✎", () => panelModal(d, n), "secondary xs", `Edit ${p.title} / 編輯面板 ${p.title}`));
+      acts.append(btn("×", () => removePanel(d, n), "secondary xs", `Remove ${p.title} / 移除面板 ${p.title}`));
     }
     const body = h("div", { class: "pbody muted" }, card, "Loading… / 載入中…");
     body.title = p.sql;
@@ -4547,8 +4643,8 @@ $("todash").onclick = async () => {
           saved = await api("POST", "/dashboards", { name: newName.value.trim(), panels: [panel] });
         }
         close();
-        $("status").textContent = "Added to " + saved.name + " / 已加入";
-        toast("Added to " + saved.name + " / 已加入儀表板", "ok");
+        $("status").textContent = `Added to ${saved.name} / 已加入 ${saved.name}`;
+        toast(`Added to ${saved.name} / 已加入儀表板 ${saved.name}`, "ok");
       } catch (err) { msg.textContent = err.message; sub.disabled = false; }
     };
   });
@@ -4681,7 +4777,7 @@ async function toggleField(li, name) {
       row.append(btn("+", () => addFilter(name, String(v.value), false), "secondary xs", `Include ${name}: ${v.value}`));
       row.append(btn("−", () => addFilter(name, String(v.value), true), "secondary xs", `Exclude ${name}: ${v.value}`));
     }
-    h("div", { class: "muted", style: "margin-top:3px" }, box, "in " + r.present + " event(s) / 筆事件中出現");
+    h("div", { class: "muted", style: "margin-top:3px" }, box, "in " + r.present + " event(s) / 在 " + r.present + " 筆事件中出現");
   } catch (e) { box.textContent = e.message; }
 }
 
@@ -4762,7 +4858,7 @@ async function dsearch() {
   lastDiscSql = r.sql || "";
   lastDiscHist = r.histogram;
   show("dopensql", !!lastDiscSql);
-  $("dstatus").textContent = r.total + " event(s) / 筆事件 · " + r.hits.rows.length + " shown / 顯示 · " + r.elapsed_ms + " ms · interval / 間隔 " + r.interval;
+  $("dstatus").textContent = r.total + " event(s) / " + r.total + " 筆事件 · " + r.hits.rows.length + " shown / " + r.hits.rows.length + " 筆顯示 · " + r.elapsed_ms + " ms · interval " + r.interval + " / 間隔 " + r.interval;
   const hist = $("dhist"); hist.replaceChildren();
   const spec = chartSpec(r.histogram);
   if (spec) lineChart(hist, r.histogram, spec);
@@ -4886,8 +4982,8 @@ $("aitest").onclick = async () => {
   say("aimsg", "Testing... / 測試中…", true);
   try {
     const r = await api("POST", "/settings/ai/test");
-    if (r.ok) say("aimsg", "Connected in " + r.ms + " ms. Reply: " + r.reply + " / 連線成功，耗時 " + r.ms + " 毫秒。", true);
-    else say("aimsg", "Failed / 失敗: " + r.error);
+    if (r.ok) say("aimsg", "Connected in " + r.ms + " ms. Reply: " + r.reply + " / 連線成功，耗時 " + r.ms + " 毫秒，回覆：" + r.reply, true);
+    else say("aimsg", I18N.join(": ", "Failed / 失敗", r.error));
   } catch (err) { say("aimsg", err.message); }
 };
 $("aireset").onclick = () => {
@@ -4905,7 +5001,7 @@ async function loadSecrets() {
     const list = await api("GET", "/secrets");
     $("secretlist").replaceChildren(...(list.length ? list.map((x) => {
       const li = document.createElement("li");
-      const name = h("span", { class: "mono", style: "font-size:12px", title: "Updated / 更新於 " + when(x.updated) }, null, x.name);
+      const name = h("span", { class: "mono", style: "font-size:12px", title: I18N.join(" ", "Updated / 更新於", when(x.updated)) }, null, x.name);
       li.append(name, btn("Delete / 刪除", () => {
         confirmModal("Delete secret / 刪除金鑰", `Delete the secret ${x.name}? / 刪除金鑰 ${x.name}？`, async () => {
           try { await api("DELETE", "/secrets/" + encodeURIComponent(x.name)); say("secretmsg", "Deleted " + x.name + ". / 已刪除。", true); loadSecrets(); }
@@ -5005,7 +5101,7 @@ $("usernew").onclick = () => {
 };
 
 function userEditModal(u) {
-  openModal("Edit user / 編輯使用者: " + u.username, (body, close) => {
+  openModal(I18N.join(": ", "Edit user / 編輯使用者", u.username), (body, close) => {
     const form = h("form", {}, body);
     const l1 = h("label", { class: "f" }, form, "Display name / 顯示名稱");
     const dIn = h("input", { value: u.display_name || "" }, l1);
@@ -5041,7 +5137,7 @@ function userEditModal(u) {
 }
 
 function userPasswordModal(u) {
-  openModal("Set password / 設定密碼: " + u.username, (body, close) => {
+  openModal(I18N.join(": ", "Set password / 設定密碼", u.username), (body, close) => {
     const form = h("form", {}, body);
     const l = h("label", { class: "f" }, form, "New password (min 12 chars) / 新密碼（至少 12 字元）");
     const pIn = h("input", { type: "password", required: true, minlength: 12 }, l);
@@ -5152,6 +5248,22 @@ async function loadHealth() {
 }
 $("healthrefresh").onclick = loadHealth;
 
+// Language: show one language at a time, follow DOM changes, remember the choice. / 語言：一次只顯示一種，隨 DOM 變動更新並記住選擇。
+function applyLang() {
+  document.documentElement.lang = I18N.lang === "zh" ? "zh-Hant" : "en";
+  $("langbtn").textContent = I18N.lang === "zh" ? "EN" : "中文";
+  i18nApply(document.body);
+  i18nTitle();
+}
+$("langbtn").onclick = () => { I18N.lang = I18N.lang === "zh" ? "en" : "zh"; applyLang(); };
+new MutationObserver((muts) => {
+  for (const m of muts) {
+    if (m.type === "childList") m.addedNodes.forEach(i18nApply);
+    else if (m.type === "characterData") i18nText(m.target);
+    else if (m.type === "attributes") i18nAttr(m.target, m.attributeName);
+  }
+}).observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: I18N_ATTR });
+applyLang();
 applyTheme();
 start();
 </script>

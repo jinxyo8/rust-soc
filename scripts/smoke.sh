@@ -111,6 +111,7 @@ step "search page"
 # stops at the first match and curl cannot write the rest (exit 23).
 page=$(curl -sf "$URL/") || fail "the search page did not load"
 grep -q "Source / 原始碼" <<<"$page" || fail "the search page has no source link"
+grep -q 'id="langbtn"' <<<"$page" || fail "the search page has no language switch"
 echo "loads"
 
 printf '\nSMOKE TEST PASSED / 冒烟测试通过 (%s)\n' "$RUN"
