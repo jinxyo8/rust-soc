@@ -1360,6 +1360,40 @@ async fn without_tools_the_prompt_has_no_tool_section() {
 }
 
 #[tokio::test]
+async fn a_failed_tool_call_still_counts_as_live_data() {
+    let (engine, _dir) = engine().await;
+    // The tool failed (isError, or the provider's error text): what it said
+    // still reached the model, so a benign verdict cannot close the alert.
+    let model = Scripted::new(&[
+        r#"{"action": "tool", "tool": "gcp.list_log_entries", "arguments": {"filter": "fail"}}"#,
+        r#"{"action": "finish", "summary": "Nothing there.", "verdict": "benign", "confidence": "high", "findings": ["no entries"]}"#,
+    ]);
+    let inv = Investigator::new(model.clone(), Arc::new(NoAudit), Options::default())
+        .with_tools(Some(Arc::new(FakeTools::default())))
+        .investigate("AWS Root Account Used", &BRIEF.into(), &engine, None)
+        .await;
+    assert!(
+        model
+            .all_sent()
+            .contains("permission denied on projects/p1")
+    );
+    assert!(inv.live_data);
+    assert_eq!(inv.verdict, Verdict::Unknown);
+    assert_eq!(inv.model_verdict, Some(Verdict::Benign));
+
+    // A call refused before it was sent is not live data.
+    let model = Scripted::new(&[
+        r#"{"action": "tool", "tool": "gcp.nope", "arguments": {}}"#,
+        r#"{"action": "finish", "summary": "Nothing there.", "verdict": "benign", "confidence": "high", "findings": ["no entries"]}"#,
+    ]);
+    let inv = Investigator::new(model, Arc::new(NoAudit), Options::default())
+        .with_tools(Some(Arc::new(FakeTools::default())))
+        .investigate("AWS Root Account Used", &BRIEF.into(), &engine, None)
+        .await;
+    assert!(!inv.live_data);
+}
+
+#[tokio::test]
 async fn live_data_never_closes_an_alert_and_echoes_are_masked() {
     let (engine, _dir) = engine().await;
     let model = Scripted::new(&[
