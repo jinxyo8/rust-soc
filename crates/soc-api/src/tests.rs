@@ -375,7 +375,41 @@ async fn serves_search_page() {
     assert_eq!(resp.status(), StatusCode::OK);
     let html = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
     let html = std::str::from_utf8(&html).unwrap();
-    assert!(html.contains("Ask / 提問") && html.contains("Cases / 案件"));
+    // Labels are "English / 中文" pairs whose separator carries a per-response key; the page script switches
+    // language only on keyed text, so event data such as "wget http://x/y.sh / 正常" is never rewritten.
+    // 標籤為「English / 中文」成對，分隔符帶有每次回應不同的金鑰；頁面腳本只切換帶金鑰的文字，
+    // 因此「wget http://x/y.sh / 正常」這類事件資料不會被改寫。
+    let key = html
+        .split("const KEY = \"")
+        .nth(1)
+        .and_then(|r| r.split('"').next())
+        .unwrap();
+    assert_eq!(key.len(), 32, "the key is a random uuid: {key}");
+    assert!(
+        html.contains(&format!("Ask /{key} 提問")) && html.contains(&format!("Cases /{key} 案件"))
+    );
+    assert!(html.contains("id=\"langbtn\"") && html.contains("soc_lang"));
+    assert!(!html.contains("__I18N_KEY__"));
+    // No unkeyed label pair is left: every " / " followed by Chinese on the same line is keyed.
+    // 不會留下未加金鑰的標籤：同一行中其後接中文的「 / 」都已加金鑰。
+    for line in html.lines() {
+        let mut rest = line;
+        while let Some(i) = rest.find(" / ") {
+            let after = &rest[i + 3..];
+            let near: String = after.chars().take(24).collect();
+            assert!(
+                !near.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+                "unkeyed label: {line}"
+            );
+            rest = after;
+        }
+    }
+    // A second response uses another key, so a log value cannot forge the separator.
+    // 再次回應使用不同的金鑰，日誌內容因此無法偽造分隔符。
+    let req = Request::builder().uri("/").body(Body::empty()).unwrap();
+    let again = f.app.clone().oneshot(req).await.unwrap();
+    let again = to_bytes(again.into_body(), 1 << 20).await.unwrap();
+    assert!(!std::str::from_utf8(&again).unwrap().contains(key));
     // AGPL: the page links to this server's source.
     assert!(html.contains(&format!("href=\"{}\"", env!("CARGO_PKG_REPOSITORY"))));
     assert!(!html.contains("__SOURCE_URL__") && !html.contains("__VERSION__"));
