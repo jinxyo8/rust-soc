@@ -71,6 +71,8 @@ pub struct Replay<'a> {
     pub range: &'a str,
     pub title: &'a str,
     pub test: &'a str,
+    /// Rule exceptions, as a deployment would configure them.
+    pub exceptions: &'a [soc_sigma::exceptions::Exception],
 }
 
 /// Runs the replay and returns its scorecard as Markdown.
@@ -81,6 +83,7 @@ pub async fn build_report(r: &Replay<'_>) -> String {
         range,
         title,
         test,
+        exceptions,
     } = *r;
     let parsers = ParserRegistry::with_builtins();
     let mut events = Vec::new();
@@ -114,8 +117,15 @@ pub async fn build_report(r: &Replay<'_>) -> String {
     let files = BUNDLED_RULES
         .iter()
         .map(|(n, y)| (n.to_string(), y.to_string()));
-    let loaded = load_all(files, &Mappings::bundled());
+    let mut loaded = load_all(files, &Mappings::bundled());
     assert!(loaded.failed.is_empty(), "{:?}", loaded.failed);
+    let applied = soc_sigma::exceptions::apply(
+        &mut loaded,
+        exceptions,
+        &Mappings::bundled(),
+        chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+    );
+    assert!(applied.problems.is_empty(), "{:?}", applied.problems);
     let mut detections = Vec::new();
     // Single-event rules, as the scheduler runs those that alert.
     for r in loaded.standalone() {

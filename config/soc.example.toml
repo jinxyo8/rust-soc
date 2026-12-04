@@ -150,6 +150,19 @@ interval_secs = 300
 throttle_secs = 0
 enable_new = true        # new rules start enabled / 新规则默认启用
 
+# Exceptions: events left out of named rules without editing rule files.
+# `rules` by id, name or file name; `when` is a Sigma selection (fields with
+# modifiers). An exception on a correlation applies to that correlation only;
+# on a base rule, everywhere it is used. Past `expires` it stops applying and
+# shows under "failed" in /api/v1/health.
+# 例外：不修改規則檔，把事件排除在指定規則之外。`when` 為 Sigma 選擇式；
+# 到期（`expires`）後失效，並在 /api/v1/health 的 failed 中顯示。
+# [[detections.exceptions]]
+# rules = ["linux_daemon_shell_commands"]
+# reason = "Jenkins agents on the build hosts run varied shell commands"
+# expires = "2027-03-31"
+# when = { User = "jenkins", ComputerName = ["ci-01", "ci-02"] }
+
 # Decoys (honeytokens): any event naming one alerts at once, from any source.
 # 誘餌：任何提及誘餌的事件都會立即告警，不論來源。
 # [decoys]

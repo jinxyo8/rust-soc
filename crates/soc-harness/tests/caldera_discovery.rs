@@ -9,7 +9,8 @@
 
 mod common;
 
-use common::{Replay, check};
+use common::{Replay, build_report, check};
+use soc_sigma::exceptions::Exception;
 
 const DIR: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -27,6 +28,34 @@ async fn caldera_discovery_scorecard_matches_report() {
         range: "time >= TIMESTAMP '2026-12-03 00:00:00' AND time < TIMESTAMP '2026-12-04 00:00:00'",
         title: "Caldera Discovery replay: scorecard / Caldera 偵察重播評分",
         test: "caldera_discovery",
+        exceptions: &[],
     })
     .await;
+}
+
+/// The Jenkins build is the replay's one false positive. An exception for
+/// the CI account, as a deployment would write it, removes it and keeps
+/// every step detected.
+#[tokio::test]
+async fn a_ci_exception_removes_the_false_positive_and_keeps_the_detections() {
+    let ci = Exception {
+        rules: vec!["linux_daemon_shell_commands".into()],
+        reason: "Jenkins agents on the build hosts run varied shell commands".into(),
+        expires: None,
+        when: serde_yaml_ng::from_str("User: jenkins").unwrap(),
+    };
+    let report = build_report(&Replay {
+        dir: DIR,
+        logs: LOGS,
+        range: "time >= TIMESTAMP '2026-12-03 00:00:00' AND time < TIMESTAMP '2026-12-04 00:00:00'",
+        title: "with a CI exception",
+        test: "caldera_discovery",
+        exceptions: &[ci],
+    })
+    .await;
+    assert!(report.contains("| Detected / 已偵測 | **16** "), "{report}");
+    assert!(
+        report.contains("| Alerts tied to no step / 未對應任何步驟的告警 | 0 |"),
+        "{report}"
+    );
 }

@@ -53,7 +53,11 @@ The administrator, the monitoring agent, cron and Ansible raise nothing.
 **The Jenkins build raises two medium alerts** (two scheduler runs) from the
 background-process rule: a CI agent is exactly a process that runs many
 different shell commands. That false positive is kept on purpose; exclude
-CI hosts or accounts from that rule where you deploy it.
+CI hosts or accounts from that rule where you deploy it, with a rule
+exception (`[[detections.exceptions]]`, ADR 0027). The test
+`a_ci_exception_removes_the_false_positive_and_keeps_the_detections`
+checks that one exception for the `jenkins` account leaves 0 alerts tied to
+no step and 16 of 16 steps detected.
 
 Correlation rules are run the way the scheduler runs them, every five minutes
 over the events received since the last run, so an activity that keeps going
@@ -97,7 +101,8 @@ cron 工作、透過 SSH 的 Ansible 收集主機資訊，以及一次 Jenkins �
 
 管理員、監控代理、cron 與 Ansible 都不會觸發告警。**Jenkins 建置會觸發兩個 medium 告警**
 （排程器的兩次執行）：CI 代理正是會執行許多不同 shell 指令的程序。這個誤報刻意保留；部署時
-請把 CI 主機或帳號排除在這條規則之外。
+請以規則例外（`[[detections.exceptions]]`，ADR 0027）把 CI 主機或帳號排除在這條規則之外。
+測試確認：針對 `jenkins` 帳號的一條例外即可讓未對應步驟的告警降為 0，16 步仍全部偵測。
 
 關聯規則以排程器的方式執行：每五分鐘針對上次執行後收到的事件，因此持續進行的活動會在每次
 執行時告警（部署時以 `throttle_secs` 限制）。

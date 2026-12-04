@@ -21,5 +21,6 @@ soc-query.workspace = true
 soc-schema.workspace = true
 soc-sigma.workspace = true
 soc-store.workspace = true
+serde_yaml_ng = "0.10"
 tempfile.workspace = true
 tokio.workspace = true

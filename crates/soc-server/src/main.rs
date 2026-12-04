@@ -331,9 +331,22 @@ fn sigma_test(cfg: &Config, files: &[String]) -> anyhow::Result<()> {
     let bundled = soc_sigma::BUNDLED_RULES
         .iter()
         .map(|(n, t)| (format!("bundled/{n}"), t.to_string()));
-    let loaded = soc_sigma::load_all(bundled.chain(texts), &mappings);
+    let mut loaded = soc_sigma::load_all(bundled.chain(texts), &mappings);
+    let mut problems = Vec::new();
+    let reasons = soc_server::detections::apply_exceptions(
+        &mut loaded,
+        &cfg.detections,
+        &mappings,
+        &mut problems,
+    );
+    for (what, problem) in &problems {
+        eprintln!("# {what}: {problem}");
+    }
     for l in loaded.rules.iter().filter(|l| given.contains(&l.origin)) {
-        let m = soc_server::detections::managed_rule(l, &cfg.detections);
+        let mut m = soc_server::detections::managed_rule(l, &cfg.detections);
+        if let Some(r) = reasons.get(&l.origin) {
+            soc_server::detections::note_exceptions(&mut m, r);
+        }
         println!(
             "# {} ({})\n# id {}  severity {:?}  sources {}",
             l.origin,
