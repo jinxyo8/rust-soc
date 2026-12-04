@@ -47,7 +47,7 @@ pub mod settings;
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -187,14 +187,54 @@ fn ct_eq(a: &str, b: &str) -> bool {
 /// The search page, with a link to this server's source code: the AGPL asks
 /// that users of a network service can get its source. A modified build
 /// should set `repository` in the workspace `Cargo.toml` to its own source.
-static INDEX: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+fn index_source() -> String {
     include_str!("ui/index.html")
         .replace("__SOURCE_URL__", env!("CARGO_PKG_REPOSITORY"))
         .replace("__VERSION__", env!("CARGO_PKG_VERSION"))
-});
+}
+
+/// True for the Chinese half of an "English / 中文" label.
+/// 「English / 中文」標籤中的中文字元。
+fn is_cjk(c: char) -> bool {
+    matches!(c, '\u{2e80}'..='\u{9fff}' | '\u{3000}'..='\u{303f}' | '\u{ff00}'..='\u{ffef}')
+}
+
+/// Marks every UI label separator (" / " followed by Chinese on the same line)
+/// as " /<key> ". The page script switches language only on marked text, so
+/// event data that happens to contain "text / 中文" is never rewritten, and an
+/// attacker who controls log data cannot guess the per-response key.
+/// 把介面標籤的分隔符（同一行中其後接中文的「 / 」）改為「 /<key> 」。頁面腳本只切換已標記的文字，
+/// 因此含有「text / 中文」的事件資料不會被改寫，且控制日誌內容的攻擊者無法猜到每次回應不同的金鑰。
+fn mark_labels(src: &str, key: &str) -> String {
+    let mut out = String::with_capacity(src.len() + 4096);
+    for line in src.split_inclusive('\n') {
+        let mut rest = line;
+        while let Some(i) = rest.find(" / ") {
+            let after = &rest[i + 3..];
+            let labelled = after.chars().take(24).take_while(|c| *c != '\n').any(is_cjk);
+            out.push_str(&rest[..i]);
+            if labelled {
+                out.push_str(" /");
+                out.push_str(key);
+                out.push(' ');
+            } else {
+                out.push_str(" / ");
+            }
+            rest = after;
+        }
+        out.push_str(rest);
+    }
+    out.replace("__I18N_KEY__", key)
+}
+
+fn render_index() -> String {
+    mark_labels(&index_source(), &uuid::Uuid::new_v4().simple().to_string())
+}
 
 async fn index() -> impl IntoResponse {
-    Html(INDEX.as_str())
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    (headers, Html(render_index()))
 }
 
 async fn health(State(s): State<AppState>) -> Json<Value> {

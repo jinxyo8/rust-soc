@@ -1065,11 +1065,13 @@ LIMIT 100</textarea>
 const I18N = (() => {
   const CJK = /[⺀-鿿＀-￯　-〿]/;
   const NOCJK_TAIL = /[^⺀-鿿＀-￯]*$/;
-  const SEP = " / ", DOT = " · ";
+  // The server marks every UI label separator with this per-response random key, so only text the UI itself wrote is
+// translated; event data (which cannot know the key) is never rewritten. / 伺服器為每次回應的介面標籤分隔符加上隨機金鑰，因此只翻譯介面自己寫的文字，事件資料（無從得知金鑰）絕不會被改寫。
+  const KEY = "__I18N_KEY__", SEP = " /" + KEY + " ", DOT = " · ";
   const cache = new Map();
   // A " / " starts a Chinese part when Chinese follows it directly and Latin text precedes it. / 「 / 」後緊接中文且前面有英文時，才視為語言分隔。
   const isStart = (s, pos, i) => {
-    const r = s.slice(i + 3, i + 24), m = r.search(CJK);
+    const r = s.slice(i + SEP.length, i + SEP.length + 24), m = r.search(CJK);
     return m >= 0 && r.slice(0, m).indexOf(SEP) < 0 && /[A-Za-z]/.test(s.slice(pos, i));
   };
   // Split "EN / ZH" (pairs may be chained with " · ") into {en, zh}; null when the text is not bilingual. / 拆成 {en, zh}；非雙語文字回傳 null。
@@ -1084,7 +1086,7 @@ const I18N = (() => {
       if (b === undefined) { en += s.slice(pos); break; }
       found = true;
       en += s.slice(pos, b);
-      const z = b + 3;
+      const z = b + SEP.length;
       let end = -1;
       for (const c of cands) {
         if (c <= z) continue;
@@ -1124,8 +1126,8 @@ const I18N = (() => {
 })();
 
 // Rewrite the page in place: text nodes and title / aria-label / placeholder attributes. The original bilingual text is
-// remembered so the language can be switched back and forth. Code, pre, textarea and .mono (log data) are never touched.
-// 就地改寫頁面文字與 title / aria-label / placeholder 屬性，並記住原始雙語文字；程式碼、pre、textarea 與 .mono（日誌資料）不會被改動。
+// remembered so the language can be switched back and forth. Only text that carries the server's key is touched; log data never does.
+// 就地改寫頁面文字與 title / aria-label / placeholder 屬性，並記住原始雙語文字；只有帶有伺服器金鑰的文字會被改動，日誌資料不會。
 const i18nTexts = new WeakMap(), i18nAttrs = new WeakMap();
 const I18N_ATTR = ["title", "aria-label", "placeholder"];
 const I18N_SKIP = "script,style,textarea,pre,code,.mono,[data-raw]";
