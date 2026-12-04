@@ -76,6 +76,8 @@ Release builds: each [release](https://github.com/jinxyo8/rust-soc/releases) has
 
 ### Secrets
 
+**Retention.** `retention_days` under `[store]` sets how many days of events to keep. The local store defaults to 30 and removes older days every hour. On GreptimeDB it becomes the events table's TTL at start (`ALTER TABLE events SET 'ttl'`), so GreptimeDB drops older data itself. Without it, a GreptimeDB table keeps everything, so set it before taking in real data. Dead letters and cases are not covered.
+
 Passwords and keys (M365 client secret, SMTP password, webhook keys, AI key, GreptimeDB password, the API token) live in an encrypted store, not in config files. Config refers to them by name (`client_secret_env`, `password_env`, `secret_env`, `api_key_env`, `token_env`); a stored secret wins over an environment variable of the same name, so existing setups keep working.
 
 ```sh
@@ -608,6 +610,8 @@ open http://localhost:8080          # 登录后设置多因素登录
 - **脚本：** `SOC_API_TOKEN` 仍可作为 `Authorization: Bearer <令牌>` 使用，具有管理员角色。在没有任何用户且未设置令牌时 API 保持开放，因此请在对外提供服务前先创建管理员。
 
 ### 密钥
+
+**保留期。** `[store]` 下的 `retention_days` 設定事件保留天數。本地儲存預設 30 天，每小時刪除更舊的資料。在 GreptimeDB 上，啟動時會設為 events 表的 TTL（`ALTER TABLE events SET 'ttl'`），由 GreptimeDB 自行刪除舊資料。不設定時，GreptimeDB 的表會保留全部資料，因此接入真實資料前請先設定。死信與案件不在此範圍內。
 
 密码和密钥（M365 客户端密钥、SMTP 密码、Webhook 密钥、AI 密钥、GreptimeDB 密码、API 令牌）保存在加密存储中，而不是配置文件里。配置通过名称引用它们（`client_secret_env`、`password_env`、`secret_env`、`api_key_env`、`token_env`）；存储中的密钥优先于同名环境变量，因此现有配置仍可使用。
 

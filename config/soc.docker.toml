@@ -8,6 +8,7 @@ listen = "0.0.0.0:8080"
 [store]
 backend = "greptimedb"
 url = "http://greptimedb:4000"
+# retention_days = 30   # the events table's TTL; unset keeps everything / events 表的 TTL；不設定則全部保留
 
 [ai]
 base_url = "https://api.deepseek.com/v1"
