@@ -12,6 +12,7 @@ mod gcp;
 mod json;
 mod m365;
 mod network;
+mod siem;
 pub mod syslog;
 pub mod vrl;
 
@@ -29,6 +30,7 @@ pub use gcp::{GcpAuditParser, GcpCloudArmorParser};
 pub use json::JsonParser;
 pub use m365::M365AuditParser;
 pub use network::{AwsVpcFlowParser, NetfilterParser, ZeekParser};
+pub use siem::{EcsParser, WazuhAlertsParser};
 pub use syslog::SyslogParser;
 pub use vrl::{VrlCompileError, VrlParser};
 
@@ -248,6 +250,8 @@ impl ParserRegistry {
         r.register("gcp_audit", GcpAuditParser);
         r.register("gcp_cloud_armor", GcpCloudArmorParser);
         r.register("m365", M365AuditParser);
+        r.register("wazuh_alerts", WazuhAlertsParser);
+        r.register("ecs", EcsParser);
         // Bundled VRL content.
         for (name, st, src) in BUNDLED_VRL {
             match VrlParser::compile(name, src, Some(st)) {

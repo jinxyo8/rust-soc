@@ -95,9 +95,34 @@ sources:
       # `hostname` stays the audit field (the remote end in USER_* records).
       ComputerName: device_hostname
 
+  # Program starts from rust-soc's agent (auditd), from Wazuh's auditd
+  # decoder (parser "wazuh_alerts") and from ECS process events (Auditbeat,
+  # Elastic Agent; parser "ecs"). The parsers give all three the same Sigma
+  # names: Image, CommandLine, User, ProcessId, ParentProcessId,
+  # CurrentDirectory, LogonUser.
   - product: linux
     category: process_creation
-    source_types: [linux:auditd]
+    source_types: [linux:auditd, wazuh:audit, ecs:process]
+    delay: 5m
+    json: true
+    fields:
+      ComputerName: device_hostname
+
+  # Wazuh alerts and archives (parser "wazuh_alerts"). Wazuh's own field
+  # names: rule.level, rule.id, rule.groups, rule.mitre.id, agent.name,
+  # data.srcip, full_log, ...
+  - product: wazuh
+    service: alerts
+    source_types: [wazuh:alert, wazuh:audit, wazuh:archive]
+    delay: 5m
+    json: true
+    fields:
+      ComputerName: device_hostname
+
+  # Elastic Common Schema documents (parser "ecs"), with ECS field names:
+  # event.category, process.command_line, source.ip, ...
+  - product: ecs
+    source_types: [ecs, ecs:process]
     delay: 5m
     json: true
     fields:

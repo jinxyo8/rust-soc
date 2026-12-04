@@ -783,6 +783,11 @@ pub static BUNDLED_RULES: &[(&str, &str)] = &[
         "linux_network_scanner.yml",
         include_str!("../../../content/sigma/linux/linux_network_scanner.yml"),
     ),
+    // Other SIEM and HIDS products (content/sigma/siem).
+    (
+        "wazuh_high_level_alert.yml",
+        include_str!("../../../content/sigma/siem/wazuh_high_level_alert.yml"),
+    ),
     // Correlation rules (content/sigma/correlation).
     (
         "web_post_burst_one_page.yml",
