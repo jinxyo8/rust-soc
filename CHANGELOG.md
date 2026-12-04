@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 ## [Unreleased]
 
+### Fixed
+
+- **Caldera scorecard: steps start when the agent fetched the command.** Checked against a real Caldera 5.3.0 export (a Discovery operation on an arm64 lab host): `delegated_timestamp` is when the planner queued the command, and the agent only fetches it on its next beacon (`collected_timestamp`), up to a minute later, then runs it at once. Steps now start at the collection time when it is no later than the finish, so each step's window is seconds wide instead of up to a minute, and busy hosts tie fewer unrelated "host and time" alerts to it. Exports without a usable collection time read as before. The rest of the export (plaintext `command` and `plaintext_command`, `agent_reported_time`, `platform`, `executor` and the extra agent fields) was already read correctly.
+- **Caldera 評分表：步驟從代理取得指令時開始。** 已用真實的 Caldera 5.3.0 匯出（在 arm64 實驗主機上執行的 Discovery 演練）核對：`delegated_timestamp` 是規劃器排入指令的時間，代理要到下一次回連（`collected_timestamp`）才取得指令，最多晚一分鐘，取得後立即執行。現在只要收取時間不晚於完成時間，步驟就從收取時間開始，每個步驟的時間窗從最長一分鐘縮短為幾秒，繁忙主機上無關的「主機與時間」告警也較少被對應上。沒有可用收取時間的匯出照舊讀取。匯出的其餘內容（明文的 `command` 與 `plaintext_command`、`agent_reported_time`、`platform`、`executor` 以及代理的其他欄位）原本就能正確讀取。
+
 ## [0.4.0] - 2026-12-04
 
 The detection roadmap: Linux command collection (auditd) and a Linux attack rule pack, correlation rules, alerts grouped into cases, AI v1 with checked citations, two investigators and escalation, network and database logs, decoys, AI threat hunting, cloud data through MCP servers, and a MITRE Caldera harness that scores detection. / 偵測路線圖：Linux 指令收集（auditd）與 Linux 攻擊規則包、關聯規則、告警合併成案件、AI v1（核驗引用、兩位調查者、升級）、網路與資料庫記錄、誘餌、AI 威脅狩獵、透過 MCP 伺服器取得雲端資料，以及為偵測評分的 MITRE Caldera 評分工具。
