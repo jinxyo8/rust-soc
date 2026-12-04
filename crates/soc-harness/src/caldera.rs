@@ -269,7 +269,10 @@ mod tests {
         assert_eq!(op.name.as_deref(), Some("lab-discovery-1"));
         assert_eq!(op.adversary.as_deref(), Some("Discovery"));
         let s = &op.steps[0];
-        assert_eq!(s.command, "cut -d: -f1 /etc/passwd | grep -v '_' | grep -v '#'");
+        assert_eq!(
+            s.command,
+            "cut -d: -f1 /etc/passwd | grep -v '_' | grep -v '#'"
+        );
         assert_eq!(s.host.as_deref(), Some("lab01"));
         assert_eq!(s.user.as_deref(), Some("root"));
         assert_eq!(s.technique_id.as_deref(), Some("T1087.001"));
