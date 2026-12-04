@@ -39,7 +39,8 @@ pub struct Step {
     pub command: String,
     /// The process the agent started for the command.
     pub pid: Option<i64>,
-    /// When the agent was given the command.
+    /// When the agent fetched the command (Caldera's collection time), or
+    /// when it was queued for the agent when no usable fetch time is given.
     pub start: DateTime<Utc>,
     /// When it finished, or was collected when no finish time is given.
     pub end: DateTime<Utc>,
@@ -115,13 +116,21 @@ impl Operation {
 
 fn step(n: usize, e: &Value) -> Option<Step> {
     let time = |k: &str| e.get(k).and_then(Value::as_str).and_then(parse_time);
-    let start = time("delegated_timestamp")
-        .or_else(|| time("collected_timestamp"))
-        .or_else(|| time("finished_timestamp"))?;
-    let end = time("finished_timestamp")
-        .or_else(|| time("collected_timestamp"))
-        .unwrap_or(start)
-        .max(start);
+    let delegated = time("delegated_timestamp");
+    let collected = time("collected_timestamp");
+    let finished = time("finished_timestamp");
+    // Caldera sets `collected_timestamp` when the agent fetches the command
+    // on its next beacon, which can be a minute after the planner queued it
+    // (`delegated_timestamp`). The command runs between collection and
+    // finish, so that is the step's window when both are there. A collection
+    // time after the finish is not a fetch time (Caldera never writes one),
+    // so the window then starts at delegation as before.
+    let fetched = match (collected, finished) {
+        (Some(c), Some(f)) if c <= f => Some(c),
+        _ => None,
+    };
+    let start = fetched.or(delegated).or(collected).or(finished)?;
+    let end = finished.or(collected).unwrap_or(start).max(start);
     let agent = e.get("agent_metadata");
     let ability = e.get("ability_metadata");
     let attack = e.get("attack_metadata");
@@ -232,6 +241,52 @@ mod tests {
             op.span().unwrap().0,
             parse_time("2026-12-02T03:00:20Z").unwrap()
         );
+    }
+
+    /// An entry as Caldera 5.3.0 exports it (`POST /api/v2/operations/{id}/event-logs`),
+    /// from a lab run on 2026-12-04: the agent beaconed 38 s after the
+    /// planner queued the command and ran it at once.
+    #[test]
+    fn reads_a_real_caldera_5_3_export_and_starts_at_collection() {
+        let text = r#"[{"command": "cut -d: -f1 /etc/passwd | grep -v '_' | grep -v '#'",
+          "plaintext_command": "cut -d: -f1 /etc/passwd | grep -v '_' | grep -v '#'",
+          "delegated_timestamp": "2026-12-04T05:44:48Z",
+          "collected_timestamp": "2026-12-04T05:45:26Z",
+          "finished_timestamp": "2026-12-04T05:45:26Z",
+          "status": 0, "platform": "linux", "executor": "sh", "pid": 2392,
+          "agent_metadata": {"paw": "kltxjz", "group": "red", "architecture": "arm64",
+            "username": "root", "location": "/root/splunkd", "pid": 2381, "ppid": 1,
+            "privilege": "Elevated", "host": "lab01", "contact": "HTTP",
+            "created": "2026-12-04T05:44:01Z"},
+          "ability_metadata": {"ability_id": "c1cd6388-3ced-48c7-a511-0434c6ba8f48",
+            "ability_name": "Find local users", "ability_description": "Get a list of all local users"},
+          "operation_metadata": {"operation_name": "lab-discovery-1",
+            "operation_start": "2026-12-04T05:44:28Z", "operation_adversary": "Discovery"},
+          "attack_metadata": {"tactic": "discovery", "technique_name": "Account Discovery: Local Account",
+            "technique_id": "T1087.001"},
+          "agent_reported_time": "2026-12-04T05:45:26Z"}]"#;
+        let op = Operation::from_event_logs(text).unwrap();
+        assert_eq!(op.name.as_deref(), Some("lab-discovery-1"));
+        assert_eq!(op.adversary.as_deref(), Some("Discovery"));
+        let s = &op.steps[0];
+        assert_eq!(s.command, "cut -d: -f1 /etc/passwd | grep -v '_' | grep -v '#'");
+        assert_eq!(s.host.as_deref(), Some("lab01"));
+        assert_eq!(s.user.as_deref(), Some("root"));
+        assert_eq!(s.technique_id.as_deref(), Some("T1087.001"));
+        assert_eq!(s.start, parse_time("2026-12-04T05:45:26Z").unwrap());
+        assert_eq!(s.end, s.start);
+        assert!(s.ran());
+    }
+
+    #[test]
+    fn a_collection_time_after_the_finish_is_not_the_start() {
+        let text = r#"[{"command": "id",
+          "delegated_timestamp": "2026-12-02T03:00:01Z",
+          "collected_timestamp": "2026-12-02T03:00:22Z",
+          "finished_timestamp": "2026-12-02T03:00:21Z"}]"#;
+        let s = &Operation::from_event_logs(text).unwrap().steps[0];
+        assert_eq!(s.start, parse_time("2026-12-02T03:00:01Z").unwrap());
+        assert_eq!(s.end, parse_time("2026-12-02T03:00:21Z").unwrap());
     }
 
     #[test]
