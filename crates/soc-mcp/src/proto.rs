@@ -238,7 +238,10 @@ async fn negotiate(t: &mut Transport, stateless_first: bool) -> Result<Mode, Con
                 // error naming older versions.
                 initialize(t).await
             }
-            Err(e) => Err(e),
+            // Some older servers answer an unknown request with a body
+            // we cannot match (a JSON-RPC error without our id, or a
+            // page); try the older handshake before giving up.
+            Err(_) => initialize(t).await,
         }
     } else {
         match initialize(t).await {

@@ -251,6 +251,15 @@ async fn http_server(modern: bool) -> (String, Arc<StdMutex<Seen>>) {
                         )
                             .into_response();
                     }
+                    if method == "server/discover" {
+                        // Like some older servers: 200 with an error that
+                        // does not carry our id.
+                        return (
+                            [("content-type", "application/json")],
+                            r#"{"jsonrpc":"2.0","id":"server-error","error":{"code":-32600,"message":"Bad Request: no valid session"}}"#,
+                        )
+                            .into_response();
+                    }
                     if h("mcp-session-id").as_deref() != Some("sess-1") {
                         return (StatusCode::BAD_REQUEST, "Bad Request: no valid session")
                             .into_response();
