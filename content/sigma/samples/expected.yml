@@ -36,12 +36,13 @@ linux_service_account_crontab.yml: 2
 linux_web_user_ssh.yml: 1
 web_post_to_server_page.yml: 9
 web_large_post_reply.yml: 1
-linux_discovery_command.yml: 16
+linux_discovery_command.yml: 17
 linux_shell_from_daemon.yml: 20
-linux_cloud_metadata_credentials.yml: 2
-linux_credential_file_search.yml: 1
+linux_cloud_metadata_credentials.yml: 3
+linux_credential_file_search.yml: 2
 linux_k8s_service_account_token.yml: 2
-linux_network_scanner.yml: 1
+linux_network_scanner.yml: 2
+wazuh_high_level_alert.yml: 1
 # Correlation rules: groups (hosts) that meet the rule.
 # 關聯規則：符合規則的群組（主機）數。
 linux_command_burst.yml: 1

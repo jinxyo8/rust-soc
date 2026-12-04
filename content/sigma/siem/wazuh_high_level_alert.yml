@@ -1,0 +1,21 @@
+title: Wazuh Alert of Level 12 or Higher
+id: b76473e3-abae-50df-b612-8b3953741ec4
+status: experimental
+description: Wazuh raised an alert of level 12 or higher (Wazuh's "high importance" levels, such as a successful login after many failures, a rootkit check that failed, or a file integrity change on a critical file). rust-soc turns it into its own alert, so it joins cases, AI triage and escalation with the rest. Lower levels stay searchable without alerting.
+author: rust-soc
+date: 2026-12-04
+references:
+  - https://documentation.wazuh.com/current/user-manual/ruleset/rules/rules-classification.html
+logsource:
+  product: wazuh
+  service: alerts
+detection:
+  # The parser sets the severity from rule.level: 12-13 high, 14-15 critical.
+  high:
+    severity_id:
+      - 4
+      - 5
+  condition: high
+falsepositives:
+  - Whatever Wazuh's own rule raises falsely; tune the Wazuh rule, or add a rust-soc exception on rule.id
+level: high

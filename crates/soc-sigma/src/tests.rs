@@ -397,17 +397,24 @@ mod content_pack {
 
     #[test]
     fn every_file_in_content_is_bundled_and_translates() {
-        let mut files: Vec<String> = ["cloud", "linux", "correlation", "network", "database"]
-            .iter()
-            .flat_map(|d| {
-                std::fs::read_dir(format!(
-                    "{}/../../content/sigma/{d}",
-                    env!("CARGO_MANIFEST_DIR")
-                ))
-                .unwrap()
-                .map(|e| e.unwrap().file_name().into_string().unwrap())
-            })
-            .collect();
+        let mut files: Vec<String> = [
+            "cloud",
+            "linux",
+            "correlation",
+            "network",
+            "database",
+            "siem",
+        ]
+        .iter()
+        .flat_map(|d| {
+            std::fs::read_dir(format!(
+                "{}/../../content/sigma/{d}",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+        })
+        .collect();
         files.sort();
         let mut bundled: Vec<String> = BUNDLED_RULES.iter().map(|(n, _)| n.to_string()).collect();
         bundled.sort();
@@ -503,6 +510,8 @@ mod content_pack {
             ("netfilter", "netfilter.log"),
             ("pgaudit", "pgaudit.log"),
             ("mysql_audit", "mysql_audit.jsonl"),
+            ("wazuh_alerts", "wazuh_alerts.jsonl"),
+            ("ecs", "ecs.jsonl"),
         ] {
             let text = if parser == "auditd" {
                 shift_audit(&read(file))
@@ -831,11 +840,14 @@ mod content_pack {
         assert_eq!(hits(&engine, &all, "linux_network_scanner.yml").await, 0);
         assert_eq!(hits(&engine, &base, "linux_discovery_burst.yml").await, 1);
         assert_eq!(hits(&engine, &all, "linux_discovery_burst.yml").await, 0);
-        assert!(hits(&engine, &all, "linux_discovery_command.yml").await < 16);
+        assert!(
+            hits(&engine, &all, "linux_discovery_command.yml").await
+                < hits(&engine, &base, "linux_discovery_command.yml").await
+        );
         // Expired and broken exceptions change nothing.
         assert_eq!(
             hits(&engine, &all, "linux_credential_file_search.yml").await,
-            1
+            hits(&engine, &base, "linux_credential_file_search.yml").await
         );
         assert_eq!(hits(&engine, &all, "linux_pkexec_refused.yml").await, 1);
 

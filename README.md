@@ -99,6 +99,7 @@ Send logs:
 
 - **Syslog:** UDP port 5514 (RFC 5424 and RFC 3164).
 - **Vector** (Linux, Docker, Kubernetes): see `deploy/vector.toml`; it posts JSON lines to `/api/v1/ingest/vector`.
+- **Wazuh and ELK** already in place: a copy of Wazuh's `alerts.json` (parser `wazuh_alerts`) and of Logstash's events (parser `ecs`, ECS documents), without changing either; see `docs/wazuh-elk.md`.
 - **Any app:** `curl -X POST localhost:8080/api/v1/ingest/http_json --data-binary @events.jsonl`
 - **Cloud buckets** (CloudTrail, AWS WAF, GCP logs in Cloud Storage): an `object_store` source in the config, see `config/soc.example.toml`.
   - **New files within seconds:** set `notify = "sqs"` with `queue_url` (S3 event notifications sent to SQS directly, through SNS, or through EventBridge), or `notify = "pubsub"` with `subscription = "projects/<p>/subscriptions/<s>"` (Cloud Storage notifications). Credentials are the bucket's own (environment, instance role, IRSA, service account). The AWS role needs `sqs:ReceiveMessage` and `sqs:DeleteMessage` on the queue; the GCP account needs Pub/Sub Subscriber on the subscription. A message is deleted only after its file's events are stored, and a full listing still runs every `sweep_interval_secs` (default 3600) to catch anything the queue missed.
@@ -626,6 +627,7 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 - **Syslog：** UDP 5514 端口（RFC 5424 与 RFC 3164）。
 - **Vector**（Linux、Docker、Kubernetes）：见 `deploy/vector.toml`，以 JSON 行格式发送到 `/api/v1/ingest/vector`。
+- **既有的 Wazuh 與 ELK**：送一份 Wazuh `alerts.json`（解析器 `wazuh_alerts`）與 Logstash 事件（解析器 `ecs`，ECS 文件）的副本，兩者都不需修改；見 `docs/wazuh-elk.md`。
 - **任意应用：** `curl -X POST localhost:8080/api/v1/ingest/http_json --data-binary @events.jsonl`
 - **云存储桶**（CloudTrail、AWS WAF、导出到 Cloud Storage 的 GCP 日志）：在配置中添加 `object_store` 数据源，见 `config/soc.example.toml`。
   - **新文件秒级读取：** 设置 `notify = "sqs"` 和 `queue_url`（S3 事件通知直接发送到 SQS，或经由 SNS、EventBridge），或设置 `notify = "pubsub"` 和 `subscription = "projects/<p>/subscriptions/<s>"`（Cloud Storage 通知）。凭据与存储桶相同（环境变量、实例角色、IRSA、服务账号）。AWS 角色需要队列的 `sqs:ReceiveMessage` 和 `sqs:DeleteMessage` 权限；GCP 账号需要该订阅的 Pub/Sub Subscriber 角色。只有文件中的事件存储成功后才删除消息；同时仍每隔 `sweep_interval_secs`（默认 3600 秒）完整列举一次存储桶，以补上队列遗漏的文件。

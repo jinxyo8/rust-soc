@@ -11,6 +11,8 @@ pub mod class {
     pub const DNS_ACTIVITY: u32 = 4003;
     pub const API_ACTIVITY: u32 = 6003;
     pub const DATASTORE_ACTIVITY: u32 = 6005;
+    /// A finding from another detection product (a Wazuh alert).
+    pub const DETECTION_FINDING: u32 = 2004;
 }
 
 /// Common activity ids.
