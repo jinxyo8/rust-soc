@@ -33,6 +33,10 @@ pub struct GreptimeConfig {
     pub username: Option<String>,
     pub password: Option<String>,
     pub timeout: Duration,
+    /// Days of events to keep: set as the events table's `ttl` at start, so
+    /// GreptimeDB drops older data itself. `None` leaves the table's TTL as
+    /// it is (none, unless someone set one).
+    pub ttl_days: Option<u32>,
 }
 
 impl Default for GreptimeConfig {
@@ -43,6 +47,7 @@ impl Default for GreptimeConfig {
             username: None,
             password: None,
             timeout: Duration::from_secs(30),
+            ttl_days: None,
         }
     }
 }
@@ -233,16 +238,9 @@ fn epoch_to_rfc3339(n: i64, unit: &str) -> String {
         .unwrap_or_else(|| n.to_string())
 }
 
-#[async_trait]
-impl Store for GreptimeStore {
-    fn name(&self) -> &'static str {
-        "greptimedb"
-    }
-
-    /// Creates the database (when it is not `public`) and the events table.
-    /// An events table made by an older version gets the columns it lacks;
-    /// one that cannot be upgraded stops the start with what to do.
-    async fn init(&self) -> Result<()> {
+impl GreptimeStore {
+    /// The events table, created or brought up to date.
+    async fn init_table(&self) -> Result<()> {
         let db = &self.cfg.database;
         if !db
             .chars()
@@ -311,6 +309,39 @@ impl Store for GreptimeStore {
                 column_type(f)
             ))
             .await?;
+        }
+        Ok(())
+    }
+}
+
+/// Sets how long GreptimeDB keeps events (the events table's `ttl`).
+pub fn ttl_sql(days: u32) -> String {
+    format!("ALTER TABLE {EVENTS_TABLE} SET 'ttl' = '{days}d'")
+}
+
+#[async_trait]
+impl Store for GreptimeStore {
+    fn name(&self) -> &'static str {
+        "greptimedb"
+    }
+
+    /// Creates the database (when it is not `public`) and the events table.
+    /// An events table made by an older version gets the columns it lacks;
+    /// one that cannot be upgraded stops the start with what to do. With
+    /// `ttl_days`, sets the table's TTL so GreptimeDB drops older events.
+    async fn init(&self) -> Result<()> {
+        self.init_table().await?;
+        if let Some(days) = self.cfg.ttl_days {
+            if days == 0 {
+                return Err(StoreError::Schema(
+                    "retention_days must be at least 1".into(),
+                ));
+            }
+            tracing::info!(
+                days,
+                "events older than this are dropped by GreptimeDB (table ttl)"
+            );
+            self.sql(&ttl_sql(days)).await?;
         }
         Ok(())
     }
@@ -414,6 +445,11 @@ mod tests {
     }
 
     #[test]
+    fn ttl_is_set_in_days() {
+        assert_eq!(ttl_sql(30), "ALTER TABLE events SET 'ttl' = '30d'");
+    }
+
+    #[test]
     fn inserts_are_chunked_and_escaped() {
         let stmts = insert_statements(&sample(5), 2).unwrap();
         assert_eq!(stmts.len(), 3);
@@ -442,11 +478,17 @@ mod tests {
         let store = GreptimeStore::new(GreptimeConfig {
             url,
             database: db.clone(),
+            ttl_days: Some(30),
             ..Default::default()
         })
         .unwrap();
         store.health().await.unwrap();
         store.init().await.unwrap();
+        // The retention is on the table, and a second start keeps it.
+        store.init().await.unwrap();
+        let ddl = store.query("SHOW CREATE TABLE events", 10).await.unwrap();
+        let ddl = serde_json::to_string(&ddl.rows).unwrap().to_lowercase();
+        assert!(ddl.contains("ttl"), "{ddl}");
         store.write(sample(3)).await.unwrap();
         let r = store
             .query(

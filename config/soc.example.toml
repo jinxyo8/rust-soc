@@ -19,6 +19,10 @@ flush_interval_ms = 1000
 backend = "local"
 # url = "http://127.0.0.1:4000"
 # database = "public"   # created on first start if missing / 首次启动时若不存在会自动创建
+# Days of events to keep. Local: default 30. GreptimeDB: the events table's TTL,
+# set at start; unset means keep everything.
+# 事件保留天數。本地預設 30 天；GreptimeDB 為啟動時設定的 events 表 TTL，不設定則全部保留。
+# retention_days = 30
 
 [query]
 max_rows = 10000

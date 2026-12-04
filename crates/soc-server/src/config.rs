@@ -448,7 +448,9 @@ pub struct StoreConfig {
     pub username: Option<String>,
     /// Environment variable holding the GreptimeDB password.
     pub password_env: Option<String>,
-    /// Local backend: days of data to keep (default 30).
+    /// Days of events to keep. Local backend: default 30, enforced hourly.
+    /// GreptimeDB: set as the events table's `ttl` at start when given;
+    /// without it the table keeps everything.
     pub retention_days: Option<u32>,
 }
 

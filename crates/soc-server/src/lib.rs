@@ -63,6 +63,9 @@ fn build_store(cfg: &Config, secrets: &dyn Secrets) -> anyhow::Result<Arc<dyn St
                 g.database = d.clone();
             }
             g.username = cfg.store.username.clone();
+            // Only when set: a default here would start deleting old events
+            // on upgrade for anyone who keeps more than that.
+            g.ttl_days = cfg.store.retention_days;
             g.password = cfg
                 .store
                 .password_env
