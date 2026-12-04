@@ -301,6 +301,11 @@ pub struct DetectionsConfig {
     /// Whether rules seen for the first time start enabled.
     #[serde(default = "yes")]
     pub enable_new: bool,
+    /// Events left out of named rules (`[[detections.exceptions]]`), each
+    /// with a reason and an optional `expires` date; see
+    /// `soc_sigma::exceptions`.
+    #[serde(default)]
+    pub exceptions: Vec<soc_sigma::exceptions::Exception>,
 }
 
 impl Default for DetectionsConfig {
@@ -314,6 +319,7 @@ impl Default for DetectionsConfig {
             interval_secs: default_detection_interval(),
             throttle_secs: 0,
             enable_new: true,
+            exceptions: Vec::new(),
         }
     }
 }
@@ -491,6 +497,36 @@ mod tests {
         assert!(c.alerts.enabled);
         assert!(c.auth.require_mfa);
         assert!(!c.notify.is_empty());
+    }
+
+    #[test]
+    fn detection_exceptions_parse_from_toml() {
+        let c = Config::from_toml(
+            r#"
+[[detections.exceptions]]
+rules = ["linux_daemon_shell_commands"]
+reason = "Jenkins agents run varied shell commands"
+expires = "2027-03-31"
+when = { User = "jenkins", ComputerName = ["ci-01", "ci-02"] }
+
+[[detections.exceptions]]
+rules = ["linux_credential_file_search"]
+reason = "nightly key inventory"
+[detections.exceptions.when]
+"CommandLine|contains" = "/opt/inventory/"
+"#,
+        )
+        .unwrap();
+        let e = &c.detections.exceptions;
+        assert_eq!(e.len(), 2);
+        assert_eq!(e[0].expires.unwrap().to_string(), "2027-03-31");
+        assert_eq!(e[0].when.len(), 2);
+        assert_eq!(
+            e[1].when
+                .get("CommandLine|contains")
+                .and_then(|v| v.as_str()),
+            Some("/opt/inventory/")
+        );
     }
 
     #[test]

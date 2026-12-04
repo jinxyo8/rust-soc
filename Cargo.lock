@@ -4550,6 +4550,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "serde_yaml_ng",
  "soc-ingest",
  "soc-notify",
  "soc-query",

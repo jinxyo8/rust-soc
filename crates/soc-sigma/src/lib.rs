@@ -27,6 +27,7 @@
 //! something that silently does not match.
 
 pub mod correlation;
+pub mod exceptions;
 
 use std::collections::BTreeMap;
 

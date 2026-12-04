@@ -729,6 +729,142 @@ mod content_pack {
         assert_expected_hits(&QueryEngine::new(store, QueryLimits::default())).await;
     }
 
+    /// Hits of one rule (single) or groups of one correlation over the samples.
+    async fn hits(engine: &QueryEngine, all: &crate::Loaded, origin: &str) -> usize {
+        if let Some(c) = all.correlations.iter().find(|c| c.origin == origin) {
+            let lit = |t: chrono::DateTime<chrono::Utc>| {
+                format!("'{}'", t.format("%Y-%m-%dT%H:%M:%S%.3fZ"))
+            };
+            let now = chrono::Utc::now();
+            let sql = c
+                .translated
+                .detection_sql()
+                .replace("$window_start", &lit(now - chrono::Duration::days(2)))
+                .replace("$window_end", &lit(now + chrono::Duration::minutes(1)));
+            let out = engine.run(&sql).await.unwrap();
+            return correlation::evaluate(&c.translated.plan, &out.result.rows, None).len();
+        }
+        let r = all.rules.iter().find(|r| r.origin == origin).unwrap();
+        let sql = format!(
+            "SELECT uid FROM events WHERE time > now() - INTERVAL '7 days' AND {}",
+            r.translated.condition
+        );
+        engine.run(&sql).await.unwrap().result.rows.len()
+    }
+
+    #[tokio::test]
+    async fn exceptions_leave_out_events_per_rule_and_per_correlation() {
+        use crate::exceptions::{Exception, apply};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(LocalStore::new(dir.path().join("store")));
+        store.init().await.unwrap();
+        store
+            .write(soc_schema::to_record_batch(&sample_events()).unwrap())
+            .await
+            .unwrap();
+        let engine = QueryEngine::new(store, QueryLimits::default());
+        let ex = |rules: &[&str], reason: &str, expires: Option<&str>, when: &str| Exception {
+            rules: rules.iter().map(|s| s.to_string()).collect(),
+            reason: reason.into(),
+            expires: expires.map(|d| d.parse().unwrap()),
+            when: serde_yaml_ng::from_str(when).unwrap(),
+        };
+        let exceptions = vec![
+            // 0: a correlation, by file name: its group on app01 goes away,
+            // the base rule keeps every hit.
+            ex(
+                &["linux_daemon_shell_commands"],
+                "app01 runs the CI agent",
+                None,
+                "ComputerName: app01",
+            ),
+            // 1: a single rule, by id, with a modifier.
+            ex(
+                &["89cc78d7-0dfd-5be9-87f5-f7daf45a854f"],
+                "the weekly inventory scan",
+                Some("2099-01-01"),
+                "CommandLine|contains: '10.0.0.0/24'",
+            ),
+            // 2: a base rule, by name: correlations built on it follow.
+            ex(
+                &["linux_discovery_command"],
+                "root is an automation account here",
+                None,
+                "User: root",
+            ),
+            // 3: expired: skipped and reported.
+            ex(
+                &["linux_credential_file_search"],
+                "old backup job",
+                Some("2020-01-01"),
+                "User: root",
+            ),
+            // 4: names nothing.
+            ex(&["no_such_rule"], "typo", None, "User: root"),
+            // 5: no reason.
+            ex(&["linux_pkexec_refused"], " ", None, "User: root"),
+        ];
+        let base = load_all(
+            BUNDLED_RULES
+                .iter()
+                .map(|(n, y)| (n.to_string(), y.to_string())),
+            &Mappings::bundled(),
+        );
+        let mut all = load_all(
+            BUNDLED_RULES
+                .iter()
+                .map(|(n, y)| (n.to_string(), y.to_string())),
+            &Mappings::bundled(),
+        );
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+        let applied = apply(&mut all, &exceptions, &Mappings::bundled(), today);
+
+        let count = |a: usize, b: usize| (a, b);
+        assert_eq!(
+            count(
+                hits(&engine, &base, "linux_daemon_shell_commands.yml").await,
+                hits(&engine, &all, "linux_daemon_shell_commands.yml").await
+            ),
+            (1, 0)
+        );
+        assert_eq!(hits(&engine, &all, "linux_shell_from_daemon.yml").await, 20);
+        assert_eq!(hits(&engine, &all, "linux_network_scanner.yml").await, 0);
+        assert_eq!(hits(&engine, &base, "linux_discovery_burst.yml").await, 1);
+        assert_eq!(hits(&engine, &all, "linux_discovery_burst.yml").await, 0);
+        assert!(hits(&engine, &all, "linux_discovery_command.yml").await < 16);
+        // Expired and broken exceptions change nothing.
+        assert_eq!(
+            hits(&engine, &all, "linux_credential_file_search.yml").await,
+            1
+        );
+        assert_eq!(hits(&engine, &all, "linux_pkexec_refused.yml").await, 1);
+
+        let problems: Vec<usize> = applied.problems.iter().map(|p| p.0).collect();
+        assert_eq!(problems, [3, 4, 5], "{:?}", applied.problems);
+        assert!(applied.problems[0].1.contains("expired"));
+        assert!(applied.problems[1].1.contains("names no loaded rule"));
+        assert!(applied.problems[2].1.contains("reason"));
+        let changed: Vec<(usize, &str)> = applied
+            .changed
+            .iter()
+            .map(|(i, o)| (*i, o.as_str()))
+            .collect();
+        assert!(changed.contains(&(0, "linux_daemon_shell_commands.yml")));
+        assert!(changed.contains(&(1, "linux_network_scanner.yml")));
+        assert!(changed.contains(&(2, "linux_discovery_command.yml")));
+        // Other rules are untouched.
+        for (b, a) in base.rules.iter().zip(&all.rules) {
+            if !changed.iter().any(|(_, o)| *o == b.origin) {
+                assert_eq!(b.translated, a.translated, "{}", b.origin);
+            }
+        }
+        let reasons = crate::exceptions::reasons(&exceptions, &applied);
+        assert_eq!(
+            reasons["linux_network_scanner.yml"],
+            ["the weekly inventory scan (until 2099-01-01)"]
+        );
+    }
+
     /// The VPC flow scan rule needs correlation support, which this engine
     /// does not have yet: its files must stay valid, and the base rule must
     /// match the rejected flows of the sample.

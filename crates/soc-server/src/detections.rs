@@ -71,12 +71,13 @@ pub type Skipped = (String, String);
 /// an error message per file that could not be used.
 pub fn load(cfg: &DetectionsConfig) -> anyhow::Result<(Vec<ManagedRule>, Vec<Skipped>)> {
     let mappings = mappings(cfg)?;
-    let loaded = soc_sigma::load_all(rule_files(cfg)?, &mappings);
+    let mut loaded = soc_sigma::load_all(rule_files(cfg)?, &mappings);
     let mut failed: Vec<Skipped> = loaded
         .failed
         .iter()
         .map(|(o, e)| (o.clone(), e.to_string()))
         .collect();
+    let reasons = apply_exceptions(&mut loaded, cfg, &mappings, &mut failed);
     let mut seen = HashSet::new();
     let mut rules = Vec::new();
     let all = loaded
@@ -89,7 +90,10 @@ pub fn load(cfg: &DetectionsConfig) -> anyhow::Result<(Vec<ManagedRule>, Vec<Ski
                 .iter()
                 .map(|c| (c.origin.clone(), managed_correlation(c, cfg))),
         );
-    for (origin, m) in all {
+    for (origin, mut m) in all {
+        if let Some(r) = reasons.get(&origin) {
+            note_exceptions(&mut m, r);
+        }
         if !seen.insert(m.id.clone()) {
             failed.push((origin, format!("another rule already has id {}", m.id)));
             continue;
@@ -97,6 +101,49 @@ pub fn load(cfg: &DetectionsConfig) -> anyhow::Result<(Vec<ManagedRule>, Vec<Ski
         rules.push(m);
     }
     Ok((rules, failed))
+}
+
+/// Applies `[[detections.exceptions]]` to loaded rules. Problems (an expired
+/// exception, a rule name that matches nothing, a bad selection) are added
+/// to `failed` so they show in the health endpoint. Returns each changed
+/// rule's exception reasons, by origin.
+pub fn apply_exceptions(
+    loaded: &mut soc_sigma::Loaded,
+    cfg: &DetectionsConfig,
+    mappings: &Mappings,
+    failed: &mut Vec<Skipped>,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    if cfg.exceptions.is_empty() {
+        return Default::default();
+    }
+    let applied = soc_sigma::exceptions::apply(
+        loaded,
+        &cfg.exceptions,
+        mappings,
+        chrono::Utc::now().date_naive(),
+    );
+    for (i, problem) in &applied.problems {
+        failed.push((
+            format!(
+                "exception {} ({})",
+                i + 1,
+                cfg.exceptions[*i].rules.join(", ")
+            ),
+            problem.clone(),
+        ));
+    }
+    soc_sigma::exceptions::reasons(&cfg.exceptions, &applied)
+}
+
+/// Says on the rule which events its exceptions leave out, and why.
+pub fn note_exceptions(m: &mut ManagedRule, reasons: &[String]) {
+    let mut d = m.description.take().unwrap_or_default();
+    if !d.is_empty() {
+        d.push_str("\n\n");
+    }
+    d.push_str("Exceptions (events left out) / 例外（排除的事件）: ");
+    d.push_str(&reasons.join("; "));
+    m.description = Some(d);
 }
 
 /// One translated correlation rule as an alert rule.
@@ -224,6 +271,40 @@ mod tests {
         assert_eq!(rules.iter().filter(|r| r.correlation.is_some()).count(), 7);
         assert!(rules.iter().all(|r| r.origin.starts_with("sigma:bundled/")));
         assert!(rules.iter().all(|r| r.sql.contains("$window_start")));
+    }
+
+    #[test]
+    fn exceptions_change_the_rule_and_say_so_and_problems_are_reported() {
+        let cfg: DetectionsConfig = toml::from_str(
+            r#"
+[[exceptions]]
+rules = ["linux_daemon_shell_commands"]
+reason = "CI agents"
+when = { User = "jenkins" }
+
+[[exceptions]]
+rules = ["linux_network_scanner"]
+reason = "old scan job"
+expires = "2020-01-01"
+when = { User = "scanner" }
+"#,
+        )
+        .unwrap();
+        let (rules, failed) = load(&cfg).unwrap();
+        let ci = rules
+            .iter()
+            .find(|r| r.origin.ends_with("/linux_daemon_shell_commands.yml"))
+            .unwrap();
+        assert!(ci.sql.contains("AND NOT ("), "{}", ci.sql);
+        assert!(ci.description.as_deref().unwrap().contains("CI agents"));
+        let scan = rules
+            .iter()
+            .find(|r| r.origin.ends_with("/linux_network_scanner.yml"))
+            .unwrap();
+        assert!(!scan.sql.contains("AND NOT ("));
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(failed[0].0.starts_with("exception 2"));
+        assert!(failed[0].1.contains("expired"));
     }
 
     #[test]
