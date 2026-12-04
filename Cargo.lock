@@ -4557,6 +4557,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "soc-mcp",
  "soc-schema",
  "soc-secrets",
@@ -4598,6 +4599,7 @@ name = "soc-mcp"
 version = "0.3.1"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "regex",
  "reqwest",
  "serde",

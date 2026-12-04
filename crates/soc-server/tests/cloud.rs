@@ -13,6 +13,7 @@ const FAKE: &str = r#"
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
   case "$line" in
+    *'"method":"server/discover"'*) printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id" ;;
     *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{}}}\n' "$id" ;;
     *'"method":"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"list_log_entries","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]}}\n' "$id" ;;
     *'"method":"tools/call"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"{\\"entries\\":[{\\"insertId\\":\\"i1\\",\\"timestamp\\":\\"%s\\",\\"logName\\":\\"projects/p1/logs/cloudaudit.googleapis.com%%2Factivity\\",\\"resource\\":{\\"labels\\":{\\"project_id\\":\\"p1\\"}},\\"protoPayload\\":{\\"serviceName\\":\\"iam.googleapis.com\\",\\"methodName\\":\\"google.iam.admin.v1.CreateServiceAccountKey\\",\\"authenticationInfo\\":{\\"principalEmail\\":\\"ops@example.com\\"}}}]}"}]}}\n' "$id" "$TS" ;;

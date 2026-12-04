@@ -5,6 +5,7 @@
 //! model copies placeholders into its SQL, and [`Masks::unmask`] puts the
 //! real values back before the SQL is checked and shown.
 
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -33,6 +34,14 @@ static PATTERNS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
 #[derive(Debug, Default, Clone)]
 pub struct Masks {
     pairs: Vec<(String, String)>,
+    /// Value to its index in `pairs`, and placeholders made per kind: a
+    /// result with many distinct values costs one lookup each.
+    index: HashMap<String, usize>,
+    counts: HashMap<&'static str, usize>,
+}
+
+fn word_char(c: Option<char>) -> bool {
+    c.is_some_and(|c| c.is_alphanumeric() || c == '_')
 }
 
 impl Masks {
@@ -79,8 +88,43 @@ impl Masks {
         out
     }
 
+    /// [`unmask`](Self::unmask) of whole placeholders only: `IP_1` is put
+    /// back, `xIP_1` or `IP_1_b` are left as they are. Also returns the
+    /// values put back.
+    pub fn unmask_whole(&self, text: &str) -> (String, Vec<String>) {
+        let mut pairs = self.pairs.clone();
+        pairs.sort_by_key(|(p, _)| std::cmp::Reverse(p.len()));
+        let mut out = text.to_string();
+        let mut restored = Vec::new();
+        for (placeholder, value) in &pairs {
+            let mut next = String::with_capacity(out.len());
+            let mut rest = out.as_str();
+            while let Some(i) = rest.find(placeholder.as_str()) {
+                let before = &rest[..i];
+                let after = &rest[i + placeholder.len()..];
+                next.push_str(before);
+                if word_char(next.chars().next_back()) || word_char(after.chars().next()) {
+                    next.push_str(placeholder);
+                } else {
+                    next.push_str(value);
+                    if !restored.contains(value) {
+                        restored.push(value.clone());
+                    }
+                }
+                rest = after;
+            }
+            next.push_str(rest);
+            out = next;
+        }
+        (out, restored)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.pairs.is_empty()
+    }
+
+    fn placeholder_of(&self, value: &str) -> Option<&str> {
+        self.index.get(value).map(|&i| self.pairs[i].0.as_str())
     }
 }
 
@@ -111,6 +155,38 @@ impl Masker {
     pub fn masks(&self) -> &Masks {
         &self.masks
     }
+
+    /// [`mask`](Self::mask) for text that may echo `restored` values (put
+    /// back into what was sent out): they are replaced wherever they stand,
+    /// even next to letters, where the patterns would miss them, unless a
+    /// digit next to them makes them part of a longer number.
+    pub fn mask_echo(&mut self, text: &str, restored: &[String]) -> String {
+        let mut out = text.to_string();
+        let mut values: Vec<&String> = restored.iter().collect();
+        values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+        for value in values {
+            let Some(placeholder) = self.masks.placeholder_of(value).map(str::to_string) else {
+                continue;
+            };
+            let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+            let mut next = String::with_capacity(out.len());
+            let mut rest = out.as_str();
+            while let Some(i) = rest.find(value.as_str()) {
+                let before = &rest[..i];
+                let after = &rest[i + value.len()..];
+                next.push_str(before);
+                if digit(next.chars().next_back()) || digit(after.chars().next()) {
+                    next.push_str(value);
+                } else {
+                    next.push_str(&placeholder);
+                }
+                rest = after;
+            }
+            next.push_str(rest);
+            out = next;
+        }
+        mask_with(&out, &mut self.masks)
+    }
 }
 
 /// Masks `text`, reusing and extending `masks`.
@@ -127,16 +203,13 @@ pub fn mask_with(text: &str, masks: &mut Masks) -> String {
                 last = m.end();
                 continue;
             }
-            let placeholder = match masks.pairs.iter().find(|(_, v)| *v == value) {
-                Some((p, _)) => p.clone(),
+            let placeholder = match masks.placeholder_of(&value) {
+                Some(p) => p.to_string(),
                 None => {
-                    let n = masks
-                        .pairs
-                        .iter()
-                        .filter(|(p, _)| p.starts_with(kind))
-                        .count()
-                        + 1;
+                    let n = masks.counts.entry(kind).or_default();
+                    *n += 1;
                     let p = format!("{kind}_{n}");
+                    masks.index.insert(value.clone(), masks.pairs.len());
                     masks.pairs.push((p.clone(), value));
                     p
                 }
@@ -189,6 +262,38 @@ mod tests {
             !again.contains("123456789012") && !again.contains("10.0.0.5"),
             "{again}"
         );
+    }
+
+    #[test]
+    fn whole_placeholders_only_and_echoes_masked_again() {
+        let mut m = Masker::default();
+        assert_eq!(
+            m.mask("ip 10.0.0.1 acct 123456789012"),
+            "ip IP_1 acct ACCOUNT_1"
+        );
+        let (args, restored) = m
+            .masks()
+            .unmask_whole(r#"{"q": "IP_1", "r": "xACCOUNT_1", "s": "IP_1_b"}"#);
+        assert_eq!(
+            args,
+            r#"{"q": "10.0.0.1", "r": "xACCOUNT_1", "s": "IP_1_b"}"#
+        );
+        assert_eq!(restored, vec!["10.0.0.1".to_string()]);
+        // A tool echoes the value next to a letter; IP patterns need a
+        // word boundary and would miss it. A longer number is left alone.
+        let back = m.mask_echo("found user_10.0.0.1 and 10.0.0.12", &restored);
+        assert_eq!(back, "found user_IP_1 and IP_2");
+    }
+
+    #[test]
+    fn many_distinct_values_keep_their_numbers() {
+        let text: Vec<String> = (0..3000)
+            .map(|i| format!("10.{}.{}.1", i / 250, i % 250))
+            .collect();
+        let mut m = Masker::default();
+        let out = m.mask(&text.join(" "));
+        assert!(out.ends_with("IP_3000"));
+        assert_eq!(m.mask("10.0.0.1"), "IP_1");
     }
 
     #[test]

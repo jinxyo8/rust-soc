@@ -23,9 +23,8 @@
 //! Protocol versions: `2026-07-28` (stateless: every request carries its
 //! version in `_meta`, no `initialize`) and the older `2025-11-25`,
 //! `2025-06-18` and `2025-03-26` (an `initialize` handshake, and on HTTP a
-//! session id). Over stdio the client offers the old handshake first, as
-//! servers of the new version answer it with an error; over HTTP it sends
-//! a new-style request first and falls back, as the specification says.
+//! session id). It sends `server/discover` first and falls back to
+//! `initialize` on the answers the specification gives for older servers.
 
 mod http;
 mod proto;
@@ -33,6 +32,7 @@ mod stdio;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -236,6 +236,14 @@ impl ServerConfig {
                     .map_err(|e| format!("server {n}: allow_args.{t}.{a}: {e}"))?;
             }
         }
+        for (t, args) in &self.fixed_args {
+            if Value::Object(args.clone()).to_string().len() > MAX_AGENT_ARGS / 2 {
+                return bad(format!(
+                    "fixed_args.{t} is over {} bytes",
+                    MAX_AGENT_ARGS / 2
+                ));
+            }
+        }
         if !(1..=600).contains(&self.timeout_secs) {
             return bad("timeout_secs must be 1 to 600".into());
         }
@@ -246,6 +254,35 @@ impl ServerConfig {
             return bad("agent_calls_per_hour is 0 but agent_tools are listed".into());
         }
         Ok(())
+    }
+}
+
+/// Programs that start another as a different user or in a sandbox.
+const SEPARATORS: &[&str] = &[
+    "sudo",
+    "doas",
+    "runuser",
+    "setpriv",
+    "systemd-run",
+    "bwrap",
+    "firejail",
+    "nsjail",
+    "docker",
+    "podman",
+];
+
+impl ServerConfig {
+    /// Whether this is a local server started directly, so it runs as the
+    /// rust-soc user and can read rust-soc's own files (the master key, the
+    /// secret store). Its environment is clean; its file access is not.
+    pub fn runs_as_soc_user(&self) -> bool {
+        self.command.as_deref().is_some_and(|c| {
+            let base = std::path::Path::new(c)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(c);
+            !SEPARATORS.contains(&base)
+        })
     }
 }
 
@@ -275,6 +312,15 @@ fn check_url(u: &str) -> std::result::Result<(), String> {
     }
 }
 
+/// An argument a tool mirrors into an `Mcp-Param-{name}` HTTP header
+/// (`x-mcp-header` in its input schema, 2026-07-28).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParamHeader {
+    /// Property names from the arguments object down to the value.
+    pub path: Vec<String>,
+    pub name: String,
+}
+
 /// A tool as the server describes it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolInfo {
@@ -285,6 +331,77 @@ pub struct ToolInfo {
     pub read_only: Option<bool>,
     /// `annotations.destructiveHint`, when given.
     pub destructive: Option<bool>,
+    /// Arguments sent as headers too.
+    pub headers: Vec<ParamHeader>,
+    /// Why its `x-mcp-header` annotations are invalid, if they are; such a
+    /// tool may not be used over HTTP.
+    pub header_error: Option<String>,
+}
+
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+fn count_header_marks(v: &Value) -> usize {
+    match v {
+        Value::Object(m) => {
+            usize::from(m.contains_key("x-mcp-header"))
+                + m.values().map(count_header_marks).sum::<usize>()
+        }
+        Value::Array(a) => a.iter().map(count_header_marks).sum(),
+        _ => 0,
+    }
+}
+
+/// The `x-mcp-header` annotations of an input schema, checked as the
+/// specification says: on properties reached through `properties` only,
+/// of type string, integer or boolean, a token name, unique ignoring case.
+fn param_headers(schema: &Value) -> std::result::Result<Vec<ParamHeader>, String> {
+    fn walk(
+        s: &Value,
+        path: &mut Vec<String>,
+        out: &mut Vec<ParamHeader>,
+        depth: usize,
+    ) -> std::result::Result<(), String> {
+        let Some(props) = s.get("properties").and_then(Value::as_object) else {
+            return Ok(());
+        };
+        if depth > 16 {
+            return Err("the schema is nested too deep".into());
+        }
+        for (k, ps) in props {
+            path.push(k.clone());
+            if let Some(h) = ps.get("x-mcp-header") {
+                let name = h.as_str().unwrap_or_default();
+                if name.is_empty() || !name.bytes().all(is_tchar) {
+                    return Err(format!("{}: {h} is not a header name", path.join(".")));
+                }
+                let ty = ps.get("type").and_then(Value::as_str).unwrap_or_default();
+                if !matches!(ty, "string" | "integer" | "boolean") {
+                    return Err(format!(
+                        "{}: only string, integer and boolean arguments can be headers",
+                        path.join(".")
+                    ));
+                }
+                if out.iter().any(|o| o.name.eq_ignore_ascii_case(name)) {
+                    return Err(format!("header {name} is named twice"));
+                }
+                out.push(ParamHeader {
+                    path: path.clone(),
+                    name: name.to_string(),
+                });
+            }
+            walk(ps, path, out, depth + 1)?;
+            path.pop();
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    walk(schema, &mut Vec::new(), &mut out, 0)?;
+    if out.len() != count_header_marks(schema) {
+        return Err("x-mcp-header is used where it may not be (items, anyOf, $ref …)".into());
+    }
+    Ok(out)
 }
 
 impl ToolInfo {
@@ -292,6 +409,11 @@ impl ToolInfo {
         let name = v.get("name")?.as_str()?.to_string();
         let ann = v.get("annotations");
         let hint = |k: &str| ann.and_then(|a| a.get(k)).and_then(Value::as_bool);
+        let input_schema = v.get("inputSchema").cloned().unwrap_or(Value::Null);
+        let (headers, header_error) = match param_headers(&input_schema) {
+            Ok(h) => (h, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
         Some(Self {
             name,
             description: v
@@ -299,9 +421,11 @@ impl ToolInfo {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string(),
-            input_schema: v.get("inputSchema").cloned().unwrap_or(Value::Null),
+            input_schema,
             read_only: hint("readOnlyHint"),
             destructive: hint("destructiveHint"),
+            headers,
+            header_error,
         })
     }
 
@@ -324,14 +448,125 @@ impl ToolInfo {
         None
     }
 
-    /// Argument names the input schema declares, if it declares any.
-    pub fn arg_names(&self) -> Option<Vec<String>> {
-        let props = self.input_schema.get("properties")?.as_object()?;
-        Some(props.keys().cloned().collect())
+    /// Argument names the input schema declares (none when it declares no
+    /// `properties`).
+    pub fn arg_names(&self) -> Vec<String> {
+        self.input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .map(|p| p.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// The `Mcp-Param-*` headers for these arguments: values given and not
+    /// null, encoded as the specification says.
+    pub fn header_values(&self, args: &Map<String, Value>) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for h in &self.headers {
+            let mut v = args.get(&h.path[0]);
+            for k in &h.path[1..] {
+                v = v.and_then(|x| x.get(k));
+            }
+            let text = match v {
+                Some(Value::String(s)) => http::header_value(s),
+                Some(Value::Bool(b)) => b.to_string(),
+                Some(Value::Number(n)) if n.is_i64() || n.is_u64() => n.to_string(),
+                _ => continue,
+            };
+            out.push((h.name.clone(), text));
+        }
+        out
     }
 }
 
-/// What a tool call returned.
+fn type_matches(v: &Value, t: &str) -> bool {
+    match t {
+        "string" => v.is_string(),
+        "integer" => v.is_i64() || v.is_u64() || v.as_f64().is_some_and(|f| f.fract() == 0.0),
+        "number" => v.is_number(),
+        "boolean" => v.is_boolean(),
+        "object" => v.is_object(),
+        "array" => v.is_array(),
+        "null" => v.is_null(),
+        _ => true,
+    }
+}
+
+/// Checks investigator arguments against the tool's input schema: types,
+/// `enum`, `const`, `required`, and no field the schema does not declare,
+/// at any depth. (A subset of JSON Schema; what it does not know, such as
+/// `anyOf`, it does not check, and the server still does.)
+fn check_schema(
+    v: &Value,
+    schema: &Value,
+    path: &str,
+    depth: usize,
+) -> std::result::Result<(), String> {
+    if depth > 16 {
+        return Err(format!("{path} is nested too deep"));
+    }
+    let Some(s) = schema.as_object() else {
+        return Ok(());
+    };
+    let types: Vec<&str> = match s.get("type") {
+        Some(Value::String(t)) => vec![t.as_str()],
+        Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    };
+    if !types.is_empty() && !types.iter().any(|t| type_matches(v, t)) {
+        return Err(format!("{path} must be {}", types.join(" or ")));
+    }
+    if let Some(Value::Array(e)) = s.get("enum")
+        && !e.contains(v)
+    {
+        return Err(format!("{path} must be one of {}", Value::Array(e.clone())));
+    }
+    if let Some(c) = s.get("const")
+        && c != v
+    {
+        return Err(format!("{path} must be {c}"));
+    }
+    match v {
+        Value::Object(m) => {
+            let props = s.get("properties").and_then(Value::as_object);
+            for (k, x) in m {
+                let p = format!("{path}.{k}");
+                match (
+                    props.and_then(|ps| ps.get(k)),
+                    s.get("additionalProperties"),
+                ) {
+                    (Some(ps), _) => check_schema(x, ps, &p, depth + 1)?,
+                    (None, Some(extra @ Value::Object(_))) => {
+                        check_schema(x, extra, &p, depth + 1)?
+                    }
+                    _ => return Err(format!("{path} has no field {k:?}")),
+                }
+            }
+            for r in s
+                .get("required")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                if !m.contains_key(r) {
+                    return Err(format!("{path}.{r} is required"));
+                }
+            }
+        }
+        Value::Array(a) => {
+            if let Some(items) = s.get("items") {
+                for (i, x) in a.iter().enumerate() {
+                    check_schema(x, items, &format!("{path}[{i}]"), depth + 1)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// What a tool returned.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ToolResult {
     /// The tool said the call failed (`isError`).
@@ -350,13 +585,17 @@ impl ToolResult {
                     .into(),
             ));
         }
+        let content = match v.get("content") {
+            Some(Value::Array(a)) => a.as_slice(),
+            None if v.get("structuredContent").is_some() => &[],
+            _ => {
+                return Err(McpError::Transport(
+                    "the tool's answer has no content array".into(),
+                ));
+            }
+        };
         let mut text = String::new();
-        for c in v
-            .get("content")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-        {
+        for c in content {
             let kind = c.get("type").and_then(Value::as_str).unwrap_or("?");
             if !text.is_empty() {
                 text.push('\n');
@@ -393,14 +632,55 @@ impl ToolResult {
     }
 }
 
+/// What an investigator's call did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentCall {
+    /// The arguments as sent, after `fixed_args`; `None` when the call was
+    /// refused before it was sent.
+    pub sent: Option<Value>,
+    /// What the model may read, or why the call was refused or failed.
+    pub result: std::result::Result<String, String>,
+}
+
+/// How long a checked tool list is trusted before it is listed again.
+const VETTED_FOR: Duration = Duration::from_secs(600);
+
+/// The allowlisted tools, as the server described them on one connection.
+struct Vetted {
+    generation: u64,
+    at: Instant,
+    tools: Vec<ToolInfo>,
+}
+
+struct Slot {
+    generation: u64,
+    conn: proto::Conn,
+}
+
+/// Why a request was not answered.
+enum Fail {
+    /// The connection was made again since the tools were checked: check
+    /// them again before calling one.
+    Stale,
+    Mcp(McpError),
+}
+
+impl From<McpError> for Fail {
+    fn from(e: McpError) -> Self {
+        Fail::Mcp(e)
+    }
+}
+
 /// One configured server: a connection made on first use and made again
 /// after it breaks.
 pub struct Server {
     cfg: ServerConfig,
     secrets: Arc<dyn Secrets>,
-    conn: Mutex<Option<proto::Conn>>,
-    /// The allowlisted tools, as the server described them, once checked.
-    tools: Mutex<Option<Vec<ToolInfo>>>,
+    conn: Mutex<Option<Slot>>,
+    /// Counts connections; a tool check holds for one connection only.
+    generations: AtomicU64,
+    /// The allowlisted tools, checked, for one connection.
+    tools: Mutex<Option<Vetted>>,
     allow: HashMap<String, Vec<(String, regex::Regex)>>,
     agent_calls: std::sync::Mutex<VecDeque<Instant>>,
 }
@@ -428,6 +708,7 @@ impl Server {
             cfg,
             secrets,
             conn: Mutex::new(None),
+            generations: AtomicU64::new(0),
             tools: Mutex::new(None),
             allow,
             agent_calls: Default::default(),
@@ -442,46 +723,68 @@ impl Server {
         &self.cfg
     }
 
-    /// Sends one request, connecting first if needed. A broken connection
-    /// is dropped, so the next request connects again; an expired HTTP
-    /// session is renewed once.
-    async fn rpc(&self, method: &str, params: Value) -> Result<Value> {
-        let timeout = Duration::from_secs(self.cfg.timeout_secs);
+    /// Sends one request within `timeout_secs`, waiting for the connection,
+    /// connecting and answering included. With `expect`, a request that
+    /// would go over another connection than that one is not sent.
+    async fn rpc(
+        &self,
+        method: &str,
+        params: Value,
+        headers: &[(String, String)],
+        expect: Option<u64>,
+    ) -> std::result::Result<(u64, Value), Fail> {
+        let secs = self.cfg.timeout_secs;
+        tokio::time::timeout(
+            Duration::from_secs(secs),
+            self.rpc_inner(method, params, headers, expect),
+        )
+        .await
+        .unwrap_or(Err(Fail::Mcp(McpError::Timeout(secs))))
+    }
+
+    async fn rpc_inner(
+        &self,
+        method: &str,
+        params: Value,
+        headers: &[(String, String)],
+        expect: Option<u64>,
+    ) -> std::result::Result<(u64, Value), Fail> {
         let mut guard = self.conn.lock().await;
         for attempt in 0..2 {
-            if guard.is_none() {
-                let c = tokio::time::timeout(
-                    timeout,
-                    proto::Conn::open(&self.cfg, self.secrets.clone()),
-                )
-                .await
-                .map_err(|_| McpError::Timeout(self.cfg.timeout_secs))??;
-                *guard = Some(c);
+            // A caller stopped while its request was under way (its task
+            // was cancelled or timed out): the pipe may hold half a
+            // message or a late answer, so start over.
+            if guard.as_ref().is_some_and(|s| s.conn.busy) {
+                *guard = None;
             }
-            let conn = guard.as_mut().expect("connected above");
-            let res = tokio::time::timeout(timeout, conn.request(method, params.clone())).await;
+            if guard.is_none() {
+                let conn = proto::Conn::open(&self.cfg, self.secrets.clone()).await?;
+                let generation = self.generations.fetch_add(1, Ordering::SeqCst) + 1;
+                *guard = Some(Slot { generation, conn });
+            }
+            let slot = guard.as_mut().expect("connected above");
+            if expect.is_some_and(|g| g != slot.generation) {
+                return Err(Fail::Stale);
+            }
+            let generation = slot.generation;
+            slot.conn.busy = true;
+            let res = slot.conn.request(method, params.clone(), headers).await;
+            slot.conn.busy = false;
             match res {
-                Ok(Ok(v)) => return Ok(v),
-                Ok(Err(proto::ConnError::SessionExpired)) if attempt == 0 => {
+                Ok(v) => return Ok((generation, v)),
+                Err(proto::ConnError::SessionExpired) if attempt == 0 => {
                     *guard = None;
                     continue;
                 }
-                Ok(Err(proto::ConnError::SessionExpired)) => {
+                Err(proto::ConnError::SessionExpired) => {
                     *guard = None;
-                    return Err(McpError::Transport("the server's session expired".into()));
+                    return Err(McpError::Transport("the server's session expired".into()).into());
                 }
-                Ok(Err(proto::ConnError::Broken(e))) => {
+                Err(proto::ConnError::Broken(e)) => {
                     *guard = None;
-                    return Err(e);
+                    return Err(e.into());
                 }
-                Ok(Err(proto::ConnError::Mcp(e))) => return Err(e),
-                Err(_) => {
-                    // The request may still be running on the server; a
-                    // stdio pipe would now hold its late answer, so start
-                    // over.
-                    *guard = None;
-                    return Err(McpError::Timeout(self.cfg.timeout_secs));
-                }
+                Err(proto::ConnError::Mcp(e)) => return Err(e.into()),
             }
         }
         unreachable!("the loop returns on its second pass")
@@ -489,50 +792,94 @@ impl Server {
 
     /// All the server's tools, as it lists them (`soc-server mcp tools`).
     pub async fn list_all(&self) -> Result<Vec<ToolInfo>> {
-        let mut out = Vec::new();
-        let mut cursor: Option<String> = None;
-        for _ in 0..20 {
-            let mut params = Map::new();
-            if let Some(c) = &cursor {
-                params.insert("cursor".into(), Value::String(c.clone()));
-            }
-            let v = self.rpc("tools/list", Value::Object(params)).await?;
-            for t in v
-                .get("tools")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                if let Some(info) = ToolInfo::from_value(t) {
+        self.list_on_one_connection().await.map(|(_, t)| t)
+    }
+
+    /// The whole tool list, every page from one connection.
+    async fn list_on_one_connection(&self) -> Result<(u64, Vec<ToolInfo>)> {
+        'again: for _ in 0..3 {
+            let mut out: Vec<ToolInfo> = Vec::new();
+            let mut cursor: Option<String> = None;
+            let mut generation = None;
+            for _ in 0..20 {
+                let mut params = Map::new();
+                if let Some(c) = &cursor {
+                    params.insert("cursor".into(), Value::String(c.clone()));
+                }
+                let (g, v) = match self
+                    .rpc("tools/list", Value::Object(params), &[], generation)
+                    .await
+                {
+                    Ok(x) => x,
+                    Err(Fail::Stale) => continue 'again,
+                    Err(Fail::Mcp(e)) => return Err(e),
+                };
+                generation = Some(g);
+                let tools = v.get("tools").and_then(Value::as_array).ok_or_else(|| {
+                    McpError::Transport("the server's tools/list answer has no tools array".into())
+                })?;
+                for t in tools {
+                    let Some(info) = ToolInfo::from_value(t) else {
+                        continue;
+                    };
+                    if out.iter().any(|o| o.name == info.name) {
+                        if self.cfg.tools.contains(&info.name) {
+                            return Err(McpError::Refused(format!(
+                                "server {}: it lists two tools named {}; which one would be called is unclear",
+                                self.cfg.name, info.name
+                            )));
+                        }
+                        continue;
+                    }
                     out.push(info);
+                    if out.len() > 1000 {
+                        return Err(McpError::Transport(
+                            "the server lists more than 1000 tools".into(),
+                        ));
+                    }
                 }
-                if out.len() > 1000 {
-                    return Err(McpError::Transport(
-                        "the server lists more than 1000 tools".into(),
-                    ));
+                cursor = match v.get("nextCursor") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(c)) => Some(c.clone()),
+                    Some(_) => {
+                        return Err(McpError::Transport(
+                            "the server's nextCursor is not a string".into(),
+                        ));
+                    }
+                };
+                if cursor.is_none() {
+                    return Ok((g, out));
                 }
             }
-            cursor = v
-                .get("nextCursor")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            if cursor.is_none() {
-                return Ok(out);
-            }
+            return Err(McpError::Transport(
+                "the server's tool list did not end after 20 pages".into(),
+            ));
         }
         Err(McpError::Transport(
-            "the server's tool list did not end after 20 pages".into(),
+            "the server kept reconnecting while its tools were listed".into(),
         ))
     }
 
-    /// The allowlisted tools, checked: each must exist and not say it
-    /// changes things. Checked once per process (and again after a failure).
+    /// The allowlisted tools, checked: each must exist once, not say it
+    /// changes things, and (over HTTP) have valid header annotations. A
+    /// check holds for one connection and ten minutes; a server could
+    /// change a tool's description at any time, which is why the account's
+    /// own read-only role remains the real limit.
     pub async fn tools(&self) -> Result<Vec<ToolInfo>> {
+        Ok(self.vetted().await?.1)
+    }
+
+    async fn vetted(&self) -> Result<(u64, Vec<ToolInfo>)> {
         let mut g = self.tools.lock().await;
-        if let Some(t) = g.as_ref() {
-            return Ok(t.clone());
+        let live = self.generations.load(Ordering::SeqCst);
+        if let Some(v) = g.as_ref()
+            && v.generation == live
+            && v.at.elapsed() < VETTED_FOR
+        {
+            return Ok((v.generation, v.tools.clone()));
         }
-        let all = self.list_all().await?;
+        *g = None;
+        let (generation, all) = self.list_on_one_connection().await?;
         let mut picked = Vec::new();
         for name in &self.cfg.tools {
             let t = all.iter().find(|t| &t.name == name).ok_or_else(|| {
@@ -551,13 +898,43 @@ impl Server {
                     self.cfg.name
                 )));
             }
+            if self.cfg.url.is_some()
+                && let Some(why) = &t.header_error
+            {
+                return Err(McpError::Refused(format!(
+                    "server {}: tool {name} has an invalid x-mcp-header annotation ({why}); \
+                     the specification says to leave such a tool out",
+                    self.cfg.name
+                )));
+            }
+            let declared = t.arg_names();
+            if let Some(k) = self
+                .cfg
+                .fixed_args
+                .get(name)
+                .into_iter()
+                .flatten()
+                .map(|(k, _)| k)
+                .find(|k| !declared.contains(k))
+            {
+                return Err(McpError::Config(format!(
+                    "server {}: fixed_args.{name}.{k}: the tool has no such argument (it takes: {})",
+                    self.cfg.name,
+                    declared.join(", ")
+                )));
+            }
             picked.push(t.clone());
         }
-        *g = Some(picked.clone());
-        Ok(picked)
+        *g = Some(Vetted {
+            generation,
+            at: Instant::now(),
+            tools: picked.clone(),
+        });
+        Ok((generation, picked))
     }
 
     /// Calls an allowlisted tool with arguments from the config (sources).
+    /// The tool is checked on the connection the call goes over.
     pub async fn call(&self, tool: &str, args: Map<String, Value>) -> Result<ToolResult> {
         if !self.cfg.tools.iter().any(|t| t == tool) {
             return Err(McpError::Refused(format!(
@@ -565,21 +942,52 @@ impl Server {
                 self.cfg.name
             )));
         }
-        // Checks the tool's annotations before its first call.
-        self.tools().await?;
-        let v = self
-            .rpc("tools/call", json!({"name": tool, "arguments": args}))
-            .await?;
-        ToolResult::from_value(&v)
+        let mut last = None;
+        for _ in 0..3 {
+            let (generation, tools) = self.vetted().await?;
+            let info = tools.iter().find(|t| t.name == tool).expect("vetted");
+            let headers = info.header_values(&args);
+            match self
+                .rpc(
+                    "tools/call",
+                    json!({"name": tool, "arguments": args}),
+                    &headers,
+                    Some(generation),
+                )
+                .await
+            {
+                Ok((_, v)) => return ToolResult::from_value(&v),
+                Err(Fail::Stale) => continue,
+                // The tool's headers changed: list it again, then retry,
+                // as the specification says.
+                Err(Fail::Mcp(e @ McpError::Rpc { code, .. }))
+                    if code == proto::HEADER_MISMATCH =>
+                {
+                    *self.tools.lock().await = None;
+                    last = Some(e);
+                    continue;
+                }
+                Err(Fail::Mcp(e)) => return Err(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| {
+            McpError::Transport(format!(
+                "server {}: the connection kept changing; tool {tool} was not called",
+                self.cfg.name
+            ))
+        }))
     }
 
     /// Calls a tool for an AI investigator: only `agent_tools`, arguments
-    /// the tool declares, `allow_args` patterns, `fixed_args` on top, and
-    /// within `agent_calls_per_hour`. Returns what the model may read, or
-    /// why the call was refused or failed.
-    pub async fn agent_call(&self, tool: &str, args: Value) -> std::result::Result<String, String> {
+    /// the tool's schema allows, `fixed_args` on top, every `allow_args`
+    /// argument present and matching, and within `agent_calls_per_hour`.
+    pub async fn agent_call(&self, tool: &str, args: Value) -> AgentCall {
+        let refuse = |m: String| AgentCall {
+            sent: None,
+            result: Err(m),
+        };
         if !self.cfg.agent_tools.iter().any(|t| t == tool) {
-            return Err(format!(
+            return refuse(format!(
                 "{}.{tool} is not a tool you may call",
                 self.cfg.name
             ));
@@ -587,42 +995,53 @@ impl Server {
         let mut args = match args {
             Value::Object(m) => m,
             Value::Null => Map::new(),
-            _ => return Err("arguments must be a JSON object".into()),
+            _ => return refuse("arguments must be a JSON object".into()),
         };
-        let tools = self.tools().await.map_err(|e| e.to_string())?;
-        let info = tools
-            .iter()
-            .find(|t| t.name == tool)
-            .ok_or_else(|| format!("{}.{tool} is not available", self.cfg.name))?;
-        if let Some(names) = info.arg_names()
-            && let Some(k) = args.keys().find(|k| !names.contains(k))
-        {
-            return Err(format!(
+        let tools = match self.tools().await {
+            Ok(t) => t,
+            Err(e) => return refuse(e.to_string()),
+        };
+        let Some(info) = tools.iter().find(|t| t.name == tool) else {
+            return refuse(format!("{}.{tool} is not available", self.cfg.name));
+        };
+        let names = info.arg_names();
+        if let Some(k) = args.keys().find(|k| !names.contains(k)) {
+            return refuse(format!(
                 "{tool} has no argument {k:?} (it takes: {})",
-                names.join(", ")
-            ));
-        }
-        let size = Value::Object(args.clone()).to_string().len();
-        if size > MAX_AGENT_ARGS {
-            return Err(format!(
-                "the arguments are {size} bytes; at most {MAX_AGENT_ARGS}"
+                if names.is_empty() {
+                    "none".to_string()
+                } else {
+                    names.join(", ")
+                }
             ));
         }
         for (k, v) in self.cfg.fixed_args.get(tool).into_iter().flatten() {
             args.insert(k.clone(), v.clone());
         }
+        let size = Value::Object(args.clone()).to_string().len();
+        if size > MAX_AGENT_ARGS {
+            return refuse(format!(
+                "the arguments are {size} bytes; at most {MAX_AGENT_ARGS}"
+            ));
+        }
+        let all = Value::Object(args.clone());
+        if let Err(e) = check_schema(&all, &info.input_schema, "arguments", 0) {
+            return refuse(format!("{tool}: {e}"));
+        }
         for (k, re) in self.allow.get(tool).into_iter().flatten() {
+            // A restricted argument must be given: leaving out a filter
+            // would read everything.
             let ok = match args.get(k) {
-                None => true,
-                Some(Value::String(s)) => re.is_match(s),
+                Some(Value::String(s)) => !s.is_empty() && re.is_match(s),
                 Some(Value::Array(a)) => {
-                    a.iter().all(|x| x.as_str().is_some_and(|s| re.is_match(s)))
+                    !a.is_empty() && a.iter().all(|x| x.as_str().is_some_and(|s| re.is_match(s)))
                 }
-                Some(_) => false,
+                Some(v @ (Value::Number(_) | Value::Bool(_))) => re.is_match(&v.to_string()),
+                _ => false,
             };
             if !ok {
-                return Err(format!(
-                    "argument {k} of {tool} is not allowed here (it must match {})",
+                return refuse(format!(
+                    "argument {k} of {tool} is required and must match {}",
                     re.as_str()
                 ));
             }
@@ -637,17 +1056,21 @@ impl Server {
                 calls.pop_front();
             }
             if calls.len() >= self.cfg.agent_calls_per_hour {
-                return Err(format!(
+                return refuse(format!(
                     "{} was called {} times in the last hour, its limit; use the log store",
                     self.cfg.name, self.cfg.agent_calls_per_hour
                 ));
             }
             calls.push_back(now);
         }
-        match self.call(tool, args).await {
+        let result = match self.call(tool, args).await {
             Ok(r) if r.is_error => Err(format!("the tool failed: {}", r.for_model())),
             Ok(r) => Ok(r.for_model()),
             Err(e) => Err(e.to_string()),
+        };
+        AgentCall {
+            sent: Some(all),
+            result,
         }
     }
 }

@@ -4,10 +4,10 @@ use std::process::Stdio as StdioPipe;
 
 use serde_json::{Value, json};
 use soc_secrets::Secrets;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
-use crate::proto::{ConnError, Incoming, answer, classify, cut, request};
+use crate::proto::{ConnError, Incoming, Mode, answer, classify_all, request};
 use crate::{McpError, ServerConfig};
 
 type Reader = BufReader<Box<dyn AsyncRead + Unpin + Send>>;
@@ -68,18 +68,7 @@ impl Stdio {
         let stdout = child.stdout.take().expect("piped");
         let stdin = child.stdin.take().expect("piped");
         let stderr = child.stderr.take().expect("piped");
-        let name = cfg.name.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            let mut logged = 0usize;
-            while let Ok(Some(l)) = lines.next_line().await {
-                // A chatty server must not fill the log.
-                if logged < 200 {
-                    tracing::debug!(server = %name, "MCP server: {}", cut(&l, 300));
-                    logged += 1;
-                }
-            }
-        });
+        tokio::spawn(log_stderr(stderr, cfg.name.clone()));
         let mut s = Self::from_io(Box::new(stdout), Box::new(stdin), max);
         s._child = Some(child);
         Ok(s)
@@ -140,10 +129,20 @@ impl Stdio {
         }
     }
 
-    pub async fn request(&mut self, method: &str, params: Value) -> Result<Value, ConnError> {
+    /// Sends a request and reads until its answer. `mode` is `None` during
+    /// the older handshake.
+    pub async fn request(
+        &mut self,
+        mode: Option<&Mode>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, ConnError> {
         self.next_id += 1;
         let id = self.next_id;
         self.write(&request(id, method, params)).await?;
+        // 2026-07-28 servers may not send requests, nor may the client
+        // answer them; older servers get an answer.
+        let answers = mode.is_none_or(Mode::answers_requests);
         let mut skipped = 0;
         loop {
             let line = self.read_line().await?;
@@ -160,18 +159,27 @@ impl Stdio {
                 }
                 continue;
             };
-            match classify(&msg) {
-                Some(Incoming::Response { id: got, outcome }) if got == json!(id) => {
-                    return outcome.map_err(ConnError::Mcp);
+            let mut found = None;
+            for m in classify_all(&msg) {
+                match m {
+                    Incoming::Response { id: got, outcome } if got == json!(id) => {
+                        found = Some(outcome);
+                    }
+                    Incoming::Request { id, method } if answers => {
+                        tracing::debug!(%method, "MCP server request refused");
+                        self.write(&answer(&id, &method)).await?;
+                    }
+                    Incoming::Request { method, .. } => {
+                        tracing::debug!(%method, "MCP server request dropped (2026-07-28)");
+                    }
+                    // Late answers to timed-out requests never happen (the
+                    // connection is dropped on a timeout); notifications
+                    // and anything else are skipped.
+                    _ => {}
                 }
-                Some(Incoming::Request { id, method }) => {
-                    tracing::debug!(%method, "MCP server request refused");
-                    self.write(&answer(&id, &method)).await?;
-                }
-                // Late answers to timed-out requests never happen (the
-                // connection is dropped on a timeout); notifications and
-                // anything else are skipped.
-                _ => {}
+            }
+            if let Some(outcome) = found {
+                return outcome.map_err(ConnError::Mcp);
             }
         }
     }
@@ -180,4 +188,34 @@ impl Stdio {
         self.write(&json!({"jsonrpc": "2.0", "method": method}))
             .await
     }
+}
+
+/// Logs a server's standard error at debug level: at most 200 lines of
+/// at most 300 bytes each, read in fixed-size pieces so a line without an
+/// end cannot fill memory. The rest is read and thrown away.
+async fn log_stderr(mut stderr: impl AsyncRead + Unpin, name: String) {
+    const LINE: usize = 300;
+    let mut buf = [0u8; 4096];
+    let mut line = Vec::with_capacity(LINE);
+    let mut logged = 0usize;
+    let flush = |line: &mut Vec<u8>, logged: &mut usize| {
+        if *logged < 200 && !line.is_empty() {
+            tracing::debug!(server = %name, "MCP server: {}", String::from_utf8_lossy(line));
+            *logged += 1;
+        }
+        line.clear();
+    };
+    while let Ok(n) = stderr.read(&mut buf).await {
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n] {
+            if b == b'\n' {
+                flush(&mut line, &mut logged);
+            } else if line.len() < LINE && logged < 200 {
+                line.push(b);
+            }
+        }
+    }
+    flush(&mut line, &mut logged);
 }

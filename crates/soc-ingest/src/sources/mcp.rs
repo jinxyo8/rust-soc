@@ -8,21 +8,27 @@
 //!    `window_minutes`. The arguments in config are filled in for each
 //!    window: `{from}` and `{to}` become RFC 3339 times, `{from_epoch}` and
 //!    `{to_epoch}` seconds since 1970 (a number when the whole value is the
-//!    placeholder).
+//!    placeholder). Both ends of the range must be in the arguments.
 //! 2. The records are the array at `records` (a JSON pointer) in the tool's
 //!    structured result, or in its text parsed as JSON. With `record`, each
 //!    item's value at that pointer is the record (a string holding JSON,
-//!    such as CloudTrail's `CloudTrailEvent`, is taken as it is).
-//! 3. While the result has a token at `next_token`, the tool is called again
-//!    with it as `next_token_arg`.
-//! 4. Records go to the parser and the WAL; then their ids (`id`) are kept
-//!    as seen, so the overlap does not store them twice, and the cursor
-//!    moves to the window's end.
+//!    such as CloudTrail's `CloudTrailEvent`, is taken as it is). A result
+//!    without that array counts as an empty page only when it holds no
+//!    arrays or objects at all; otherwise the window is read again, so a
+//!    renamed field cannot pass for "no records".
+//! 3. While the result has a token at `next_token` (a string; anything else
+//!    is an error), the tool is called again with it as `next_token_arg`.
+//! 4. Each page's records go to the parser and the WAL; then their keys are
+//!    kept as seen, so the overlap, a retry after a failed page and a split
+//!    window do not store them twice. A record's key is its values at the
+//!    `id` pointers (one or several, as typed JSON), or, without them, a
+//!    hash of the whole record. A record that fails to parse is not marked.
+//! 5. The cursor moves to a window's end once the window is read in full.
 //!
 //! A window with more than `max_pages` pages is split in half and read
-//! again (records already stored are skipped by id).
+//! again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -31,6 +37,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::parsers::Parser;
 use crate::registry::{BuildEnv, SourceConfig};
@@ -52,10 +59,11 @@ struct Options {
     /// JSON pointer to the record within each item ("" = the item).
     #[serde(default)]
     record: String,
-    /// JSON pointer to a unique id within each item, to skip records read
-    /// again in the overlap.
+    /// JSON pointer(s) to what identifies an item, to skip records read
+    /// again: one pointer, or several whose values together are unique
+    /// (Cloud Logging: `["/logName", "/timestamp", "/insertId"]`).
     #[serde(default)]
-    id: Option<String>,
+    id: Option<IdSpec>,
     /// JSON pointer to the next page's token in the result.
     #[serde(default)]
     next_token: Option<String>,
@@ -78,6 +86,22 @@ struct Options {
     max_pages: usize,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum IdSpec {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl IdSpec {
+    fn pointers(&self) -> Vec<String> {
+        match self {
+            IdSpec::One(p) => vec![p.clone()],
+            IdSpec::Many(v) => v.clone(),
+        }
+    }
+}
+
 fn default_interval() -> u64 {
     300
 }
@@ -97,9 +121,38 @@ fn default_pages() -> usize {
     50
 }
 
-/// Ids kept as seen at most; more means the overlap holds more records
-/// than this, and some may be stored twice.
+/// Keys kept as seen at most (the newest are kept); more means the overlap
+/// holds more records than this, and some may be stored twice.
 const MAX_SEEN: usize = 50_000;
+
+/// A key longer than this is kept as its hash.
+const MAX_KEY: usize = 200;
+
+/// How a window's reading ended.
+#[derive(Debug, PartialEq)]
+enum WindowEnd {
+    Done,
+    /// More than `max_pages` pages: split it.
+    TooManyPages,
+    /// The server is stopping.
+    Stopped,
+}
+
+fn hash_key(s: &str) -> String {
+    let d = Sha256::digest(s.as_bytes());
+    let hex: String = d[..16].iter().map(|b| format!("{b:02x}")).collect();
+    format!("h:{hex}")
+}
+
+/// Whether a result without the records array can be an empty page: it
+/// holds no arrays or objects (only a token, counts and the like).
+fn looks_empty(v: &Value) -> bool {
+    match v {
+        Value::Object(m) => m.values().all(|x| !x.is_array() && !x.is_object()),
+        Value::Null => true,
+        _ => false,
+    }
+}
 
 pub struct McpSource {
     name: String,
@@ -108,6 +161,7 @@ pub struct McpSource {
     server: Arc<soc_mcp::Server>,
     /// The window now in use: halved when a window has too many pages.
     window: std::sync::Mutex<chrono::Duration>,
+    ids: Vec<String>,
 }
 
 pub(crate) fn build(cfg: &SourceConfig, env: &BuildEnv) -> Result<Arc<dyn Source>> {
@@ -136,15 +190,16 @@ impl McpSource {
             .parsers
             .get(&opts.parser)
             .ok_or_else(|| bad(format!("unknown parser {}", opts.parser)))?;
-        for (what, p) in [
-            ("records", Some(&opts.records)),
-            ("record", Some(&opts.record)),
-            ("id", opts.id.as_ref()),
-            ("next_token", opts.next_token.as_ref()),
-        ] {
-            if let Some(p) = p
-                && !pointer_ok(p)
-            {
+        let ids = opts.id.as_ref().map(IdSpec::pointers).unwrap_or_default();
+        if opts.id.is_some() && ids.is_empty() {
+            return Err(bad("id is an empty list".into()));
+        }
+        for (what, p) in [("records", &opts.records), ("record", &opts.record)]
+            .into_iter()
+            .chain(ids.iter().map(|p| ("id", p)))
+            .chain(opts.next_token.iter().map(|p| ("next_token", p)))
+        {
+            if !pointer_ok(p) {
                 return Err(bad(format!(
                     "{what} must be a JSON pointer such as \"/entries\""
                 )));
@@ -155,16 +210,34 @@ impl McpSource {
                 "set both next_token and next_token_arg, or neither".into()
             ));
         }
-        if !opts.arguments.values().any(mentions_time) {
-            return Err(bad(
-                "no argument holds {from} or {to}: every poll would read the same records".into(),
-            ));
+        if let Some(a) = &opts.next_token_arg
+            && opts.arguments.contains_key(a)
+        {
+            return Err(bad(format!(
+                "next_token_arg {a} is also in arguments: the page token would replace it"
+            )));
         }
-        if opts.window_minutes == 0 || opts.max_pages == 0 || opts.poll_interval_secs < 30 {
+        let has = |marks: &[&str]| opts.arguments.values().any(|v| mentions(v, marks));
+        if !has(&["{from}", "{from_epoch}"]) || !has(&["{to}", "{to_epoch}"]) {
             return Err(bad(
-                "window_minutes and max_pages must be at least 1, poll_interval_secs at least 30"
+                "the arguments must hold both ends of the time range ({from} or {from_epoch}, \
+                 and {to} or {to_epoch}): without them every poll, and every split window, \
+                 reads the same records"
                     .into(),
             ));
+        }
+        let limits = [
+            ("poll_interval_secs", opts.poll_interval_secs, 30, 86_400),
+            ("lookback_hours", opts.lookback_hours, 0, 24 * 90),
+            ("overlap_minutes", opts.overlap_minutes, 0, 1440),
+            ("lag_minutes", opts.lag_minutes, 0, 1440),
+            ("window_minutes", opts.window_minutes, 1, 1440),
+            ("max_pages", opts.max_pages as u64, 1, 1000),
+        ];
+        for (what, v, lo, hi) in limits {
+            if !(lo..=hi).contains(&v) {
+                return Err(bad(format!("{what} must be {lo} to {hi}")));
+            }
         }
         let window = chrono::Duration::minutes(opts.window_minutes as i64);
         Ok(Self {
@@ -173,6 +246,7 @@ impl McpSource {
             parser,
             server,
             window: std::sync::Mutex::new(window),
+            ids,
         })
     }
 
@@ -201,19 +275,102 @@ impl McpSource {
             .unwrap_or_default()
     }
 
-    /// Reads one window. `Ok(None)` when it has more than `max_pages`
-    /// pages (nothing is marked done; the caller splits it).
+    /// Saves the seen keys, the newest `MAX_SEEN` of them.
+    fn save_seen(&self, ctx: &SourceContext, seen: &mut BTreeMap<String, String>) -> Result<()> {
+        if seen.len() > MAX_SEEN {
+            tracing::warn!(source = %self.name, "more than {MAX_SEEN} records in the overlap; some may be stored twice");
+            let mut all: Vec<(String, String)> = std::mem::take(seen).into_iter().collect();
+            all.sort_by(|a, b| b.1.cmp(&a.1));
+            all.truncate(MAX_SEEN);
+            seen.extend(all);
+        }
+        ctx.checkpoints.set(
+            &self.name,
+            "seen",
+            &serde_json::to_string(seen).expect("map serializes"),
+        )
+    }
+
+    /// What identifies an item: its values at the `id` pointers, typed
+    /// (`1` and `"1"` differ), or a hash of the whole item when there are
+    /// none or one is missing, null or empty.
+    fn key(&self, item: &Value) -> String {
+        if !self.ids.is_empty() {
+            let vals: Option<Vec<&Value>> = self
+                .ids
+                .iter()
+                .map(|p| {
+                    item.pointer(p)
+                        .filter(|v| !v.is_null() && v.as_str() != Some(""))
+                })
+                .collect();
+            if let Some(vals) = vals {
+                let k = serde_json::to_string(&vals).expect("values serialize");
+                return if k.len() <= MAX_KEY {
+                    format!("i:{k}")
+                } else {
+                    hash_key(&k)
+                };
+            }
+        }
+        hash_key(&item.to_string())
+    }
+
+    fn records<'a>(&self, result: &'a Value) -> Result<&'a [Value]> {
+        match result.pointer(&self.opts.records) {
+            Some(Value::Array(a)) => Ok(a),
+            // Cloud Logging leaves `entries` out of an empty page.
+            None | Some(Value::Null) if looks_empty(result) => Ok(&[]),
+            None | Some(Value::Null) => {
+                let keys = result
+                    .as_object()
+                    .map(|m| m.keys().cloned().collect::<Vec<_>>().join(", "))
+                    .unwrap_or_default();
+                Err(IngestError::Other(format!(
+                    "source {}: the result has no {:?} array (it has: {keys}); the window will be read again",
+                    self.name, self.opts.records
+                )))
+            }
+            Some(_) => Err(IngestError::Config(format!(
+                "source {}: {:?} in the result is not an array",
+                self.name, self.opts.records
+            ))),
+        }
+    }
+
+    fn next_token(&self, result: &Value) -> Result<Option<String>> {
+        let Some(p) = &self.opts.next_token else {
+            return Ok(None);
+        };
+        match result.pointer(p) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(t)) if t.is_empty() => Ok(None),
+            Some(Value::String(t)) => Ok(Some(t.clone())),
+            Some(v) => Err(IngestError::Other(format!(
+                "source {}: the page token at {p:?} is {}, not a string; the window will be read again",
+                self.name,
+                soc_mcp_cut(&v.to_string())
+            ))),
+        }
+    }
+
+    /// Reads one window, page by page; each page's keys are added to
+    /// `seen` once the WAL has its events. Returns the events sent and how
+    /// the reading ended.
     async fn read_window(
         &self,
         ctx: &SourceContext,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
         seen: &mut BTreeMap<String, String>,
-    ) -> Result<Option<usize>> {
+    ) -> Result<(usize, WindowEnd)> {
+        let at = to.to_rfc3339_opts(SecondsFormat::Secs, true);
         let mut token: Option<String> = None;
         let mut sent = 0;
-        let mut new_ids = Vec::new();
-        for _ in 0..self.opts.max_pages {
+        for page in 0..self.opts.max_pages {
+            if page > 0 && ctx.shutdown.is_cancelled() {
+                return Ok((sent, WindowEnd::Stopped));
+            }
             let args = self.arguments(from, to, token.as_deref());
             let r = self
                 .server
@@ -246,31 +403,15 @@ impl McpSource {
             ctx.metrics
                 .bytes
                 .fetch_add(result.to_string().len() as u64, Ordering::Relaxed);
-            let items = match result.pointer(&self.opts.records) {
-                Some(Value::Array(a)) => a.clone(),
-                // An empty page often leaves the array out.
-                None | Some(Value::Null) => Vec::new(),
-                Some(_) => {
-                    return Err(IngestError::Config(format!(
-                        "source {}: {:?} in the result is not an array",
-                        self.name, self.opts.records
-                    )));
-                }
-            };
+            let items = self.records(&result)?;
+            // Checked before anything is stored, so a bad token cannot end
+            // the window early.
+            let next = self.next_token(&result)?;
             let mut events = Vec::new();
+            let mut keys = HashSet::new();
             for (i, item) in items.iter().enumerate() {
-                let id = self
-                    .opts
-                    .id
-                    .as_deref()
-                    .and_then(|p| item.pointer(p))
-                    .map(|v| match v {
-                        Value::String(s) => s.clone(),
-                        v => v.to_string(),
-                    });
-                if let Some(id) = &id
-                    && (seen.contains_key(id) || new_ids.contains(id))
-                {
+                let key = self.key(item);
+                if seen.contains_key(&key) || keys.contains(&key) {
                     continue;
                 }
                 let text = match item.pointer(&self.opts.record) {
@@ -286,78 +427,88 @@ impl McpSource {
                     }
                 };
                 match self.parser.parse(&self.name, &text) {
-                    Ok(ev) => events.extend(ev),
+                    Ok(ev) => {
+                        events.extend(ev);
+                        keys.insert(key);
+                    }
+                    // Not marked: a corrected record with the same id in
+                    // the overlap is still read.
                     Err(e) => ctx.parse_failed(&format!("{}#{i}", self.opts.tool), &e.0, &text),
-                }
-                if let Some(id) = id {
-                    new_ids.push(id);
                 }
             }
             sent += events.len();
             ctx.out.send(events).await?;
-            token = self
-                .opts
-                .next_token
-                .as_deref()
-                .and_then(|p| result.pointer(p))
-                .and_then(Value::as_str)
-                .filter(|t| !t.is_empty())
-                .map(str::to_string);
+            // In the WAL now: a retry or a split window skips them.
+            for k in keys {
+                seen.insert(k, at.clone());
+            }
+            token = next;
             if token.is_none() {
-                // Seen only once the WAL has the events.
-                let at = to.to_rfc3339_opts(SecondsFormat::Secs, true);
-                for id in new_ids {
-                    seen.insert(id, at.clone());
-                }
-                return Ok(Some(sent));
+                return Ok((sent, WindowEnd::Done));
             }
         }
-        // Too many pages: what was read is stored, but the window is not
-        // done. Its ids are kept so a re-read skips them.
-        let at = to.to_rfc3339_opts(SecondsFormat::Secs, true);
-        for id in new_ids {
-            seen.insert(id, at.clone());
-        }
-        Ok(None)
+        Ok((sent, WindowEnd::TooManyPages))
     }
 
     /// Reads up to `now - lag`. Returns events sent.
     pub async fn poll_once(&self, ctx: &SourceContext, now: DateTime<Utc>) -> Result<usize> {
         let overlap = chrono::Duration::minutes(self.opts.overlap_minutes as i64);
         let until = now - chrono::Duration::minutes(self.opts.lag_minutes as i64);
-        let cursor = ctx
+        let mut seen = self.load_seen(ctx);
+        // Seen keys belong to one feed; a source that now reads another
+        // server or tool starts them afresh.
+        let feed = format!("{}/{}", self.opts.server, self.opts.tool);
+        match ctx.checkpoints.get(&self.name, "feed") {
+            Some(f) if f == feed => {}
+            old => {
+                if let Some(old) = old {
+                    tracing::warn!(source = %self.name, was = %old, now = %feed, "source reads another feed; its seen records are forgotten, its position kept");
+                    seen.clear();
+                    self.save_seen(ctx, &mut seen)?;
+                }
+                ctx.checkpoints.set(&self.name, "feed", &feed)?;
+            }
+        }
+        let cursor = match ctx
             .checkpoints
             .get(&self.name, "cursor")
             .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
-            .map(|d| d.with_timezone(&Utc))
-            .unwrap_or_else(|| now - chrono::Duration::hours(self.opts.lookback_hours as i64));
+        {
+            Some(d) => d.with_timezone(&Utc),
+            None => {
+                // Fixed on the first poll, before any call, so failures
+                // or a lag do not move the start of the backfill.
+                let c = now - chrono::Duration::hours(self.opts.lookback_hours as i64);
+                ctx.checkpoints.set(
+                    &self.name,
+                    "cursor",
+                    &c.to_rfc3339_opts(SecondsFormat::Secs, true),
+                )?;
+                c
+            }
+        };
         let mut start = cursor - overlap;
-        let mut seen = self.load_seen(ctx);
         let full = chrono::Duration::minutes(self.opts.window_minutes as i64);
         let mut sent = 0;
         while start < until && !ctx.shutdown.is_cancelled() {
             let window = *self.window.lock().expect("window lock");
             let end = (start + window).min(until);
-            match self.read_window(ctx, start, end, &mut seen).await? {
-                Some(n) => {
-                    sent += n;
-                    // Forget ids the next overlap cannot return.
+            let (n, how) = match self.read_window(ctx, start, end, &mut seen).await {
+                Ok(x) => x,
+                Err(e) => {
+                    // Pages already stored are skipped on the retry.
+                    self.save_seen(ctx, &mut seen)?;
+                    return Err(e);
+                }
+            };
+            sent += n;
+            match how {
+                WindowEnd::Done => {
+                    // Forget keys the next overlap cannot return.
                     let keep_after = (end - overlap - chrono::Duration::hours(1))
                         .to_rfc3339_opts(SecondsFormat::Secs, true);
                     seen.retain(|_, at| *at >= keep_after);
-                    if seen.len() > MAX_SEEN {
-                        tracing::warn!(source = %self.name, "more than {MAX_SEEN} records in the overlap; some may be stored twice");
-                        let drop: Vec<String> =
-                            seen.keys().take(seen.len() - MAX_SEEN).cloned().collect();
-                        for k in drop {
-                            seen.remove(&k);
-                        }
-                    }
-                    ctx.checkpoints.set(
-                        &self.name,
-                        "seen",
-                        &serde_json::to_string(&seen).expect("map serializes"),
-                    )?;
+                    self.save_seen(ctx, &mut seen)?;
                     // Never move back: the overlap re-reads the start.
                     if end > cursor {
                         ctx.checkpoints.set(
@@ -370,12 +521,12 @@ impl McpSource {
                     let mut w = self.window.lock().expect("window lock");
                     *w = (*w * 2).min(full);
                 }
-                None => {
-                    ctx.checkpoints.set(
-                        &self.name,
-                        "seen",
-                        &serde_json::to_string(&seen).expect("map serializes"),
-                    )?;
+                WindowEnd::Stopped => {
+                    self.save_seen(ctx, &mut seen)?;
+                    break;
+                }
+                WindowEnd::TooManyPages => {
+                    self.save_seen(ctx, &mut seen)?;
                     let mut w = self.window.lock().expect("window lock");
                     if *w <= chrono::Duration::minutes(1) {
                         return Err(IngestError::Other(format!(
@@ -401,13 +552,11 @@ fn soc_mcp_cut(s: &str) -> String {
     }
 }
 
-fn mentions_time(v: &Value) -> bool {
+fn mentions(v: &Value, marks: &[&str]) -> bool {
     match v {
-        Value::String(s) => ["{from}", "{to}", "{from_epoch}", "{to_epoch}"]
-            .iter()
-            .any(|p| s.contains(p)),
-        Value::Array(a) => a.iter().any(mentions_time),
-        Value::Object(m) => m.values().any(mentions_time),
+        Value::String(s) => marks.iter().any(|p| s.contains(p)),
+        Value::Array(a) => a.iter().any(|x| mentions(x, marks)),
+        Value::Object(m) => m.values().any(|x| mentions(x, marks)),
         _ => false,
     }
 }

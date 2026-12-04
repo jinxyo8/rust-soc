@@ -333,7 +333,15 @@ impl AiRuntime {
 
     /// Gives the investigators read-only cloud tools, now and after every
     /// settings change.
+    /// A [`fixed`](Self::fixed) runtime holds a built investigator that
+    /// cannot take tools: give it tools with `Investigator::with_tools`
+    /// before fixing it.
     pub fn set_tools(&self, tools: Arc<dyn soc_investigate::Tools>) -> SettingsResult<()> {
+        if self.inner.secrets.is_none() {
+            return Err(
+                "a fixed AI runtime cannot take tools; build its investigator with_tools".into(),
+            );
+        }
         *self.inner.tools.write().unwrap_or_else(|e| e.into_inner()) = Some(tools);
         self.reload()
     }

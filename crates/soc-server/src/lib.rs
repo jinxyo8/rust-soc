@@ -212,6 +212,13 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
     let mut registry = build_registry(&cfg)?;
     // MCP servers: started on first use, by a source or an investigator.
     let mcp = soc_mcp::Servers::new(&cfg.mcp, secrets.clone()).context("[mcp]")?;
+    for s in mcp.all().filter(|s| s.config().runs_as_soc_user()) {
+        tracing::warn!(
+            server = %s.name(),
+            "MCP server program runs as the rust-soc user and can read its files, the master key included; \
+             start it as its own user (for example through sudo -u or systemd-run), see ADR 0025"
+        );
+    }
     registry.set_mcp(mcp.clone());
 
     // Storage.
@@ -273,6 +280,15 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
     let sink = EventSink::new(wal.clone());
     let mut source_metrics: Vec<(String, Arc<SourceMetrics>)> = Vec::new();
     let mut source_tasks = JoinSet::new();
+    // A source keeps its position and seen records under its name: two
+    // with one name would move each other's position.
+    let mut names = std::collections::HashSet::new();
+    if let Some(sc) = cfg.sources.iter().find(|s| !names.insert(s.name.as_str())) {
+        anyhow::bail!(
+            "source {} is configured twice; each source needs its own name",
+            sc.name
+        );
+    }
     for sc in cfg.sources.iter().filter(|s| s.enabled) {
         let source = registry
             .build(sc)

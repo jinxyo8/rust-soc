@@ -203,14 +203,31 @@ async fn mcp_call(cfg: &Config, name: &str, tool: &str, json: Option<&str>) -> a
         .get(name)
         .with_context(|| format!("no [[mcp.servers]] entry named {name}"))?;
     let r = server.call(tool, args).await?;
+    let out = match r.json() {
+        // JSON escapes control characters itself.
+        Some(v) => serde_json::to_string_pretty(&v).unwrap_or_default(),
+        None => printable(&r.text),
+    };
     if r.is_error {
-        println!("# the tool reported an error");
+        eprintln!("{out}");
+        anyhow::bail!("the tool reported an error");
     }
-    match r.json() {
-        Some(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default()),
-        None => println!("{}", r.text),
-    }
+    println!("{out}");
     Ok(())
+}
+
+/// Server text with control characters escaped, so it cannot move the
+/// cursor, recolour or retitle the operator's terminal.
+fn printable(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_control() && c != '\n' && c != '\t' {
+                c.escape_default().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
 }
 
 /// Prints an MCP server's tools, so the arguments of a source or of
@@ -232,9 +249,9 @@ async fn mcp_tools(cfg: &Config, name: &str) -> anyhow::Result<()> {
         } else {
             "callable by sources".to_string()
         };
-        println!("# {} ({status})", t.name);
+        println!("# {} ({status})", printable(&t.name));
         if !t.description.is_empty() {
-            println!("{}", t.description.trim());
+            println!("{}", printable(t.description.trim()));
         }
         println!(
             "{}\n",

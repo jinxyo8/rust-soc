@@ -1,6 +1,7 @@
 //! JSON-RPC messages, version negotiation and the connection to one server.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 use soc_secrets::Secrets;
@@ -18,6 +19,12 @@ pub const LEGACY_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"]
 pub const METHOD_NOT_FOUND: i64 = -32601;
 /// The server does not speak the requested version (2026-07-28).
 pub const UNSUPPORTED_VERSION: i64 = -32022;
+/// The HTTP headers do not match the body (2026-07-28).
+pub const HEADER_MISMATCH: i64 = -32020;
+
+/// How long a stdio server may take to answer `server/discover` before it
+/// is taken for an older server that ignores unknown requests.
+const DISCOVER_WAIT: Duration = Duration::from_secs(10);
 
 /// How a request failed.
 #[derive(Debug)]
@@ -43,6 +50,14 @@ pub enum Mode {
     Stateless,
     /// An older version agreed in `initialize`.
     Session(String),
+}
+
+impl Mode {
+    /// Older versions let a server send requests (only `ping` is answered);
+    /// 2026-07-28 forbids them, and forbids the client's answers.
+    pub fn answers_requests(&self) -> bool {
+        matches!(self, Mode::Session(_))
+    }
 }
 
 pub fn client_info() -> Value {
@@ -79,40 +94,57 @@ pub enum Incoming {
         outcome: Result<Value, McpError>,
     },
     /// A request from the server: answered with an error (or, for `ping`,
-    /// an empty result) and otherwise ignored.
+    /// an empty result) by older versions, dropped by 2026-07-28.
     Request { id: Value, method: String },
     /// A notification (progress, log message): ignored.
     Notification,
+    /// Not a JSON-RPC 2.0 message.
+    Invalid,
 }
 
-pub fn classify(msg: &Value) -> Option<Incoming> {
-    let method = msg.get("method").and_then(Value::as_str);
-    match (msg.get("id"), method) {
-        (Some(id), Some(m)) => Some(Incoming::Request {
-            id: id.clone(),
-            method: m.to_string(),
-        }),
-        (None, Some(_)) => Some(Incoming::Notification),
-        (Some(id), None) => {
-            let outcome = if let Some(e) = msg.get("error") {
-                Err(McpError::Rpc {
-                    code: e.get("code").and_then(Value::as_i64).unwrap_or(0),
-                    message: cut(e.get("message").and_then(Value::as_str).unwrap_or(""), 500),
-                    data: e.get("data").cloned(),
-                })
-            } else {
-                Ok(msg.get("result").cloned().unwrap_or(Value::Null))
-            };
-            Some(Incoming::Response {
-                id: id.clone(),
-                outcome,
-            })
-        }
-        (None, None) => None,
+/// Every message in `msg`: one, or the members of a batch (2025-03-26).
+pub fn classify_all(msg: &Value) -> Vec<Incoming> {
+    match msg {
+        Value::Array(a) => a.iter().map(classify).collect(),
+        m => vec![classify(m)],
     }
 }
 
-/// The reply to a request from the server.
+pub fn classify(msg: &Value) -> Incoming {
+    if msg.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Incoming::Invalid;
+    }
+    let method = msg.get("method").and_then(Value::as_str);
+    match (msg.get("id"), method) {
+        (Some(id), Some(m)) => Incoming::Request {
+            id: id.clone(),
+            method: m.to_string(),
+        },
+        (None, Some(_)) => Incoming::Notification,
+        (Some(id), None) => {
+            let outcome = match (msg.get("result"), msg.get("error")) {
+                (Some(r @ Value::Object(_)), None) => Ok(r.clone()),
+                (None, Some(e)) if e.is_object() => Err(McpError::Rpc {
+                    code: e.get("code").and_then(Value::as_i64).unwrap_or(0),
+                    message: cut(e.get("message").and_then(Value::as_str).unwrap_or(""), 500),
+                    data: e.get("data").cloned(),
+                }),
+                // An answer must have exactly one of the two, and an MCP
+                // result is always an object.
+                _ => Err(McpError::Transport(
+                    "the server sent a malformed answer (no result object or error)".into(),
+                )),
+            };
+            Incoming::Response {
+                id: id.clone(),
+                outcome,
+            }
+        }
+        (None, None) => Incoming::Invalid,
+    }
+}
+
+/// The reply to a request from an older server.
 pub fn answer(id: &Value, method: &str) -> Value {
     if method == "ping" {
         return json!({"jsonrpc": "2.0", "id": id, "result": {}});
@@ -135,22 +167,20 @@ pub fn cut(s: &str, max: usize) -> String {
     format!("{}…", &s[..end])
 }
 
-/// Versions a server says it supports, from an unsupported-version error.
-fn supported(e: &McpError) -> Vec<String> {
-    match e {
-        McpError::Rpc {
-            data: Some(d),
-            code,
-            ..
-        } if *code == UNSUPPORTED_VERSION || d.get("supported").is_some() => d
-            .get("supported")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v.as_str().map(str::to_string))
-            .collect(),
-        _ => Vec::new(),
-    }
+fn strings(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect()
+}
+
+fn speaks_none(sup: &[String]) -> McpError {
+    McpError::Refused(format!(
+        "the server speaks MCP {} only; rust-soc speaks {PROTOCOL_VERSION} and {}",
+        sup.join(", "),
+        LEGACY_VERSIONS.join(", ")
+    ))
 }
 
 /// A transport: one request, its answer.
@@ -165,10 +195,11 @@ impl Transport {
         mode: Option<&Mode>,
         method: &str,
         params: Value,
+        headers: &[(String, String)],
     ) -> Result<Value, ConnError> {
         match self {
-            Transport::Stdio(s) => s.request(method, params).await,
-            Transport::Http(h) => h.request(mode, method, params).await,
+            Transport::Stdio(s) => s.request(mode, method, params).await,
+            Transport::Http(h) => h.request(mode, method, params, headers).await,
         }
     }
 
@@ -184,80 +215,157 @@ impl Transport {
 pub struct Conn {
     transport: Transport,
     mode: Mode,
+    /// Set while a request is under way. A caller dropped mid-request (its
+    /// task cancelled) leaves it set, and the connection is then thrown
+    /// away instead of reused with half a message on the pipe.
+    pub busy: bool,
+}
+
+fn open_transport(cfg: &ServerConfig, secrets: &Arc<dyn Secrets>) -> crate::Result<Transport> {
+    let max = cfg.max_response_kb * 1024;
+    Ok(if let Some(cmd) = &cfg.command {
+        Transport::Stdio(Stdio::spawn(cmd, &cfg.args, cfg, secrets.as_ref(), max)?)
+    } else {
+        let url = cfg.url.as_deref().expect("checked: command or url");
+        Transport::Http(Http::new(url, cfg, secrets.clone(), max)?)
+    })
+}
+
+fn conn_err(e: ConnError) -> McpError {
+    match e {
+        ConnError::Broken(e) | ConnError::Mcp(e) => e,
+        ConnError::SessionExpired => {
+            McpError::Transport("the server dropped the session while starting".into())
+        }
+    }
 }
 
 impl Conn {
-    /// Starts or reaches the server and agrees on a version.
+    /// Starts or reaches the server and agrees on a version: `server/discover`
+    /// first, as the 2026-07-28 specification says for clients that speak
+    /// both eras, then `initialize` for an older server.
     pub async fn open(cfg: &ServerConfig, secrets: Arc<dyn Secrets>) -> crate::Result<Self> {
-        let max = cfg.max_response_kb * 1024;
-        let (mut transport, stateless_first) = if let Some(cmd) = &cfg.command {
-            (
-                Transport::Stdio(Stdio::spawn(cmd, &cfg.args, cfg, secrets.as_ref(), max)?),
-                false,
-            )
-        } else {
-            let url = cfg.url.as_deref().expect("checked: command or url");
-            (Transport::Http(Http::new(url, cfg, secrets, max)?), true)
+        let mut transport = open_transport(cfg, &secrets)?;
+        let wait = match transport {
+            // A third of the budget at most: a fresh process and the
+            // older handshake must still fit in it.
+            Transport::Stdio(_) => DISCOVER_WAIT
+                .min(Duration::from_secs(cfg.timeout_secs) / 3)
+                .max(Duration::from_millis(500)),
+            Transport::Http(_) => Duration::from_secs(cfg.timeout_secs),
         };
-        let mode = negotiate(&mut transport, stateless_first)
-            .await
-            .map_err(|e| match e {
-                ConnError::Broken(e) | ConnError::Mcp(e) => e,
-                ConnError::SessionExpired => {
-                    McpError::Transport("the server dropped the session while starting".into())
-                }
-            })?;
+        let mode = match discover(&mut transport, wait).await.map_err(conn_err)? {
+            Era::Modern => Mode::Stateless,
+            Era::Legacy => initialize(&mut transport).await.map_err(conn_err)?,
+            Era::Silent if matches!(transport, Transport::Stdio(_)) => {
+                // An older server that ignores requests before its
+                // handshake. Its late answer could still arrive, so start
+                // a fresh process for the handshake.
+                drop(transport);
+                transport = open_transport(cfg, &secrets)?;
+                initialize(&mut transport).await.map_err(conn_err)?
+            }
+            Era::Silent => return Err(McpError::Timeout(cfg.timeout_secs)),
+        };
         tracing::info!(server = %cfg.name, mode = ?mode, "MCP server connected");
-        Ok(Self { transport, mode })
+        Ok(Self {
+            transport,
+            mode,
+            busy: false,
+        })
     }
 
-    pub async fn request(&mut self, method: &str, params: Value) -> Result<Value, ConnError> {
+    pub async fn request(
+        &mut self,
+        method: &str,
+        params: Value,
+        headers: &[(String, String)],
+    ) -> Result<Value, ConnError> {
         let params = match self.mode {
             Mode::Stateless => with_meta(params),
             Mode::Session(_) => params,
         };
-        self.transport.send(Some(&self.mode), method, params).await
+        let v = self
+            .transport
+            .send(Some(&self.mode), method, params, headers)
+            .await?;
+        // Checked for every method: rust-soc never gives input.
+        if v.get("resultType").and_then(Value::as_str) == Some("input_required") {
+            return Err(ConnError::Mcp(McpError::Refused(
+                "the server asked for input (sampling, elicitation or roots), which rust-soc never gives"
+                    .into(),
+            )));
+        }
+        Ok(v)
     }
 }
 
-async fn negotiate(t: &mut Transport, stateless_first: bool) -> Result<Mode, ConnError> {
-    if stateless_first {
-        match discover(t).await {
-            Ok(m) => Ok(m),
-            Err(ConnError::Mcp(e)) => {
-                let sup = supported(&e);
-                // A new server that speaks none of our versions.
-                if !sup.is_empty() && !sup.iter().any(|v| LEGACY_VERSIONS.contains(&v.as_str())) {
-                    return Err(ConnError::Mcp(McpError::Refused(format!(
-                        "the server speaks MCP {} only; rust-soc speaks {PROTOCOL_VERSION} and {}",
-                        sup.join(", "),
-                        LEGACY_VERSIONS.join(", ")
-                    ))));
-                }
-                // An older server: a 4xx without a JSON-RPC body, or an
-                // error naming older versions.
-                initialize(t).await
+/// What `server/discover` showed about a server.
+#[derive(Debug, PartialEq)]
+enum Era {
+    /// It speaks 2026-07-28.
+    Modern,
+    /// An older server: use `initialize`.
+    Legacy,
+    /// No answer in time.
+    Silent,
+}
+
+async fn discover(t: &mut Transport, wait: Duration) -> Result<Era, ConnError> {
+    let is_http = matches!(t, Transport::Http(_));
+    let sent = tokio::time::timeout(
+        wait,
+        t.send(
+            Some(&Mode::Stateless),
+            "server/discover",
+            with_meta(json!({})),
+            &[],
+        ),
+    )
+    .await;
+    let Ok(res) = sent else {
+        return Ok(Era::Silent);
+    };
+    match res {
+        Ok(v) => {
+            let sup = strings(v.get("supportedVersions"));
+            if sup.is_empty() {
+                return Err(ConnError::Broken(McpError::Transport(
+                    "the server's server/discover answer lists no supportedVersions".into(),
+                )));
             }
-            // Some older servers answer an unknown request with a body
-            // we cannot match (a JSON-RPC error without our id, or a
-            // page); try the older handshake before giving up.
-            Err(_) => initialize(t).await,
+            if sup.iter().any(|v| v == PROTOCOL_VERSION) {
+                Ok(Era::Modern)
+            } else if sup.iter().any(|v| LEGACY_VERSIONS.contains(&v.as_str())) {
+                Ok(Era::Legacy)
+            } else {
+                Err(ConnError::Mcp(speaks_none(&sup)))
+            }
         }
-    } else {
-        match initialize(t).await {
-            Ok(m) => Ok(m),
-            // A 2026-07-28 server has no initialize.
-            Err(ConnError::Mcp(McpError::Rpc { .. })) => discover(t).await,
-            Err(e) => Err(e),
-        }
+        Err(ConnError::Mcp(e)) => match &e {
+            McpError::Rpc { code, data, .. } if *code == UNSUPPORTED_VERSION => {
+                let sup = strings(data.as_ref().and_then(|d| d.get("supported")));
+                if sup.iter().any(|v| LEGACY_VERSIONS.contains(&v.as_str())) {
+                    Ok(Era::Legacy)
+                } else {
+                    Err(ConnError::Mcp(speaks_none(&sup)))
+                }
+            }
+            // A modern server telling us our request was wrong: an error.
+            McpError::Rpc { code, .. } if *code == HEADER_MISMATCH => Err(ConnError::Mcp(e)),
+            // Older servers answer an unknown method or a request without
+            // a session with errors of their own choosing.
+            McpError::Rpc { .. } => Ok(Era::Legacy),
+            // On HTTP, an older server's 400, 404 or 405 without a
+            // JSON-RPC body. Sign-in failures (401, 403) and server errors
+            // stay errors.
+            McpError::Http { status, .. } if is_http && matches!(status, 400 | 404 | 405) => {
+                Ok(Era::Legacy)
+            }
+            _ => Err(ConnError::Mcp(e)),
+        },
+        Err(e) => Err(e),
     }
-}
-
-async fn discover(t: &mut Transport) -> Result<Mode, ConnError> {
-    let mode = Mode::Stateless;
-    t.send(Some(&mode), "server/discover", with_meta(json!({})))
-        .await?;
-    Ok(mode)
 }
 
 async fn initialize(t: &mut Transport) -> Result<Mode, ConnError> {
@@ -270,6 +378,7 @@ async fn initialize(t: &mut Transport) -> Result<Mode, ConnError> {
                 "capabilities": {},
                 "clientInfo": client_info(),
             }),
+            &[],
         )
         .await?;
     let version = v
@@ -277,9 +386,6 @@ async fn initialize(t: &mut Transport) -> Result<Mode, ConnError> {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    if version == PROTOCOL_VERSION {
-        return Ok(Mode::Stateless);
-    }
     if !LEGACY_VERSIONS.contains(&version.as_str()) {
         return Err(ConnError::Broken(McpError::Refused(format!(
             "the server speaks MCP {version:?}; rust-soc speaks {PROTOCOL_VERSION} and {}",
@@ -292,16 +398,21 @@ async fn initialize(t: &mut Transport) -> Result<Mode, ConnError> {
 }
 
 #[cfg(test)]
-pub async fn negotiate_for_test(
-    t: &mut Transport,
-    stateless_first: bool,
-) -> Result<Mode, ConnError> {
-    negotiate(t, stateless_first).await
+pub async fn negotiate_for_test(t: &mut Transport) -> Result<Mode, ConnError> {
+    match discover(t, DISCOVER_WAIT).await? {
+        Era::Modern => Ok(Mode::Stateless),
+        Era::Legacy => initialize(t).await,
+        Era::Silent => Err(ConnError::Broken(McpError::Timeout(10))),
+    }
 }
 
 #[cfg(test)]
 impl Conn {
     pub fn for_test(transport: Transport, mode: Mode) -> Self {
-        Self { transport, mode }
+        Self {
+            transport,
+            mode,
+            busy: false,
+        }
     }
 }

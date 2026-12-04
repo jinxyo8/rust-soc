@@ -5,7 +5,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use serde_json::Value;
-use soc_investigate::{ToolSpec, Tools};
+use soc_investigate::{ToolCall, ToolSpec, Tools};
 use soc_mcp::{Servers, ToolInfo};
 use tokio_util::sync::CancellationToken;
 
@@ -35,9 +35,12 @@ impl McpTools {
 
     /// Asks each server not yet known for its tools. Returns whether all
     /// have answered.
-    pub async fn refresh(&self) -> bool {
+    pub async fn refresh(&self, stop: &CancellationToken) -> bool {
         let mut all = true;
         for s in self.servers.all() {
+            if stop.is_cancelled() {
+                return true;
+            }
             let cfg = s.config();
             if cfg.agent_tools.is_empty() {
                 continue;
@@ -51,7 +54,11 @@ impl McpTools {
             if known {
                 continue;
             }
-            match s.tools().await {
+            let listed = tokio::select! {
+                r = s.tools() => r,
+                _ = stop.cancelled() => return true,
+            };
+            match listed {
                 Ok(infos) => {
                     let mut specs = self.specs.write().expect("specs lock");
                     for t in infos.iter().filter(|t| cfg.agent_tools.contains(&t.name)) {
@@ -82,7 +89,7 @@ impl McpTools {
     /// Refreshes until every server has answered.
     pub async fn run(self: Arc<Self>, stop: CancellationToken) {
         loop {
-            if self.refresh().await {
+            if self.refresh(&stop).await {
                 return;
             }
             tokio::select! {
@@ -152,22 +159,22 @@ impl Tools for McpTools {
             .collect()
     }
 
-    async fn call(&self, name: &str, args: Value) -> Result<String, String> {
-        let (server, tool) = name
-            .split_once('.')
-            .ok_or_else(|| format!("{name} is not server.tool"))?;
-        let s = self
-            .servers
-            .get(server)
-            .ok_or_else(|| format!("there is no server {server}"))?;
+    async fn call(&self, name: &str, args: Value) -> ToolCall {
+        let refused = |m: String| ToolCall {
+            sent: None,
+            result: Err(m),
+        };
+        let Some((server, tool)) = name.split_once('.') else {
+            return refused(format!("{name} is not server.tool"));
+        };
+        let Some(s) = self.servers.get(server) else {
+            return refused(format!("there is no server {server}"));
+        };
         let out = s.agent_call(tool, args).await;
-        tracing::info!(
-            server,
-            tool,
-            ok = out.is_ok(),
-            "MCP tool called by an AI investigator"
-        );
-        out
+        ToolCall {
+            sent: out.sent,
+            result: out.result,
+        }
     }
 }
 
@@ -191,6 +198,8 @@ mod tests {
             }),
             read_only: Some(true),
             destructive: None,
+            headers: Vec::new(),
+            header_error: None,
         };
         let project = "resourceNames".to_string();
         assert_eq!(
