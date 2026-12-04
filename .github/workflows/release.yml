@@ -58,7 +58,7 @@ jobs:
           for b in ${{ matrix.bins }}; do cp "target/release/$b" "dist/$name/"; done
           cp LICENSE THIRD-PARTY-LICENSES.md README.md CHANGELOG.md SECURITY.md "dist/$name/"
           cp config/*.example.toml "dist/$name/config/"
-          cp deploy/* "dist/$name/deploy/"
+          cp -R deploy/. "dist/$name/deploy/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
