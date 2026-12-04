@@ -196,7 +196,7 @@ fn index_source() -> String {
 /// True for the Chinese half of an "English / 中文" label.
 /// 「English / 中文」標籤中的中文字元。
 fn is_cjk(c: char) -> bool {
-    matches!(c, '\u{2e80}'..='\u{9fff}' | '\u{3000}'..='\u{303f}' | '\u{ff00}'..='\u{ffef}')
+    matches!(c, '\u{2e80}'..='\u{9fff}' | '\u{ff00}'..='\u{ffef}')
 }
 
 /// Marks every UI label separator (" / " followed by Chinese on the same line)
