@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 ## [Unreleased]
 
+### Added
+
+- **Discovery and credential-access rules for Linux hosts (8 Sigma rules).** The first real Caldera Discovery operation (2026-12-04) scored 0 detections by command: rust-soc stored every command but no rule looked at discovery. New: two correlation rules, *one background process ran many different shell commands* (`linux_daemon_shell_commands`, medium: 8+ different `sh -c` commands from one process with no login session in 30 minutes, the shape of Caldera's sandcat, other implants and web shells) and *many discovery tools run by one account* (`linux_discovery_burst`, low: 5+ different discovery programs by one account in one login within 10 minutes), on two quiet building blocks (`linux_discovery_command`, `linux_shell_from_daemon`); and four single-event rules: a command asked the cloud metadata service for credentials (AWS, Google Cloud, Tencent Cloud, Alibaba Cloud; high), a search for private keys or cloud credential files (high), a command read a Kubernetes service account token (high), and a network scanner or `nc -z` against another host (medium).
+- **在 Linux 主機上偵測偵察與憑證存取（8 條 Sigma 規則）。** 第一次真實的 Caldera Discovery 演練（2026-12-04）依指令對應的偵測為 0：rust-soc 收到每一個指令，但沒有任何規則看偵察行為。新增兩條關聯規則：*單一背景程序執行許多不同的 shell 指令*（`linux_daemon_shell_commands`，medium：一個沒有登入工作階段的程序在 30 分鐘內執行 8 個以上不同的 `sh -c` 指令，即 Caldera 的 sandcat、其他植入程式與 web shell 的樣子）與 *同一帳號執行多種偵察工具*（`linux_discovery_burst`，low：同一帳號在同一次登入中 10 分鐘內執行 5 種以上偵察程式），建立在兩條不單獨告警的基礎規則上（`linux_discovery_command`、`linux_shell_from_daemon`）；另有四條單一事件規則：向雲端中繼資料服務索取憑證的指令（AWS、Google Cloud、騰訊雲、阿里雲；high）、搜尋私鑰或雲端憑證檔（high）、讀取 Kubernetes 服務帳號令牌的指令（high），以及網路掃描工具或對其他主機的 `nc -z`（medium）。
+- **Caldera Discovery replay with normal activity.** `content/harness/caldera-discovery/` replays a Discovery operation modelled on the lab run (plus three cloud-credential steps) together with an administrator's SSH session, a monitoring agent, cron, Ansible and a Jenkins build on the same hosts. Before these rules: 0 of 16 steps. With them: 16 of 16 steps and 13 of 13 techniques (3 by the step's own command), and the Jenkins build is the one false positive (two medium alerts), kept on purpose.
+- **含正常活動的 Caldera 偵察重播。** `content/harness/caldera-discovery/` 重播一次以實驗環境演練為模型的 Discovery 演練（另加三個雲端憑證步驟），同時重播同一批主機上管理員的 SSH 工作階段、監控代理、cron、Ansible 與一次 Jenkins 建置。加入這些規則前：16 步中 0 步。加入後：16 步全部偵測、13 項技術全部涵蓋（3 步依該步指令本身），唯一的誤報是 Jenkins 建置（兩個 medium 告警），刻意保留。
+
+### Changed
+
+- **Replays run correlation rules the way the scheduler does**: every five minutes over the events received since the last run, so an activity that keeps going raises an alert at each run, as it would in a deployment (before, one evaluation over the whole replay showed only the first window of each group). Scorecards also count evidence rows that tie to no step inside alerts that do tie to one, such as a correlation alert with a group for the attacker's host and one for a build server.
+- **重播以排程器的方式執行關聯規則**：每五分鐘針對上次執行後收到的事件，因此持續進行的活動會在每次執行時告警，與實際部署相同（之前對整段重播只評估一次，每個群組只看到第一個視窗）。評分表也會計算「已對應告警中未對應任何步驟的證據列」，例如一個關聯告警同時有攻擊者主機與建置伺服器兩個群組。
+
 ## [0.4.1] - 2026-12-04
 
 Checked against a real Caldera operation: a one-script Caldera lab, steps timed from when the agent fetched each command, and an English / 中文 switch in the web UI. / 以真實 Caldera 演練核對：一鍵建立 Caldera 實驗環境、步驟改以代理取得指令的時間計算，以及網頁介面的 English / 中文 切換。

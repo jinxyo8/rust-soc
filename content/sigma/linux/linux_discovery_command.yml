@@ -1,0 +1,85 @@
+title: Discovery Command
+id: 366cc179-a150-5747-9be3-a8535ed9516a
+name: linux_discovery_command
+status: experimental
+description: A program that tells the caller who they are, what the host is, what runs on it or what network it is on (whoami, id, uname, ps, ip, ss, arp, getent, ...), or a command that reads the files holding the same answers (/etc/passwd, /etc/os-release, /etc/resolv.conf, ...). Administrators run these all the time, so this rule does not alert on its own; it is a building block for the discovery correlation rules.
+author: rust-soc
+date: 2026-12-04
+tags:
+  - attack.discovery
+  - attack.t1033
+  - attack.t1082
+  - attack.t1016
+  - attack.t1049
+  - attack.t1057
+  - attack.t1087.001
+  - attack.t1069.001
+logsource:
+  product: linux
+  category: process_creation
+detection:
+  tool:
+    Image|endswith:
+      # T1033 System Owner/User Discovery, T1087/T1069 accounts and groups
+      - /whoami
+      - /id
+      - /w
+      - /who
+      - /users
+      - /last
+      - /lastlog
+      - /groups
+      - /getent
+      # T1082 System Information Discovery, T1497 virtualisation checks
+      - /uname
+      - /hostname
+      - /hostnamectl
+      - /lsb_release
+      - /lscpu
+      - /dmidecode
+      - /lshw
+      - /systemd-detect-virt
+      - /virt-what
+      # T1016 network configuration, T1049 connections, T1018 neighbours
+      - /ifconfig
+      - /ip
+      - /route
+      - /arp
+      - /netstat
+      - /ss
+      - /nmcli
+      # T1057 Process Discovery
+      - /ps
+      - /pstree
+      - /pgrep
+      - /lsof
+  reader:
+    Image|endswith:
+      - /cat
+      - /head
+      - /tail
+      - /less
+      - /more
+      - /cut
+      - /awk
+      - /gawk
+      - /mawk
+      - /grep
+      - /egrep
+      - /sed
+  file:
+    CommandLine|contains:
+      - /etc/passwd
+      - /etc/group
+      - /etc/os-release
+      - /etc/lsb-release
+      - /etc/issue
+      - /proc/version
+      - /etc/resolv.conf
+      - /etc/hosts
+      - /proc/net/
+      - /etc/sudoers
+  condition: tool or (reader and file)
+falsepositives:
+  - Everyday administration; this rule is a building block and stays quiet
+level: informational

@@ -69,8 +69,9 @@ async fn bundled_sigma_rules_run_as_managed_alert_rules() {
         health["detections"]["rules"],
         // All but the quiet building blocks of correlations
         // (linux_process_start, net_vpcflow_rejected,
-        // web_post_to_server_page).
-        json!(soc_sigma::BUNDLED_RULES.len() - 3),
+        // web_post_to_server_page, linux_discovery_command,
+        // linux_shell_from_daemon).
+        json!(soc_sigma::BUNDLED_RULES.len() - 5),
         "{health}"
     );
     assert_eq!(health["detections"]["failed"], json!([]));

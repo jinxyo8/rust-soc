@@ -215,6 +215,12 @@ pub struct Scorecard {
     /// Indexes of considered alerts that tie to no step (other activity
     /// during the run, or false positives).
     pub unexplained: Vec<usize>,
+    /// Evidence (alert index, hit index) of alerts that do tie to a step,
+    /// where that piece ties to none: one alert can hold a true detection
+    /// and a false positive, such as a correlation alert with a group for
+    /// the attacker's host and one for a build server.
+    #[serde(default)]
+    pub stray_hits: Vec<(usize, usize)>,
 }
 
 /// Ties each step of `op` to the alerts in `detections`.
@@ -235,6 +241,10 @@ pub fn score(op: &Operation, detections: Vec<Detection>, opts: &Options) -> Scor
     });
 
     let mut used = vec![false; detections.len()];
+    let mut hit_used: Vec<Vec<bool>> = detections
+        .iter()
+        .map(|d| vec![false; d.hits.len()])
+        .collect();
     let steps = op
         .steps
         .iter()
@@ -245,7 +255,12 @@ pub fn score(op: &Operation, detections: Vec<Detection>, opts: &Options) -> Scor
                     let tied: Vec<(Strength, i64)> = d
                         .hits
                         .iter()
-                        .filter_map(|h| Some((tie(s, h, opts)?, (h.to - h.from).num_seconds())))
+                        .enumerate()
+                        .filter_map(|(j, h)| {
+                            let t = tie(s, h, opts)?;
+                            hit_used[i][j] = true;
+                            Some((t, (h.to - h.from).num_seconds()))
+                        })
                         .collect();
                     let Some(strength) = tied.iter().map(|t| t.0).max() else {
                         continue;
@@ -284,6 +299,13 @@ pub fn score(op: &Operation, detections: Vec<Detection>, opts: &Options) -> Scor
         options: opts.clone(),
         steps,
         unexplained: (0..detections.len()).filter(|i| !used[*i]).collect(),
+        stray_hits: (0..detections.len())
+            .filter(|i| used[*i])
+            .flat_map(|i| {
+                let h = &hit_used[i];
+                (0..h.len()).filter(move |j| !h[*j]).map(move |j| (i, j))
+            })
+            .collect(),
         detections,
         below_severity: below.len(),
     }

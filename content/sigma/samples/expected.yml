@@ -31,11 +31,17 @@ linux_exec_exfil_webhook.yml: 1
 linux_pkexec_refused.yml: 1
 linux_suid_search.yml: 1
 linux_ssh_key_file_written.yml: 1
-linux_process_start.yml: 32
+linux_process_start.yml: 79
 linux_service_account_crontab.yml: 2
 linux_web_user_ssh.yml: 1
 web_post_to_server_page.yml: 9
 web_large_post_reply.yml: 1
+linux_discovery_command.yml: 16
+linux_shell_from_daemon.yml: 20
+linux_cloud_metadata_credentials.yml: 2
+linux_credential_file_search.yml: 1
+linux_k8s_service_account_token.yml: 2
+linux_network_scanner.yml: 1
 # Correlation rules: groups (hosts) that meet the rule.
 # 關聯規則：符合規則的群組（主機）數。
 linux_command_burst.yml: 1
@@ -49,3 +55,5 @@ db_privilege_change.yml: 5
 net_vpcflow_rejected.yml: 55
 net_vpcflow_rejected_scan.yml: 1
 web_post_burst_one_page.yml: 1
+linux_discovery_burst.yml: 1
+linux_daemon_shell_commands.yml: 1

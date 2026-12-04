@@ -1,0 +1,626 @@
+[
+  {
+    "command": "whoami",
+    "plaintext_command": "whoami",
+    "delegated_timestamp": "2026-12-03T06:02:00Z",
+    "collected_timestamp": "2026-12-03T06:02:30Z",
+    "finished_timestamp": "2026-12-03T06:02:31Z",
+    "status": 0,
+    "platform": "linux",
+    "executor": "sh",
+    "pid": 30130,
+    "agent_metadata": {
+      "paw": "qvzkmx",
+      "group": "red",
+      "architecture": "arm64",
+      "username": "root",
+      "location": "/opt/caldera-lab/sandcat",
+      "pid": 1450,
+      "ppid": 1,
+      "privilege": "Elevated",
+      "host": "lab01",
+      "contact": "HTTP",
+      "created": "2026-12-03T05:55:00Z"
+    },
+    "ability_metadata": {
+      "ability_id": "c0da588f",
+      "ability_name": "Identify active user",
+      "ability_description": "Identify active user (replay modelled on Caldera's Discovery adversary)."
+    },
+    "operation_metadata": {
+      "operation_name": "lab-discovery-replay",
+      "operation_start": "2026-12-03T06:00:00Z",
+      "operation_adversary": "Discovery (Caldera stockpile) + 3 cloud credential steps"
+    },
+    "attack_metadata": {
+      "tactic": "discovery",
+      "technique_name": "System Owner/User Discovery",
+      "technique_id": "T1033"
+    }
+  },
+  {
+    "command": "cut -d: -f1 /etc/passwd | grep -v '_' | grep -v '#'",
+    "plaintext_command": "cut -d: -f1 /etc/passwd | grep -v '_' | grep -v '#'",
+    "delegated_timestamp": "2026-12-03T06:02:36Z",
+    "collected_timestamp": "2026-12-03T06:03:13Z",
+    "finished_timestamp": "2026-12-03T06:03:14Z",
+    "status": 0,
+    "platform": "linux",
+    "executor": "sh",
+    "pid": 30132,
+    "agent_metadata": {
+      "paw": "qvzkmx",
+      "group": "red",
+      "architecture": "arm64",
+      "username": "root",
+      "location": "/opt/caldera-lab/sandcat",
+      "pid": 1450,
+      "ppid": 1,
+      "privilege": "Elevated",
+      "host": "lab01",
+      "contact": "HTTP",
+      "created": "2026-12-03T05:55:00Z"
+    },
+    "ability_metadata": {
+      "ability_id": "335cea7b",
+      "ability_name": "Find local users",
+      "ability_description": "Find local users (replay modelled on Caldera's Discovery adversary)."
+    },
+    "operation_metadata": {
+      "operation_name": "lab-discovery-replay",
+      "operation_start": "2026-12-03T06:00:00Z",
+      "operation_adversary": "Discovery (Caldera stockpile) + 3 cloud credential steps"
+    },
+    "attack_metadata": {
+      "tactic": "discovery",
+      "technique_name": "Account Discovery: Local Account",
+      "technique_id": "T1087.001"
+    }
+  },
+  {
+    "command": "uname -a",
+    "plaintext_command": "uname -a",
+    "delegated_timestamp": "2026-12-03T06:03:19Z",
+    "collected_timestamp": "2026-12-03T06:04:03Z",
+    "finished_timestamp": "2026-12-03T06:04:04Z",
+    "status": 0,
+    "platform": "linux",
+    "executor": "sh",
+    "pid": 30136,
+    "agent_metadata": {
+      "paw": "qvzkmx",
+      "group": "red",
+      "architecture": "arm64",
+      "username": "root",
+      "location": "/opt/caldera-lab/sandcat",
+      "pid": 1450,
+      "ppid": 1,
+      "privilege": "Elevated",
+      "host": "lab01",
+      "contact": "HTTP",
+      "created": "2026-12-03T05:55:00Z"
+    },
+    "ability_metadata": {
+      "ability_id": "c1cd6388",
+      "ability_name": "Discover system information",
+      "ability_description": "Discover system information (replay modelled on Caldera's Discovery adversary)."
+    },
+    "operation_metadata": {
+      "operation_name": "lab-discovery-replay",
+      "operation_start": "2026-12-03T06:00:00Z",
+      "operation_adversary": "Discovery (Caldera stockpile) + 3 cloud credential steps"
+    },
+    "attack_metadata": {
+      "tactic": "discovery",
+      "technique_name": "System Information Discovery",
+      "technique_id": "T1082"
+    }
+  },
+  {
+    "command": "cat /etc/os-release",
+    "plaintext_command": "cat /etc/os-release",
+    "delegated_timestamp": "2026-12-03T06:04:09Z",
+    "collected_timestamp": "2026-12-03T06:05:00Z",
+    "finished_timestamp": "2026-12-03T06:05:02Z",
+    "status": 0,
+    "platform": "linux",
+    "executor": "sh",
+    "pid": 30138,
+    "agent_metadata": {
+      "paw": "qvzkmx",
+      "group": "red",
+      "architecture": "arm64",
+      "username": "root",
+      "location": "/opt/caldera-lab/sandcat",
+      "pid": 1450,
+      "ppid": 1,
+      "privilege": "Elevated",
+      "host": "lab01",
+      "contact": "HTTP",
+      "created": "2026-12-03T05:55:00Z"
+    },
+    "ability_metadata": {
+      "ability_id": "13379ae1",
+      "ability_name": "Find OS version",
+      "ability_description": "Find OS version (replay modelled on Caldera's Discovery adversary)."
+    },
+    "operation_metadata": {
+      "operation_name": "lab-discovery-replay",
+      "operation_start": "2026-12-03T06:00:00Z",
+      "operation_adversary": "Discovery (Caldera stockpile) + 3 cloud credential steps"
+    },
+    "attack_metadata": {
+      "tactic": "discovery",
+      "technique_name": "System Information Discovery",
+      "technique_id": "T1082"
+    }
+  },
+  {
+    "command": "ip -4 addr show",
+    "plaintext_command": "ip -4 addr show",
+    "delegated_timestamp": "2026-12-03T06:05:07Z",
+    "collected_timestamp": "2026-12-03T06:06:05Z",
+    "finished_timestamp": "2026-12-03T06:06:06Z",
+    "status": 0,
+    "platform": "linux",
+    "executor": "sh",
+    "pid": 30140,
+    "agent_metadata": {
+      "paw": "qvzkmx",
+      "group": "red",
+      "architecture": "arm64",
+      "username": "root",
+      "location": "/opt/caldera-lab/sandcat",
+      "pid": 1450,
+      "ppid": 1,
+      "privilege": "Elevated",
+      "host": "lab01",
+      "contact": "HTTP",
+      "created": "2026-12-03T05:55:00Z"
+    },
+    "ability_metadata": {
+      "ability_id": "e8017c46",
+      "ability_name": "Find network interfaces",
+      "ability_description": "Find network interfaces (replay modelled on Caldera's Discovery adversary)."
+    },
+    "operation_metadata": {
+      "operation_name": "lab-discovery-replay",
+      "operation_start": "2026-12-03T06:00:00Z",
+      "operation_adversary": "Discovery (Caldera stockpile) + 3 cloud credential steps"
+    },
+    "attack_metadata": {
+      "tactic": "discovery",
+      "technique_name": "System Network Configuration Discovery",
+      "technique_id": "T1016"
+    }
+  },
+  {
+    "command": "arp -a",
+    "plaintext_command": "arp -a",
+    "delegated_timestamp": "2026-12-03T06:06:11Z",
+    "collected_timestamp": "2026-12-03T06:06:45Z",
+    "finished_timestamp": "2026-12-03T06:06:46Z",
+    "status": 0,
+    "platform": "linux",
+    "executor": "sh",
+    "pid": 30142,
+    "agent_metadata": {
+      "paw": "qvzkmx",
+      "group": "red",
+      "architecture": "arm64",
+      "username": "root",
+      "location": "/opt/caldera-lab/sandcat",
+      "pid": 1450,
+      "ppid": 1,
+      "privilege": "Elevated",
+      "host": "lab01",
+      "contact": "HTTP",
+      "created": "2026-12-03T05:55:00Z"
+    },
+    "ability_metadata": {
+      "ability_id": "85341c8c",
+      "ability_name": "Collect ARP details",
+      "ability_description": "Collect ARP details (replay modelled on Caldera's Discovery adversary)."
+    },
+    "operation_metadata": {
+      "operation_name": "lab-discovery-replay",
+      "operation_start": "2026-12-03T06:00:00Z",
+      "operation_adversary": "Discovery (Caldera stockpile) + 3 cloud credential steps"
+    },
+    "attack_metadata": {
+      "tactic": "discovery",
+      "technique_name": "Remote System Discovery",
+      "technique_id": "T1018"
+    }
+  },
+  {
+    "command": "ss -tunap",
+    "plaintext_command": "ss -tunap",
+    "delegated_timestamp": "2026-12-03T06:06:51Z",
+    "collected_timestamp": "2026-12-03T06:07:32Z",
+    "finished_timestamp": "2026-12-03T06:07:34Z",
+    "status": 0,
+    "platform": "linux",
+    "executor": "sh",
+    "pid": 30144,
+    "agent_metadata": {
+      "paw": "qvzkmx",
+      "group": "red",
+      "architecture": "arm64",
+      "username": "root",
+      "location": "/opt/caldera-lab/sandcat",
+      "pid": 1450,
+      "ppid": 1,
+      "privilege": "Elevated",
+      "host": "lab01",
+      "contact": "HTTP",
+      "created": "2026-12-03T05:55:00Z"
+    },
+    "ability_metadata": {
+      "ability_id": "5c4dd985",
+      "ability_name": "Find network connections",
+      "ability_description": "Find network connections (replay modelled on Caldera's Discovery adversary)."
+    },
+    "operation_metadata": {
+      "operation_name": "lab-discovery-replay",
+      "operation_start": "2026-12-03T06:00:00Z",
+      "operation_adversary": "Discovery (Caldera stockpile) + 3 cloud credential steps"
+    },
+    "attack_metadata": {
+      "tactic": "discovery",
+      "technique_name": "System Network Connections Discovery",
+      "technique_id": "T1049"
+    }
+  },
+  {
+    "command": "ps aux | grep root",
+    "plaintext_command": "ps aux | grep root",
+    "delegated_timestamp": "2026-12-03T06:07:39Z",
+    "collected_timestamp": "2026-12-03T06:08:27Z",
+    "finished_timestamp": "2026-12-03T06:08:28Z",
+    "status": 0,
+    "platform": "linux",
+    "executor": "sh",
+    "pid": 30146,
+    "agent_metadata": {
+      "paw": "qvzkmx",
+      "group": "red",
+      "architecture": "arm64",
+      "username": "root",
+      "location": "/opt/caldera-lab/sandcat",
+      "pid": 1450,
+      "ppid": 1,
+      "privilege": "Elevated",
+      "host": "lab01",
+      "contact": "HTTP",
+      "created": "2026-12-03T05:55:00Z"
+    },
+    "ability_metadata": {
+      "ability_id": "3b5db901",
+      "ability_name": "Find user processes",
+      "ability_description": "Find user processes (replay modelled on Caldera's Discovery adversary)."
+    },
+    "operation_metadata": {
+      "operation_name": "lab-discovery-replay",
+      "operation_start": "2026-12-03T06:00:00Z",
+      "operation_adversary": "Discovery (Caldera stockpile) + 3 cloud credential steps"
+    },
+    "attack_metadata": {
+      "tactic": "discovery",
+      "technique_name": "Process Discovery",
+      "technique_id": "T1057"
+    }
+  },
+  {
+    "command": "ps aux | grep alice",
+    "plaintext_command": "ps aux | grep alice",
+    "delegated_timestamp": "2026-12-03T06:08:33Z",
+    "collected_timestamp": "2026-12-03T06:09:28Z",
+    "finished_timestamp": "2026-12-03T06:09:29Z",
+    "status": 0,
+    "platform": "linux",
+    "executor": "sh",
+    "pid": 30149,
+    "agent_metadata": {
+      "paw": "qvzkmx",
+      "group": "red",
+      "architecture": "arm64",
+      "username": "root",
+      "location": "/opt/caldera-lab/sandcat",
+      "pid": 1450,
+      "ppid": 1,
+      "privilege": "Elevated",
+      "host": "lab01",
+      "contact": "HTTP",
+      "created": "2026-12-03T05:55:00Z"
+    },
+    "ability_metadata": {
+      "ability_id": "3b5db901",
+      "ability_name": "Find user processes",
+      "ability_description": "Find user processes (replay modelled on Caldera's Discovery adversary)."
+    },
+    "operation_metadata": {
+      "operation_name": "lab-discovery-replay",
+      "operation_start": "2026-12-03T06:00:00Z",
+      "operation_adversary": "Discovery (Caldera stockpile) + 3 cloud credential steps"
+    },
+    "attack_metadata": {
+      "tactic": "discovery",
+      "technique_name": "Process Discovery",
+      "technique_id": "T1057"
+    }
+  },
+  {
+    "command": "ps aux | grep www-data",
+    "plaintext_command": "ps aux | grep www-data",
+    "delegated_timestamp": "2026-12-03T06:09:34Z",
+    "collected_timestamp": "2026-12-03T06:10:05Z",
+    "finished_timestamp": "2026-12-03T06:10:07Z",
+    "status": 0,
+    "platform": "linux",
+    "executor": "sh",
+    "pid": 30152,
+    "agent_metadata": {
+      "paw": "qvzkmx",
+      "group": "red",
+      "architecture": "arm64",
+      "username": "root",
+      "location": "/opt/caldera-lab/sandcat",
+      "pid": 1450,
+      "ppid": 1,
+      "privilege": "Elevated",
+      "host": "lab01",
+      "contact": "HTTP",
+      "created": "2026-12-03T05:55:00Z"
+    },
+    "ability_metadata": {
+      "ability_id": "3b5db901",
+      "ability_name": "Find user processes",
+      "ability_description": "Find user processes (replay modelled on Caldera's Discovery adversary)."
+    },
+    "operation_metadata": {
+      "operation_name": "lab-discovery-replay",
+      "operation_start": "2026-12-03T06:00:00Z",
+      "operation_adversary": "Discovery (Caldera stockpile) + 3 cloud credential steps"
+    },
+    "attack_metadata": {
+      "tactic": "discovery",
+      "technique_name": "Process Discovery",
+      "technique_id": "T1057"
+    }
+  },
+  {
+    "command": "ps aux | egrep -i 'wazuh|osquery|falcon|auditd' | grep -v egrep",
+    "plaintext_command": "ps aux | egrep -i 'wazuh|osquery|falcon|auditd' | grep -v egrep",
+    "delegated_timestamp": "2026-12-03T06:10:12Z",
+    "collected_timestamp": "2026-12-03T06:10:50Z",
+    "finished_timestamp": "2026-12-03T06:10:51Z",
+    "status": 0,
+    "platform": "linux",
+    "executor": "sh",
+    "pid": 30155,
+    "agent_metadata": {
+      "paw": "qvzkmx",
+      "group": "red",
+      "architecture": "arm64",
+      "username": "root",
+      "location": "/opt/caldera-lab/sandcat",
+      "pid": 1450,
+      "ppid": 1,
+      "privilege": "Elevated",
+      "host": "lab01",
+      "contact": "HTTP",
+      "created": "2026-12-03T05:55:00Z"
+    },
+    "ability_metadata": {
+      "ability_id": "9b0e8ae9",
+      "ability_name": "Security software discovery",
+      "ability_description": "Security software discovery (replay modelled on Caldera's Discovery adversary)."
+    },
+    "operation_metadata": {
+      "operation_name": "lab-discovery-replay",
+      "operation_start": "2026-12-03T06:00:00Z",
+      "operation_adversary": "Discovery (Caldera stockpile) + 3 cloud credential steps"
+    },
+    "attack_metadata": {
+      "tactic": "discovery",
+      "technique_name": "Software Discovery: Security Software Discovery",
+      "technique_id": "T1518.001"
+    }
+  },
+  {
+    "command": "systemctl --type=service --state=running --no-pager",
+    "plaintext_command": "systemctl --type=service --state=running --no-pager",
+    "delegated_timestamp": "2026-12-03T06:10:56Z",
+    "collected_timestamp": "2026-12-03T06:11:41Z",
+    "finished_timestamp": "2026-12-03T06:11:42Z",
+    "status": 0,
+    "platform": "linux",
+    "executor": "sh",
+    "pid": 30159,
+    "agent_metadata": {
+      "paw": "qvzkmx",
+      "group": "red",
+      "architecture": "arm64",
+      "username": "root",
+      "location": "/opt/caldera-lab/sandcat",
+      "pid": 1450,
+      "ppid": 1,
+      "privilege": "Elevated",
+      "host": "lab01",
+      "contact": "HTTP",
+      "created": "2026-12-03T05:55:00Z"
+    },
+    "ability_metadata": {
+      "ability_id": "5a5f1cd6",
+      "ability_name": "Discover running services",
+      "ability_description": "Discover running services (replay modelled on Caldera's Discovery adversary)."
+    },
+    "operation_metadata": {
+      "operation_name": "lab-discovery-replay",
+      "operation_start": "2026-12-03T06:00:00Z",
+      "operation_adversary": "Discovery (Caldera stockpile) + 3 cloud credential steps"
+    },
+    "attack_metadata": {
+      "tactic": "discovery",
+      "technique_name": "System Service Discovery",
+      "technique_id": "T1007"
+    }
+  },
+  {
+    "command": "find / -type d -user root \\( -perm -g+w -or -perm -o+w \\) 2>/dev/null",
+    "plaintext_command": "find / -type d -user root \\( -perm -g+w -or -perm -o+w \\) 2>/dev/null",
+    "delegated_timestamp": "2026-12-03T06:11:47Z",
+    "collected_timestamp": "2026-12-03T06:12:39Z",
+    "finished_timestamp": "2026-12-03T06:12:59Z",
+    "status": 0,
+    "platform": "linux",
+    "executor": "sh",
+    "pid": 30161,
+    "agent_metadata": {
+      "paw": "qvzkmx",
+      "group": "red",
+      "architecture": "arm64",
+      "username": "root",
+      "location": "/opt/caldera-lab/sandcat",
+      "pid": 1450,
+      "ppid": 1,
+      "privilege": "Elevated",
+      "host": "lab01",
+      "contact": "HTTP",
+      "created": "2026-12-03T05:55:00Z"
+    },
+    "ability_metadata": {
+      "ability_id": "ee54384f",
+      "ability_name": "Find writable directories",
+      "ability_description": "Find writable directories (replay modelled on Caldera's Discovery adversary)."
+    },
+    "operation_metadata": {
+      "operation_name": "lab-discovery-replay",
+      "operation_start": "2026-12-03T06:00:00Z",
+      "operation_adversary": "Discovery (Caldera stockpile) + 3 cloud credential steps"
+    },
+    "attack_metadata": {
+      "tactic": "discovery",
+      "technique_name": "File and Directory Discovery",
+      "technique_id": "T1083"
+    }
+  },
+  {
+    "command": "curl -s http://169.254.169.254/latest/meta-data/iam/security-credentials/",
+    "plaintext_command": "curl -s http://169.254.169.254/latest/meta-data/iam/security-credentials/",
+    "delegated_timestamp": "2026-12-03T06:13:04Z",
+    "collected_timestamp": "2026-12-03T06:14:03Z",
+    "finished_timestamp": "2026-12-03T06:14:05Z",
+    "status": 0,
+    "platform": "linux",
+    "executor": "sh",
+    "pid": 30163,
+    "agent_metadata": {
+      "paw": "qvzkmx",
+      "group": "red",
+      "architecture": "arm64",
+      "username": "root",
+      "location": "/opt/caldera-lab/sandcat",
+      "pid": 1450,
+      "ppid": 1,
+      "privilege": "Elevated",
+      "host": "lab01",
+      "contact": "HTTP",
+      "created": "2026-12-03T05:55:00Z"
+    },
+    "ability_metadata": {
+      "ability_id": "lab-0001",
+      "ability_name": "Ask the metadata service for the instance role's keys",
+      "ability_description": "Ask the metadata service for the instance role's keys (replay modelled on Caldera's Discovery adversary)."
+    },
+    "operation_metadata": {
+      "operation_name": "lab-discovery-replay",
+      "operation_start": "2026-12-03T06:00:00Z",
+      "operation_adversary": "Discovery (Caldera stockpile) + 3 cloud credential steps"
+    },
+    "attack_metadata": {
+      "tactic": "credential-access",
+      "technique_name": "Unsecured Credentials: Cloud Instance Metadata API",
+      "technique_id": "T1552.005"
+    }
+  },
+  {
+    "command": "find / -name 'id_*' -o -path '*/.aws/credentials' -o -path '*/.kube/config' 2>/dev/null",
+    "plaintext_command": "find / -name 'id_*' -o -path '*/.aws/credentials' -o -path '*/.kube/config' 2>/dev/null",
+    "delegated_timestamp": "2026-12-03T06:14:10Z",
+    "collected_timestamp": "2026-12-03T06:14:45Z",
+    "finished_timestamp": "2026-12-03T06:15:05Z",
+    "status": 0,
+    "platform": "linux",
+    "executor": "sh",
+    "pid": 30165,
+    "agent_metadata": {
+      "paw": "qvzkmx",
+      "group": "red",
+      "architecture": "arm64",
+      "username": "root",
+      "location": "/opt/caldera-lab/sandcat",
+      "pid": 1450,
+      "ppid": 1,
+      "privilege": "Elevated",
+      "host": "lab01",
+      "contact": "HTTP",
+      "created": "2026-12-03T05:55:00Z"
+    },
+    "ability_metadata": {
+      "ability_id": "lab-0002",
+      "ability_name": "Search for private keys and cloud credentials",
+      "ability_description": "Search for private keys and cloud credentials (replay modelled on Caldera's Discovery adversary)."
+    },
+    "operation_metadata": {
+      "operation_name": "lab-discovery-replay",
+      "operation_start": "2026-12-03T06:00:00Z",
+      "operation_adversary": "Discovery (Caldera stockpile) + 3 cloud credential steps"
+    },
+    "attack_metadata": {
+      "tactic": "credential-access",
+      "technique_name": "Unsecured Credentials: Private Keys",
+      "technique_id": "T1552.004"
+    }
+  },
+  {
+    "command": "nmap -sT -Pn -p 22,5432,3306 10.0.0.0/24",
+    "plaintext_command": "nmap -sT -Pn -p 22,5432,3306 10.0.0.0/24",
+    "delegated_timestamp": "2026-12-03T06:15:10Z",
+    "collected_timestamp": "2026-12-03T06:15:52Z",
+    "finished_timestamp": "2026-12-03T06:16:12Z",
+    "status": 0,
+    "platform": "linux",
+    "executor": "sh",
+    "pid": 30167,
+    "agent_metadata": {
+      "paw": "qvzkmx",
+      "group": "red",
+      "architecture": "arm64",
+      "username": "root",
+      "location": "/opt/caldera-lab/sandcat",
+      "pid": 1450,
+      "ppid": 1,
+      "privilege": "Elevated",
+      "host": "lab01",
+      "contact": "HTTP",
+      "created": "2026-12-03T05:55:00Z"
+    },
+    "ability_metadata": {
+      "ability_id": "lab-0003",
+      "ability_name": "Scan the local network for SSH and databases",
+      "ability_description": "Scan the local network for SSH and databases (replay modelled on Caldera's Discovery adversary)."
+    },
+    "operation_metadata": {
+      "operation_name": "lab-discovery-replay",
+      "operation_start": "2026-12-03T06:00:00Z",
+      "operation_adversary": "Discovery (Caldera stockpile) + 3 cloud credential steps"
+    },
+    "attack_metadata": {
+      "tactic": "discovery",
+      "technique_name": "Network Service Discovery",
+      "technique_id": "T1046"
+    }
+  }
+]
