@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 ## [Unreleased]
 
+### Added
+
+- **One-command Caldera lab.** `deploy/caldera-lab/caldera-lab.sh install` turns a fresh Ubuntu or Debian VM (x86_64 or arm64) into a scoring lab: auditd with the rust-soc rules, auth messages rewritten in RFC 5424 for the `syslog` parser, `soc-agent` with a token per source, rust-soc with GreptimeDB (or an existing rust-soc through `SOC_URL`), Caldera built for the host's CPU, and a Caldera agent on the host or in a container. Every port stays on 127.0.0.1 and every credential is generated and kept root-only. `operation`, `score`, `remove-agent` and `uninstall` cover the rest of a run.
+- **一鍵建立 Caldera 實驗環境。** `deploy/caldera-lab/caldera-lab.sh install` 把全新的 Ubuntu 或 Debian VM（x86_64 或 arm64）變成評分實驗環境：載入 rust-soc 規則的 auditd、改寫為 RFC 5424 供 `syslog` 解析器使用的登入訊息、每個來源各有令牌的 `soc-agent`、搭配 GreptimeDB 的 rust-soc（或透過 `SOC_URL` 使用既有的 rust-soc）、依主機 CPU 建置的 Caldera，以及在主機或容器中執行的 Caldera 代理。所有連接埠只綁定 127.0.0.1，所有帳密都隨機產生且只有 root 可讀。`operation`、`score`、`remove-agent` 與 `uninstall` 涵蓋演練的其餘步驟。
+
 ## [0.4.0] - 2026-12-04
 
 The detection roadmap: Linux command collection (auditd) and a Linux attack rule pack, correlation rules, alerts grouped into cases, AI v1 with checked citations, two investigators and escalation, network and database logs, decoys, AI threat hunting, cloud data through MCP servers, and a MITRE Caldera harness that scores detection. / 偵測路線圖：Linux 指令收集（auditd）與 Linux 攻擊規則包、關聯規則、告警合併成案件、AI v1（核驗引用、兩位調查者、升級）、網路與資料庫記錄、誘餌、AI 威脅狩獵、透過 MCP 伺服器取得雲端資料，以及為偵測評分的 MITRE Caldera 評分工具。
