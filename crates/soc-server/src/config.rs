@@ -306,6 +306,13 @@ pub struct DetectionsConfig {
     /// `soc_sigma::exceptions`.
     #[serde(default)]
     pub exceptions: Vec<soc_sigma::exceptions::Exception>,
+    /// When set, every exception needs an `expires` date at most this many
+    /// days ahead; others are not applied and are reported.
+    #[serde(default)]
+    pub exception_max_days: Option<u32>,
+    /// When true, every exception needs an `owner`.
+    #[serde(default)]
+    pub exception_require_owner: bool,
 }
 
 impl Default for DetectionsConfig {
@@ -320,6 +327,8 @@ impl Default for DetectionsConfig {
             throttle_secs: 0,
             enable_new: true,
             exceptions: Vec::new(),
+            exception_max_days: None,
+            exception_require_owner: false,
         }
     }
 }
@@ -503,9 +512,14 @@ mod tests {
     fn detection_exceptions_parse_from_toml() {
         let c = Config::from_toml(
             r#"
+[detections]
+exception_max_days = 90
+exception_require_owner = true
+
 [[detections.exceptions]]
 rules = ["linux_daemon_shell_commands"]
 reason = "Jenkins agents run varied shell commands"
+owner = "platform team"
 expires = "2027-03-31"
 when = { User = "jenkins", ComputerName = ["ci-01", "ci-02"] }
 
@@ -520,6 +534,10 @@ reason = "nightly key inventory"
         let e = &c.detections.exceptions;
         assert_eq!(e.len(), 2);
         assert_eq!(e[0].expires.unwrap().to_string(), "2027-03-31");
+        assert_eq!(e[0].owner.as_deref(), Some("platform team"));
+        assert_eq!(e[1].owner, None);
+        assert_eq!(c.detections.exception_max_days, Some(90));
+        assert!(c.detections.exception_require_owner);
         assert_eq!(e[0].when.len(), 2);
         assert_eq!(
             e[1].when

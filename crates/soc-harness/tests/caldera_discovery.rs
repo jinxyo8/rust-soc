@@ -41,6 +41,7 @@ async fn a_ci_exception_removes_the_false_positive_and_keeps_the_detections() {
     let ci = Exception {
         rules: vec!["linux_daemon_shell_commands".into()],
         reason: "Jenkins agents on the build hosts run varied shell commands".into(),
+        owner: Some("platform team".into()),
         expires: None,
         when: serde_yaml_ng::from_str("User: jenkins").unwrap(),
     };

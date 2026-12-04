@@ -37,7 +37,18 @@ when = { User = "jenkins", ComputerName = ["ci-01", "ci-02"] }
   `failed` in `/api/v1/health`, as are exceptions that name no loaded rule or
   whose selection cannot be translated. A temporary exclusion cannot quietly
   become permanent, and a typo cannot silently do nothing.
-- `soc-server sigma test` prints the SQL with exceptions applied.
+- `soc-server sigma test` prints the SQL with exceptions applied, and exits
+  with an error when any exception has a problem, so it can gate a config
+  change in CI.
+- **Policy** (added after the rollout-plan review): under `[detections]`,
+  `exception_max_days = 90` requires an `expires` date at most 90 days ahead,
+  and `exception_require_owner = true` requires an `owner`. An exception that
+  breaks the policy is not applied and is reported like an expired one. Each
+  name in `rules` is checked on its own: a typo next to a valid name is
+  reported, while the valid name still applies.
+- Expiry is checked again while the server runs: once an hour it compares
+  the exceptions that may apply today with the ones it loaded with, and
+  loads the rules again when they differ.
 
 **Decisions.**
 
@@ -54,7 +65,8 @@ when = { User = "jenkins", ComputerName = ["ci-01", "ci-02"] }
 
 **Not done.** Exceptions by time of day (maintenance windows); counting how
 many events each exception removed (needed to review them; the risk-ledger
-work will record suppressed matches); per-exception owners.
+work will record suppressed matches); a host or user scope required by the
+policy (today `when` can hold one, but nothing demands it).
 
 ## 繁體中文
 
@@ -73,10 +85,17 @@ work will record suppressed matches); per-exception owners.
 - 必須寫明**原因**，原因會附加到規則說明中，分析師與 AI 調查者都看得到排除了什麼、為什麼。
 - 過了**到期日**的例外會失效，並列在 `/api/v1/health` 的 `failed` 中；找不到規則或選擇式
   無法轉換的例外也一樣。暫時的排除不會悄悄變成永久，打錯字也不會默默失效。
-- `soc-server sigma test` 會印出套用例外後的 SQL。
+- `soc-server sigma test` 會印出套用例外後的 SQL，且任何例外有問題時以錯誤結束，可在 CI
+  中把關設定變更。
+- **政策**（導入計畫審查後加入）：在 `[detections]` 下，`exception_max_days = 90` 要求
+  到期日不超過 90 天，`exception_require_owner = true` 要求填寫負責人 `owner`。違反政策的
+  例外不會套用，並像過期例外一樣回報。`rules` 中的每個名稱都會個別檢查：與有效名稱並列的
+  錯字會被回報，有效的名稱仍會套用。
+- 伺服器運行期間也會重新檢查到期：每小時比較今天可套用的例外與載入時的是否相同，不同就
+  重新載入規則。
 
 **決策。** 例外放在設定檔而非 API（影響 SOC 能看到什麼，應與其他設定一起審查、納入版本控制）；
 沿用 Sigma 選擇式語法；不支援以事件 ID 或告警為單位的例外（那是案件處理的範圍）。
 
 **未完成。** 依時段的例外（維護時段）；統計每個例外排除了多少事件（審查所需，風險帳本
-工作會記錄被抑制的命中）；每個例外的負責人。
+工作會記錄被抑制的命中）；由政策強制要求主機或使用者範圍（目前 `when` 可以寫，但沒有強制）。

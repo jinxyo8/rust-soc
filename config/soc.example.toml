@@ -157,9 +157,18 @@ enable_new = true        # new rules start enabled / 新规则默认启用
 # shows under "failed" in /api/v1/health.
 # 例外：不修改規則檔，把事件排除在指定規則之外。`when` 為 Sigma 選擇式；
 # 到期（`expires`）後失效，並在 /api/v1/health 的 failed 中顯示。
+# Policy (set under [detections], before any [[detections.exceptions]]):
+# every exception needs an owner and an `expires` at most 90 days ahead;
+# others are not applied and are reported. `soc-server sigma test` fails on
+# any exception problem, so it can gate the config in CI.
+# 政策（寫在 [detections] 下）：每個例外都要有負責人，且到期日不超過 90 天；
+# 不符合的例外不會套用並會回報。`soc-server sigma test` 遇到任何例外問題都會失敗，可作為 CI 關卡。
+# exception_max_days = 90
+# exception_require_owner = true
 # [[detections.exceptions]]
 # rules = ["linux_daemon_shell_commands"]
 # reason = "Jenkins agents on the build hosts run varied shell commands"
+# owner = "platform team"
 # expires = "2027-03-31"
 # when = { User = "jenkins", ComputerName = ["ci-01", "ci-02"] }
 

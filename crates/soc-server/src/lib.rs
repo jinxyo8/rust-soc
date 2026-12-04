@@ -399,7 +399,38 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         },
     )
     .context("opening alert rules")?;
-    let detections = sync_detections(&cfg, &alerts).await;
+    let detections = Arc::new(std::sync::Mutex::new(sync_detections(&cfg, &alerts).await));
+    // Exceptions expire by date, so a server that runs for weeks checks
+    // once an hour whether today's set differs from the one it loaded with,
+    // and loads the rules again when it does.
+    if cfg.detections.enabled && !cfg.detections.exceptions.is_empty() {
+        let cfg = cfg.clone();
+        let alerts = alerts.clone();
+        let status = detections.clone();
+        let stop = shutdown.clone();
+        tasks.spawn(async move {
+            let policy = detections::exception_policy(&cfg.detections);
+            let live = |day| soc_sigma::exceptions::live(&cfg.detections.exceptions, day, &policy);
+            let mut loaded_with = live(chrono::Utc::now().date_naive());
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(3600)) => {}
+                    _ = stop.cancelled() => return,
+                }
+                let now = live(chrono::Utc::now().date_naive());
+                if now != loaded_with {
+                    tracing::info!(
+                        "rule exceptions changed with the date; loading Sigma detections again"
+                    );
+                    let s = sync_detections(&cfg, &alerts).await;
+                    if let Ok(mut st) = status.lock() {
+                        *st = s;
+                    }
+                    loaded_with = now;
+                }
+            }
+        });
+    }
     let decoys = sync_decoys(&cfg, &alerts).await?;
     if cfg.alerts.enabled {
         tasks.spawn(alerts.clone().run(shutdown.clone()));
@@ -462,7 +493,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
                 "dead_letter": dl.count(),
                 "sources": sources,
                 "alerts": alerts_health,
-                "detections": detections,
+                "detections": detections.lock().map(|d| d.clone()).unwrap_or_default(),
                 "decoys": decoys,
             })
         })

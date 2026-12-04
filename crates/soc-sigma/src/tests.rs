@@ -775,6 +775,7 @@ mod content_pack {
         let ex = |rules: &[&str], reason: &str, expires: Option<&str>, when: &str| Exception {
             rules: rules.iter().map(|s| s.to_string()).collect(),
             reason: reason.into(),
+            owner: None,
             expires: expires.map(|d| d.parse().unwrap()),
             when: serde_yaml_ng::from_str(when).unwrap(),
         };
