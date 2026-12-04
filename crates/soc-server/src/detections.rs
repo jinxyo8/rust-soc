@@ -116,11 +116,12 @@ pub fn apply_exceptions(
     if cfg.exceptions.is_empty() {
         return Default::default();
     }
-    let applied = soc_sigma::exceptions::apply(
+    let applied = soc_sigma::exceptions::apply_with(
         loaded,
         &cfg.exceptions,
         mappings,
         chrono::Utc::now().date_naive(),
+        &exception_policy(cfg),
     );
     for (i, problem) in &applied.problems {
         failed.push((
@@ -133,6 +134,14 @@ pub fn apply_exceptions(
         ));
     }
     soc_sigma::exceptions::reasons(&cfg.exceptions, &applied)
+}
+
+/// The `[detections]` settings every exception must follow.
+pub fn exception_policy(cfg: &DetectionsConfig) -> soc_sigma::exceptions::Policy {
+    soc_sigma::exceptions::Policy {
+        max_days: cfg.exception_max_days,
+        require_owner: cfg.exception_require_owner,
+    }
 }
 
 /// Says on the rule which events its exceptions leave out, and why.

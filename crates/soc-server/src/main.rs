@@ -342,6 +342,7 @@ fn sigma_test(cfg: &Config, files: &[String]) -> anyhow::Result<()> {
     for (what, problem) in &problems {
         eprintln!("# {what}: {problem}");
     }
+    let exception_problems = problems.len();
     for l in loaded.rules.iter().filter(|l| given.contains(&l.origin)) {
         let mut m = soc_server::detections::managed_rule(l, &cfg.detections);
         if let Some(r) = reasons.get(&l.origin) {
@@ -386,6 +387,12 @@ fn sigma_test(cfg: &Config, files: &[String]) -> anyhow::Result<()> {
         "{} of {} rule files cannot be used",
         bad.len(),
         files.len()
+    );
+    // A CI gate: an exception that is expired, breaks the policy, names an
+    // unknown rule or cannot be translated fails the run.
+    anyhow::ensure!(
+        exception_problems == 0,
+        "{exception_problems} exception problem(s); see the lines starting with `# exception`"
     );
     Ok(())
 }
