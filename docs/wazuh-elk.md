@@ -76,26 +76,57 @@ For every decoded event, not only alerts, Wazuh must write `archives.json`
 (`<logall_json>yes</logall_json>` in `ossec.conf`): a change to the manager,
 with the disk that comes with it, so leave it for a later stage of a pilot.
 
-### 3. ELK: a second output in Logstash
+### 3. ELK: an isolated copy from Logstash
 
-Add an `http` output next to the existing `elasticsearch` one; events keep
-going to Elasticsearch as before. Start with one pipeline or one index's
-events (a conditional), not everything.
+Do **not** add the `http` output next to the `elasticsearch` output in the
+same pipeline. Outputs in one pipeline share its back-pressure: if rust-soc is
+down or slow, Logstash stops sending to Elasticsearch too. Use Logstash's
+output-isolator pattern instead (pipeline-to-pipeline): the existing pipeline
+hands each event to two downstream pipelines, each with its own persistent
+queue, and only the rust-soc one talks to rust-soc.
+
+```yaml
+# pipelines.yml
+- pipeline.id: intake                  # your existing inputs and filters
+  path.config: "/etc/logstash/conf.d/intake.conf"
+- pipeline.id: to-es
+  queue.type: persisted
+  config.string: |
+    input  { pipeline { address => es_out } }
+    output { elasticsearch { ... } }   # unchanged
+- pipeline.id: to-soc
+  queue.type: persisted
+  queue.max_bytes: 2gb                 # covers the longest rust-soc outage you plan for
+  config.string: |
+    input  { pipeline { address => soc_out } }
+    filter {
+      if [event][dataset] not in ["auditd.log", "nginx.access", "system.auth"] { drop {} }
+    }
+    output {
+      http {
+        url => "https://soc.example.com/api/v1/ingest/elk"
+        http_method => "post"
+        format => "json_batch"         # one JSON array per request
+        headers => { "Authorization" => "Bearer ${SOC_ELK_TOKEN}" }
+        retry_failed => false          # shadow mode: drop a copy rather than wait
+        connect_timeout => 5
+        socket_timeout => 10
+      }
+    }
+```
 
 ```ruby
-output {
-  elasticsearch { ... }                       # unchanged
-  if [event][dataset] in ["auditd.log", "nginx.access", "system.auth"] {
-    http {
-      url => "https://soc.example.com/api/v1/ingest/elk"
-      http_method => "post"
-      format => "json_batch"                  # one JSON array per request
-      headers => { "Authorization" => "Bearer ${SOC_ELK_TOKEN}" }
-      retry_failed => true
-    }
-  }
-}
+# intake.conf: the existing output block becomes
+output { pipeline { send_to => [es_out, soc_out] } }
 ```
+
+A full persistent queue still blocks the upstream pipeline, so the queue only
+buys time. With `retry_failed => false` the rust-soc branch drops copies it
+cannot deliver instead of filling up; the gap shows in the per-source counts.
+Before a pilot, test it on a staging Logstash: stop rust-soc and check that the
+Elasticsearch indexing rate and lag stay normal. Start with one pipeline or one
+dataset, not everything. If a Logstash change is not possible, wait for a
+read-only Elasticsearch source instead.
 
 The HTTP source takes newline-delimited JSON or one JSON array per request,
 up to 2 MB. Documents may be nested (`{"host": {"name": ...}}`) or have dotted
@@ -147,8 +178,13 @@ Auditbeat 記錄，`LogonUser` 為 `unset`（與 auditd 相同）。
 2. Wazuh：在 manager 上以 soc-agent 唯讀跟踪 `/var/ossec/logs/alerts/alerts.json`
    （需要 `wazuh` 群組的讀取權限）。若要所有事件而不只是告警，需在 `ossec.conf` 開啟
    `logall_json`，這會修改 manager 並增加磁碟用量，建議留到試點後期。
-3. ELK：在 Logstash 現有的 `elasticsearch` 輸出旁加一個 `http` 輸出（`json_batch`，
-   帶 Bearer 令牌），先只送一個 pipeline 或一個資料集，不要全部。
+3. ELK：**不要**在同一條 pipeline 的 `elasticsearch` 輸出旁直接加 `http` 輸出：同一條
+   pipeline 的輸出共用背壓，rust-soc 停機或變慢時，送往 Elasticsearch 也會停住。改用
+   Logstash 的輸出隔離模式（pipeline 對 pipeline）：原本的 pipeline 把事件交給兩條下游
+   pipeline，各有自己的持久化佇列，只有 rust-soc 那條連到 rust-soc（`json_batch`，帶
+   Bearer 令牌，影子模式下設 `retry_failed => false`，寧可丟掉副本也不等待）。持久化佇列
+   滿了仍會擋住上游，所以它只是爭取時間。試點前請在測試用 Logstash 上停掉 rust-soc，
+   確認 Elasticsearch 的寫入速率與延遲維持正常。先只送一個 pipeline 或一個資料集，不要全部。
 
 **尚未涵蓋。** 從 Elasticsearch 主動查詢拉取；Wazuh API（代理、弱點、資產）；Wazuh 與
 ECS 中的 Windows 事件欄位（保留在 `raw_data`，但沒有內建 Windows 規則）。欄位名稱依
