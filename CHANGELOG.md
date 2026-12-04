@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-04
+
+Checked against a real Caldera operation: a one-script Caldera lab, steps timed from when the agent fetched each command, and an English / 中文 switch in the web UI. / 以真實 Caldera 演練核對：一鍵建立 Caldera 實驗環境、步驟改以代理取得指令的時間計算，以及網頁介面的 English / 中文 切換。
+
+### Added
+
+- **Web UI language switch.** An EN / 中文 button shows the interface in one language at a time instead of both side by side; the choice is remembered in the browser. Only the page's own labels change: they are marked with a key that is new on every page load, so event data that happens to contain "text / 中文" is never rewritten. The page is served with `Cache-Control: no-store`.
+- **網頁介面語言切換。** EN / 中文 按鈕讓介面一次只顯示一種語言（原本兩種並列），選擇會記在瀏覽器中。只有頁面本身的標籤會切換：這些標籤以每次載入都不同的金鑰標記，因此剛好含有「text / 中文」的事件資料不會被改寫。頁面以 `Cache-Control: no-store` 送出。
+- **One-command Caldera lab.** `deploy/caldera-lab/caldera-lab.sh install` turns a fresh Ubuntu or Debian VM (x86_64 or arm64) into a scoring lab: auditd with the rust-soc rules, auth messages rewritten in RFC 5424 for the `syslog` parser, `soc-agent` with a token per source, rust-soc with GreptimeDB (or an existing rust-soc through `SOC_URL`), Caldera built for the host's CPU, and a Caldera agent on the host or in a container. Every port stays on 127.0.0.1 and every credential is generated and kept root-only. `operation`, `score`, `remove-agent` and `uninstall` cover the rest of a run.
+- **一鍵建立 Caldera 實驗環境。** `deploy/caldera-lab/caldera-lab.sh install` 把全新的 Ubuntu 或 Debian VM（x86_64 或 arm64）變成評分實驗環境：載入 rust-soc 規則的 auditd、改寫為 RFC 5424 供 `syslog` 解析器使用的登入訊息、每個來源各有令牌的 `soc-agent`、搭配 GreptimeDB 的 rust-soc（或透過 `SOC_URL` 使用既有的 rust-soc）、依主機 CPU 建置的 Caldera，以及在主機或容器中執行的 Caldera 代理。所有連接埠只綁定 127.0.0.1，所有帳密都隨機產生且只有 root 可讀。`operation`、`score`、`remove-agent` 與 `uninstall` 涵蓋演練的其餘步驟。
+
+### Fixed
+
+- **Caldera scorecard: steps start when the agent fetched the command.** Checked against a real Caldera 5.3.0 export (a Discovery operation on an arm64 lab host): `delegated_timestamp` is when the planner queued the command, and the agent only fetches it on its next beacon (`collected_timestamp`), up to a minute later, then runs it at once. Steps now start at the collection time when it is no later than the finish, so each step's window is seconds wide instead of up to a minute, and busy hosts tie fewer unrelated "host and time" alerts to it. Exports without a usable collection time read as before. The rest of the export (plaintext `command` and `plaintext_command`, `agent_reported_time`, `platform`, `executor` and the extra agent fields) was already read correctly.
+- **Caldera 評分表：步驟從代理取得指令時開始。** 已用真實的 Caldera 5.3.0 匯出（在 arm64 實驗主機上執行的 Discovery 演練）核對：`delegated_timestamp` 是規劃器排入指令的時間，代理要到下一次回連（`collected_timestamp`）才取得指令，最多晚一分鐘，取得後立即執行。現在只要收取時間不晚於完成時間，步驟就從收取時間開始，每個步驟的時間窗從最長一分鐘縮短為幾秒，繁忙主機上無關的「主機與時間」告警也較少被對應上。沒有可用收取時間的匯出照舊讀取。匯出的其餘內容（明文的 `command` 與 `plaintext_command`、`agent_reported_time`、`platform`、`executor` 以及代理的其他欄位）原本就能正確讀取。
+
 ## [0.4.0] - 2026-12-04
 
 The detection roadmap: Linux command collection (auditd) and a Linux attack rule pack, correlation rules, alerts grouped into cases, AI v1 with checked citations, two investigators and escalation, network and database logs, decoys, AI threat hunting, cloud data through MCP servers, and a MITRE Caldera harness that scores detection. / 偵測路線圖：Linux 指令收集（auditd）與 Linux 攻擊規則包、關聯規則、告警合併成案件、AI v1（核驗引用、兩位調查者、升級）、網路與資料庫記錄、誘餌、AI 威脅狩獵、透過 MCP 伺服器取得雲端資料，以及為偵測評分的 MITRE Caldera 評分工具。
@@ -197,6 +213,7 @@ The first release. / 首个版本。
 - HTTP 数据源需要令牌：数据源自己的令牌（`token_secret`）或 API 令牌。之前向没有令牌的数据源推送数据的发送方，现在必须发送 API 令牌，除非该数据源设置了 `allow_anonymous = true`。没有用户也没有 API 令牌的服务器保持开放。
 - 搜索：`status` 与数字比较时表示 HTTP 状态码（`status>=400`，`| where` 中也一样）；否则表示事件自身的 `status` 列（`status=Failure`、`stats by status`）。
 
+[0.4.1]: https://github.com/jinxyo8/rust-soc/releases/tag/v0.4.1
 [0.4.0]: https://github.com/jinxyo8/rust-soc/releases/tag/v0.4.0
 [0.3.1]: https://github.com/jinxyo8/rust-soc/releases/tag/v0.3.1
 [0.3.0]: https://github.com/jinxyo8/rust-soc/releases/tag/v0.3.0
