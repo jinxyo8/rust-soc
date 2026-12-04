@@ -750,7 +750,19 @@ pub static BUNDLED_RULES: &[(&str, &str)] = &[
         "linux_ssh_key_file_written.yml",
         include_str!("../../../content/sigma/linux/linux_ssh_key_file_written.yml"),
     ),
+    (
+        "linux_service_account_crontab.yml",
+        include_str!("../../../content/sigma/linux/linux_service_account_crontab.yml"),
+    ),
+    (
+        "linux_web_user_ssh.yml",
+        include_str!("../../../content/sigma/linux/linux_web_user_ssh.yml"),
+    ),
     // Correlation rules (content/sigma/correlation).
+    (
+        "web_post_burst_one_page.yml",
+        include_str!("../../../content/sigma/correlation/web_post_burst_one_page.yml"),
+    ),
     (
         "linux_command_burst.yml",
         include_str!("../../../content/sigma/correlation/linux_command_burst.yml"),
@@ -842,6 +854,14 @@ pub static BUNDLED_RULES: &[(&str, &str)] = &[
     (
         "web_sensitive_file_probe.yml",
         include_str!("../../../content/sigma/cloud/web_sensitive_file_probe.yml"),
+    ),
+    (
+        "web_post_to_server_page.yml",
+        include_str!("../../../content/sigma/cloud/web_post_to_server_page.yml"),
+    ),
+    (
+        "web_large_post_reply.yml",
+        include_str!("../../../content/sigma/cloud/web_large_post_reply.yml"),
     ),
     (
         "net_dns_exfil_service.yml",

@@ -60,12 +60,13 @@ with the committed `REPORT.md`. A change in detection is a diff there.
   events have `pid`, but alerts do not carry it, and the command's own
   children have other ids. Command text is compared instead.
 
-**Results (CyberStrike-like replay).** 9 of 14 steps detected (7 by their
-own command), 9 of 14 techniques, no unexplained alert. On 2026-12-03 the
-same intrusion raised one alert (`sudo -l`). Missed: commands and data
-moved through the portal's own page (T1190, T1041), a cron job by the web
-user (T1053.003; telemetry is there, no rule), and SSH from the web user to
-a peer (T1021.004). See `content/harness/cyberstrike/README.md` and
+**Results (CyberStrike-like replay).** With the v0.4.0 rules: 11 of 14
+steps detected (8 by their own command), 11 of 14 techniques, 3 possible
+(web-log alerts name no host: commands and data moved through the portal's
+own page, T1190 and T1041, and web shells planted on a peer), none missed,
+no unexplained alert. On 2026-12-03 the same intrusion raised one alert
+(`sudo -l`). When this harness was added (#81) it was 9 detected and 4
+missed; the four rules in v0.4.0 came from those misses. See `content/harness/cyberstrike/README.md` and
 `docs/caldera-lab.md`.
 
 **Not done.** Fetching event logs from Caldera; Windows hosts (no Windows
@@ -126,12 +127,13 @@ can no longer dismiss or escalate on its own (a follow-up from ADR 0025).
 - *不以程序 ID 對應。* Caldera 會記錄它啟動的程序，稽核事件也有 `pid`，但
   告警不帶這個欄位，而且指令產生的子程序 ID 也不同。因此改為比對指令文字。
 
-**結果（CyberStrike 類重播）。** 14 個步驟中偵測到 9 個（7 個由針對該步驟
-本身指令的告警偵測到），技術 14 個中 9 個，沒有無法解釋的告警。2026-12-03
-時，同一段入侵只觸發一個告警（`sudo -l`）。漏掉的是：透過入口網站本身的頁面
-送出的指令與取回的資料（T1190、T1041）、網站帳號建立的 cron 工作
-（T1053.003；有記錄、沒有規則），以及網站帳號 SSH 到另一台主機
-（T1021.004）。詳見 `content/harness/cyberstrike/README.md` 與
+**結果（CyberStrike 類重播）。** 加上 v0.4.0 的規則後：14 個步驟中偵測到
+11 個（8 個由針對該步驟本身指令的告警偵測到），技術 14 個中 11 個，3 個可能
+偵測（網站記錄告警沒有主機名稱：透過入口網站本身頁面送出的指令與取回的資料
+T1190、T1041，以及在另一台主機放置的 web shell），沒有漏掉，也沒有無法解釋的
+告警。2026-12-03 時，同一段入侵只觸發一個告警（`sudo -l`）。這個評分工具加入
+時（#81）是偵測 9 個、漏掉 4 個；v0.4.0 的四條規則就是針對這些漏洞。
+詳見 `content/harness/cyberstrike/README.md` 與
 `docs/caldera-lab.md`。
 
 **尚未完成。** 從 Caldera 取得事件紀錄；Windows 主機（尚無 Windows 記錄來源）；

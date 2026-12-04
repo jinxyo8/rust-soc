@@ -36,20 +36,22 @@ instead of one record per syslog line.
 **Then and now.** On 2026-12-03 (v0.3.1) one rule fired on this intrusion,
 `linux_sudo_failed`: one step out of fourteen. Today (see `REPORT.md`):
 
-- **9 of 14 steps detected**, 7 of them by an alert on the step's own
-  command, and 9 of 14 ATT&CK techniques;
-- 1 more is a possible detection: the upload-folder rule fires on `web03`'s
-  web log, which names no host;
-- **4 missed:** commands sent through the portal and data pulled back
-  through it (the access log has no request bodies and nothing unusual in
-  the URL), the cron job (auditd saw the write under `/var/spool/cron/` and
-  the auth log has `REPLACE`, but no rule looks at either), and the SSH
-  login from the web server account to `web02` (recorded, no rule);
+- **11 of 14 steps detected**, 8 of them by an alert on the step's own
+  command, and 11 of 14 ATT&CK techniques;
+- **3 possible detections:** web-log rules fire on the commands sent
+  through the portal (six or more POSTs from one client to one script page
+  in two minutes), on the data pulled back through it (a POST answered with
+  50 KB or more), and on the web shells planted through `web03`'s upload
+  form. Access logs name no host and these steps ran from the attacker's
+  machine, so the score cannot tie them to a step by host;
+- **0 missed.** The cron job (a service account writing under
+  `/var/spool/cron/`) and the SSH login from the web server account to
+  `web02` were the last misses; both now have rules (v0.4.0);
 - no alert during the run belongs to no step.
 
-The misses are the next rules to write: a cron change by a service account,
-`ssh` started by a web server account, and request-rate rules for one
-client hitting one page.
+What is still weak: the access log has no request bodies, so the web-log
+rules see how the portal page is used, not what was sent through it. A web
+application firewall or request-body logging would close that gap.
 
 ## 繁體中文
 
@@ -82,15 +84,17 @@ SSH 登入 `web02`，再以 `deploy` 搜尋 setuid 程式。另有一個指令�
 **前後比較。** 2026-12-03（v0.3.1）時，這段入侵只觸發一條規則
 `linux_sudo_failed`：十四個步驟中只有一個。現在（見 `REPORT.md`）：
 
-- **14 個步驟中偵測到 9 個**，其中 7 個是由針對該步驟本身指令的告警偵測到，
-  ATT&CK 技術則是 14 個中的 9 個；
-- 另有 1 個是可能偵測：上傳資料夾規則在 `web03` 的網站記錄上觸發，但該記錄
-  沒有主機名稱；
-- **漏掉 4 個：** 透過入口網站送出的指令和透過它取回的資料（存取記錄沒有
-  請求內容，網址也沒有異常）、cron 工作（auditd 看到 `/var/spool/cron/` 下的
-  寫入，auth 記錄也有 `REPLACE`，但沒有規則檢查這兩者），以及網站伺服器帳號
-  SSH 登入 `web02`（有記錄、沒有規則）；
+- **14 個步驟中偵測到 11 個**，其中 8 個是由針對該步驟本身指令的告警偵測到，
+  ATT&CK 技術則是 14 個中的 11 個；
+- **3 個可能偵測：** 網站記錄規則在透過入口網站送出的指令（同一客戶端兩分鐘內
+  對同一個腳本頁面送出 6 次以上 POST）、透過它取回的資料（POST 的回應達
+  50 KB 以上），以及透過 `web03` 上傳表單放置的 web shell 上觸發。存取記錄
+  沒有主機名稱，而這些步驟是從攻擊者的機器執行，因此評分無法依主機把告警
+  對應到步驟；
+- **漏掉 0 個。** 最後漏掉的 cron 工作（服務帳號寫入 `/var/spool/cron/`）與
+  網站伺服器帳號 SSH 登入 `web02`，現在都有規則（v0.4.0）；
 - 演練期間沒有不屬於任何步驟的告警。
 
-這些漏洞就是下一批要寫的規則：服務帳號修改 cron、網站伺服器帳號啟動
-`ssh`，以及同一客戶端大量存取同一頁面的頻率規則。
+仍然不足之處：存取記錄沒有請求內容，因此網站記錄規則只看得到入口網站頁面
+如何被使用，看不到透過它送出的內容。網站應用程式防火牆或記錄請求內容可以
+補上這個缺口。

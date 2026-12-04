@@ -1,0 +1,31 @@
+title: Web Server Account Started SSH
+id: 32dafb10-2ec3-5dd8-b6c6-542e915cb623
+status: experimental
+description: ssh, scp or sftp was started by the account a web server or PHP runs as. A web application has little reason to open SSH sessions, so this is usually an attacker using a web shell to move to another host with a stolen key.
+author: rust-soc
+date: 2026-12-04
+tags:
+  - attack.lateral_movement
+  - attack.t1021.004
+  - attack.t1505.003
+logsource:
+  product: linux
+  category: process_creation
+detection:
+  user:
+    User:
+      - www-data
+      - nginx
+      - apache
+      - httpd
+      - http
+      - php-fpm
+  ssh:
+    Image|endswith:
+      - /ssh
+      - /scp
+      - /sftp
+  condition: user and ssh
+falsepositives:
+  - Deploy hooks that run git over SSH as the web server account; exclude them by CommandLine
+level: high

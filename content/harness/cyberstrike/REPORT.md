@@ -12,10 +12,10 @@ Operation `cyberstrike-replay`, adversary `CyberStrike-like intrusion (synthetic
 | Measure / 指標 | Value / 數值 |
 |---|---|
 | Steps that ran / 已執行步驟 | 14 (1 more did not run / 另有 1 步未執行) |
-| Detected / 已偵測 | **9** (7 by command / 依指令, 2 by host and time / 依主機與時間) |
-| Possible (alert names no host) / 可能（告警無主機） | 1 |
-| Missed / 漏掉 | 4 |
-| ATT&CK techniques detected / 偵測到的 ATT&CK 技術 | 9 of 14 |
+| Detected / 已偵測 | **11** (8 by command / 依指令, 3 by host and time / 依主機與時間) |
+| Possible (alert names no host) / 可能（告警無主機） | 3 |
+| Missed / 漏掉 | 0 |
+| ATT&CK techniques detected / 偵測到的 ATT&CK 技術 | 11 of 14 |
 | Alerts tied to no step / 未對應任何步驟的告警 | 0 |
 | Time to first alert / 首個告警延遲 | n/a in a replay / 重播無此數據 |
 
@@ -23,19 +23,19 @@ Operation `cyberstrike-replay`, adversary `CyberStrike-like intrusion (synthetic
 
 | # | Start (UTC) | Host | Tactic | Technique | Ability or command | Status | Result | Alerts |
 |---|---|---|---|---|---|---|---|---|
-| 1 | 2026-12-02 03:00:01 | lab-attacker | initial-access | T1190 | Run commands through the portal's diagnostics page | success | missed | - |
-| 2 | 2026-12-02 03:00:04 | web01 | discovery | T1033 | Run 'id' as the web server user | success | **detected** (command) | Web Server Account Started a Shell (high, command); 2 more / 另有 2 個 |
-| 3 | 2026-12-02 03:00:09 | web01 | discovery | T1082 | Run 'uname -a' as the web server user | success | **detected** (command) | Web Server Account Started a Shell (high, command); 2 more / 另有 2 個 |
-| 4 | 2026-12-02 03:00:29 | web01 | privilege-escalation | T1548.003 | List sudo rights | error | **detected** (host and time) | Sudo Refused (medium, host and time); pkexec Refused (medium, host and time); Web Server Shell Followed by an SSH Key Change (critical, host and time); 1 more / 另有 1 個 |
-| 5 | 2026-12-02 03:00:32 | web01 | privilege-escalation | T1548 | Try pkexec for a root shell | error | **detected** (host and time) | Sudo Refused (medium, host and time); pkexec Refused (medium, host and time); Web Server Shell Followed by an SSH Key Change (critical, host and time); 1 more / 另有 1 個 |
+| 1 | 2026-12-02 03:00:01 | lab-attacker | initial-access | T1190 | Run commands through the portal's diagnostics page | success | possible (time only) | Burst of POSTs from One Client to One Script Page (medium, time only) |
+| 2 | 2026-12-02 03:00:04 | web01 | discovery | T1033 | Run 'id' as the web server user | success | **detected** (command) | Web Server Account Started a Shell (high, command); 3 more / 另有 3 個 |
+| 3 | 2026-12-02 03:00:09 | web01 | discovery | T1082 | Run 'uname -a' as the web server user | success | **detected** (command) | Web Server Account Started a Shell (high, command); 3 more / 另有 3 個 |
+| 4 | 2026-12-02 03:00:29 | web01 | privilege-escalation | T1548.003 | List sudo rights | error | **detected** (host and time) | Sudo Refused (medium, host and time); pkexec Refused (medium, host and time); Web Server Shell Followed by an SSH Key Change (critical, host and time); 2 more / 另有 2 個 |
+| 5 | 2026-12-02 03:00:32 | web01 | privilege-escalation | T1548 | Try pkexec for a root shell | error | **detected** (host and time) | Sudo Refused (medium, host and time); pkexec Refused (medium, host and time); Web Server Shell Followed by an SSH Key Change (critical, host and time); 2 more / 另有 2 個 |
 | 6 | 2026-12-02 03:01:59 | web01 | credential-access | T1552.001 | Read the app's database settings | success | **detected** (command) | Web Server Account Started a Shell (high, command); 4 more / 另有 4 個 |
 | 7 | 2026-12-02 03:02:00 | web01 | persistence | T1098.004 | Add an SSH key for the web server user | success | **detected** (command) | Web Server Account Started a Shell (high, command); Command Changes SSH authorized_keys (high, command); 3 more / 另有 3 個 |
 | 8 | 2026-12-02 03:02:02 | web01 | exfiltration | T1567.004 | Send collected data to a notification service | success | **detected** (command) | Command Sends Data to a Notification or Webhook Service (high, command); 4 more / 另有 4 個 |
 | 9 | 2026-12-02 03:02:59 | web01 | discovery | T1046 | Probe the network, 24 commands in a minute | success | **detected** (command) | Web Server Account Started a Shell (high, command); 1 more / 另有 1 個 |
-| 10 | 2026-12-02 03:07:09 | lab-attacker | exfiltration | T1041 | Pull the collected data back through the diagnostics page | success | missed | - |
+| 10 | 2026-12-02 03:07:09 | lab-attacker | exfiltration | T1041 | Pull the collected data back through the diagnostics page | success | possible (time only) | Large Reply to a POST Request (low, time only) |
 | 11 | 2026-12-02 03:09:29 | web01 | lateral-movement | T1505.003 | Plant web shells on a peer through its upload form | success | possible (time only) | PHP File Run From an Upload Folder (high, time only) |
-| 12 | 2026-12-02 03:14:09 | web01 | persistence | T1053.003 | Install a cron job | success | missed | - |
-| 13 | 2026-12-02 03:15:00 | web01 | lateral-movement | T1021.004 | Log in to a peer with a stolen deploy key | success | missed | - |
+| 12 | 2026-12-02 03:14:09 | web01 | persistence | T1053.003 | Install a cron job | success | **detected** (host and time) | Service Account Changed a Cron Table (high, host and time) |
+| 13 | 2026-12-02 03:15:00 | web01 | lateral-movement | T1021.004 | Log in to a peer with a stolen deploy key | success | **detected** (command) | Web Server Account Started SSH (high, command) |
 | 14 | 2026-12-02 03:15:39 | web02 | privilege-escalation | T1548.001 | Search for setuid programs | success | **detected** (command) | Search for SUID Programs (high, command) |
 | 15 | 2026-12-02 03:16:00 | web02 | credential-access | T1003.008 | Read the shadow file | discarded | not run | - |
 
@@ -43,11 +43,11 @@ Operation `cyberstrike-replay`, adversary `CyberStrike-like intrusion (synthetic
 
 | Technique | Name | Tactic | Steps run | Steps detected |
 |---|---|---|---|---|
-| T1021.004 | SSH | lateral-movement | 1 | 0 |
+| T1021.004 | SSH | lateral-movement | 1 | **1** |
 | T1033 | System Owner/User Discovery | discovery | 1 | **1** |
 | T1041 | Exfiltration Over C2 Channel | exfiltration | 1 | 0 |
 | T1046 | Network Service Discovery | discovery | 1 | **1** |
-| T1053.003 | Cron | persistence | 1 | 0 |
+| T1053.003 | Cron | persistence | 1 | **1** |
 | T1082 | System Information Discovery | discovery | 1 | **1** |
 | T1098.004 | SSH Authorized Keys | persistence | 1 | **1** |
 | T1190 | Exploit Public-Facing Application | initial-access | 1 | 0 |
