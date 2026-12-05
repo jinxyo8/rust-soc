@@ -54,7 +54,7 @@ impl Slack {
         )?;
         if !(url.starts_with("https://") || url.starts_with("http://")) {
             return Err(NotifyError::Config(format!(
-                "slack {}: the webhook URL must start with https://",
+                "slack {}: the webhook URL must start with https:// (or http:// for a relay on a trusted network)",
                 c.name
             )));
         }
@@ -80,19 +80,47 @@ pub fn escape(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// Cuts `s` to at most `max` characters, never inside an `&amp;`-style entity.
+fn cut(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    if let Some(i) = out.rfind('&')
+        && !out[i..].contains(';')
+    {
+        out.truncate(i);
+    }
+    out.push('…');
+    out
+}
+
 /// The message text for an alert.
+///
+/// The title is bold, the table sits in a code block, and the block is
+/// closed whatever the length: the table is cut to fit, never the fence.
 pub fn text(a: &Alert) -> String {
     let ChatText { head, table, tail } = chat::render(a);
-    let mut s = format!("*{}*", escape(&head.replacen('\n', "*\n", 1)));
-    // A fence inside the data would end the code block early.
-    if let Some(t) = table {
+    let (title, rest) = head.split_once('\n').unwrap_or((&head, ""));
+    let mut top = format!("*{}*", escape(title));
+    if !rest.is_empty() {
+        top.push('\n');
+        top.push_str(&escape(rest));
+    }
+    let tail = escape(&tail);
+    // Room left for the table, with its fences and line breaks.
+    let room = MAX_CHARS.saturating_sub(top.chars().count() + tail.chars().count() + 10);
+    let mut s = top;
+    if let Some(t) = table.filter(|_| room >= 80) {
+        // A fence inside the data would end the code block early.
+        let t = escape(&t).replace("```", "'''");
         s.push_str("\n```\n");
-        s.push_str(&escape(&t).replace("```", "'''"));
-        s.push_str("```");
+        s.push_str(&cut(&t, room));
+        s.push_str("\n```");
     }
     s.push('\n');
-    s.push_str(&escape(&tail));
-    chat::truncate(&s, MAX_CHARS)
+    s.push_str(&tail);
+    cut(&s, MAX_CHARS)
 }
 
 #[async_trait]
@@ -173,6 +201,33 @@ mod tests {
         let mut a = sample_alert();
         a.description = Some("x".repeat(10_000));
         assert!(text(&a).chars().count() <= MAX_CHARS);
+    }
+
+    #[test]
+    fn title_is_bold_and_the_fence_is_always_closed() {
+        let t = text(&sample_alert());
+        let first = t.lines().next().unwrap();
+        assert_eq!(first, "*[HIGH] Failed console logins*", "{t}");
+        assert!(!t.contains("*\n\n*"), "{t}");
+        // A table of escaped text far over the limit: cut inside the block.
+        let mut a = sample_alert();
+        a.rows = (0..5)
+            .map(|_| vec!["<&>".repeat(20).into(), 1.into()])
+            .collect();
+        a.row_count = 5;
+        a.columns = vec!["a&".repeat(30), "b".into()];
+        let t = text(&a);
+        assert_eq!(t.matches("```").count(), 2, "{t}");
+        assert!(t.chars().count() <= MAX_CHARS);
+    }
+
+    #[test]
+    fn cuts_never_split_an_entity() {
+        // The cut lands inside `&amp;`.
+        let s = "ab&amp;cd";
+        assert_eq!(cut(s, 5), "ab…");
+        assert_eq!(cut(s, 8), "ab&amp;…");
+        assert_eq!(cut("short", 50), "short");
     }
 
     #[test]
