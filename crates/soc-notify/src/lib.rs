@@ -1,5 +1,6 @@
-//! Alert delivery: the [`Notifier`] trait and the phase 1 channels,
-//! [`webhook::Webhook`] and [`email::Email`].
+//! Alert delivery: the [`Notifier`] trait and its channels:
+//! [`webhook::Webhook`], [`email::Email`], [`slack::Slack`] and
+//! [`telegram::Telegram`].
 //!
 //! The [`Alert`] payload is a contract with outside systems (webhook
 //! receivers, ticketing): add fields freely, rename or remove only with a
@@ -7,10 +8,13 @@
 //!
 //! Channels are configured once in the server config and referred to by
 //! name from alert rules. Secrets (SMTP passwords, webhook signing keys,
-//! webhook URLs that embed tokens) are looked up by name in the secret store
+//! webhook URLs and bot tokens) are looked up by name in the secret store
 //! (which falls back to environment variables), never from the config file.
 
+pub mod chat;
 pub mod email;
+pub mod slack;
+pub mod telegram;
 pub mod webhook;
 
 use std::collections::BTreeMap;
@@ -105,6 +109,8 @@ pub trait Notifier: Send + Sync {
 pub enum ChannelConfig {
     Webhook(webhook::WebhookConfig),
     Email(email::EmailConfig),
+    Slack(slack::SlackConfig),
+    Telegram(telegram::TelegramConfig),
 }
 
 impl ChannelConfig {
@@ -112,6 +118,8 @@ impl ChannelConfig {
         match self {
             ChannelConfig::Webhook(c) => &c.name,
             ChannelConfig::Email(c) => &c.name,
+            ChannelConfig::Slack(c) => &c.name,
+            ChannelConfig::Telegram(c) => &c.name,
         }
     }
 }
@@ -131,6 +139,10 @@ impl Channels {
             let n: Arc<dyn Notifier> = match c {
                 ChannelConfig::Webhook(w) => Arc::new(webhook::Webhook::new(w.clone(), secrets)?),
                 ChannelConfig::Email(e) => Arc::new(email::Email::new(e.clone(), secrets)?),
+                ChannelConfig::Slack(c) => Arc::new(slack::Slack::new(c.clone(), secrets)?),
+                ChannelConfig::Telegram(c) => {
+                    Arc::new(telegram::Telegram::new(c.clone(), secrets)?)
+                }
             };
             if by_name.insert(c.name().to_string(), n).is_some() {
                 return Err(NotifyError::Config(format!(
@@ -239,6 +251,15 @@ pub(crate) fn secret(secrets: &dyn Secrets, name: &str, what: &str) -> Result<St
     })
 }
 
+/// Sorts an HTTP failure into retry (5xx, 408, 429) or not.
+pub(crate) fn classify(status: reqwest::StatusCode, msg: String) -> NotifyError {
+    if status.is_server_error() || status.as_u16() == 408 || status.as_u16() == 429 {
+        NotifyError::Transient(msg)
+    } else {
+        NotifyError::Permanent(msg)
+    }
+}
+
 /// Plain-text rendering shared by channels that need text (email, chat).
 pub fn render_text(a: &Alert) -> String {
     let mut s = String::new();
@@ -288,7 +309,7 @@ fn cell(v: &Value) -> String {
     }
 }
 
-fn render_table(columns: &[String], rows: &[Vec<Value>]) -> String {
+pub(crate) fn render_table(columns: &[String], rows: &[Vec<Value>]) -> String {
     let cells: Vec<Vec<String>> = rows.iter().map(|r| r.iter().map(cell).collect()).collect();
     let mut widths: Vec<usize> = columns.iter().map(|c| c.chars().count()).collect();
     for r in &cells {
@@ -370,6 +391,14 @@ mod tests {
         );
         assert_eq!(w.notify[0].name(), "hook");
         assert!(matches!(&w.notify[1], ChannelConfig::Email(e) if e.smtp_port == 587));
+        let w: Wrap = toml_like(
+            r#"{"notify":[{"type":"slack","name":"chat","url_env":"SOC_SLACK_URL"},
+                {"type":"telegram","name":"tg","token_env":"SOC_TG_TOKEN","chat_id":"-100123"}]}"#,
+        );
+        assert!(matches!(&w.notify[0], ChannelConfig::Slack(s) if s.timeout_secs == 10));
+        assert!(
+            matches!(&w.notify[1], ChannelConfig::Telegram(t) if t.api_base == "https://api.telegram.org" && !t.silent)
+        );
     }
 
     fn toml_like<T: for<'de> Deserialize<'de>>(json: &str) -> T {
