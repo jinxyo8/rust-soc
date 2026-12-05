@@ -1,0 +1,6 @@
+{
+  "campaign": "benign-interval",
+  "title": "A day of normal activity, no operation / 一天的正常活動（沒有演練）",
+  "period": {"from": "2026-12-03T00:00:00Z", "to": "2026-12-04T00:00:00Z"},
+  "operations": []
+}
