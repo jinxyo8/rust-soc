@@ -25,15 +25,15 @@ const LOGS: &[(&str, &str, &str)] = &[
     ("audit", "auditd", "audit.log"),
 ];
 
-#[tokio::test]
+const REPLAY: Replay = Replay {
+    dir: DIR,
+    logs: LOGS,
+    title: "CyberStrike-like replay: scorecard / CyberStrike 類重播評分",
+    test: "cyberstrike",
+    exceptions: &[],
+};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cyberstrike_scorecard_matches_report() {
-    check(&Replay {
-        dir: DIR,
-        logs: LOGS,
-        range: "time >= TIMESTAMP '2026-12-01 00:00:00' AND time < TIMESTAMP '2026-12-04 00:00:00'",
-        title: "CyberStrike-like replay: scorecard / CyberStrike 類重播評分",
-        test: "cyberstrike",
-        exceptions: &[],
-    })
-    .await;
+    check(&REPLAY).await;
 }

@@ -64,28 +64,61 @@ there with `docker compose exec`.
 
 A step and an alert are tied when one of the alert's sample events (or a
 correlation's time span) falls within the step's time and is about the
-same host:
+same host. How much the tie proves decides whether the step counts:
 
 - **detected (command):** the event's command line runs the step's command,
   or is a whole command of it;
-- **detected (host and time):** the event is on the step's host at that time
-  (for example a correlation grouped by host, or an auth log line);
+- **ambiguous (host and time):** the event is on the step's host at that
+  time, but nothing says the step caused it: another job on the host looks
+  the same. Not counted as detected. Open the alert; if it is the step's,
+  the scorer simply cannot prove it from the alert alone;
 - **possible (time only):** the event names no host (web logs) and falls in
   the step's time. Not counted as detected;
 - **missed:** nothing tied.
 
+A replay can prove more, because it has the events behind the alerts:
+**detected (labelled event)** means an alert's evidence is an event the
+step started (the step's process, what it started, and the lines it wrote;
+see "Campaign manifest" below). A live run has the alerts but not the
+events, so it scores by command.
+
 Steps that did not run (discarded, untrusted agent) are listed but not
-scored. *Alerts tied to no step* are other activity on the hosts or false
-positives. *Time to first alert* runs from the end of a step to the first
-alert that detected it.
+scored. *Alerts during a run tied to no step* are other activity on the
+hosts, false positives, or alerts that only coincide with a step's host and
+time. *Time to first alert* runs from the end of a step to the first alert
+that detected it.
+
+Until 2026-12-05, "host and time" counted as detected. It does not any
+more: it let any alert on a busy host credit a step, and one alert credit
+several (ADR 0026, amendment).
 
 ### 5. Keep what you learn
 
 A miss is a rule to write or telemetry to add. To keep a run as a
-regression test, add its logs and event logs under `content/harness/` like
-`content/harness/cyberstrike/` and a test like
-`crates/soc-harness/tests/cyberstrike.rs`; its committed `REPORT.md` then
-changes whenever detection does.
+regression test, add its logs, its event logs and a `manifest.json` under
+`content/harness/` like `content/harness/caldera-discovery/`, and a test
+like `crates/soc-harness/tests/caldera_discovery.rs`; its committed
+`REPORT.md` then changes whenever detection does.
+
+**Campaign manifest.** `manifest.json` names the campaign, the period whose
+alerts all count, and the operations in it (a stage a day, for example),
+each with its event log and how its events are labelled:
+
+```json
+{"campaign": "lab-week-1",
+ "period": {"from": "2026-12-03T00:00:00Z", "to": "2026-12-04T00:00:00Z"},
+ "operations": [
+   {"id": "discovery", "event_log": "event-logs.json", "labels": "process-lineage"}]}
+```
+
+Step ids are `<operation id>#<n>`. Every alert in the period is counted per
+host and day in the report's *Exposure* table, whether or not an operation
+ran, together with the cases rust-soc opened for them; an empty
+`operations` list measures what the rules raise on everyday work
+(`content/harness/benign-interval/`). `labels: process-lineage` labels the
+events of the step's process, its descendants, and the lines it wrote
+(auditd `pid` and `ppid`, a syslog line's process id) on the step's host
+during the step. Only the scorer reads the manifest; detection never does.
 
 ### Limits
 
@@ -95,6 +128,9 @@ changes whenever detection does.
   outside a step's time does not tie to it.
 - Steps run from an outside host against a web server tie only by time,
   since web access logs name no host.
+- A replay shows what the rules raise, not when: single-event rules run
+  once over the whole period, with no settle time, delay or throttle, so it
+  has no time to first alert. Run the operation live to measure that.
 - The event logs layout was written from Caldera's documentation; if a
   Caldera version writes it differently, entries without a time are left
   out and counted in the scorecard. Please report such a file.
@@ -155,25 +191,50 @@ soc-server harness caldera ops-event-logs.json --config /etc/soc/soc.toml > scor
 ### 4. 解讀評分表
 
 當告警的某個樣本事件（或關聯規則的時間範圍）落在步驟的時間內、且與步驟是
-同一台主機時，兩者即對應：
+同一台主機時，兩者即對應。對應能證明多少，決定該步驟算不算已偵測：
 
 - **偵測到（指令）：** 事件的指令列執行了該步驟的指令，或是其中一個完整指令；
-- **偵測到（主機與時間）：** 事件發生在該步驟的主機與時間（例如依主機分組的
-  關聯規則，或一行 auth 記錄）；
+- **不明確（主機與時間）：** 事件發生在該步驟的主機與時間，但沒有任何證據顯示
+  是該步驟造成：主機上的其他工作看起來一模一樣。不計為已偵測。請打開告警
+  查看；若確實是該步驟造成，只是評分器無法單憑告警證明；
 - **可能（僅時間）：** 事件沒有主機名稱（網站記錄），但落在步驟的時間內。
   不計為已偵測；
 - **漏掉：** 沒有任何對應。
 
-沒有執行的步驟（被捨棄、代理程式不受信任）會列出但不評分。「未對應任何步驟
-的告警」是主機上的其他活動或誤報。「首個告警延遲」是從步驟結束到第一個偵測到
-它的告警的時間。
+重播能證明更多，因為它有告警背後的事件：**偵測到（標註事件）** 表示告警的
+證據是該步驟啟動的事件（步驟的程序、它啟動的程序，以及它寫下的記錄行；見下方
+「戰役清單」）。實際執行時只有告警、沒有事件，因此依指令評分。
+
+沒有執行的步驟（被捨棄、代理程式不受信任）會列出但不評分。「演練期間未對應
+任何步驟的告警」是主機上的其他活動、誤報，或只是與步驟的主機與時間相符的告警。
+「首個告警延遲」是從步驟結束到第一個偵測到它的告警的時間。
+
+2026-12-05 以前，「主機與時間」算已偵測；現在不算了：那會讓繁忙主機上的任何
+告警都能替步驟加分，也會讓一個告警替好幾個步驟加分（ADR 0026 修訂）。
 
 ### 5. 留下學到的東西
 
 漏掉的步驟代表要寫的規則或要補的記錄來源。若要把一次演練保留為回歸測試，
-仿照 `content/harness/cyberstrike/` 在 `content/harness/` 下加入它的記錄與
-事件紀錄，並仿照 `crates/soc-harness/tests/cyberstrike.rs` 加入測試；之後
-偵測結果一改變，提交的 `REPORT.md` 就會跟著改變。
+仿照 `content/harness/caldera-discovery/` 在 `content/harness/` 下加入它的記錄、
+事件紀錄與 `manifest.json`，並仿照 `crates/soc-harness/tests/caldera_discovery.rs`
+加入測試；之後偵測結果一改變，提交的 `REPORT.md` 就會跟著改變。
+
+**戰役清單。** `manifest.json` 寫明戰役名稱、其告警全部計入的期間，以及期間內的
+演練（例如每天一個階段），每個演練附上事件紀錄與事件的標註方式：
+
+```json
+{"campaign": "lab-week-1",
+ "period": {"from": "2026-12-03T00:00:00Z", "to": "2026-12-04T00:00:00Z"},
+ "operations": [
+   {"id": "discovery", "event_log": "event-logs.json", "labels": "process-lineage"}]}
+```
+
+步驟編號為 `<演練 id>#<序號>`。期間內的每個告警都會在報告的「曝險」表中依主機與
+日期計數，不論當時有沒有演練，並附上 rust-soc 為它們開啟的案件；`operations`
+為空清單時，量的是規則在日常工作上發出的告警（`content/harness/benign-interval/`）。
+`labels: process-lineage` 會標註步驟期間、該步驟所在主機上，由步驟的程序、其
+子程序，以及它寫下的記錄行所產生的事件（auditd 的 `pid` 與 `ppid`，或 syslog 行的
+程序 ID）。只有評分器讀取這份清單，偵測從不讀取。
 
 ### 限制
 
@@ -181,5 +242,7 @@ soc-server harness caldera ops-event-logs.json --config /etc/soc/soc.toml > scor
   因此 rust-soc 不保存任何 Caldera 憑證。
 - 每個告警最多帶 20 個樣本事件。樣本全都不在步驟時間內的告警不會對應到該步驟。
 - 從外部主機對網站伺服器執行的步驟只能依時間對應，因為網站存取記錄沒有主機名稱。
+- 重播顯示規則發出了什麼，而不是何時發出：單一事件規則對整段期間只執行一次，
+  沒有等待時間、延遲或節流，因此沒有首個告警延遲。要衡量它，請實際執行演練。
 - 事件紀錄的格式是依 Caldera 的說明文件撰寫；若某個 Caldera 版本的格式不同，
   沒有時間的紀錄會被略過並在評分表中計數。遇到這種檔案請回報。

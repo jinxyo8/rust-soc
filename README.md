@@ -454,15 +454,25 @@ pageSize = 500
 
 `soc-server harness caldera <event-logs.json>` scores a MITRE Caldera
 operation: it ties each command of the operation's event logs (downloaded
-from Caldera) to the alerts in this server's history, by command line, by
-host and time, or by time alone for logs that name no host, and prints
-which steps and ATT&CK techniques were detected and how long the alerts
-took, as Markdown (`--json` for the full scorecard). Run Caldera only in a
-lab. See `docs/caldera-lab.md` and ADR 0026.
+from Caldera) to the alerts in this server's history and prints which steps
+and ATT&CK techniques were detected and how long the alerts took, as
+Markdown (`--json` for the full scorecard). A step is detected when an
+alert's evidence runs the step's own command; an alert that only shares the
+step's host and time is reported as ambiguous, and one on evidence that
+names no host (web logs) as possible. Run Caldera only in a lab. See
+`docs/caldera-lab.md` and ADR 0026.
 
-A replay of a CyberStrike-like intrusion in the same format
-(`content/harness/cyberstrike/`) runs in CI and keeps a scorecard,
-`REPORT.md`: 11 of 14 steps detected today and the other 3 possible (web-log alerts name no host), against one on 2026-12-03.
+Replays in the same format run in CI and keep a scorecard, `REPORT.md`, in
+`content/harness/`. They are scored as a campaign (a manifest names its
+period and operations): a step counts when an alert holds an event the step
+started, never for sharing a host and a time, and every alert of the period
+is counted per host and day, whether or not an operation ran. A
+CyberStrike-like intrusion (`cyberstrike/`): 11 of 14 steps detected and the
+other 3 possible (web-log alerts name no host), against one on 2026-12-03.
+A Caldera Discovery operation with everyday activity around it
+(`caldera-discovery/`): 16 of 16, and the Jenkins build's 2 false-positive
+alerts. A period with no operation (`benign-interval/`): the 4 alerts the
+rules raise on everyday work, all benign.
 
 ### Add-ons: Lua scripts
 
@@ -800,13 +810,20 @@ Web shell、持久化和資料外洩都是以指令執行，網站和登入記�
 ### 衡量偵測能力（Caldera）
 
 `soc-server harness caldera <event-logs.json>` 為一次 MITRE Caldera 演練評分：
-把演練事件紀錄（從 Caldera 下載）中的每個指令，依指令列、主機與時間，或對
-沒有主機名稱的記錄僅依時間，對應到本伺服器告警歷史中的告警，並以 Markdown
-印出偵測到哪些步驟與 ATT&CK 技術、告警花了多久（`--json` 輸出完整評分表）。
-Caldera 只能在實驗環境執行。詳見 `docs/caldera-lab.md` 與 ADR 0026。
+把演練事件紀錄（從 Caldera 下載）中的每個指令對應到本伺服器告警歷史中的告警，
+並以 Markdown 印出偵測到哪些步驟與 ATT&CK 技術、告警花了多久（`--json` 輸出完整
+評分表）。告警的證據執行了該步驟自己的指令時，該步驟才算已偵測；告警只是與步驟
+在同一主機與時間，則標為不明確；證據沒有主機名稱（網站記錄）的標為可能。Caldera
+只能在實驗環境執行。詳見 `docs/caldera-lab.md` 與 ADR 0026。
 
-同格式的 CyberStrike 類入侵重播（`content/harness/cyberstrike/`）在 CI 中執行，
-並保留評分表 `REPORT.md`：目前 14 個步驟偵測到 11 個，其餘 3 個為可能偵測（網站記錄告警沒有主機名稱），2026-12-03 時只有 1 個。
+同格式的重播在 CI 中執行，並把評分表 `REPORT.md` 存放在 `content/harness/`。它們
+以戰役評分（清單寫明期間與演練）：告警含有該步驟啟動的事件，步驟才算偵測到，
+光是同一主機與時間不算；期間內的每個告警都依主機與日期計數，不論當時有沒有演練。
+CyberStrike 類入侵（`cyberstrike/`）：14 個步驟偵測到 11 個，其餘 3 個為可能偵測
+（網站記錄告警沒有主機名稱），2026-12-03 時只有 1 個。周圍有日常活動的 Caldera
+Discovery 演練（`caldera-discovery/`）：16 個全部偵測到，另有 Jenkins 建置的 2 個
+誤報。沒有任何演練的期間（`benign-interval/`）：規則對日常工作發出的 4 個告警，
+全部是正常活動。
 
 ### 附加组件：Lua 脚本
 

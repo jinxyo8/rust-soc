@@ -1,6 +1,6 @@
 # ADR 0026: Scoring detection against adversary emulation / 以攻擊模擬為偵測評分
 
-Status: accepted, 2026-12-04
+Status: accepted, 2026-12-04; amended 2026-12-05 (host and time no longer credit a step, events are labelled, every alert of the period is counted)
 
 ## English
 
@@ -58,7 +58,8 @@ with the committed `REPORT.md`. A change in detection is a diff there.
   counted.
 - *No process id ties.* Caldera records the process it started, and audit
   events have `pid`, but alerts do not carry it, and the command's own
-  children have other ids. Command text is compared instead.
+  children have other ids. Command text is compared instead. (Amended
+  2026-12-05: see below, where a replay labels the events by lineage.)
 
 **Results (CyberStrike-like replay).** With the v0.4.0 rules: 11 of 14
 steps detected (8 by their own command), 11 of 14 techniques, 3 possible
@@ -79,6 +80,65 @@ leads) separately from rules.
 provider answered with an error (`isError`, or an error page) now counts as
 live data like a result: its text reached the model, so the run's verdict
 can no longer dismiss or escalate on its own (a follow-up from ADR 0025).
+
+### Amendment, 2026-12-05: credit by evidence, and count the whole period
+
+**Why.** The review of the risk-based detection plan found that this scorer
+was both too generous and too narrow. Too generous: any alert on a step's
+host at the step's time counted as a detection, so another job on a busy
+host credited the step, and one alert could credit several steps (in the
+CyberStrike replay, `sudo -l` and pkexec were each credited with the
+other's alert). Too narrow: an alert outside every operation was dropped, so
+a period with no operation could not be measured, and nothing counted what
+the rules cost on everyday work.
+
+**What changed.**
+
+1. *Detected means attributed.* A step is detected when an alert's evidence
+   is an event the step started, or runs the step's own command. An alert on
+   the step's host at the step's time with nothing tying it to the step is
+   *ambiguous* and is not counted. Time only stays "possible".
+2. *Labels from process lineage.* This amends "No process id ties". Alerts
+   still carry no process id, but they carry the ids of the events behind
+   them (`uid`, and `event_uids` for a correlation), and a replay has those
+   events. A manifest can ask for `process-lineage` labels: the process each
+   step started (Caldera's `pid`), its descendants (`ppid`), and the lines
+   those processes wrote (a syslog `proc_id`), on the step's host within its
+   time, each event owned by one step. An alert ties to a step when one of
+   its events is the step's. A command match is dropped when the labels show
+   the event belongs to another step or to none. With no labels (the live
+   command, which has the alerts but not the events) the command text
+   decides, as before.
+3. *Campaign manifest.* `manifest.json`: a campaign id and title, a period,
+   and operations (id, event log, label method). Step ids are
+   `<operation id>#<n>`. Only the scorer reads it; detection never does. A
+   campaign may have no operation.
+4. *Exposure.* Every alert in the period is counted per entity
+   (`host:<name>`, or `(no host)` for evidence that names none) and UTC day:
+   alerts, distinct rules, alerts tied to a step, and the cases rust-soc's
+   own grouper opened. Alerts outside every operation are benign by
+   construction; in a period with no operation, all of them are.
+5. *Checks.* `content/harness/benign-interval/` is two hours of everyday
+   activity with no operation (the lab hosts of the Discovery replay): the
+   rules raise 4 alerts, all benign, in one entity and one case. The
+   Discovery test also moves its operation onto the host and time of that
+   Jenkins build and asserts that it detects no step (6 are ambiguous). Two
+   replays give the same report.
+
+**Results.** The headline numbers hold, because those detections rest on
+the steps' own events: Discovery 16 of 16 steps (13 of them by host and time
+only before, now each by an event the step started), CyberStrike 11 of 14
+(3 possible), none missed. What changed is what the numbers mean and what is
+counted: CyberStrike's three web-log alerts, which name no host, are now
+listed as alerts in the run that tie to no step, and each report has an
+Exposure table.
+
+**Known limits.** A replay runs a single-event rule once over the whole
+period, with no scheduler clock, so it has no latency, throttle or settle
+time (a replay on the real scheduler is the next step of the plan). Cases
+follow a replay clock. The live command has no events, so it cannot label:
+it reports host-and-time-only alerts as ambiguous instead of detected, and
+its JSON card is nested under `operations`.
 
 ## 繁體中文
 
@@ -126,6 +186,7 @@ can no longer dismiss or escalate on its own (a follow-up from ADR 0025).
   可能是關於另一個網站。它會列出，但不計入。
 - *不以程序 ID 對應。* Caldera 會記錄它啟動的程序，稽核事件也有 `pid`，但
   告警不帶這個欄位，而且指令產生的子程序 ID 也不同。因此改為比對指令文字。
+  （2026-12-05 修訂：見下方，重播改以程序譜系標註事件。）
 
 **結果（CyberStrike 類重播）。** 加上 v0.4.0 的規則後：14 個步驟中偵測到
 11 個（8 個由針對該步驟本身指令的告警偵測到），技術 14 個中 11 個，3 個可能
@@ -143,3 +204,47 @@ T1190、T1041，以及在另一台主機放置的 web shell），沒有漏掉，
 **同時修正。** 調查者的雲端工具呼叫若被服務商以錯誤回應（`isError` 或錯誤
 頁面），現在與正常結果一樣算作即時資料：它的文字已送到模型，因此該次調查的
 結論不能再自行駁回或升級告警（ADR 0025 的後續事項）。
+
+
+### 修訂，2026-12-05：依證據計分，並計入整段期間
+
+**原因。** 風險導向偵測計畫的審查發現，這個評分器既太寬鬆、又太狹窄。太寬鬆：
+只要告警落在步驟的主機與時間就算偵測，所以繁忙主機上的其他工作也能替步驟加分，
+一個告警也能替好幾個步驟加分（在 CyberStrike 重播中，`sudo -l` 與 pkexec 各被
+記上對方的告警）。太狹窄：不在任何演練期間的告警會被丟掉，因此沒有演練的期間
+無法衡量，也沒有任何數字說明規則在日常工作上的代價。
+
+**變更。**
+
+1. *已偵測表示有證據歸屬。* 告警的證據是該步驟啟動的事件、或執行該步驟自己的
+   指令時，該步驟才算已偵測。告警只是在該步驟的主機與時間，卻沒有任何證據連到
+   該步驟，則是*不明確*，不計入。僅時間仍是「可能」。
+2. *以程序譜系標註。* 這修訂了「不以程序 ID 對應」。告警仍不帶程序 ID，但它帶有
+   背後事件的 ID（`uid`，關聯告警則是 `event_uids`），而重播有這些事件。清單可要求
+   `process-lineage` 標註：每個步驟啟動的程序（Caldera 的 `pid`）、其子程序
+   （`ppid`），以及這些程序寫下的記錄行（syslog 的 `proc_id`），限於步驟所在主機、
+   步驟期間內，每個事件只屬於一個步驟。告警的某個事件屬於該步驟時，兩者即對應。
+   若標註顯示事件屬於另一個步驟或不屬於任何步驟，指令比對就不採用。沒有標註時
+   （實際執行的指令只有告警、沒有事件）則照舊以指令文字判斷。
+3. *戰役清單。* `manifest.json`：戰役 id 與標題、期間，以及演練（id、事件紀錄、
+   標註方式）。步驟編號為 `<演練 id>#<序號>`。只有評分器讀取，偵測從不讀取。
+   戰役可以沒有任何演練。
+4. *曝險。* 期間內的每個告警都依實體（`host:<名稱>`，證據沒有主機時為
+   `(no host)`）與 UTC 日期計數：告警數、不同規則數、對應到步驟的告警數，以及
+   rust-soc 自己的歸組器開啟的案件。不在任何演練期間的告警依定義屬正常；沒有
+   演練的期間，全部都是。
+5. *檢查。* `content/harness/benign-interval/` 是沒有任何演練的兩小時日常活動
+   （Discovery 重播的那兩台實驗主機）：規則發出 4 個告警，全部是正常活動，
+   落在 1 個實體、1 個案件。Discovery 測試另外把演練挪到那次 Jenkins 建置的
+   主機與時間，並斷言它偵測不到任何步驟（6 個不明確）。兩次重播產生相同的報告。
+
+**結果。** 主要數字不變，因為這些偵測本來就建立在步驟自己的事件上：Discovery
+16 個步驟全部偵測到（其中 13 個以前只靠主機與時間，現在每一個都有該步驟啟動的
+事件為證），CyberStrike 14 個中 11 個（3 個可能），沒有漏掉。改變的是數字的
+意義與計入的範圍：CyberStrike 沒有主機名稱的 3 個網站記錄告警，現在列為演練期間
+未對應任何步驟的告警，每份報告也多了「曝險」表。
+
+**已知限制。** 重播對單一事件規則整段期間只執行一次，沒有排程器的時鐘，因此
+沒有延遲、節流或等待時間（以真正的排程器重播是計畫的下一步）。案件依重播時鐘
+計算。實際執行的指令沒有事件，無法標註：它會把只有主機與時間相符的告警標為
+不明確，而不是已偵測，它的 JSON 評分表也改為放在 `operations` 之下。

@@ -1,0 +1,8 @@
+{
+  "campaign": "caldera-discovery-replay",
+  "title": "Caldera Discovery replay with normal activity / Caldera 偵察重播（含正常活動）",
+  "period": {"from": "2026-12-03T00:00:00Z", "to": "2026-12-04T00:00:00Z"},
+  "operations": [
+    {"id": "lab-discovery-replay", "event_log": "event-logs.json", "labels": "process-lineage"}
+  ]
+}
