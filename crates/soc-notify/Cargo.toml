@@ -1,6 +1,6 @@
 [package]
 name = "soc-notify"
-description = "Notifier trait and alert delivery channels (webhook, email)"
+description = "Notifier trait and alert delivery channels (webhook, email, Slack, Telegram)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

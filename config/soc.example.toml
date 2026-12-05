@@ -256,6 +256,23 @@ url = "http://127.0.0.1:9000/alerts"   # or url_env = "SOC_WEBHOOK_URL" when the
 # from = "rust-soc <alerts@example.com>"
 # to = ["secops@example.com"]
 
+# Chat channels (ADR 0028). The webhook URL and the bot token are secrets:
+# keep them in the secret store or an environment variable, never in this file.
+# 聊天通道（ADR 0028）。Webhook 網址與機器人令牌都是密鑰：放在密鑰庫或環境變數中，不要寫在本檔案。
+# [[notify]]
+# name = "soc-slack"
+# type = "slack"                       # also Mattermost / Rocket.Chat incoming webhooks
+# url_env = "SOC_SLACK_WEBHOOK_URL"
+# channel = "#soc-alerts"              # optional / 選填
+#
+# [[notify]]
+# name = "soc-telegram"
+# type = "telegram"
+# token_env = "SOC_TELEGRAM_BOT_TOKEN"
+# chat_id = "-1001234567890"           # a number, or "@channelname" / 數字，或 "@channelname"
+# thread_id = 5                        # optional: topic in a group / 選填：群組中的主題
+# silent = false                       # true: no notification sound / true：不發出通知聲
+
 # Local accounts. Create the first admin with `soc-server create-admin <name>`.
 # 本地账号。用 `soc-server create-admin <用户名>` 创建第一个管理员。
 [auth]

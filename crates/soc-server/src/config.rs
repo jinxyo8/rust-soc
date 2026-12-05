@@ -511,6 +511,37 @@ mod tests {
     }
 
     #[test]
+    fn chat_channels_parse_from_toml() {
+        let c = Config::from_toml(
+            r#"
+[[notify]]
+name = "soc-slack"
+type = "slack"
+url_env = "SOC_SLACK_WEBHOOK_URL"
+
+[[notify]]
+name = "soc-telegram"
+type = "telegram"
+token_env = "SOC_TELEGRAM_BOT_TOKEN"
+chat_id = "-1001234567890"
+thread_id = 5
+silent = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(c.notify.len(), 2);
+        assert_eq!(c.notify[0].name(), "soc-slack");
+        assert_eq!(c.notify[1].name(), "soc-telegram");
+        // A misspelled key is an error, not a silently ignored setting.
+        assert!(
+            Config::from_toml(
+                "[[notify]]\nname = \"x\"\ntype = \"telegram\"\ntoken = \"t\"\nchat_id = \"1\"\n"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn detection_exceptions_parse_from_toml() {
         let c = Config::from_toml(
             r#"

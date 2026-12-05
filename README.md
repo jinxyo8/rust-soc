@@ -36,7 +36,7 @@ An open-source security operations platform written in Rust: a SIEM first, growi
 | `soc-respond` | Response playbooks: proposed on alerts, run only after an analyst approves |
 | `soc-agent` | Collection agent: follows log files on a host and sends them to HTTP sources |
 | `soc-script` | Add-on scripts in sandboxed Luau: parsers and event transforms |
-| `soc-notify` | `Notifier` trait; webhook (HMAC-signed) and email channels |
+| `soc-notify` | `Notifier` trait; webhook (HMAC-signed), email, Slack and Telegram channels |
 | `soc-auth` | Local accounts: Argon2id passwords, TOTP MFA, recovery codes, sessions, roles |
 | `soc-secrets` | `Secrets` trait; master key and encrypted secret store (XChaCha20-Poly1305) |
 | `soc-api` | REST API under `/api/v1` |
@@ -66,6 +66,8 @@ To check that an installation works end to end, run `scripts/smoke.sh` against i
 
 Release builds: each [release](https://github.com/jinxyo8/rust-soc/releases) has archives of `soc-server` and `soc-agent` for Linux (x86_64, arm64), `soc-agent` for macOS (arm64), and a `SHA256SUMS` file. The container image is `ghcr.io/jinxyo8/rust-soc`, for Linux on x86_64 and arm64 (such as AWS Graviton or Oracle Ampere A1); Docker picks the right one. Changes between versions are in [CHANGELOG.md](CHANGELOG.md).
 
+**Retention.** `retention_days` under `[store]` sets how many days of events to keep. The local store defaults to 30 and removes older days every hour. On GreptimeDB it becomes the events table's TTL at start (`ALTER TABLE events SET 'ttl'`), so GreptimeDB drops older data itself. Without it, a GreptimeDB table keeps everything, so set it before taking in real data. Dead letters and cases are not covered.
+
 ### Accounts and sign-in
 
 - **First admin:** `soc-server create-admin <name>` (or `docker compose run --rm soc create-admin <name>`) with the server stopped. The password comes from `SOC_ADMIN_PASSWORD` or standard input, never the command line.
@@ -75,8 +77,6 @@ Release builds: each [release](https://github.com/jinxyo8/rust-soc/releases) has
 - **Scripts:** `SOC_API_TOKEN` still works as `Authorization: Bearer <token>` with the admin role. Before any user exists and with no token set, the API stays open, so create the admin before exposing the server.
 
 ### Secrets
-
-**Retention.** `retention_days` under `[store]` sets how many days of events to keep. The local store defaults to 30 and removes older days every hour. On GreptimeDB it becomes the events table's TTL at start (`ALTER TABLE events SET 'ttl'`), so GreptimeDB drops older data itself. Without it, a GreptimeDB table keeps everything, so set it before taking in real data. Dead letters and cases are not covered.
 
 Passwords and keys (M365 client secret, SMTP password, webhook keys, AI key, GreptimeDB password, the API token) live in an encrypted store, not in config files. Config refers to them by name (`client_secret_env`, `password_env`, `secret_env`, `api_key_env`, `token_env`); a stored secret wins over an environment variable of the same name, so existing setups keep working.
 
@@ -144,7 +144,7 @@ soc-server parser test my_app samples.log --config soc.toml
 
 ### Alerts
 
-Configure channels under `[[notify]]` in the config (webhook or email; secrets come from environment variables), then create a rule:
+Configure channels under `[[notify]]` in the config (`webhook`, `email`, `slack` or `telegram`; secrets come from environment variables or the secret store), then create a rule:
 
 ```sh
 curl -H "Authorization: Bearer $SOC_API_TOKEN" -H 'content-type: application/json' localhost:8080/api/v1/alerts/rules -d '{
@@ -155,6 +155,8 @@ curl -H "Authorization: Bearer $SOC_API_TOKEN" -H 'content-type: application/jso
 ```
 
 `$window_start` and `$window_end` make each run look at newly arrived events exactly once, including logs that arrive late. `POST /api/v1/alerts/rules/{id}/test` runs a rule without notifying; `GET /api/v1/alerts/history` lists fired alerts. Webhooks carry `X-Soc-Signature: sha256=HMAC(secret, "{timestamp}.{body}")` when `secret_env` is set.
+
+**Chat channels.** `type = "slack"` posts to an incoming webhook (`url_env` names the secret that holds the URL; Mattermost and Rocket.Chat accept the same payload), and `type = "telegram"` sends through the Bot API (`token_env` for the bot token, `chat_id` a number or `@channel`, optional `thread_id` and `silent`). A chat message is short: severity and rule name, the count and window, the description, the first five rows and the alert id; the SQL and the remaining rows stay in the web UI. Rows come from logs, so they are treated as untrusted: Slack text is escaped (`<!channel>` and links in a log line stay plain text, and the table sits in a code block the data cannot close), and Telegram messages are sent without a `parse_mode`. Webhook URLs and bot tokens are never written to the log or an error message, and the same retry rules apply (5xx, 408 and 429 are retried). See ADR 0028.
 
 ### Detections (Sigma)
 
@@ -316,7 +318,7 @@ severity = "medium"              # low (default) or medium
 
 ### Response playbooks
 
-A playbook is a list of steps in the config. Four actions exist: `notify` (send the alert to a `[[notify]]` channel — a signed webhook or email), `open_case` (open a case with the alert, unless it is in one already), `case_comment` (comment on the alert's case) and `run` (start an external program listed in `[[actions]]`, see below). Text may use `{rule_name}`, `{severity}`, `{alert_id}`, `{row_count}` and `{fired_at}`.
+A playbook is a list of steps in the config. Four actions exist: `notify` (send the alert to a `[[notify]]` channel — a signed webhook, email, Slack or Telegram), `open_case` (open a case with the alert, unless it is in one already), `case_comment` (comment on the alert's case) and `run` (start an external program listed in `[[actions]]`, see below). Text may use `{rule_name}`, `{severity}`, `{alert_id}`, `{row_count}` and `{fired_at}`.
 
 ```toml
 [[playbooks]]
@@ -578,7 +580,7 @@ Security problems: see [SECURITY.md](SECURITY.md).
 | `soc-respond` | 响应剧本：针对告警提议，经分析员批准后才执行 |
 | `soc-agent` | 采集代理：在主机上跟踪日志文件并发送到 HTTP 数据源 |
 | `soc-script` | 在 Luau 沙箱中运行的附加脚本：解析器和事件转换 |
-| `soc-notify` | `Notifier` trait；Webhook（HMAC 签名）与邮件通道 |
+| `soc-notify` | `Notifier` trait；Webhook（HMAC 签名）、邮件、Slack 与 Telegram 通道 |
 | `soc-auth` | 本地账号：Argon2id 密码、TOTP 多因素登录、恢复码、会话、角色 |
 | `soc-secrets` | `Secrets` trait；主密钥与加密密钥存储（XChaCha20-Poly1305） |
 | `soc-api` | `/api/v1` 下的 REST API |
@@ -601,6 +603,8 @@ open http://localhost:8080          # 登录后设置多因素登录
 
 发布版本：每个[发布](https://github.com/jinxyo8/rust-soc/releases)都包含 Linux（x86_64、arm64）的 `soc-server` 和 `soc-agent`、macOS（arm64）的 `soc-agent`，以及 `SHA256SUMS` 文件。容器镜像为 `ghcr.io/jinxyo8/rust-soc`，支持 x86_64 和 arm64 的 Linux（如 AWS Graviton 或 Oracle Ampere A1），Docker 会自动选择合适的版本。各版本的变化见 [CHANGELOG.md](CHANGELOG.md)。
 
+**保留期。** `[store]` 下的 `retention_days` 設定事件保留天數。本地儲存預設 30 天，每小時刪除更舊的資料。在 GreptimeDB 上，啟動時會設為 events 表的 TTL（`ALTER TABLE events SET 'ttl'`），由 GreptimeDB 自行刪除舊資料。不設定時，GreptimeDB 的表會保留全部資料，因此接入真實資料前請先設定。死信與案件不在此範圍內。
+
 ### 账号与登录
 
 - **第一个管理员：** 在服务停止时运行 `soc-server create-admin <用户名>`（或 `docker compose run --rm soc create-admin <用户名>`）。密码从 `SOC_ADMIN_PASSWORD` 环境变量或标准输入读取，不会出现在命令行中。
@@ -610,8 +614,6 @@ open http://localhost:8080          # 登录后设置多因素登录
 - **脚本：** `SOC_API_TOKEN` 仍可作为 `Authorization: Bearer <令牌>` 使用，具有管理员角色。在没有任何用户且未设置令牌时 API 保持开放，因此请在对外提供服务前先创建管理员。
 
 ### 密钥
-
-**保留期。** `[store]` 下的 `retention_days` 設定事件保留天數。本地儲存預設 30 天，每小時刪除更舊的資料。在 GreptimeDB 上，啟動時會設為 events 表的 TTL（`ALTER TABLE events SET 'ttl'`），由 GreptimeDB 自行刪除舊資料。不設定時，GreptimeDB 的表會保留全部資料，因此接入真實資料前請先設定。死信與案件不在此範圍內。
 
 密码和密钥（M365 客户端密钥、SMTP 密码、Webhook 密钥、AI 密钥、GreptimeDB 密码、API 令牌）保存在加密存储中，而不是配置文件里。配置通过名称引用它们（`client_secret_env`、`password_env`、`secret_env`、`api_key_env`、`token_env`）；存储中的密钥优先于同名环境变量，因此现有配置仍可使用。
 
@@ -656,7 +658,9 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 ### 告警
 
-在配置文件的 `[[notify]]` 中设置告警通道（Webhook 或邮件；密钥从环境变量读取），然后通过 `POST /api/v1/alerts/rules` 创建规则（示例见英文部分）。规则 SQL 中的 `$window_start` 和 `$window_end` 让每次运行只检查新到达的事件，且每个事件只检查一次，延迟到达的日志也不会遗漏。`POST /api/v1/alerts/rules/{id}/test` 试运行规则但不发送通知；`GET /api/v1/alerts/history` 查看已触发的告警。设置 `secret_env` 后，Webhook 请求带有 `X-Soc-Signature` 签名头。
+在配置文件的 `[[notify]]` 中设置告警通道（Webhook、邮件、Slack 或 Telegram；密钥从环境变量或密钥库读取），然后通过 `POST /api/v1/alerts/rules` 创建规则（示例见英文部分）。规则 SQL 中的 `$window_start` 和 `$window_end` 让每次运行只检查新到达的事件，且每个事件只检查一次，延迟到达的日志也不会遗漏。`POST /api/v1/alerts/rules/{id}/test` 试运行规则但不发送通知；`GET /api/v1/alerts/history` 查看已触发的告警。设置 `secret_env` 后，Webhook 请求带有 `X-Soc-Signature` 签名头。
+
+**聊天通道。** `type = "slack"` 發送到 Incoming Webhook（`url_env` 指定存放網址的密鑰；Mattermost 與 Rocket.Chat 接受相同格式），`type = "telegram"` 透過 Bot API 發送（`token_env` 為機器人令牌，`chat_id` 為數字或 `@channel`，可選 `thread_id` 與 `silent`）。聊天訊息很短：嚴重度與規則名稱、筆數與時間範圍、說明、前五列與告警 ID；SQL 與其餘資料列留在網頁介面。資料列來自日誌，因此視為不可信：Slack 文字會跳脫（日誌中的 `<!channel>` 與連結維持純文字，表格放在資料無法結束的程式碼區塊內），Telegram 訊息不使用 `parse_mode`。Webhook 網址與機器人令牌絕不寫入日誌或錯誤訊息，重試規則相同（5xx、408、429 會重試）。詳見 ADR 0028。
 
 ### 检测规则（Sigma）
 
@@ -733,7 +737,7 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 ### 响应剧本
 
-剧本是配置中的一组步骤，共有四种动作：`notify`（将告警发送到 `[[notify]]` 通道——带签名的 Webhook 或邮件）、`open_case`（为该告警创建案件，已在案件中则跳过）、`case_comment`（在告警所属案件中添加评论）和 `run`（启动 `[[actions]]` 中列出的外部程序，见下文）。文本中可使用 `{rule_name}`、`{severity}`、`{alert_id}`、`{row_count}` 和 `{fired_at}`。配置示例见英文部分。
+剧本是配置中的一组步骤，共有四种动作：`notify`（将告警发送到 `[[notify]]` 通道——带签名的 Webhook、邮件、Slack 或 Telegram）、`open_case`（为该告警创建案件，已在案件中则跳过）、`case_comment`（在告警所属案件中添加评论）和 `run`（启动 `[[actions]]` 中列出的外部程序，见下文）。文本中可使用 `{rule_name}`、`{severity}`、`{alert_id}`、`{row_count}` 和 `{fired_at}`。配置示例见英文部分。
 
 当触发的告警符合剧本的 `when` 条件时，系统会**提议**一次运行；分析员也可以在告警页面为任意剧本发起提议（没有 `when` 的剧本只能这样运行）。**在分析员批准之前，不会执行任何操作。** 批准后按顺序执行各步骤，遇到第一个失败即停止；每一步的结果都与该次运行一起保存，并记录提议人、批准人或拒绝人。案件以批准人的名义创建和评论，Webhook 会注明来自哪个剧本以及由谁批准。待批准的运行列在告警页面顶部；7 天内无人处理的提议会过期。已批准的运行即使浏览器断开也会执行完毕并写入审计日志；运行过程中服务器重启时，该运行会被标记为失败，而不会再次执行。API 见英文部分。
 
