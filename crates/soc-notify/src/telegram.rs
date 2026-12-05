@@ -139,7 +139,9 @@ pub fn text(a: &Alert) -> String {
         s.push('\n');
     }
     s.push_str(&tail);
-    chat::truncate(&s, MAX_CHARS)
+    // A log line could name a real user (`@alice`) and make the bot mention
+    // them. A zero-width space after `@` keeps the text and ends the mention.
+    chat::truncate(&s.replace('@', "@\u{200B}"), MAX_CHARS)
 }
 
 #[async_trait]
@@ -232,6 +234,15 @@ mod tests {
         assert!(t.starts_with("[HIGH] Failed console logins"));
         // Nothing is escaped or rewritten: no parse_mode means no markup.
         assert!(t.contains("<b>bold</b>"));
+    }
+
+    #[test]
+    fn mentions_in_log_text_are_broken() {
+        let mut a = sample_alert();
+        a.rows[0][0] = "@alice @bob".into();
+        let t = text(&a);
+        assert!(!t.contains("@alice") && !t.contains("@bob"), "{t}");
+        assert!(t.contains("@\u{200B}alice"), "{t}");
     }
 
     type Seen = Arc<Mutex<Vec<(String, Value)>>>;

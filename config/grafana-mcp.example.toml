@@ -1,0 +1,62 @@
+# Grafana through its MCP server (ADR 0029, docs/grafana-mcp.md).
+# Merge into soc.toml. Read this file's comments before turning it on.
+# 透過 Grafana 的 MCP 伺服器（ADR 0029、docs/grafana-mcp.md）。
+# 併入 soc.toml。啟用前請先讀完本檔的註解。
+#
+# 1. In Grafana, create a service account with the Viewer role (or less) and
+#    one token. A dedicated read-only account is the real limit; flags and tool
+#    annotations are only hints. / 在 Grafana 建立 Viewer（或更低）角色的服務帳號與一個令牌。
+#    專用的唯讀帳號才是真正的限制；旗標與工具註記只是提示。
+# 2. Put the token in a file only the `soc-mcp` user can read, for example
+#    /etc/soc-mcp/grafana.token (mode 0600). rust-soc never sees it.
+#    把令牌放在只有 `soc-mcp` 使用者能讀的檔案，例如 /etc/soc-mcp/grafana.token（0600）。rust-soc 不會看到它。
+# 3. Check what the server offers: soc-server mcp tools grafana
+#    Tool names change between versions (older: list_alert_rules, newer:
+#    alerting_rules_read). / 工具名稱會隨版本變動（舊版 list_alert_rules，新版 alerting_rules_read）。
+[mcp]
+[[mcp.servers]]
+name = "grafana"
+command = "sudo"
+args = [
+  "-n", "-u", "soc-mcp", "--",
+  "/usr/bin/env",
+  "GRAFANA_URL=https://grafana.example.com",
+  "GRAFANA_SERVICE_ACCOUNT_TOKEN_FILE=/etc/soc-mcp/grafana.token",
+  "uvx", "mcp-grafana@0.17.1",      # pin the version you tested / 固定你測試過的版本
+  "--disable-write",                # no dashboard, alert or annotation changes, no raw SQL / 不改儀表板、告警、註解，不跑原生 SQL
+  "--disable-api",                  # no raw Grafana API requests / 不允許原始 Grafana API 請求
+  "--disable-rendering",
+  "--max-loki-log-limit", "100",
+]
+tools = [
+  "list_datasources", "search_dashboards",
+  "query_loki_logs", "list_loki_label_names", "list_loki_label_values",
+  "query_prometheus", "list_prometheus_label_names", "list_prometheus_label_values",
+]
+# What AI investigators may call. Everything else above stays for
+# `soc-server mcp call` and sources. / AI 調查者可呼叫的工具；其餘僅供 `soc-server mcp call` 與來源使用。
+agent_tools = ["query_loki_logs", "query_prometheus", "search_dashboards"]
+agent_calls_per_hour = 30
+
+# Only these datasources, a short look-back and a line limit, whatever the model asks.
+# 無論模型要求什麼，只能用這些資料來源、短回溯時間與行數上限。
+[mcp.servers.fixed_args.query_loki_logs]
+datasourceUid = "REPLACE-WITH-LOKI-UID"
+limit = 50
+direction = "backward"
+queryType = "range"
+
+[mcp.servers.fixed_args.query_prometheus]
+datasourceUid = "REPLACE-WITH-PROMETHEUS-UID"
+queryType = "range"
+stepSeconds = 60
+
+# A query and a start time are required on every call, and the start must be
+# at most 24 hours back. / 每次呼叫都必須提供查詢與起始時間，且起始時間最多往前 24 小時。
+[mcp.servers.allow_args.query_loki_logs]
+logql = '[^\n]{1,1500}'
+startRfc3339 = 'now-([1-9]|[1-9][0-9])m|now-([1-9]|1[0-9]|2[0-4])h'
+
+[mcp.servers.allow_args.query_prometheus]
+expr = '[^\n]{1,1000}'
+startTime = 'now-([1-9]|[1-9][0-9])m|now-([1-9]|1[0-9]|2[0-4])h'

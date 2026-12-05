@@ -4626,6 +4626,7 @@ dependencies = [
  "soc-secrets",
  "thiserror",
  "tokio",
+ "toml",
  "tracing",
  "url",
 ]

@@ -199,6 +199,7 @@ enable_new = true        # new rules start enabled / 新规则默认启用
 # lookback_hours = 24
 # severity = "medium"          # low | medium
 
+# Grafana recipe: config/grafana-mcp.example.toml / Grafana 設定範例：config/grafana-mcp.example.toml
 # Cloud data through MCP servers (ADR 0025): `mcp` sources poll a tool; AI
 # investigators may call `agent_tools`. Give the server a read-only account.
 # 透過 MCP 伺服器取得雲端資料（ADR 0025）：`mcp` 來源輪詢工具；AI 調查者可呼叫
