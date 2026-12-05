@@ -448,6 +448,8 @@ pageSize = 500
 
 **AI investigators** see the `agent_tools` as `<server>.<tool>` with the description and arguments the server gives, and may call one in place of a query. `fixed_args` are set over what the model sends, the arguments must fit the tool's schema (no undeclared fields at any level), every `allow_args` argument must be present and match, and `agent_calls_per_hour` caps the calls. Descriptions and results are treated like log rows: shown as data (never in the system message), masked for external providers, scanned for text written to instruct an AI, and never citable. A run that called a cloud tool (data or an error came back) neither closes nor escalates an alert by itself; its report goes to an analyst. The AI audit log shows each call's arguments as sent and its outcome. `soc-server mcp tools <server>` prints a server's tools and arguments and whether rust-soc would call each; `soc-server mcp call <server> <tool> '<JSON>'` calls one of its `tools` and prints the result. See ADR 0025.
 
+**Grafana.** `config/grafana-mcp.example.toml` is a ready recipe for Grafana's own MCP server (`mcp-grafana`): a Viewer service account, the token in a file only the server's own user can read, `--disable-write`, and three investigator tools (`query_loki_logs`, `query_prometheus`, `search_dashboards`) pinned to one datasource each, with a look-back of at most 24 hours. Grafana is used as investigator context, not as a log source: its Loki tool returns at most 100 lines per call and has no page token, so a source would drop lines silently. To get Grafana alerts into rust-soc, point a Grafana webhook contact point at an HTTP source. See `docs/grafana-mcp.md` and ADR 0029.
+
 ### Measuring detection (Caldera)
 
 `soc-server harness caldera <event-logs.json>` scores a MITRE Caldera
@@ -792,6 +794,8 @@ Web shell、持久化和資料外洩都是以指令執行，網站和登入記�
 **來源** 依時間視窗與分頁呼叫工具：`arguments` 中的 `{from}`、`{to}` 會換成 RFC 3339 時間（`{from_epoch}`、`{to_epoch}` 為秒數），`records` 指向記錄陣列，`record` 指向每個項目中的記錄（若為巢狀；內含 JSON 的字串，例如 CloudTrail 的 `CloudTrailEvent`，會直接採用），`id` 指向可識別記錄的值（一個 pointer，或多個合起來唯一的 pointer；未設定或缺值時改用整筆記錄的雜湊），`next_token`／`next_token_arg` 用來翻頁。`arguments` 中必須有時間範圍的兩端。每次輪詢（`poll_interval_secs`，300）從上次位置減去 `overlap_minutes`（15）讀到現在減去 `lag_minutes`（5），以 `window_minutes`（60）為視窗；超過 `max_pages`（50）頁的視窗會對半切分。已儲存的記錄會被略過：每頁寫入 WAL 後即記錄，因此頁面失敗或視窗切分都不會重複儲存；整個視窗讀完後才移動位置。結果中沒有 `records` 陣列時，只有在其中沒有任何陣列或物件時才算空白頁，分頁權杖不是字串則視為錯誤：兩種情況都會重讀該視窗，因此改名的欄位無法藏住記錄。CloudTrail 伺服器未說明其結果的結構；為它撰寫 `records` 與 `record` 之前，請先執行 `soc-server mcp tools aws`，再以 `soc-server mcp call aws lookup_events '{...}'` 查看一筆結果。
 
 **AI 調查者** 以 `<伺服器>.<工具>` 的名稱看到 `agent_tools`，附上伺服器提供的說明與參數，可用它取代一次查詢。`fixed_args` 會覆蓋模型送出的值，參數必須符合工具的結構描述（任何一層都不得有未宣告的欄位），`allow_args` 列出的參數都必須存在且符合樣式，`agent_calls_per_hour` 限制呼叫次數。說明與結果與日誌資料列同等看待：以資料形式顯示（絕不放在系統訊息中）、對外部 AI 服務遮罩、掃描是否有試圖向 AI 下指令的文字，而且不能被引用。呼叫過雲端工具的調查（無論回傳資料或錯誤）不會自行關閉或升級告警，其報告交由分析師處理。AI 稽核日誌記錄每次呼叫實際送出的參數與結果。`soc-server mcp tools <伺服器>` 會印出伺服器的工具與參數，以及 rust-soc 是否會呼叫每個工具；`soc-server mcp call <伺服器> <工具> '<JSON>'` 會呼叫其 `tools` 之一並印出結果。詳見 ADR 0025。
+
+**Grafana。** `config/grafana-mcp.example.toml` 是 Grafana 官方 MCP 伺服器（`mcp-grafana`）的現成設定範例：Viewer 角色的服務帳號、令牌放在只有該伺服器自己的使用者能讀的檔案、`--disable-write`，以及三個調查者工具（`query_loki_logs`、`query_prometheus`、`search_dashboards`），各自固定在一個資料來源，回溯時間最多 24 小時。Grafana 用作調查者的背景資料，而不是日誌來源：它的 Loki 工具每次呼叫最多回傳 100 行且沒有分頁令牌，作為來源會悄悄漏掉資料行。若要把 Grafana 的告警送進 rust-soc，請把 Grafana 的 webhook 聯絡點指向 HTTP 來源。詳見 `docs/grafana-mcp.md` 與 ADR 0029。
 
 ### 衡量偵測能力（Caldera）
 

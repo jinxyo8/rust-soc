@@ -896,3 +896,38 @@ async fn loopback_ignores_proxies_inner() {
     .unwrap();
     s.tools().await.unwrap();
 }
+
+#[test]
+fn grafana_recipe_patterns_accept_short_reads_and_refuse_wide_ones() {
+    #[derive(serde::Deserialize)]
+    struct Wrap {
+        mcp: McpConfig,
+    }
+    let w: Wrap = toml::from_str(include_str!("../../../config/grafana-mcp.example.toml")).unwrap();
+    let g = &w.mcp.servers[0];
+    let ok = |tool: &str, arg: &str, v: &str| {
+        regex::Regex::new(&format!("^(?:{})$", g.allow_args[tool][arg]))
+            .unwrap()
+            .is_match(v)
+    };
+    for start in ["now-5m", "now-45m", "now-1h", "now-24h"] {
+        assert!(ok("query_loki_logs", "startRfc3339", start), "{start}");
+        assert!(ok("query_prometheus", "startTime", start), "{start}");
+    }
+    // Longer than a day, a month, an absolute date, or a trailing injection.
+    for start in [
+        "now-25h",
+        "now-7d",
+        "now-0m",
+        "now-100m",
+        "2020-01-01T00:00:00Z",
+        "now-1h; x",
+    ] {
+        assert!(!ok("query_loki_logs", "startRfc3339", start), "{start}");
+        assert!(!ok("query_prometheus", "startTime", start), "{start}");
+    }
+    assert!(ok("query_loki_logs", "logql", r#"{app="web"} |= "error""#));
+    assert!(!ok("query_loki_logs", "logql", "{a=\"b\"}\n{c=\"d\"}"));
+    assert!(!ok("query_loki_logs", "logql", ""));
+    assert!(!ok("query_prometheus", "expr", &"x".repeat(1001)));
+}

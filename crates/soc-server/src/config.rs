@@ -542,6 +542,27 @@ silent = true
     }
 
     #[test]
+    fn grafana_mcp_recipe_is_a_valid_config() {
+        let text = include_str!("../../../config/grafana-mcp.example.toml");
+        let c = Config::from_toml(text).unwrap();
+        assert_eq!(c.mcp.servers.len(), 1);
+        let g = &c.mcp.servers[0];
+        g.check().unwrap();
+        // Every tool the model may call is a read tool and is pinned to one datasource.
+        assert!(
+            g.agent_tools
+                .iter()
+                .all(|t| !t.contains("update") && !t.contains("create"))
+        );
+        assert!(g.fixed_args["query_loki_logs"].contains_key("datasourceUid"));
+        assert!(g.fixed_args["query_prometheus"].contains_key("datasourceUid"));
+        assert!(g.args.iter().any(|a| a == "--disable-write"));
+        // The token reaches the program through a file only its own user can read.
+        assert!(g.env_secrets.is_empty() && g.env.is_empty());
+        assert!(!text.contains("GRAFANA_SERVICE_ACCOUNT_TOKEN="));
+    }
+
+    #[test]
     fn detection_exceptions_parse_from_toml() {
         let c = Config::from_toml(
             r#"
