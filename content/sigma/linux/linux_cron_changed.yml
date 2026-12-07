@@ -1,0 +1,43 @@
+title: Cron Table Changed
+id: 19b13c01-169a-52f1-8519-51e50ebf498e
+status: experimental
+description: A process other than the package manager created, changed or renamed a cron file (/etc/crontab, /etc/cron.d/, /etc/cron.daily/ and the other run-parts folders, /etc/anacrontab, the spool in /var/spool/cron/), as recorded by an auditd watch (key rust-soc-persist). `crontab -e` and `crontab -` write the spool this way, so this covers root's and administrators' own changes; cron is the most common persistence on Linux servers, and every change to it is worth a look. Service accounts have their own rule, at high. Failed calls and attribute changes (chmod, chown) are left out.
+author: rust-soc
+date: 2026-12-07
+references:
+  - https://attack.mitre.org/techniques/T1053/003/
+tags:
+  - attack.persistence
+  - attack.execution
+  - attack.t1053.003
+logsource:
+  product: linux
+  service: auditd
+detection:
+  selection:
+    key: rust-soc-persist
+    success: 'yes'
+    names|re: '(^|\n)(/var/spool/cron/|/etc/cron\.|/etc/crontab|/etc/anacrontab)'
+  # The package manager installs and upgrades these files.
+  package:
+    exe:
+      - /usr/bin/dpkg
+      - /usr/bin/rpm
+      - /usr/bin/zypper
+      - /usr/bin/pacman
+  package_python:
+    comm: [dnf, yum, dnf-automatic, microdnf]
+  # Service accounts: linux_service_account_crontab.
+  service_account:
+    uid|re: '^([1-9][0-9]{0,2}|65534)$'
+  attributes:
+    # chmod, fchmod, fchmodat, chown, fchown, lchown, fchownat,
+    # setxattr, lsetxattr, fsetxattr, removexattr, lremovexattr, fremovexattr
+    # (x86_64 numbers, and the names auditd adds with log_format = ENRICHED)
+    syscall: ['90', '91', '268', '92', '93', '94', '260', '188', '189', '190', '197', '198', '199']
+  attribute_names:
+    SYSCALL: [chmod, fchmod, fchmodat, chown, fchown, lchown, fchownat, setxattr, lsetxattr, fsetxattr, removexattr, lremovexattr, fremovexattr]
+  condition: selection and not package and not package_python and not service_account and not attributes and not attribute_names
+falsepositives:
+  - Administrators and configuration management (Ansible, Puppet) changing cron jobs
+level: medium

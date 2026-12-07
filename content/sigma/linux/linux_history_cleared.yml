@@ -1,0 +1,30 @@
+title: Shell History Cleared
+id: e5e47c8b-015f-505f-85dc-aad379bacd32
+status: experimental
+description: A command deleted, emptied or shredded a shell history file (.bash_history, .zsh_history, .ash_history, .sh_history, .ksh_history), pointed it at /dev/null, or switched history off for a shell (`history -c`, `unset HISTFILE`, `HISTFILE=/dev/null`, `HISTSIZE=0`, `set +o history`). Intruders do this to hide the commands they typed. Builtins such as `history -c` and a redirection into the file start no program, so they are seen only when they run through `sh -c` or `bash -c`, as they do from exploits, cron, web shells and emulation agents. Reading the history (`grep ssh ~/.bash_history`) is left out.
+author: rust-soc
+date: 2026-12-07
+references:
+  - https://attack.mitre.org/techniques/T1070/003/
+tags:
+  - attack.defense_evasion
+  - attack.t1070.003
+logsource:
+  product: linux
+  category: process_creation
+detection:
+  delete:
+    CommandLine|re: '(^|[\s;&|(/])(rm|shred|unlink|truncate|wipe|srm)\s[^;|&\n]*\.(bash|zsh|ash|sh|ksh)_history\b'
+  link_null:
+    CommandLine|re: '(^|[\s;&|(/])ln\s+(-\S+\s+)*/dev/null\s+\S*\.(bash|zsh|ash|sh|ksh)_history\b'
+  # `> ~/.bash_history`, `cat /dev/null > ...`; appending (`>>`) is not.
+  overwrite:
+    CommandLine|re: '(^|[^>])>\s*[^\s;|&]*\.(bash|zsh|ash|sh|ksh)_history\b'
+  copy_null:
+    CommandLine|re: '(^|[\s;&|(/])cp\s+(-\S+\s+)*/dev/null\s+\S*\.(bash|zsh|ash|sh|ksh)_history\b'
+  builtin:
+    CommandLine|re: '(^|[\s;&|(])(history\s+-c|unset\s+HISTFILE|(export\s+)?HISTFILE=/dev/null|(export\s+)?(HISTSIZE|HISTFILESIZE)=0|set\s+\+o\s+history)\b'
+  condition: 1 of them
+falsepositives:
+  - Cleanup scripts that run before a machine image is captured (Packer); privacy settings in a user's shell startup files
+level: medium

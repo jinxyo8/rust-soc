@@ -20,7 +20,8 @@ On one fresh VM, `deploy/caldera-lab/caldera-lab.sh install` does all of this, a
 - Install `soc-agent` on each target host and send its logs to rust-soc
   (README, "Collection agent"): an `auditd` input with
   `deploy/auditd/rust-soc.rules` loaded (every program start and writes to
-  SSH keys, sudoers, cron and accounts), the auth log (`syslog`), and the
+  SSH keys, sudoers, cron, accounts, systemd units, shell startup files and
+  `/etc/ld.so.preload`), the auth log (`syslog`), and the
   web server's access log if the host serves one. Without the audit input,
   rust-soc sees no commands.
 - Keep the clocks in step (NTP or chrony) on the hosts, the Caldera server
@@ -153,7 +154,8 @@ MITRE Caldera（現在也稱 Apache Caldera）透過代理程式在主機上執�
 
 - 在每台目標主機安裝 `soc-agent`，把記錄送到 rust-soc（README「採集代理」）：
   載入 `deploy/auditd/rust-soc.rules` 的 `auditd` input（記錄每次程式啟動，
-  以及對 SSH 金鑰、sudoers、cron 和帳號的寫入）、auth 記錄（`syslog`），
+  以及對 SSH 金鑰、sudoers、cron、帳號、systemd 單元、shell 啟動檔和
+  `/etc/ld.so.preload` 的寫入）、auth 記錄（`syslog`），
   若主機提供網站服務，再加上網站存取記錄。沒有稽核記錄，rust-soc 就看不到
   任何指令。
 - 主機、Caldera 伺服器與 rust-soc 的時鐘要同步（NTP 或 chrony）。評分表預設

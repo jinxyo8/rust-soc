@@ -15,11 +15,14 @@
 //! syslog (`audisp-syslog`, rsyslog `imfile`) and lines with a `node=` prefix.
 //!
 //! The event's `raw_data` is a JSON object, so Sigma rules read any audit
-//! field by name (`exe`, `key`, `a0`, `syscall`, ...) and the process fields
-//! of Sigma's `process_creation` category (`Image`, `CommandLine`, `User`,
-//! `CurrentDirectory`, `ProcessId`, `ParentProcessId`). The original
-//! records are kept under `raw`, so full-text search and keyword rules still
-//! see `type=EXECVE`.
+//! field by name (`exe`, `key`, `a0`, `syscall`, `proctitle`, ...) and the
+//! process fields of Sigma's `process_creation` category (`User`,
+//! `CurrentDirectory`, `ProcessId`, `ParentProcessId`, `LogonUser`, and on
+//! program starts only `Image` and `CommandLine`). A file watch or an audit
+//! configuration change also names the program that made it (`exe`,
+//! `proctitle`), but it is not a program start, so `process_creation` rules
+//! must not match it. The original records are kept under `raw`, so
+//! full-text search and keyword rules still see `type=EXECVE`.
 
 use chrono::{DateTime, Utc};
 use serde_json::{Map, Value};
@@ -242,6 +245,33 @@ fn command_line(r: &Record) -> Option<String> {
     Some(args.join(" "))
 }
 
+/// Whether the event is a program start: it has an EXECVE record, or its
+/// SYSCALL record is an `execve` or `execveat` (records forwarded one at a
+/// time). The enriched syscall name decides when there is one; otherwise
+/// the number, for the common architectures.
+fn program_start(records: &[Record]) -> bool {
+    if records.iter().any(|r| r.kind == "EXECVE") {
+        return true;
+    }
+    records
+        .iter()
+        .filter(|r| r.kind == "SYSCALL")
+        .any(|r| match r.get("SYSCALL") {
+            Some(name) => name == "execve" || name == "execveat",
+            None => {
+                let nr = r.get("syscall").and_then(|n| n.parse::<u32>().ok());
+                match (r.get("arch"), nr) {
+                    // x86_64, i386, aarch64 and riscv64, 32-bit ARM
+                    (Some("c000003e"), Some(n)) => n == 59 || n == 322,
+                    (Some("40000003"), Some(n)) => n == 11 || n == 358,
+                    (Some("c00000b7" | "c00000f3"), Some(n)) => n == 221 || n == 281,
+                    (Some("40000028"), Some(n)) => n == 11 || n == 387,
+                    _ => false,
+                }
+            }
+        })
+}
+
 /// Records that describe the event; the rest add context.
 fn primary(records: &[Record]) -> &Record {
     const CONTEXT: &[&str] = &[
@@ -411,11 +441,16 @@ fn event(
         obj.insert("names".into(), all.join("\n").into());
         obj.insert("paths".into(), names.into());
     }
-    if let Some(exe) = first("exe") {
-        obj.insert("Image".into(), exe.into());
-    }
-    if let Some(c) = &cmdline {
-        obj.insert("CommandLine".into(), c.clone().into());
+    // Only a program start names the program Sigma's way: a file watch
+    // written by a shell carries the shell's command line too (PROCTITLE),
+    // and a process_creation rule would count that command twice.
+    if program_start(records) {
+        if let Some(exe) = first("exe") {
+            obj.insert("Image".into(), exe.into());
+        }
+        if let Some(c) = &cmdline {
+            obj.insert("CommandLine".into(), c.clone().into());
+        }
     }
     if let Some(u) = &user {
         obj.insert("User".into(), u.clone().into());
@@ -561,6 +596,50 @@ mod tests {
         assert_eq!(r["syscall_a0"], "55d0c2f0a8b0");
         assert_eq!(r["syscall_a3"], "8");
         assert_eq!(e.message.as_deref(), Some("sh -c base64 -d"));
+    }
+
+    #[test]
+    fn only_program_starts_get_image_and_command_line() {
+        // A shell's `>` into a watched file: the event names the shell and
+        // its command line (PROCTITLE), but it is not a program start.
+        let watch = [
+            "node=lab01 type=SYSCALL msg=audit(1796180530.000:9930): arch=c00000b7 syscall=56 success=yes exit=3 items=2 ppid=1450 pid=4300 auid=4294967295 uid=0 comm=\"sh\" exe=\"/usr/bin/dash\" key=\"rust-soc-persist\"\u{1d}ARCH=aarch64 SYSCALL=openat AUID=\"unset\" UID=\"root\"",
+            "node=lab01 type=CWD msg=audit(1796180530.000:9930): cwd=\"/\"",
+            "node=lab01 type=PATH msg=audit(1796180530.000:9930): item=0 name=\"/etc/\" nametype=PARENT",
+            "node=lab01 type=PATH msg=audit(1796180530.000:9930): item=1 name=\"/etc/ld.so.preload\" nametype=CREATE",
+            "node=lab01 type=PROCTITLE msg=audit(1796180530.000:9930): proctitle=7368002D63006563686F202F746D702F782E736F203E202F6574632F6C642E736F2E7072656C6F6164",
+        ]
+        .join("\u{1e}");
+        let e = one(&watch);
+        let r = raw(&e);
+        assert!(r.get("Image").is_none(), "{r}");
+        assert!(r.get("CommandLine").is_none(), "{r}");
+        assert_eq!(r["exe"], "/usr/bin/dash");
+        assert_eq!(r["proctitle"], "sh -c echo /tmp/x.so > /etc/ld.so.preload");
+        assert_eq!(r["ProcessId"], "4300");
+        assert_eq!(r["User"], "root");
+        assert_eq!(r["names"], "/etc/\n/etc/ld.so.preload");
+        assert_eq!(
+            e.message.as_deref(),
+            Some("sh -c echo /tmp/x.so > /etc/ld.so.preload")
+        );
+
+        // An execve SYSCALL record on its own (records sent one at a time)
+        // is a program start, by enriched name or by number.
+        for syscall in [
+            "arch=c000003e syscall=59 success=yes exe=\"/usr/bin/nmap\"",
+            "arch=c00000b7 syscall=221 success=yes exe=\"/usr/bin/nmap\"",
+            "arch=c00000b7 syscall=56 success=yes exe=\"/usr/bin/nmap\"\u{1d}SYSCALL=execve",
+        ] {
+            let e = one(&format!(
+                "type=SYSCALL msg=audit(1796180531.000:9931): {syscall}"
+            ));
+            assert_eq!(raw(&e)["Image"], "/usr/bin/nmap", "{syscall}");
+        }
+        let e = one(
+            "type=SYSCALL msg=audit(1796180531.000:9932): arch=c00000b7 syscall=56 success=yes exe=\"/usr/bin/nmap\"",
+        );
+        assert!(raw(&e).get("Image").is_none());
     }
 
     #[test]

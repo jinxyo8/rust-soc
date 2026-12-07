@@ -1,0 +1,41 @@
+title: Shell Startup File Changed
+id: c4a14225-aecd-51a4-8cfc-1b2c8d2b22dc
+status: experimental
+description: A process other than the package manager created or changed a file that shells run at login or start - /etc/profile, a script in /etc/profile.d/, /etc/bash.bashrc, /etc/bashrc, or the .bashrc, .profile, .bash_profile or .bash_login of root or of an account under /home - as recorded by an auditd watch (key rust-soc-persist; deploy/auditd/rust-soc.rules watches the system files and root's, and a line per account adds that account's). Whatever is added there runs every time someone logs in or opens a shell, so attackers use these files to start a miner or a backdoor again. Failed calls and attribute changes are left out.
+author: rust-soc
+date: 2026-12-07
+references:
+  - https://attack.mitre.org/techniques/T1546/004/
+  - https://www.elastic.co/security-labs/primer-on-persistence-mechanisms
+tags:
+  - attack.persistence
+  - attack.privilege_escalation
+  - attack.t1546.004
+logsource:
+  product: linux
+  service: auditd
+detection:
+  selection:
+    key: rust-soc-persist
+    success: 'yes'
+    names|re: '(^|\n)(/etc/profile|/etc/profile\.d/[^/\n]+|/etc/bash\.bashrc|/etc/bashrc|(/root|/home/[^/\n]+)/\.(bashrc|profile|bash_profile|bash_login))(\n|$)'
+  # The package manager installs and upgrades these files.
+  package:
+    exe:
+      - /usr/bin/dpkg
+      - /usr/bin/rpm
+      - /usr/bin/zypper
+      - /usr/bin/pacman
+  package_python:
+    comm: [dnf, yum, dnf-automatic, microdnf]
+  attributes:
+    # chmod, fchmod, fchmodat, chown, fchown, lchown, fchownat,
+    # setxattr, lsetxattr, fsetxattr, removexattr, lremovexattr, fremovexattr
+    # (x86_64 numbers, and the names auditd adds with log_format = ENRICHED)
+    syscall: ['90', '91', '268', '92', '93', '94', '260', '188', '189', '190', '197', '198', '199']
+  attribute_names:
+    SYSCALL: [chmod, fchmod, fchmodat, chown, fchown, lchown, fchownat, setxattr, lsetxattr, fsetxattr, removexattr, lremovexattr, fremovexattr]
+  condition: selection and not package and not package_python and not attributes and not attribute_names
+falsepositives:
+  - Administrators editing these files by hand; configuration management that manages them
+level: medium

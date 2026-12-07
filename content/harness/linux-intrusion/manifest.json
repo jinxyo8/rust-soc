@@ -1,0 +1,8 @@
+{
+  "campaign": "linux-intrusion-replay",
+  "title": "Common Linux intrusion steps with everyday work / 常見 Linux 入侵步驟（含日常工作）",
+  "period": {"from": "2026-12-05T00:00:00Z", "to": "2026-12-06T00:00:00Z"},
+  "operations": [
+    {"id": "lab-linux-intrusion-replay", "event_log": "event-logs.json", "labels": "process-lineage"}
+  ]
+}

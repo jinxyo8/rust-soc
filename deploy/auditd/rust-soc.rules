@@ -24,3 +24,23 @@
 -w /etc/shadow -p wa -k rust-soc-persist
 -w /etc/ssh/sshd_config -p wa -k rust-soc-persist
 -w /etc/systemd/system/ -p wa -k rust-soc-persist
+
+## The other cron folders, shell startup files and the dynamic linker's
+## preload list (programs only read it, so writes are rare). A watched path
+## need not exist yet; its parent folder must.
+## 其他 cron 資料夾、shell 啟動檔和動態連結器的預載清單（程式只會讀取它，寫入很少見）。
+## 被監看的路徑可以還不存在，但它的上層資料夾必須存在。
+-w /etc/cron.hourly/ -p wa -k rust-soc-persist
+-w /etc/cron.daily/ -p wa -k rust-soc-persist
+-w /etc/cron.weekly/ -p wa -k rust-soc-persist
+-w /etc/cron.monthly/ -p wa -k rust-soc-persist
+-w /etc/anacrontab -p wa -k rust-soc-persist
+-w /etc/profile -p wa -k rust-soc-persist
+-w /etc/profile.d/ -p wa -k rust-soc-persist
+-w /etc/bash.bashrc -p wa -k rust-soc-persist
+-w /etc/bashrc -p wa -k rust-soc-persist
+-w /root/.bashrc -p wa -k rust-soc-persist
+-w /root/.profile -p wa -k rust-soc-persist
+-w /root/.bash_profile -p wa -k rust-soc-persist
+-w /root/.bash_login -p wa -k rust-soc-persist
+-w /etc/ld.so.preload -p wa -k rust-soc-persist

@@ -1,0 +1,30 @@
+title: Host Firewall Switched Off or Emptied
+id: ea256649-2b49-5da6-bdd9-d193f820c27e
+status: experimental
+description: A command switched the host firewall off or emptied it - `ufw disable`; `iptables -F` (or `--flush`, `-X`) with no chain named, which removes every rule of the table, or a flush of INPUT, OUTPUT or FORWARD; `nft flush ruleset`; or stopping, disabling or masking firewalld, ufw, nftables or the iptables services. Coinminer and botnet scripts open the host this way, so that their miner and backdoor can reach out and be reached. Software that flushes and deletes its own chain (fail2ban's `f2b-sshd`, Docker's `DOCKER`) is left out.
+author: rust-soc
+date: 2026-12-07
+references:
+  - https://attack.mitre.org/techniques/T1562/004/
+tags:
+  - attack.defense_evasion
+  - attack.t1562.004
+logsource:
+  product: linux
+  category: process_creation
+detection:
+  ufw:
+    CommandLine|re: '(^|[\s;&|(/])ufw\s+(--force\s+)?disable\b'
+  # Options before the flush: -w [seconds], --wait, -t table, --table=table.
+  flush_all:
+    CommandLine|re: '(^|[\s;&|(/])ip6?tables(-legacy|-nft)?(\s+-w(\s+\d+)?|\s+--wait(=\d+)?|\s+-t\s*\w+|\s+--table[= ]\w+)*\s+(-F|--flush|-X|--delete-chain)\s*($|[;&|)\n])'
+  flush_builtin:
+    CommandLine|re: '(^|[\s;&|(/])ip6?tables(-legacy|-nft)?\s[^;&|\n]*(-F|--flush)\s+(INPUT|OUTPUT|FORWARD)\b'
+  nft:
+    CommandLine|re: '(^|[\s;&|(/])nft\s+flush\s+ruleset\b'
+  service:
+    CommandLine|re: '(^|[\s;&|(/])(systemctl\s+(--?\S+\s+)*(stop|disable|mask)\s+(\S+\s+)*(firewalld|ufw|nftables|iptables|ip6tables|netfilter-persistent)(\.service)?\b|service\s+(firewalld|ufw|iptables|nftables)\s+stop\b)'
+  condition: 1 of them
+falsepositives:
+  - Administrators reloading a firewall by hand with a flush first; scripts that rebuild every rule from scratch
+level: medium

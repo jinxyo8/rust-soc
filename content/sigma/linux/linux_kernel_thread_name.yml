@@ -1,0 +1,21 @@
+title: Program Named Like a Kernel Thread
+id: a5b2f08e-27ff-5295-9b56-f836e42cf475
+status: experimental
+description: A program file named like a kernel thread (kswapd0, kworker, kthreadd, ksoftirqd, kdevtmpfs, khugepaged, rcu_sched, ...) was started. Kernel threads never start from a file, and `ps` lists them in square brackets, so administrators learn to skip them; coinminers take these names (Kinsing's kdevtmpfsi, kswapd0 in many campaigns) so that a busy CPU looks like the kernel at work.
+author: rust-soc
+date: 2026-12-07
+references:
+  - https://attack.mitre.org/techniques/T1036/005/
+tags:
+  - attack.defense_evasion
+  - attack.t1036.005
+logsource:
+  product: linux
+  category: process_creation
+detection:
+  name:
+    Image|re: '/\.?(kswapd\d*|kworker[^/]*|kthreadd|ksoftirqd[^/]*|kdevtmpfs[^/]*|kblockd|khugepaged|kcompactd\d*|kauditd|khungtaskd|kintegrityd|ksmd|kthrotld|jbd2[^/]*|rcu_(sched|bh|preempt|gp|par_gp)|cpuhp[^/]*|oom_reaper)$'
+  condition: name
+falsepositives:
+  - None known
+level: high

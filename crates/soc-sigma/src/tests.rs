@@ -837,7 +837,7 @@ mod content_pack {
             ),
             (1, 0)
         );
-        assert_eq!(hits(&engine, &all, "linux_shell_from_daemon.yml").await, 20);
+        assert_eq!(hits(&engine, &all, "linux_shell_from_daemon.yml").await, 25);
         assert_eq!(hits(&engine, &all, "linux_network_scanner.yml").await, 0);
         assert_eq!(hits(&engine, &base, "linux_discovery_burst.yml").await, 1);
         assert_eq!(hits(&engine, &all, "linux_discovery_burst.yml").await, 0);

@@ -8,7 +8,7 @@ instance, Ubuntu 22.04+ or Debian 12+, x86_64 or arm64) into a lab for
 
 | Part | What the script sets up |
 |---|---|
-| Command collection | `auditd` with `deploy/auditd/rust-soc.rules` (every program start; writes to SSH keys, sudoers, cron, accounts, systemd units), log readable by group `adm` |
+| Command collection | `auditd` with `deploy/auditd/rust-soc.rules` (every program start; writes to SSH keys, sudoers, cron, accounts, systemd units, shell startup files, `/etc/ld.so.preload`), log readable by group `adm` |
 | Auth log | rsyslog writes auth messages to `/var/log/rust-soc/auth.log` in RFC 5424 (rust-soc's `syslog` parser needs `<PRI>`, which `/var/log/auth.log` lacks), rotated by logrotate |
 | soc-agent | the release's `soc-agent`, in a container (the release binary needs glibc 2.38, newer than Ubuntu 22.04's), read-only, as `nobody:adm`, sending to the sources `audit` and `auth`, each with its own token |
 | rust-soc | by default on the same host: the release image with GreptimeDB, the two sources, their tokens in the encrypted secret store, an `admin` account with a generated password |
@@ -101,7 +101,7 @@ run on the rust-soc host.
 
 `caldera-lab.sh` 把一台全新的 Linux 伺服器（雲端 VM，如 ECS、EC2；Ubuntu 22.04+ 或 Debian 12+；x86_64 或 arm64）變成[用 Caldera 衡量偵測能力](../../docs/caldera-lab.md)的實驗環境：
 
-- **指令收集：** 安裝 `auditd` 並載入 `deploy/auditd/rust-soc.rules`（記錄每次程式啟動，以及對 SSH 金鑰、sudoers、cron、帳號、systemd 單元的寫入），記錄檔開放給 `adm` 群組讀取。
+- **指令收集：** 安裝 `auditd` 並載入 `deploy/auditd/rust-soc.rules`（記錄每次程式啟動，以及對 SSH 金鑰、sudoers、cron、帳號、systemd 單元、shell 啟動檔、`/etc/ld.so.preload` 的寫入），記錄檔開放給 `adm` 群組讀取。
 - **登入記錄：** rsyslog 把 auth 訊息以 RFC 5424 格式另寫到 `/var/log/rust-soc/auth.log`（rust-soc 的 `syslog` 解析器需要 `<PRI>`，而 `/var/log/auth.log` 沒有），並由 logrotate 輪替。
 - **soc-agent：** 使用發行版的 `soc-agent`，以容器執行（發行版二進位檔需要 glibc 2.38，比 Ubuntu 22.04 的新），唯讀、以 `nobody:adm` 身分執行，送往 `audit` 與 `auth` 兩個來源，各自使用自己的令牌。
 - **rust-soc：** 預設在同一台主機上執行發行版映像與 GreptimeDB，建立上述兩個來源、把令牌存入加密的密鑰儲存，並建立 `admin` 帳號（密碼隨機產生）。

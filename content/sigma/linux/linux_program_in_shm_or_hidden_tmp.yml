@@ -1,0 +1,29 @@
+title: Program Started from /dev/shm or a Hidden Temporary Folder
+id: 44b90080-807e-520e-8f02-42f15556641e
+status: experimental
+description: A program started from /dev/shm, /run/shm or /var/run/shm (memory-backed folders that any user can write), or from a hidden file or folder (a name that starts with a dot) under /tmp or /var/tmp; or a shell or script interpreter was started on a script there. Packages and services do not run programs from these places. Droppers and coinminers do, because any account can write there, nothing survives a reboot and the files are easy to overlook.
+author: rust-soc
+date: 2026-12-07
+references:
+  - https://attack.mitre.org/techniques/T1564/001/
+tags:
+  - attack.defense_evasion
+  - attack.t1564.001
+  - attack.execution
+logsource:
+  product: linux
+  category: process_creation
+detection:
+  shm:
+    Image|startswith:
+      - /dev/shm/
+      - /run/shm/
+      - /var/run/shm/
+  hidden_tmp:
+    Image|re: '^/(var/)?tmp/([^/]*/)*\.[^/]+'
+  script:
+    CommandLine|re: '^(\S*/)?((ba|da|z|k|a)?sh|python[0-9.]*|perl|php[0-9.]*|node)\s+(-\S+\s+)*(/dev/shm/|/run/shm/|/var/run/shm/|/(var/)?tmp/([^/\s]*/)*\.)'
+  condition: 1 of them
+falsepositives:
+  - Software that unpacks and runs itself from a hidden folder in /tmp (self-extracting installers, AppImages); none ship on a typical server
+level: high

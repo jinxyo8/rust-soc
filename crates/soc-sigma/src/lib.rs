@@ -783,6 +783,63 @@ pub static BUNDLED_RULES: &[(&str, &str)] = &[
         "linux_network_scanner.yml",
         include_str!("../../../content/sigma/linux/linux_network_scanner.yml"),
     ),
+    // Intrusion steps of coinminer and botnet campaigns (2026-12-07).
+    (
+        "linux_download_piped_to_shell.yml",
+        include_str!("../../../content/sigma/linux/linux_download_piped_to_shell.yml"),
+    ),
+    (
+        "linux_security_tool_stopped.yml",
+        include_str!("../../../content/sigma/linux/linux_security_tool_stopped.yml"),
+    ),
+    (
+        "linux_firewall_disabled.yml",
+        include_str!("../../../content/sigma/linux/linux_firewall_disabled.yml"),
+    ),
+    (
+        "linux_program_in_shm_or_hidden_tmp.yml",
+        include_str!("../../../content/sigma/linux/linux_program_in_shm_or_hidden_tmp.yml"),
+    ),
+    (
+        "linux_kernel_thread_name.yml",
+        include_str!("../../../content/sigma/linux/linux_kernel_thread_name.yml"),
+    ),
+    (
+        "linux_coin_miner.yml",
+        include_str!("../../../content/sigma/linux/linux_coin_miner.yml"),
+    ),
+    (
+        "linux_cron_changed.yml",
+        include_str!("../../../content/sigma/linux/linux_cron_changed.yml"),
+    ),
+    (
+        "linux_systemd_unit_written.yml",
+        include_str!("../../../content/sigma/linux/linux_systemd_unit_written.yml"),
+    ),
+    (
+        "linux_shell_profile_changed.yml",
+        include_str!("../../../content/sigma/linux/linux_shell_profile_changed.yml"),
+    ),
+    (
+        "linux_ld_so_preload_written.yml",
+        include_str!("../../../content/sigma/linux/linux_ld_so_preload_written.yml"),
+    ),
+    (
+        "linux_reverse_shell.yml",
+        include_str!("../../../content/sigma/linux/linux_reverse_shell.yml"),
+    ),
+    (
+        "linux_history_cleared.yml",
+        include_str!("../../../content/sigma/linux/linux_history_cleared.yml"),
+    ),
+    (
+        "linux_logs_cleared.yml",
+        include_str!("../../../content/sigma/linux/linux_logs_cleared.yml"),
+    ),
+    (
+        "linux_audit_disabled.yml",
+        include_str!("../../../content/sigma/linux/linux_audit_disabled.yml"),
+    ),
     // Other SIEM and HIDS products (content/sigma/siem).
     (
         "wazuh_high_level_alert.yml",

@@ -1,0 +1,28 @@
+title: Download Piped Into a Shell
+id: 2210e156-1ca2-545a-bb2c-fe5e2d7dc346
+status: experimental
+description: A command line downloads a script with curl, wget or fetch and hands it straight to a shell, through a pipe (`curl -fsSL http://host/x.sh | sh`) or as the shell's command (`bash -c "$(curl -fsSL http://host/x.sh)"`), so the script runs without ever being saved. Coinminer and botnet loaders arrive this way, in exploit payloads, cron entries and commands sent over SSH to other hosts. The whole pipeline must be on one command line, as it is when it runs through `sh -c` (exploits, web shells, cron, remote SSH commands, emulation agents); typed into an interactive shell, curl and sh start as two separate programs and this rule does not see them.
+author: rust-soc
+date: 2026-12-07
+references:
+  - https://attack.mitre.org/techniques/T1105/
+  - https://redcanary.com/threat-detection-report/trends/linux-coinminers/
+tags:
+  - attack.command_and_control
+  - attack.t1105
+  - attack.execution
+  - attack.t1059.004
+logsource:
+  product: linux
+  category: process_creation
+detection:
+  # `curl ... | sh`, `wget -qO- ... | sudo bash -s`, `| /bin/sh`; not `||`.
+  pipe:
+    CommandLine|re: '(^|[\s;&|(`$])(curl|wget|fetch)\s[^|;&]*\|\s*(sudo\s+(-\S+\s+)*)?(\S*/)?(ba|da|z|k|a)?sh(\s|$|[;)"''])'
+  # `bash -c "$(curl ...)"`: the download is the shell's command.
+  substitution:
+    CommandLine|re: '(^|[\s;&|(/])(ba|da|z|k|a)?sh\s+-c\s+["'']?\$\(\s*(curl|wget|fetch)\s'
+  condition: pipe or substitution
+falsepositives:
+  - Installers that are meant to be run this way (rustup, nvm, Docker's get.docker.com, k3s); exclude them by URL with a rule exception
+level: medium

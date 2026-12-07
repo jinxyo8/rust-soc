@@ -1,0 +1,29 @@
+title: System Logs Deleted or Emptied
+id: 7c2af7da-055b-5509-a78d-14abb0be442d
+status: experimental
+description: A command deleted, emptied or overwrote the logs that record logins and system activity (/var/log/auth.log, secure, syslog, messages, kern.log, audit/audit.log, wtmp, btmp, lastlog, faillog, utmp, the journal folder), or vacuumed the systemd journal down to seconds, minutes, a few kilobytes or one file. Intruders do this to erase the record of how they got in and what they ran. Log rotation renames and compresses logs inside logrotate and starts no such command; deleting old rotated copies (syslog.2.gz) and trimming the journal to days or weeks are left out.
+author: rust-soc
+date: 2026-12-07
+references:
+  - https://attack.mitre.org/techniques/T1070/002/
+tags:
+  - attack.defense_evasion
+  - attack.t1070.002
+logsource:
+  product: linux
+  category: process_creation
+detection:
+  delete:
+    CommandLine|re: '(^|[\s;&|(/])(rm|shred|unlink|truncate|wipe|srm)\s[^;|&\n]*/var/log/(auth\.log|secure|syslog|messages|kern\.log|wtmp|btmp|lastlog|faillog|utmp|audit/audit\.log|audit/?\*?|journal/?\*?|\*)(\s|$|[;&|)"''])'
+  dd:
+    CommandLine|re: '(^|[\s;&|(/])dd\s[^;|&\n]*of=/var/log/(auth\.log|secure|syslog|messages|kern\.log|wtmp|btmp|lastlog|faillog|utmp|audit/audit\.log)(\s|$|[;&|)"''])'
+  overwrite:
+    CommandLine|re: '(^|[^>])>\s*/var/log/(auth\.log|secure|syslog|messages|kern\.log|wtmp|btmp|lastlog|faillog|utmp|audit/audit\.log)(\s|$|[;&|)"''])'
+  copy_null:
+    CommandLine|re: '(^|[\s;&|(/])cp\s+(-\S+\s+)*/dev/null\s+/var/log/'
+  journal:
+    CommandLine|re: '(^|[\s;&|(/])journalctl\s[^;|&\n]*--vacuum-(time[= ]\d+(s|sec|second|seconds|m|min|minute|minutes|ms|us)?\b|size[= ]\d+[KkBb]?\b|files[= ]0*1\b)'
+  condition: 1 of them
+falsepositives:
+  - An administrator emptying a log that filled the disk; machine image cleanup scripts
+level: high
