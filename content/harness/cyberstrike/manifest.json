@@ -1,0 +1,8 @@
+{
+  "campaign": "cyberstrike-replay",
+  "title": "CyberStrike-like replay / CyberStrike 類重播",
+  "period": {"from": "2026-12-01T00:00:00Z", "to": "2026-12-04T00:00:00Z"},
+  "operations": [
+    {"id": "cyberstrike-replay", "event_log": "event-logs.json", "labels": "process-lineage"}
+  ]
+}

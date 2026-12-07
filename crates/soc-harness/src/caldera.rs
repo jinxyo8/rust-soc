@@ -73,6 +73,9 @@ impl Step {
 /// An operation's steps, oldest first.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Operation {
+    /// What a campaign manifest calls the operation (its step ids are
+    /// `<id>#<n>`); the operation's name when it is read on its own.
+    pub id: String,
     pub name: Option<String>,
     pub adversary: Option<String>,
     pub steps: Vec<Step>,
@@ -103,6 +106,7 @@ impl Operation {
             }
         }
         op.steps.sort_by_key(|s| (s.start, s.n));
+        op.id = op.name.clone().unwrap_or_else(|| "operation".into());
         Ok(op)
     }
 
@@ -112,6 +116,12 @@ impl Operation {
         let last = self.steps.iter().map(|s| s.end).max()?;
         Some((first, last))
     }
+}
+
+/// `web01` and `web01.lab.example` are one host.
+pub(crate) fn same_host(a: &str, b: &str) -> bool {
+    let short = |s: &str| s.split('.').next().unwrap_or(s).to_ascii_lowercase();
+    a.eq_ignore_ascii_case(b) || short(a) == short(b)
 }
 
 fn step(n: usize, e: &Value) -> Option<Step> {
@@ -221,6 +231,10 @@ mod tests {
         ]"#;
         let op = Operation::from_event_logs(text).unwrap();
         assert_eq!(op.name.as_deref(), Some("lab run"));
+        assert_eq!(
+            op.id, "lab run",
+            "an operation read alone is called by its name"
+        );
         assert_eq!(op.adversary.as_deref(), Some("Discovery"));
         assert_eq!(op.skipped, 1, "no time at all");
         assert_eq!(op.steps.len(), 2);
@@ -307,6 +321,14 @@ mod tests {
     fn rejects_what_is_not_an_event_log() {
         assert!(Operation::from_event_logs("{}").is_err());
         assert!(Operation::from_event_logs("not json").is_err());
-        assert!(Operation::from_event_logs("[]").unwrap().steps.is_empty());
+        let empty = Operation::from_event_logs("[]").unwrap();
+        assert!(empty.steps.is_empty());
+        assert_eq!(empty.id, "operation");
+    }
+
+    #[test]
+    fn hosts_match_by_short_name() {
+        assert!(same_host("web01", "WEB01.lab.example"));
+        assert!(!same_host("web01", "web02"));
     }
 }

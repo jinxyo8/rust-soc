@@ -16,6 +16,8 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+soc-cases.workspace = true
+soc-detect.workspace = true
 soc-ingest.workspace = true
 soc-query.workspace = true
 soc-schema.workspace = true

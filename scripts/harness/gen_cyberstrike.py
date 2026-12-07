@@ -150,7 +150,7 @@ def main():
 
     # 4-5. Privilege escalation probes.
     audit.execve("web01", at("00:30"), "www-data", ["sudo", "-l"], "/usr/bin/sudo", 4260, 812, "/var/www/portal")
-    auth.append(syslog(86, "00:30", "web01", "sudo", "-", "www-data : user NOT in sudoers ; TTY=unknown ; PWD=/var/www/portal ; USER=root ; COMMAND=list"))
+    auth.append(syslog(86, "00:30", "web01", "sudo", 4260, "www-data : user NOT in sudoers ; TTY=unknown ; PWD=/var/www/portal ; USER=root ; COMMAND=list"))
     step("cs-04", "List sudo rights", "privilege-escalation", "T1548.003", "Sudo and Sudo Caching",
          "web01", "www-data", "sudo -l", "00:29", "00:30", status=1, pid=4260)
     audit.execve("web01", at("00:33"), "www-data", ["pkexec", "/bin/sh"], "/usr/bin/pkexec", 4410, 812, "/var/www/portal")
@@ -226,7 +226,7 @@ def main():
     # 14. On the peer: look for setuid programs.
     audit.execve("web02", at("15:40"), "root", ["sudo", "find", "/", "-perm", "-4000", "-type", "f"], "/usr/bin/sudo", 2301, 2290, "/home/deploy")
     audit.execve("web02", at("15:40.050"), "root", ["find", "/", "-perm", "-4000", "-type", "f"], "/usr/bin/find", 2302, 2301, "/home/deploy")
-    auth.append(syslog(86, "15:40", "web02", "sudo", "-", "deploy : TTY=pts/0 ; PWD=/home/deploy ; USER=root ; COMMAND=/usr/bin/find / -perm -4000 -type f"))
+    auth.append(syslog(86, "15:40", "web02", "sudo", 2301, "deploy : TTY=pts/0 ; PWD=/home/deploy ; USER=root ; COMMAND=/usr/bin/find / -perm -4000 -type f"))
     step("cs-14", "Search for setuid programs", "privilege-escalation", "T1548.001",
          "Setuid and Setgid", "web02", "deploy", "sudo find / -perm -4000 -type f", "15:39", "15:40", pid=2301)
 
