@@ -35,7 +35,7 @@ of disk and 4 GB of memory. Settings are environment variables:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SOC_VERSION` | `v0.4.1` | rust-soc release for the image, rules and agent |
+| `SOC_VERSION` | `v0.5.0` | rust-soc release for the image, rules and agent |
 | `SOC_URL` | empty | empty: run rust-soc on this host. Set (`https://soc.example.com`) to send to an existing rust-soc instead |
 | `SOC_AUDIT_TOKEN`, `SOC_AUTH_TOKEN` | | with `SOC_URL`: the tokens of that server's `audit` (parser `auditd`) and `auth` (parser `syslog`) sources. Without `SOC_AUTH_TOKEN`, only commands are sent |
 | `TARGET_MODE` | `host` | `host`, `container` or `none` (agents deployed by hand) |

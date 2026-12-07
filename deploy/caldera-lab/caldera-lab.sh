@@ -19,7 +19,7 @@ CONF="$LAB_DIR/lab.conf"
 # shellcheck disable=SC1090
 [ -f "$CONF" ] && . "$CONF"
 
-SOC_VERSION="${SOC_VERSION:-v0.4.1}"           # rust-soc release tag / 版本
+SOC_VERSION="${SOC_VERSION:-v0.5.0}"           # rust-soc release tag / 版本
 SOC_REPO="${SOC_REPO:-jinxyo8/rust-soc}"
 SOC_URL="${SOC_URL:-}"                         # empty: run rust-soc here / 空值：在本機執行 rust-soc
 SOC_AUDIT_TOKEN="${SOC_AUDIT_TOKEN:-}"         # remote rust-soc: token of its "audit" source
