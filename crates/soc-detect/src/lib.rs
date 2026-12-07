@@ -42,7 +42,7 @@ use soc_query::{QueryEngine, QueryError};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-pub use history::{AlertHistory, HistoryEntry, HistoryPos};
+pub use history::{AlertHead, AlertHistory, HistoryEntry, HistoryPos, KeptAlerts};
 pub use rules::{AlertRule, RuleInput, RuleState};
 use rules::{MAX_INTERVAL_SECS, MAX_THROTTLE_SECS, MIN_INTERVAL_SECS, Rules, States};
 

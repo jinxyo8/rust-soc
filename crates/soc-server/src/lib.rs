@@ -6,6 +6,7 @@ pub mod config;
 pub mod decoys;
 pub mod detections;
 pub mod harness;
+pub mod volume;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -30,6 +31,20 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 pub use config::Config;
+
+/// Server text with control characters escaped, so it cannot move the
+/// cursor, recolour or retitle the operator's terminal.
+pub fn printable(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_control() && c != '\n' && c != '\t' {
+                c.escape_default().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
 
 /// A running server.
 pub struct Server {

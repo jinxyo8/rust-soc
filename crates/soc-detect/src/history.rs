@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use soc_notify::{Alert, Delivery};
 
@@ -13,6 +14,31 @@ use soc_notify::{Alert, Delivery};
 pub struct HistoryEntry {
     pub alert: Alert,
     pub deliveries: Vec<Delivery>,
+}
+
+/// What counting alerts needs from one, without its rows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AlertHead {
+    pub id: String,
+    pub rule_id: String,
+    pub rule_name: String,
+    pub severity: soc_notify::Severity,
+    pub fired_at: DateTime<Utc>,
+}
+
+/// Every alert the history still keeps.
+pub struct KeptAlerts {
+    /// Oldest first.
+    pub alerts: Vec<AlertHead>,
+    /// Set when the history has rotated: alerts older than this may have
+    /// been dropped. `None` means nothing was ever dropped.
+    pub kept_since: Option<DateTime<Utc>>,
+}
+
+/// A history line read for its alert head only.
+#[derive(Deserialize)]
+struct HeadLine {
+    alert: AlertHead,
 }
 
 /// A later line that replaces the deliveries of an alert written earlier.
@@ -163,6 +189,46 @@ impl AlertHistory {
         Ok((out, HistoryPos { generation, offset }))
     }
 
+    /// Every kept alert without its rows, oldest first, for counting. Reads
+    /// the rotated file and the current one; lines that are not alerts
+    /// (delivery updates, a partial last line) are skipped.
+    pub fn kept(&self) -> std::io::Result<KeptAlerts> {
+        let Some(path) = &self.path else {
+            let alerts = self
+                .memory
+                .lock()
+                .expect("history lock")
+                .iter()
+                .map(|e| head_of(&e.alert))
+                .collect();
+            return Ok(KeptAlerts {
+                alerts,
+                kept_since: None,
+            });
+        };
+        // The current file first. Read the other way round, a rotation in
+        // between (by this process or by a running server, for the CLI) would
+        // hide the file that was current; this way it only shows twice.
+        let mut newer = Vec::new();
+        read_heads(path, &mut newer)?;
+        let mut older = Vec::new();
+        let rotated = read_heads(&path.with_extension("jsonl.1"), &mut older)?;
+        // An id is in one file only, unless that rotation happened: then the
+        // rotated file holds everything read from the current one.
+        if newer
+            .first()
+            .is_some_and(|n| older.iter().any(|o| o.id == n.id))
+        {
+            newer.clear();
+        }
+        let kept_since = rotated
+            .then(|| older.first().or(newer.first()).map(|a| a.fired_at))
+            .flatten();
+        let mut alerts = older;
+        alerts.extend(newer);
+        Ok(KeptAlerts { alerts, kept_since })
+    }
+
     /// The alert with this id, if it is still in the history file.
     pub fn find(&self, alert_id: &str) -> std::io::Result<Option<HistoryEntry>> {
         Ok(self
@@ -209,6 +275,33 @@ impl AlertHistory {
             .take(limit)
             .collect())
     }
+}
+
+fn head_of(a: &Alert) -> AlertHead {
+    AlertHead {
+        id: a.id.clone(),
+        rule_id: a.rule_id.clone(),
+        rule_name: a.rule_name.clone(),
+        severity: a.severity,
+        fired_at: a.fired_at,
+    }
+}
+
+/// Reads the alert heads of a whole file; false when there is no file.
+fn read_heads(path: &Path, out: &mut Vec<AlertHead>) -> std::io::Result<bool> {
+    let f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    for line in std::io::BufReader::new(f).split(b'\n') {
+        // A read error ends the file, as in `recent`.
+        let Ok(line) = line else { break };
+        if let Ok(l) = serde_json::from_slice::<HeadLine>(&line) {
+            out.push(l.alert);
+        }
+    }
+    Ok(true)
 }
 
 /// Parses complete lines from `from`; returns the offset after the last one.
@@ -317,6 +410,64 @@ mod read_tests {
             ["a3", "a4", "a5", "a6", "a7", "a8", "a9", "a10", "a11"],
             "in order, none lost or repeated"
         );
+    }
+
+    #[test]
+    fn kept_reads_both_files_oldest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = AlertHistory::open(dir.path().join("alert_history.jsonl"));
+        h.rotate_bytes = 1200;
+        let at = |id: &str, hour: i64| {
+            let mut e = entry(id);
+            e.alert.fired_at = chrono::DateTime::UNIX_EPOCH + chrono::Duration::hours(hour);
+            e
+        };
+        h.append(&at("a1", 1)).unwrap();
+        h.update_deliveries("a1", &[]).unwrap();
+        let k = h.kept().unwrap();
+        assert_eq!(k.alerts.len(), 1, "delivery lines are skipped");
+        assert_eq!(k.kept_since, None, "nothing dropped yet");
+        let mut n = 2;
+        while h.rotations.load(Ordering::SeqCst) == 0 {
+            h.append(&at(&format!("a{n}"), n)).unwrap();
+            n += 1;
+        }
+        h.append(&at(&format!("a{n}"), n)).unwrap();
+        let k = h.kept().unwrap();
+        let got: Vec<&str> = k.alerts.iter().map(|a| a.id.as_str()).collect();
+        let want: Vec<String> = (1..=n).map(|i| format!("a{i}")).collect();
+        assert_eq!(got, want, "both files, oldest first");
+        assert_eq!(k.kept_since, Some(k.alerts[0].fired_at));
+        // A partial last line is skipped.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join("alert_history.jsonl"))
+            .unwrap()
+            .write_all(b"{\"alert\":")
+            .unwrap();
+        assert_eq!(h.kept().unwrap().alerts.len(), want.len());
+        let m = AlertHistory::in_memory();
+        m.append(&entry("m1")).unwrap();
+        let k = m.kept().unwrap();
+        assert_eq!((k.alerts.len(), k.kept_since), (1, None));
+    }
+
+    #[test]
+    fn kept_counts_a_file_once_when_it_rotates_while_read() {
+        // What a reader sees when the file rotates between its two reads:
+        // the current file it read first is now the rotated one, with more.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alert_history.jsonl");
+        let lines = |ids: &[&str]| -> String {
+            ids.iter()
+                .map(|id| serde_json::to_string(&entry(id)).unwrap() + "\n")
+                .collect()
+        };
+        std::fs::write(&path, lines(&["b1", "b2"])).unwrap();
+        std::fs::write(path.with_extension("jsonl.1"), lines(&["b1", "b2", "b3"])).unwrap();
+        let k = AlertHistory::open(&path).kept().unwrap();
+        let got: Vec<&str> = k.alerts.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(got, ["b1", "b2", "b3"]);
     }
 
     #[test]

@@ -6,6 +6,7 @@
 //! | GET | `/alerts/fired/{id}` | One fired alert with its triage |
 //! | POST | `/alerts/fired/{id}/triage` | Change status, assignee or disposition, or add a note |
 //! | GET | `/alerts/summary` | Alert counts by status and open cases |
+//! | GET | `/alerts/volume?days=14&tz=UTC` | Alerts per rule per day (1 to 90 days, an IANA time zone), with how they were closed |
 //! | GET/POST | `/cases?status=&assignee=&limit=` | List or open cases |
 //! | GET/PATCH | `/cases/{id}` | Read or change a case |
 //! | POST | `/cases/{id}/comments` | Comment `{ "text": ... }` |
@@ -22,6 +23,7 @@ use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::json;
 use soc_auth::Principal;
+use soc_cases::volume::{DEFAULT_DAYS, RuleInfo, Volume, VolumeQuery};
 use soc_cases::{
     Case, CaseError, CaseFilter, CaseUpdate, NewCase, QueueFilter, QueueItem, Summary, TriageUpdate,
 };
@@ -61,6 +63,7 @@ pub(crate) fn read_routes() -> Router<AppState> {
         .route("/alerts/fired", get(queue))
         .route("/alerts/fired/{id}", get(alert))
         .route("/alerts/summary", get(summary))
+        .route("/alerts/volume", get(volume))
         .route("/cases", get(list_cases))
         .route("/cases/{id}", get(read_case))
 }
@@ -89,6 +92,32 @@ async fn alert(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Q
 
 async fn summary(State(s): State<AppState>) -> ApiResult<Summary> {
     Ok(Json(s.cases.summary()?))
+}
+
+#[derive(Deserialize)]
+struct VolumeParams {
+    days: Option<u32>,
+    tz: Option<String>,
+}
+
+async fn volume(State(s): State<AppState>, Query(p): Query<VolumeParams>) -> ApiResult<Volume> {
+    let q = VolumeQuery::new(
+        p.days.unwrap_or(DEFAULT_DAYS),
+        p.tz.as_deref().unwrap_or("UTC"),
+    )?;
+    let rules: Vec<RuleInfo> = s
+        .alerts
+        .list()
+        .into_iter()
+        .map(|v| RuleInfo {
+            id: v.rule.id,
+            name: v.rule.name,
+            severity: v.rule.severity,
+            enabled: v.rule.enabled,
+            created: v.rule.created,
+        })
+        .collect();
+    Ok(Json(s.cases.volume(&q, &rules, chrono::Utc::now())?))
 }
 
 async fn triage(

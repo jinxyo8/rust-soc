@@ -474,6 +474,10 @@
     position: relative;
   }
   #chart svg, .pbody svg, #dhist svg { display: block; width: 100%; height: auto; }
+  .vchart svg { display: block; width: 100%; height: auto; }
+  .vchart text { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .vsum { display: flex; flex-wrap: wrap; gap: 2px 14px; font-size: 13px; margin-top: 6px; }
+  .spark { display: inline-flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
   #chart text, .pbody text, #dhist text { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
   .legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; color: var(--muted); margin: 0 0 6px 4px; }
   .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
@@ -928,11 +932,30 @@ LIMIT 100</textarea>
         <option value="low">Low / 低</option>
         <option value="info">Info / 資訊</option>
       </select>
+      <select id="rsort" aria-label="Sort rules / 規則排序">
+        <option value="alerts">Most alerts / 告警最多</option>
+        <option value="noise">Noisiest / 雜訊最高</option>
+        <option value="name">Name / 名稱</option>
+      </select>
       <button id="rrefresh" class="secondary">Refresh / 重新整理</button>
       <button id="rnew" class="write">New rule / 新建規則</button>
     </div>
     <div id="rstats" class="muted"></div>
     <div id="rerror" class="err" role="alert"></div>
+    <div class="subcard" id="rvolume">
+      <div class="subcard-head">
+        <strong>Alerts per day / 每日告警數</strong>
+        <span class="row" style="margin:0">
+          <select id="rdays" aria-label="Days shown / 顯示天數">
+            <option value="7">7 days / 7 天</option>
+            <option value="14" selected>14 days / 14 天</option>
+            <option value="30">30 days / 30 天</option>
+          </select>
+          <button id="rvtz" type="button" class="secondary sm" title="Day boundaries use this time zone; click to switch between UTC and local / 以此時區劃分日期；點擊切換 UTC 與本機時區">TZ: UTC</button>
+        </span>
+      </div>
+      <div id="rvbody"></div>
+    </div>
     <div class="table-wrap"><table id="rulelist"></table></div>
   </section>
   <aside class="detail" id="ruledetail"><span class="muted">Pick a rule / 選擇一條規則</span></aside>
@@ -1168,8 +1191,14 @@ let playbookList = [], alertPollTimer = null, currentView = "app", challenge = n
 let savedCache = [], lastOut = null, sortCol = -1, sortAsc = true, view = "chart", mode = "sql";
 let picked = new Set(), current = null, runPoll = null, queueItems = [];
 let alertFilterCat = "", alertFilterSource = "";
+// A rule picked from the Rules page; `Next` is applied when the alerts page opens. / 從規則頁選定的規則；`Next` 於開啟告警頁時套用。
+let alertRule = null, alertRuleNext = null;
 let casesCache = [], currentCaseId = null;
 let rulesCache = [], ruleById = new Map(), channelsCache = [], currentRuleId = null;
+let volumeData = null, volumeError = "", volumeByRule = new Map(), volumeSeq = 0;
+let rdays = +loadPref("soc_rdays", "14"), rsort = loadPref("soc_rsort", "alerts");
+if (![7, 14, 30].includes(rdays)) rdays = 14;
+if (!["alerts", "noise", "name"].includes(rsort)) rsort = "alerts";
 let huntsCache = [], huntLeadsByRule = new Map(), huntCasesByRule = new Map(), currentHuntName = null;
 let huntRunsInFlight = new Set(), huntLastInv = new Map(), liveInvCache = new Map();
 let dashboards = [], dashTimer = null, dashRun = 0, drawn = [];
@@ -1562,7 +1591,7 @@ function navigate(name, subId) {
   if (name === "settingsview" && (!principal || principal.role !== "admin")) name = "app";
   screen(name);
   setHash(name, subId);
-  if (name === "alertsview") { loadQueue().then(() => { if (subId) showAlert(subId); }); }
+  if (name === "alertsview") { alertRule = alertRuleNext; alertRuleNext = null; loadQueue().then(() => { if (subId) showAlert(subId); }); }
   if (name === "casesview") { loadCases().then(() => { if (subId) showCase(subId); }); }
   if (name === "huntingview") { loadHunts().then(() => { if (subId) showHunt(subId); }); }
   if (name === "rulesview") { loadRules().then(() => { if (subId) showRule(subId); }); }
@@ -3046,6 +3075,12 @@ function renderAlertChips() {
     ["database", `Database / 資料庫 (${counts.database})`],
     ["cloud", `Cloud & Web / 雲端 (${counts.cloud})`],
   ];
+  if (alertRule) {
+    const c = btn("Rule filter / 規則篩選", () => { alertRule = null; loadQueue(); }, "chip on");
+    c.append(": " + alertRule.name + " ✕");
+    c.title = "Show all rules again / 改為顯示所有規則";
+    box.append(c);
+  }
   for (const [val, label] of defs) {
     const on = alertFilterCat === val;
     const c = btn(label, () => {
@@ -3167,6 +3202,7 @@ async function loadQueue() {
   }
   const q = new URLSearchParams({ limit: "200" });
   if ($("fstatus").value) q.set("status", $("fstatus").value);
+  if (alertRule) q.set("rule_id", alertRule.id);
   if ($("fseverity").value) q.set("severity", $("fseverity").value);
   const a = $("fassignee").value;
   if (a) q.set("assignee", a === "me" ? principal.username : a);
@@ -4108,9 +4144,182 @@ const PACK_BADGES = {
   cloud: ["Cloud & Web / 雲端", "neutral"],
 };
 
+// ---- Alert volume / 告警量 ----
+// The zone for day boundaries follows the chart time-zone preference (chartTz). / 日期邊界的時區沿用圖表時區偏好。
+function volumeZone() {
+  if (chartTz !== "local") return "UTC";
+  try { return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"; } catch (_) { return "UTC"; }
+}
+function syncTzButtons() {
+  const t = "TZ: " + (chartTz === "local" ? "Local" : "UTC");
+  $("charttz").textContent = t;
+  $("rvtz").textContent = t;
+}
+$("charttz").addEventListener("click", () => { syncTzButtons(); if (!$("rulesview").hidden) reloadVolume(); });
+$("rvtz").onclick = () => $("charttz").click();
+syncTzButtons();
+$("rdays").value = String(rdays);
+$("rdays").onchange = () => { rdays = +$("rdays").value; savePref("soc_rdays", String(rdays)); reloadVolume(); };
+$("rsort").value = rsort;
+$("rsort").onchange = () => { rsort = $("rsort").value; savePref("soc_rsort", rsort); renderRulesTable(); };
+
+// Never throws: a failure is kept as a message for the volume card. / 不會拋出例外；失敗訊息顯示於告警量卡片。
+async function fetchVolume() {
+  const seq = ++volumeSeq;
+  let v = null, err = "";
+  try { v = await api("GET", `/alerts/volume?days=${rdays}&tz=${encodeURIComponent(volumeZone())}`); }
+  catch (e) { err = e.message; }
+  if (seq !== volumeSeq) return;
+  volumeData = v;
+  volumeError = err;
+  volumeByRule = new Map(v ? v.rules.map((r) => [r.rule_id, r]) : []);
+}
+
+async function reloadVolume() {
+  await fetchVolume();
+  renderVolume();
+  renderRulesTable();
+  const r = ruleById.get(currentRuleId);
+  if (r) drawRuleVolume(r);
+}
+
+// Whole percent of closed alerts that were benign or false positives; null when none is closed. / 已結案告警中正常或誤報的百分比；無結案時為 null。
+function noisePct(c) {
+  const closed = c.true_positive + c.benign + c.false_positive;
+  return closed ? Math.round((c.benign + c.false_positive) * 100 / closed) : null;
+}
+
+function localDate(t, zone) {
+  const p = {};
+  for (const x of new Intl.DateTimeFormat("en-CA", { timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(new Date(t))) p[x.type] = x.value;
+  return { date: `${p.year}-${p.month}-${p.day}`, time: `${p.year}-${p.month}-${p.day} ${p.hour}:${p.minute}` };
+}
+
+// When the history was rotated inside the window: the first local day that is fully kept, and when it starts. / 歷史已輪替時：完整保留的第一天及保留起點。
+function volumeKept(v) {
+  if (!v.kept_since || Date.parse(v.kept_since) <= Date.parse(v.from)) return null;
+  return localDate(v.kept_since, v.tz);
+}
+
+const plural = (n, one, many) => n === 1 ? one : many;
+
+function volumeChart(box, days, counts, opts) {
+  const W = opts.w, H = opts.h, m = { l: 30, r: 6, t: 8, b: 20 };
+  const n = days.length, max = Math.max(1, ...counts);
+  const ticks = niceTicks(max, 3), top = ticks[ticks.length - 1];
+  const y = (v) => m.t + (H - m.t - m.b) * (1 - v / top);
+  const slot = (W - m.l - m.r) / n, bw = Math.max(2, slot * 0.7);
+  const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Alerts per day / 每日告警數" });
+  for (const t of ticks) {
+    svgEl("line", { x1: m.l, x2: W - m.r, y1: y(t), y2: y(t), stroke: "var(--grid)" }, svg);
+    svgEl("text", { x: m.l - 6, y: y(t) + 4, "text-anchor": "end" }, svg, fmtNum(t));
+  }
+  days.forEach((d, i) => {
+    const v = counts[i], x = m.l + i * slot, low = opts.incomplete && opts.incomplete(d);
+    const g = svgEl("g", {}, svg);
+    const hit = svgEl("rect", { x, y: m.t, width: slot, height: H - m.t - m.b, fill: "transparent" }, g);
+    const noun = plural(v, "alert", "alerts");
+    svgEl("title", {}, hit, low
+      ? `${d}: ${v} ${noun} (history incomplete) / ${d}: ${v} 個告警（歷史不完整）`
+      : `${d}: ${v} ${noun} / ${d}: ${v} 個告警`);
+    if (!v) return;
+    const a = { x: x + (slot - bw) / 2, y: y(v), width: bw, height: y(0) - y(v), rx: 2, fill: "var(--c1)", "pointer-events": "none" };
+    if (low) Object.assign(a, { "fill-opacity": 0.3, stroke: "var(--c1)", "stroke-dasharray": "3 2" });
+    svgEl("rect", a, g);
+  });
+  svgEl("text", { x: m.l, y: H - 5, "text-anchor": "start" }, svg, days[0]);
+  if (n > 1) svgEl("text", { x: W - m.r, y: H - 5, "text-anchor": "end" }, svg, days[n - 1]);
+  box.appendChild(svg);
+}
+
+// Alerts, average per day and busiest day, then how they were closed. Each part is its own bilingual label. / 各項各自為雙語標籤。
+function volumeSummary(box, c, days) {
+  const d = h("div", { class: "vsum" }, box);
+  const item = (t) => h("span", {}, d, t);
+  const avg = (c.alerts / Math.max(c.active_days, 1)).toFixed(1);
+  const top = Math.max(0, ...c.per_day), at = days[c.per_day.indexOf(top)];
+  item(`${c.alerts} ${plural(c.alerts, "alert", "alerts")} in ${days.length} days / ${days.length} 天內 ${c.alerts} 個告警`);
+  item(`${avg} per day / 平均每日 ${avg} 個`);
+  item(top ? `Busiest ${at} (${top}) / 最多 ${at}（${top}）` : "Busiest day: none / 最忙的一天：無");
+  item(`${c.open} open / ${c.open} 未結`);
+  item(`${c.true_positive} true positive / ${c.true_positive} 真實威脅`);
+  item(`${c.benign} benign / ${c.benign} 正常`);
+  item(`${c.false_positive} false positive / ${c.false_positive} 誤報`);
+}
+
+function renderVolume() {
+  const box = $("rvbody");
+  box.replaceChildren();
+  const v = volumeData;
+  if (!v) {
+    if (volumeError) h("div", { class: "err" }, box, volumeError);
+    else h("div", { class: "muted" }, box, "Loading… / 載入中…");
+    return;
+  }
+  const kept = volumeKept(v);
+  const wrap = h("div", { class: "vchart" }, box);
+  volumeChart(wrap, v.days, v.total.per_day, { w: 800, h: 150, incomplete: kept && ((d) => d < kept.date) });
+  volumeSummary(box, v.total, v.days);
+  h("div", { class: "muted", style: "margin-top:4px" }, box, `Days are in ${v.tz} time. / 日期以 ${v.tz} 時區計算。`);
+  if (kept) h("div", { class: "muted" }, box, `Alerts before ${kept.time} are no longer kept, so earlier days may be low. / ${kept.time} 之前的告警已不再保留，較早的日期可能偏低。`);
+}
+
+// A tiny bar per day; days without alerts are a thin line. At most 84 px wide, so 30 days fit the table too.
+// 每天一根小柱；沒有告警的日子為細線。寬度最多 84 px，30 天也放得進表格。
+function sparkline(perDay) {
+  const n = perDay.length, gap = 1, H = 18, W = Math.min(84, n * 6), max = Math.max(1, ...perDay);
+  const bw = (W - gap * (n - 1)) / n;
+  const svg = svgEl("svg", { width: W, height: H, viewBox: `0 0 ${W} ${H}`, "aria-hidden": "true" });
+  perDay.forEach((v, i) => {
+    const bh = v ? Math.max(2, Math.round(v / max * (H - 2))) : 1;
+    svgEl("rect", { x: i * (bw + gap), y: H - bh, width: bw, height: bh, fill: v ? "var(--c1)" : "var(--line)" }, svg);
+  });
+  return svg;
+}
+
+function noiseTitle(c) {
+  return `TP ${c.true_positive} · benign ${c.benign} · FP ${c.false_positive} · open ${c.open} / 真實威脅 ${c.true_positive} · 正常 ${c.benign} · 誤報 ${c.false_positive} · 未結 ${c.open} 個`;
+}
+
+function ruleHeads() {
+  const n = volumeData ? volumeData.days.length : rdays;
+  const noise = h("span", { title: "Share of closed alerts that were benign or false positives / 已結案告警中屬於正常活動或誤報的比例" }, null, "Noise / 雜訊");
+  return ["On / 啟用", "Severity / 級別", "Name / 規則名稱", "Origin & Pack / 來源與規則包", `Alerts, ${n} days / 近 ${n} 天告警`, noise, "Last run / 上次執行"];
+}
+
+// A rule's bars and counts in its detail pane. / 規則詳情中的每日柱狀圖與數量。
+function drawRuleVolume(r) {
+  const box = $("rulevol");
+  if (!box) return;
+  box.replaceChildren();
+  const head = h("div", { class: "subcard-head" }, box);
+  h("strong", {}, head, "Alerts per day / 每日告警數");
+  head.append(btn("Show these alerts / 查看這些告警", () => {
+    alertRuleNext = { id: r.id, name: r.name };
+    for (const id of ["fstatus", "fseverity", "fassignee", "fsearch"]) $(id).value = "";
+    alertFilterCat = ""; alertFilterSource = ""; $("fsource").value = "";
+    navigate("alertsview");
+  }, "secondary sm"));
+  const v = volumeData;
+  if (!v) {
+    h("div", { class: volumeError ? "err" : "muted" }, box, volumeError || "Loading… / 載入中…");
+    return;
+  }
+  const c = volumeByRule.get(r.id) || { alerts: 0, per_day: v.days.map(() => 0), open: 0, true_positive: 0, benign: 0, false_positive: 0, active_days: v.total.active_days };
+  const kept = volumeKept(v);
+  volumeChart(h("div", { class: "vchart" }, box), v.days, c.per_day, { w: 360, h: 110, incomplete: kept && ((d) => d < kept.date) });
+  volumeSummary(box, c, v.days);
+}
+
 function renderRulesTable() {
   const t = $("rulelist");
   const items = rulesCache.filter(ruleMatchesFilters);
+  const vol = (r) => volumeByRule.get(r.id);
+  const count = (r) => (vol(r) ? vol(r).alerts : 0);
+  const noise = (r) => (vol(r) ? noisePct(vol(r)) : null) ?? -1;
+  if (rsort === "name") items.sort((a, b) => a.name.localeCompare(b.name));
+  else if (rsort === "noise") items.sort((a, b) => noise(b) - noise(a) || count(b) - count(a) || a.name.localeCompare(b.name));
+  else items.sort((a, b) => count(b) - count(a) || a.name.localeCompare(b.name));
   const enabledCount = rulesCache.filter((r) => r.enabled).length;
   const failCount = rulesCache.filter((r) => r.enabled && r.state.last_error).length;
   const decoyCount = rulesCache.filter(isDecoyRule).length;
@@ -4119,7 +4328,7 @@ function renderRulesTable() {
     (decoyCount ? ` · ${decoyCount} decoy / ${decoyCount} 誘餌` : "") +
     (failCount ? ` · ${failCount} failing / ${failCount} 錯誤` : "");
 
-  const body = tableHead(t, ["On / 啟用", "Severity / 級別", "Name / 規則名稱", "Origin & Pack / 來源與規則包", "Interval / 週期", "Runs · Fires / 執行與觸發", "Last run / 上次執行"]);
+  const body = tableHead(t, ruleHeads());
   for (const r of items) {
     const tr = makePickRow(body, currentRuleId === r.id, () => showRule(r.id), { "data-id": r.id });
     const dotCell = h("td", {}, tr);
@@ -4133,8 +4342,17 @@ function renderRulesTable() {
     for (const pk of rulePacks(r)) {
       if (PACK_BADGES[pk]) h("span", { class: "tag " + PACK_BADGES[pk][1] }, origRow, PACK_BADGES[pk][0]);
     }
-    h("td", {}, tr, r.interval_secs + "s");
-    h("td", {}, tr, `${r.state.runs} / ${r.state.fires}`);
+    const rv = vol(r);
+    const alertCell = h("td", {}, tr);
+    if (!volumeData) alertCell.textContent = "—";
+    else if (!rv) alertCell.textContent = "0";
+    else {
+      const sp = h("span", { class: "spark" }, alertCell);
+      sp.append(sparkline(rv.per_day));
+      h("span", {}, sp, String(rv.alerts));
+    }
+    const pct = rv ? noisePct(rv) : null;
+    const noiseCell = h("td", rv ? { title: noiseTitle(rv) } : {}, tr, pct === null ? "—" : pct + "%");
     const lastCell = h("td", {}, tr);
     if (r.state.last_error) lastCell.append(statusTag("error", "err"));
     else if (r.state.last_run) lastCell.append(timeCell(r.state.last_run));
@@ -4152,18 +4370,22 @@ function renderRulesTable() {
 async function loadRules() {
   $("rerror").textContent = "";
   if (!rulesCache.length) {
-    const body = tableHead($("rulelist"), ["On / 啟用", "Severity / 級別", "Name / 規則名稱", "Origin & Pack / 來源與規則包", "Interval / 週期", "Runs · Fires / 執行與觸發", "Last run / 上次執行"]);
+    const body = tableHead($("rulelist"), ruleHeads());
     renderEmptyRow(body, 7, "Loading rules… / 載入規則中…");
+    renderVolume();
   }
   try {
     const [rules, chans] = await Promise.all([
       api("GET", "/alerts/rules"),
       api("GET", "/alerts/channels").catch(() => []),
+      fetchVolume(),
     ]);
     rulesCache = rules;
     ruleById = new Map(rules.map((r) => [r.id, r]));
     channelsCache = chans;
+    renderVolume();
     renderRulesTable();
+    if (ruleById.has(currentRuleId)) drawRuleVolume(ruleById.get(currentRuleId));
   } catch (e) { $("rerror").textContent = e.message; }
 }
 for (const id of ["rsearch", "rorigin", "rstate", "rsev"]) $(id).oninput = $(id).onchange = renderRulesTable;
@@ -4276,6 +4498,8 @@ async function showRule(id) {
     ["Last fired / 上次觸發", r.state.last_fired ? when(r.state.last_fired) : "—"],
   ];
   kv(box, pairs);
+  h("div", { class: "subcard", id: "rulevol" }, box);
+  drawRuleVolume(r);
 
   if (r.correlation) {
     const corr = r.correlation;

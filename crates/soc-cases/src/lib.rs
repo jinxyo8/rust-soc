@@ -24,6 +24,7 @@ pub mod escalation;
 pub mod grouping;
 #[cfg(test)]
 mod tests;
+pub mod volume;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CaseError {
