@@ -4509,6 +4509,7 @@ name = "soc-cases"
 version = "0.4.1"
 dependencies = [
  "chrono",
+ "chrono-tz",
  "serde",
  "serde_json",
  "soc-detect",

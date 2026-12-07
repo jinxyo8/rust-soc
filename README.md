@@ -243,6 +243,16 @@ Select related alerts and choose **New case from selected** to start a case. A c
 
 Viewers can read everything; analysts and admins make changes. Assignees must be existing, enabled accounts. Every change is in the audit log. API: `GET /api/v1/alerts/fired`, `POST /api/v1/alerts/fired/{id}/triage`, `GET /api/v1/alerts/summary`, and `/api/v1/cases` (list, open, `PATCH`, `/comments`, `/alerts`); see `crates/soc-api/src/cases.rs`.
 
+### Alert volume
+
+The **Rules** page and `soc-server alerts volume` count each rule's alerts per day and how analysts closed them: alerts, average per day, the busiest day, how many are still open, and how many were closed as **true positive**, **benign** or **false positive**. **Noise** is the share of closed alerts that were benign or false positives. Days are local dates in the time zone you choose (UTC by default; the Rules page follows the chart time-zone button), and enabled rules that raised nothing are listed too, so silent rules are visible. A rule's average counts only the days it existed and the history is kept.
+
+API: `GET /api/v1/alerts/volume?days=14&tz=Asia/Taipei` (1 to 90 days, an IANA time zone name or `UTC`; viewers can read it). CLI, which reads the data directory without writing to it and can run while the server runs: `soc-server alerts volume --days 14 --tz Asia/Taipei` (add `--json` for the API's JSON).
+
+How SOCs use it: review the noisiest rules every week. A rule whose closed alerts are mostly benign needs an exception (`[[detections.exceptions]]`); mostly false positives, its logic or threshold needs changing; true positives mean keep it as it is. The daily total is the team's load: if it outgrows what analysts can read, that is the time to prioritise alerts with risk scoring, not before.
+
+It counts what the alert history keeps. The history file is rotated at 20 MB and one old file is kept, so a busy server forgets its oldest alerts; the page and the CLI say so when days may be missing alerts.
+
 ### Dashboards
 
 The **Dashboards** page shows panels of checked SQL over a chosen time range (last hour to last 7 days), with a strip of new alerts and open cases on top. Panels draw a line chart, bar chart, single number or table depending on the result's shape (or as set). rust-soc ships a read-only **SOC overview**: event count, events by log type over time, top source IPs, users and cloud API calls, HTTP errors, events by severity, and the latest high-severity events.
@@ -705,6 +715,16 @@ cargo run -p soc-server -- --config config/soc.example.toml
 **自動案件。** 一小時內關於同一對象的告警會自動歸入同一案件，在第二條告警出現時由「auto grouping」建立。對象取告警資料列中最先找到的：主機（`device_hostname`，或關聯規則的 `ComputerName`）、session、使用者，最後是來源位址；主機優先，因為 `root` 這類帳號到處都有。案件等級取其告警中的最高等級，當告警來自三條不同規則時再提高一級，因此同一主機上三個 medium 訊號會成為一個 high 案件。被歸入的告警在佇列中仍維持 `new`，分析員可照常移入移出，已關閉的案件不會重新開啟。設定 `[cases] auto_group = false` 可關閉；`group_window_mins` 與 `escalate_after_rules` 可調整。
 
 查看者可以阅读全部内容；分析员和管理员可以修改。负责人必须是已存在且已启用的账号。所有修改都记录在审计日志中。API 见英文部分及 `crates/soc-api/src/cases.rs`。
+
+### 告警量
+
+**規則**頁面與 `soc-server alerts volume` 會統計每條規則每天的告警數，以及分析員如何結案：告警數、每日平均、最忙的一天、尚未結案的數量，以及結案為**真實威脅**、**正常活動**或**誤報**的數量。**雜訊**是已結案告警中屬於正常活動或誤報的比例。日期以你選擇的時區的當地日期計算（預設 UTC；規則頁面沿用圖表的時區按鈕），已啟用但沒有觸發的規則也會列出，讓沉默的規則一目了然。規則的平均值只計算它存在且歷史仍保留的日子。
+
+API：`GET /api/v1/alerts/volume?days=14&tz=Asia/Taipei`（1 到 90 天，時區為 IANA 名稱或 `UTC`；查看者可讀取）。命令列只讀取資料目錄、不寫入，伺服器運行時也能執行：`soc-server alerts volume --days 14 --tz Asia/Taipei`（加上 `--json` 取得與 API 相同的 JSON）。
+
+SOC 的用法：每週檢視雜訊最高的規則。已結案告警多為正常活動的規則需要例外（`[[detections.exceptions]]`）；多為誤報的規則需要修改邏輯或閾值；有真實威脅的規則則維持原樣。每日總量就是團隊的負擔：若總量超出分析員讀得完的程度，才是用風險評分排序告警的時機，在那之前不必。
+
+統計的是告警歷史仍保留的內容。歷史檔在 20 MB 時輪替，只保留一個舊檔，所以繁忙的伺服器會遺忘最舊的告警；日期可能缺少告警時，頁面與命令列都會說明。
 
 ### 仪表盘
 

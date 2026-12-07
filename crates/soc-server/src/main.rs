@@ -1,8 +1,8 @@
 use anyhow::Context;
-use soc_server::{Config, start};
+use soc_server::{Config, printable, start};
 use tracing_subscriber::EnvFilter;
 
-const USAGE: &str = "usage:\n  soc-server [--config <path>]\n  soc-server create-admin <username> [--config <path>]\n  soc-server secret set <name> | list | delete <name> [--config <path>]\n  soc-server parser test <name> [file] [--config <path>]\n  soc-server sigma test <file>... [--config <path>]\n  soc-server mcp tools <server> [--config <path>]\n  soc-server mcp call <server> <tool> [<arguments as JSON>] [--config <path>]\n  soc-server harness caldera <event-logs.json> [--alerts <file>] [--skew <seconds>] [--tail <minutes>] [--min-severity <level>] [--json <file>] [--config <path>]\n\n\
+const USAGE: &str = "usage:\n  soc-server [--config <path>]\n  soc-server create-admin <username> [--config <path>]\n  soc-server secret set <name> | list | delete <name> [--config <path>]\n  soc-server parser test <name> [file] [--config <path>]\n  soc-server sigma test <file>... [--config <path>]\n  soc-server mcp tools <server> [--config <path>]\n  soc-server mcp call <server> <tool> [<arguments as JSON>] [--config <path>]\n  soc-server alerts volume [--days <n>] [--tz <name>] [--json] [--config <path>]\n  soc-server harness caldera <event-logs.json> [--alerts <file>] [--skew <seconds>] [--tail <minutes>] [--min-severity <level>] [--json <file>] [--config <path>]\n\n\
 Starts rust-soc. Without --config, ./soc.toml is used if it exists, \
 otherwise built-in defaults (local store, API on 127.0.0.1:8080, no sources).\n\n\
 create-admin adds an admin account and exits. The password is read from \
@@ -17,6 +17,11 @@ mcp tools connects to an MCP server from [[mcp.servers]] and prints its \
 tools, their arguments and whether rust-soc would call them. mcp call \
 calls one of the server's listed `tools` and prints the result, to see \
 its shape before writing a source.\n\n\
+alerts volume counts each rule's alerts per day over the last --days (1 to \
+90, default 14) in a time zone (--tz, an IANA name such as Asia/Taipei; \
+default UTC), with how analysts closed them and which enabled rules raised \
+none, as a table or as JSON. It reads the data directory and can run while \
+the server runs.\n\n\
 harness caldera scores a Caldera operation: it ties each step of the \
 operation's event logs (downloaded from Caldera) to the alerts in this \
 server's alert history, and prints which steps and ATT&CK techniques were \
@@ -33,6 +38,7 @@ enum Command {
     SigmaTest(Vec<String>),
     McpTools(String),
     McpCall(String, String, Option<String>),
+    AlertsVolume(soc_server::volume::Args),
     HarnessCaldera(soc_server::harness::Args),
 }
 
@@ -132,6 +138,24 @@ async fn main() -> anyhow::Result<()> {
                     _ => anyhow::bail!("{usage}"),
                 });
             }
+            "alerts" => {
+                anyhow::ensure!(
+                    args.next().as_deref() == Some("volume"),
+                    "usage: alerts volume [--days <n>] [--tz <name>] [--json]"
+                );
+                let mut v = soc_server::volume::Args::default();
+                while let Some(a) = args.next() {
+                    let mut value = || args.next().with_context(|| format!("{a} needs a value"));
+                    match a.as_str() {
+                        "--config" | "-c" => path = Some(value()?),
+                        "--days" => v.days = value()?.parse().context("--days is a number")?,
+                        "--tz" => v.tz = value()?,
+                        "--json" => v.json = true,
+                        other => anyhow::bail!("unknown argument {other}\n\n{USAGE}"),
+                    }
+                }
+                command = Some(Command::AlertsVolume(v));
+            }
             "harness" => {
                 anyhow::ensure!(
                     args.next().as_deref() == Some("caldera"),
@@ -211,6 +235,10 @@ async fn main() -> anyhow::Result<()> {
         Some(Command::McpCall(server, tool, json)) => {
             return mcp_call(&cfg, &server, &tool, json.as_deref()).await;
         }
+        Some(Command::AlertsVolume(v)) => {
+            print!("{}", soc_server::volume::report(&cfg, &v)?);
+            return Ok(());
+        }
         Some(Command::HarnessCaldera(h)) => {
             print!("{}", soc_server::harness::caldera(&cfg, &h)?);
             return Ok(());
@@ -255,20 +283,6 @@ async fn mcp_call(cfg: &Config, name: &str, tool: &str, json: Option<&str>) -> a
     }
     println!("{out}");
     Ok(())
-}
-
-/// Server text with control characters escaped, so it cannot move the
-/// cursor, recolour or retitle the operator's terminal.
-fn printable(s: &str) -> String {
-    s.chars()
-        .map(|c| {
-            if c.is_control() && c != '\n' && c != '\t' {
-                c.escape_default().to_string()
-            } else {
-                c.to_string()
-            }
-        })
-        .collect()
 }
 
 /// Prints an MCP server's tools, so the arguments of a source or of

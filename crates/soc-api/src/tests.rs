@@ -1175,6 +1175,97 @@ async fn triage_alerts_and_work_a_case() {
 }
 
 #[tokio::test]
+async fn alert_volume_counts_per_rule_per_day() {
+    let f = fixture(None).await;
+    f.auth
+        .create_user("ann", None, soc_auth::Role::Analyst, PW)
+        .unwrap();
+    f.auth
+        .create_user("vic", None, soc_auth::Role::Viewer, PW)
+        .unwrap();
+    let ann = signed_in(&f, "ann").await;
+    let vic = signed_in(&f, "vic").await;
+    let (ann, vic) = (Some(ann.as_str()), Some(vic.as_str()));
+    let (s, rule) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/alerts/rules",
+        Some(json!({
+            "name": "Quiet rule",
+            "sql": "SELECT 1 WHERE false",
+            "interval_secs": 300,
+            "severity": "low",
+            "channels": ["ops"]
+        })),
+        ann,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{rule}");
+    for id in ["a1", "a2", "a3"] {
+        f.history
+            .append(&fired(id, soc_notify::Severity::High))
+            .unwrap();
+    }
+    let (s, _) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/alerts/fired/a1/triage",
+        Some(json!({"status": "closed", "disposition": "false_positive"})),
+        ann,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    let (s, v) = call(
+        &f.app,
+        Method::GET,
+        "/api/v1/alerts/volume?days=7&tz=Asia/Taipei",
+        None,
+        vic,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "viewers read: {v}");
+    assert_eq!(v["tz"], "Asia/Taipei");
+    assert_eq!(v["days"].as_array().unwrap().len(), 7);
+    assert_eq!(v["total"]["alerts"], 3);
+    assert_eq!(v["total"]["per_day"].as_array().unwrap().len(), 7);
+    let rows = v["rules"].as_array().unwrap();
+    assert_eq!(rows[0]["rule_id"], "r1");
+    assert_eq!(rows[0]["enabled"], Value::Null, "r1 is not a stored rule");
+    assert_eq!(
+        (
+            rows[0]["alerts"].clone(),
+            rows[0]["open"].clone(),
+            rows[0]["false_positive"].clone()
+        ),
+        (json!(3), json!(2), json!(1))
+    );
+    assert_eq!(rows[1]["rule_name"], "Quiet rule");
+    assert_eq!(rows[1]["alerts"], 0, "an enabled rule with no alerts shows");
+
+    let (s, v) = call(&f.app, Method::GET, "/api/v1/alerts/volume", None, vic).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        (v["tz"].clone(), v["days"].as_array().unwrap().len()),
+        (json!("UTC"), 14)
+    );
+    for q in ["tz=Mars/Base", "days=0", "days=91"] {
+        let (s, v) = call(
+            &f.app,
+            Method::GET,
+            &format!("/api/v1/alerts/volume?{q}"),
+            None,
+            vic,
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{q}: {v}");
+        assert!(v["error"].as_str().unwrap().len() > 5);
+    }
+    let (s, _) = call(&f.app, Method::GET, "/api/v1/alerts/volume", None, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn dashboards_run_panels_and_builtins_are_read_only() {
     let f = fixture(None).await;
     let now = chrono::Utc::now();
