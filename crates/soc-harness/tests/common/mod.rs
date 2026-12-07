@@ -119,12 +119,21 @@ fn lit(t: DateTime<Utc>) -> String {
 /// Runs the queries side by side and returns their outputs in order. A
 /// replay is hundreds of small queries that do not depend on each other; the
 /// order of the outputs, not of the work, decides the order of the alerts.
+///
+/// At most one query per CPU runs at a time. Each query's timeout (the query
+/// guard's 30 s) starts when the query does, so on a slow machine a long
+/// replay takes longer but no query times out while it only waits for a CPU;
+/// started all at once, the last of 300 queries timed out on a CI runner.
 async fn query_all(engine: &QueryEngine, queries: Vec<(String, String)>) -> Vec<QueryOutput> {
+    let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let slots = Arc::new(tokio::sync::Semaphore::new(cpus));
     let tasks: Vec<_> = queries
         .into_iter()
         .map(|(origin, sql)| {
             let engine = engine.clone();
+            let slots = slots.clone();
             tokio::spawn(async move {
+                let _slot = slots.acquire_owned().await.expect("never closed");
                 engine
                     .run(&sql)
                     .await

@@ -35,40 +35,27 @@ fn ci_exception() -> Exception {
     }
 }
 
-fn replay(exceptions: &[Exception]) -> Replay<'_> {
-    Replay {
-        dir: DIR,
-        logs: LOGS,
-        title: "Common Linux intrusion steps replay: scorecard / 常見 Linux 入侵步驟重播評分",
-        test: "linux_intrusion",
-        exceptions,
-    }
-}
-
-/// The same logs give the same report twice, and it is the committed one.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn linux_intrusion_scorecard_matches_report_and_is_repeatable() {
-    let ci = [ci_exception()];
-    let replay = replay(&ci);
-    let (a, b) = (run(&replay).await, run(&replay).await);
-    let (a, b) = (report(&replay, &a), report(&replay, &b));
-    assert!(
-        a == b,
-        "two replays of the same logs differ:\n{a}\n----\n{b}"
-    );
-    check_report(&replay, &a);
-}
-
 /// Every step is detected by an event it started. The everyday work around
 /// the operation (log rotation, package upgrades, fail2ban, an administrator
 /// checking the agent, the audit rules, the firewall, the logs and the shell
 /// history) raises a single alert: the unattended upgrade's burst of
 /// maintainer-script commands at 06:29, a false positive that the burst rule
-/// lists. No alert falls outside the operation's time.
+/// lists. No alert falls outside the operation's time. The same logs give
+/// the same report twice, and it is the committed one.
+///
+/// One test, so the day is replayed twice and not three times: a replay is
+/// about 370 queries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_step_is_detected_and_everyday_work_raises_one_known_alert() {
     let ci = [ci_exception()];
-    let out = run(&replay(&ci)).await;
+    let replay = Replay {
+        dir: DIR,
+        logs: LOGS,
+        title: "Common Linux intrusion steps replay: scorecard / 常見 Linux 入侵步驟重播評分",
+        test: "linux_intrusion",
+        exceptions: &ci,
+    };
+    let out = run(&replay).await;
     let card = score_output(&out, &out.campaign);
     let counts = card.counts();
     assert_eq!((counts.ran, counts.labelled), (14, 14), "{counts:?}");
@@ -80,4 +67,11 @@ async fn every_step_is_detected_and_everyday_work_raises_one_known_alert() {
     assert_eq!(unexplained, ["Burst of Different Commands on One Host"]);
     assert!(card.outside.is_empty(), "{:?}", card.outside);
     assert!(card.stray_hits.is_empty(), "{:?}", card.stray_hits);
+
+    let (a, b) = (report(&replay, &out), report(&replay, &run(&replay).await));
+    assert!(
+        a == b,
+        "two replays of the same logs differ:\n{a}\n----\n{b}"
+    );
+    check_report(&replay, &a);
 }
