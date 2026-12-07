@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-07
+
+The standard SOC path: 22 more Linux detection rules (discovery, credential access and 14 common intrusion steps), rule exceptions with a policy, Wazuh and ELK intake, Slack and Telegram channels, Grafana through MCP, and alerts per rule per day on the Rules page. / 標準 SOC 路線：新增 22 條 Linux 偵測規則（偵察、憑證存取與 14 個常見入侵步驟）、含政策的規則例外、Wazuh 與 ELK 資料接入、Slack 與 Telegram 通道、透過 MCP 使用 Grafana，以及規則頁面上每條規則每天的告警數。
+
 ### Added
 
 - **Alerts per rule per day, and how analysts closed them.** The **Rules** page shows a bar chart of the daily alert total, a summary (alerts, average per day, busiest day, open, true positive, benign, false positive) and, for each rule, a small chart of its last days and a **Noise** figure: the share of closed alerts that were benign or false positives. Rules can be sorted by most alerts or noisiest, and a rule's pane has its own chart and a button that opens its alerts. To make room, the table's interval and run counts moved to the rule's pane. Enabled rules that raised nothing show as zero. Also `GET /api/v1/alerts/volume?days=14&tz=Asia/Taipei` (viewers can read it) and `soc-server alerts volume [--days N] [--tz NAME] [--json]`, which reads the data directory without writing to it. It counts what the alert history keeps, and says so when rotation may have dropped older alerts.
@@ -50,6 +54,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 - **auditd file watches no longer look like program starts.** A watch event (a file written under key `rust-soc-persist`, an audit configuration change) carried the writing shell's command line, taken from PROCTITLE, as `Image` and `CommandLine`, so every `process_creation` rule saw the command run a second time, and building blocks counted its truncated copy as another command. `Image` and `CommandLine` are now set on program starts only (an EXECVE record, or an `execve` or `execveat` SYSCALL record); `exe`, `proctitle` and the other fields stay. Existing replays and sample counts do not change (`linux_process_start` already required `type: EXECVE`).
 - **auditd 檔案監看不再被當成程式啟動。** 監看事件（以 `rust-soc-persist` 標籤記錄的檔案寫入、稽核設定變更）會把寫檔的 shell 指令列（取自 PROCTITLE）當成 `Image` 與 `CommandLine`，因此每條 `process_creation` 規則都會看到該指令又執行了一次，基礎規則也會把被截斷的副本算成另一個指令。現在 `Image` 與 `CommandLine` 只在程式啟動時設定（有 EXECVE 記錄，或 SYSCALL 記錄為 `execve`、`execveat`）；`exe`、`proctitle` 與其他欄位保留不變。既有重播與樣例計數不受影響（`linux_process_start` 本來就要求 `type: EXECVE`）。
+
+### Upgrade notes
+
+- **Linux hosts: install the audit rules again.** `deploy/auditd/rust-soc.rules` has new file watches. Copy it to `/etc/audit/rules.d/` and run `augenrules --load`. Without it the four new persistence rules see nothing. / **Linux 主機請重新安裝稽核規則。** `deploy/auditd/rust-soc.rules` 新增檔案監看；複製到 `/etc/audit/rules.d/` 並執行 `augenrules --load`，否則四條新的持久化規則看不到任何事件。
+- **New rules start enabled** (`enable_new = true`). `linux_command_burst` fires on unattended package upgrades; add an exception with an owner and an expiry if it is noisy. / **新規則預設啟用。** `linux_command_burst` 會在自動套件更新時觸發；太吵時請加上含負責人與到期日的例外。
+- `retention_days` now also sets GreptimeDB's events TTL when it is set. / 設定 `retention_days` 後，現在也會設定 GreptimeDB events 表的 TTL。
 
 ## [0.4.1] - 2026-12-04
 
