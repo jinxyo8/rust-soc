@@ -1,0 +1,28 @@
+title: Linux Auditing Switched Off
+id: 7bb6e003-7970-5d6c-95fe-4132bd80425c
+status: experimental
+description: Linux auditing was switched off or emptied - `auditctl -e 0` or `auditctl -D` ran, the auditd service was stopped, disabled or masked, or the kernel recorded auditing being disabled (a CONFIG_CHANGE record with audit_enabled=0, whatever program asked for it). Nothing the host does afterwards is recorded, so this can be the last thing rust-soc hears from it. Reloading the rules (`augenrules --load`, `auditctl -R`), which deletes and adds them again, is left out.
+author: rust-soc
+date: 2026-12-07
+references:
+  - https://attack.mitre.org/techniques/T1562/012/
+tags:
+  - attack.defense_evasion
+  - attack.t1562.012
+logsource:
+  product: linux
+  service: auditd
+detection:
+  command:
+    type: EXECVE
+    CommandLine|re: '(^|[\s;&|(/])(auditctl\s+(-\S+\s+)*(-e\s*0|-D)\b|systemctl\s+(--?\S+\s+)*(stop|disable|mask|kill)\s+(\S+\s+)*auditd(\.service)?\b|service\s+auditd\s+stop\b|/etc/init\.d/auditd\s+stop\b)'
+  signal:
+    CommandLine|re: '(\s-s\s*|--signal[= ]?|\s-)(SIG)?(HUP|USR1|USR2)\b'
+  disabled:
+    type: CONFIG_CHANGE
+    audit_enabled: '0'
+    res: '1'
+  condition: (command and not signal) or disabled
+falsepositives:
+  - Administrators debugging audit rules by hand
+level: high

@@ -1,0 +1,47 @@
+title: Systemd Unit File Written
+id: 044e936f-4dcf-5a6d-a58d-d2fe923def16
+status: experimental
+description: A process other than systemd, systemctl or the package manager created or changed a unit file directly in /etc/systemd/system/ (a .service, .timer, .socket, .path or .mount file, or a drop-in .conf under a .d folder), as recorded by an auditd watch (key rust-soc-persist). Packages install their units under /usr/lib/systemd/system, and `systemctl enable` only adds links in .wants folders (written by systemd itself), so a new unit here comes from a person or a script; attackers add one so that their miner or backdoor starts at every boot. Failed calls and attribute changes are left out.
+author: rust-soc
+date: 2026-12-07
+references:
+  - https://attack.mitre.org/techniques/T1543/002/
+  - https://www.elastic.co/security-labs/primer-on-persistence-mechanisms
+tags:
+  - attack.persistence
+  - attack.privilege_escalation
+  - attack.t1543.002
+logsource:
+  product: linux
+  service: auditd
+detection:
+  selection:
+    key: rust-soc-persist
+    success: 'yes'
+    names|re: '(^|\n)/etc/systemd/system/([^/\n]+\.(service|timer|socket|path|mount)|[^/\n]+\.d/[^/\n]+\.conf)(\n|$)'
+  systemd:
+    exe:
+      - /usr/lib/systemd/systemd
+      - /lib/systemd/systemd
+      - /usr/bin/systemctl
+      - /bin/systemctl
+  # The package manager installs and upgrades these files.
+  package:
+    exe:
+      - /usr/bin/dpkg
+      - /usr/bin/rpm
+      - /usr/bin/zypper
+      - /usr/bin/pacman
+  package_python:
+    comm: [dnf, yum, dnf-automatic, microdnf]
+  attributes:
+    # chmod, fchmod, fchmodat, chown, fchown, lchown, fchownat,
+    # setxattr, lsetxattr, fsetxattr, removexattr, lremovexattr, fremovexattr
+    # (x86_64 numbers, and the names auditd adds with log_format = ENRICHED)
+    syscall: ['90', '91', '268', '92', '93', '94', '260', '188', '189', '190', '197', '198', '199']
+  attribute_names:
+    SYSCALL: [chmod, fchmod, fchmodat, chown, fchown, lchown, fchownat, setxattr, lsetxattr, fsetxattr, removexattr, lremovexattr, fremovexattr]
+  condition: selection and not systemd and not package and not package_python and not attributes and not attribute_names
+falsepositives:
+  - Administrators and configuration management (Ansible, Puppet) installing their own units; exclude them by exe or proctitle with a rule exception
+level: medium

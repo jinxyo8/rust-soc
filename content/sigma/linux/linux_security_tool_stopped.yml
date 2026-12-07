@@ -1,0 +1,56 @@
+title: Security or Monitoring Agent Stopped
+id: b50f3751-599a-5627-89a9-31fe0ae589c8
+status: experimental
+description: A command stopped, disabled, masked or killed a security or monitoring agent (Wazuh, OSSEC, CrowdStrike Falcon, SentinelOne, Microsoft Defender, osquery, Elastic Agent, Filebeat, Auditbeat, Fluent Bit, rsyslog, syslog-ng, Sysmon for Linux, Alibaba Cloud's and Tencent Cloud's host agents, rust-soc's own soc-agent), or switched SELinux or AppArmor off. Coinminer and botnet scripts do this first, so that nothing reports what they do next. Restarts and reloads, such as `systemctl restart` and log rotation's `systemctl kill -s HUP rsyslog.service`, are left out; auditd has its own rule.
+author: rust-soc
+date: 2026-12-07
+references:
+  - https://attack.mitre.org/techniques/T1562/001/
+tags:
+  - attack.defense_evasion
+  - attack.t1562.001
+logsource:
+  product: linux
+  category: process_creation
+detection:
+  stop:
+    CommandLine|re: '(^|[\s;&|(/])(systemctl\s+(--?\S+\s+)*(stop|disable|mask|kill)\s|service\s+\S+\s+stop\b|/etc/init\.d/\S+\s+stop\b|pkill\s|killall\s)'
+  agent:
+    CommandLine|contains:
+      - wazuh
+      - ossec
+      - falcon-sensor
+      - falcond
+      - sentinelone
+      - mdatp
+      - osquery
+      - elastic-agent
+      - filebeat
+      - auditbeat
+      - fluent-bit
+      - td-agent
+      - rsyslog
+      - syslog-ng
+      - sysmon
+      - aegis
+      - aliyundun
+      - aliyun-service
+      - ydservice
+      - ydlive
+      - yunjing
+      - tat_agent
+      - cloudmonitor
+      - soc-agent
+  # Log rotation and reloads send a signal; they do not stop anything.
+  signal:
+    CommandLine|re: '(\s-s\s*|--signal[= ]?|\s-)(SIG)?(HUP|USR1|USR2)\b'
+  selinux:
+    CommandLine|re: '(^|[\s;&|(/])setenforce\s+(0|[Pp]ermissive)\b'
+  selinux_config:
+    CommandLine|re: '(sed\s[^\n]*SELINUX=disabled|SELINUX=disabled[^\n]*>\s*/etc/selinux/config)'
+  apparmor:
+    CommandLine|re: '(^|[\s;&|(/])(systemctl\s+(--?\S+\s+)*(stop|disable|mask)\s+(\S+\s+)*apparmor|aa-teardown|service\s+apparmor\s+(stop|teardown))\b'
+  condition: (stop and agent and not signal) or selinux or selinux_config or apparmor
+falsepositives:
+  - Upgrading or removing an agent's package (its maintainer scripts stop it) and planned maintenance; exclude the maintenance window's account or host with a rule exception
+level: high

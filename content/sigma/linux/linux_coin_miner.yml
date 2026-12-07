@@ -1,0 +1,43 @@
+title: Cryptocurrency Miner Started
+id: 3aca73a4-5ae3-5990-88a8-50f1811af8a2
+status: experimental
+description: A command line holds what only a cryptocurrency miner needs - a mining pool address (stratum+tcp://, stratum+ssl://), XMRig's options (--donate-level, --cpu-max-threads-hint, -a rx/0, --algo, --coin monero, --randomx-...) - or a common miner program ran (xmrig, xmr-stak, cpuminer, minerd, Kinsing's kdevtmpfsi). Mining with stolen CPU is the most common outcome of intrusions into Linux servers. Searching for those names (`grep -i xmrig`, `pkill xmrig`) is left out, because the miner must be the program that ran or its options must be on the command line.
+author: rust-soc
+date: 2026-12-07
+references:
+  - https://attack.mitre.org/techniques/T1496/
+  - https://redcanary.com/threat-detection-report/trends/linux-coinminers/
+tags:
+  - attack.impact
+  - attack.t1496
+logsource:
+  product: linux
+  category: process_creation
+detection:
+  pool:
+    CommandLine|contains:
+      - 'stratum+tcp://'
+      - 'stratum+ssl://'
+      - 'stratum+tls://'
+      - 'stratum1+tcp://'
+      - 'stratum2+tcp://'
+  options:
+    CommandLine|re: '(^|\s)(--donate-level[= ]?\d|--cpu-max-threads-hint|--randomx-(mode|1gb-pages|no-numa)|--algo[= ](rx|cn|cryptonight|randomx|argon2|kawpow|ghostrider)|-a\s+(rx|cn|cryptonight|randomx)/|--coin[= ](monero|xmr)\b|--nicehash\b)'
+  program:
+    Image|endswith:
+      - /xmrig
+      - /xmrig-notls
+      - /xmr-stak
+      - /xmr-stak-cpu
+      - /cpuminer
+      - /cpuminer-multi
+      - /minerd
+      - /cgminer
+      - /nanominer
+      - /lolminer
+      - /kdevtmpfsi
+      - /kinsing
+  condition: 1 of them
+falsepositives:
+  - Hosts that mine on purpose
+level: high

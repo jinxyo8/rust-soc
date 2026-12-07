@@ -57,8 +57,8 @@ ties them to the step that ran sudo.
   `web02` were the last misses; both now have rules (v0.4.0);
 - **3 alerts during the run tie to no step:** the three web-log alerts
   above. They name no host, so they are only *possible* for steps 1, 10 and
-  11. The report also counts the whole period, 14 alerts on 3 entities
-  (`host:web01` 10, `host:web02` 1 and 3 that name no host) and the 2 cases
+  11. The report also counts the whole period, 15 alerts on 3 entities
+  (`host:web01` 11, `host:web02` 1 and 3 that name no host) and the 2 cases
   rust-soc's own grouper opened for them.
 
 What is still weak: the access log has no request bodies, so the web-log
@@ -111,8 +111,8 @@ SSH 登入 `web02`，再以 `deploy` 搜尋 setuid 程式。另有一個指令�
 - **漏掉 0 個。** 最後漏掉的 cron 工作（服務帳號寫入 `/var/spool/cron/`）與
   網站伺服器帳號 SSH 登入 `web02`，現在都有規則（v0.4.0）；
 - **演練期間有 3 個告警沒有對應到任何步驟：** 就是上面三個網站記錄告警。它們沒有
-  主機名稱，因此對步驟 1、10、11 只算*可能*。報告也計入整段期間：3 個實體共 14 個
-  告警（`host:web01` 10 個、`host:web02` 1 個，另有 3 個沒有主機名稱），以及 rust-soc
+  主機名稱，因此對步驟 1、10、11 只算*可能*。報告也計入整段期間：3 個實體共 15 個
+  告警（`host:web01` 11 個、`host:web02` 1 個，另有 3 個沒有主機名稱），以及 rust-soc
   自己的歸組器為它們開啟的 2 個案件。
 
 仍然不足之處：存取記錄沒有請求內容，因此網站記錄規則只看得到入口網站頁面

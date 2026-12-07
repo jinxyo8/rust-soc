@@ -83,8 +83,9 @@ sources:
       c-ip: src_endpoint_ip
 
   # Linux audit (parser "auditd"). Any audit field by name (exe, key, a0,
-  # syscall, ...); process_creation adds Image, CommandLine, User,
-  # CurrentDirectory, ProcessId, ParentProcessId and LogonUser.
+  # syscall, ...); process_creation adds User, CurrentDirectory, ProcessId,
+  # ParentProcessId and LogonUser, and on program starts Image and
+  # CommandLine.
   - product: linux
     service: auditd
     source_types: [linux:auditd]
