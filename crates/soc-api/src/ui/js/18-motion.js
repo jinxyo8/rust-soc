@@ -4,8 +4,13 @@
 (() => {
   const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
   const DURATION = 600;
+  // Only count up right after the user opens a view, so a background refresh never replays it. / 只在使用者剛開啟檢視後累加，背景更新不會重播。
+  let lastNav = performance.now();
+  const mark = () => { lastNav = performance.now(); };
+  document.addEventListener("click", (e) => { if (e.target.closest && e.target.closest("nav button")) mark(); }, true);
+  addEventListener("hashchange", mark);
   const countUp = (el) => {
-    if (mq.matches || el.dataset.counted) return;
+    if (mq.matches || el.dataset.counted || performance.now() - lastNav > 1500) return;
     const text = el.textContent.trim();
     if (!/^\d{1,9}$/.test(text)) return; // plain integers only; leave rates, bytes and text as they are
     const target = Number(text);
@@ -17,7 +22,7 @@
       const p = Math.min(1, (now - t0) / DURATION);
       el.textContent = String(Math.round(target * (1 - Math.pow(1 - p, 3))));
       if (p < 1) requestAnimationFrame(tick);
-      else el.textContent = text;
+      else if (el.textContent !== String(Math.round(target))) el.textContent = text; // not if a refresh already changed it
     };
     requestAnimationFrame(tick);
   };
