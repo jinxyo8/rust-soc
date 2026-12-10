@@ -18,11 +18,13 @@
     el.dataset.counted = "1";
     el.classList.add("counting");
     const t0 = performance.now();
+    let written = text;
     const tick = (now) => {
+      if (el.textContent !== written) return; // a refresh changed it: stop and leave the new value
       const p = Math.min(1, (now - t0) / DURATION);
-      el.textContent = String(Math.round(target * (1 - Math.pow(1 - p, 3))));
+      written = p < 1 ? String(Math.round(target * (1 - Math.pow(1 - p, 3)))) : text;
+      el.textContent = written;
       if (p < 1) requestAnimationFrame(tick);
-      else if (el.textContent !== String(Math.round(target))) el.textContent = text; // not if a refresh already changed it
     };
     requestAnimationFrame(tick);
   };
