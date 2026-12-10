@@ -226,6 +226,21 @@ mod end_to_end {
                 "type=SYSCALL msg=audit({now}.200:8): syscall=59 success=yes ppid=1 pid=901 uid=0 comm=\"ls\" exe=\"/usr/bin/ls\" key=\"rust-soc-exec\"\x1dUID=\"root\"\x1etype=EXECVE msg=audit({now}.200:8): argc=1 a0=\"ls\""
             ),
         ];
+        // ECS: a program start (Auditbeat) and an nginx access log
+        // (Filebeat/Elastic Agent), recent for the same reason.
+        let ts = chrono::DateTime::from_timestamp(now, 0)
+            .unwrap()
+            .to_rfc3339();
+        for line in [
+            format!(
+                r#"{{"@timestamp":"{ts}","event":{{"category":["process"],"type":["start"],"module":"auditd"}},"host":{{"name":"ecs01"}},"user":{{"name":"deploy"}},"process":{{"pid":1,"executable":"/usr/bin/ecsprobe","args":["ecsprobe"]}}}}"#
+            ),
+            format!(
+                r#"{{"@timestamp":"{ts}","source":{{"ip":"198.51.100.9"}},"url":{{"original":"/ecs-only-page"}},"http":{{"request":{{"method":"GET"}},"response":{{"status_code":200}}}},"host":{{"name":"ecs01"}},"event":{{"dataset":"nginx.access"}}}}"#
+            ),
+        ] {
+            events.extend(parsers.get("ecs").unwrap().parse("elk", &line).unwrap());
+        }
         for line in audit {
             events.extend(
                 parsers
@@ -375,6 +390,13 @@ mod end_to_end {
         let r = hits(&e, "title: t\nlogsource: {product: linux, service: auditd}\ndetection:\n  sel:\n    key: rust-soc-exec\n    uid: '0'\n  condition: sel\n").await;
         assert_eq!(r.len(), 1, "{r:?}");
         assert_eq!(r[0][2], "root");
+        // ECS process starts (Auditbeat, Elastic Agent) match a rule that names
+        // only Sigma fields, with no auditd-only `type: EXECVE`.
+        let r = hits(&e, "title: t\nlogsource: {product: linux, category: process_creation}\ndetection:\n  sel:\n    Image|endswith: /ecsprobe\n  condition: sel\n").await;
+        assert!(r.iter().any(|row| row[0] == "ecs:process"), "{r:?}");
+        // ECS nginx access logs run the webserver rules.
+        let r = hits(&e, "title: t\nlogsource: {category: webserver}\ndetection:\n  sel:\n    c-uri|endswith: /ecs-only-page\n  condition: sel\n").await;
+        assert!(r.iter().any(|row| row[0] == "ecs:web"), "{r:?}");
         // Keywords still see the original records.
         let r = hits(&e, "title: t\nlogsource: {product: linux, service: auditd}\ndetection:\n  kw: ['type=EXECVE']\n  condition: kw\n").await;
         assert_eq!(r.len(), 2, "{r:?}");

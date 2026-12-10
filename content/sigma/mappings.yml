@@ -71,7 +71,7 @@ sources:
 
   # Web server access logs (Sigma's webserver taxonomy).
   - category: webserver
-    source_types: [nginx:access]
+    source_types: [nginx:access, ecs:web]
     delay: 5m
     fields:
       c-uri: http_request_url
@@ -123,7 +123,7 @@ sources:
   # Elastic Common Schema documents (parser "ecs"), with ECS field names:
   # event.category, process.command_line, source.ip, ...
   - product: ecs
-    source_types: [ecs, ecs:process]
+    source_types: [ecs, ecs:process, ecs:web]
     delay: 5m
     json: true
     fields:

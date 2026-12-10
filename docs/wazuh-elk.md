@@ -15,7 +15,7 @@ the Caldera scorecard.
 | Wazuh manager, `alerts.json` | `wazuh_alerts` | `wazuh:alert` | every Wazuh alert, with `rule.level`, `rule.id`, `rule.groups`, `rule.mitre`, `agent.name`, `data.*`, `full_log` |
 | Wazuh manager, `archives.json` (optional) | `wazuh_alerts` | `wazuh:archive` | every event Wazuh decoded, alert or not |
 | Wazuh, auditd events | `wazuh_alerts` | `wazuh:audit` | program starts, with the Sigma `process_creation` names, so rust-soc's Linux rules run on them |
-| Logstash, Filebeat, Auditbeat, Elastic Agent | `ecs` | `ecs`, `ecs:process` | ECS documents; process starts get the Sigma names too |
+| Logstash, Filebeat, Auditbeat, Elastic Agent | `ecs` | `ecs`, `ecs:process`, `ecs:web` | ECS documents; process starts get the Sigma names too; nginx/apache/iis access logs (`event.dataset` `*.access`) run the `webserver` rules |
 
 **Columns.** Both parsers fill the event columns (host, user, source and
 destination, URL and method, cloud account) and keep the vendor's whole record
@@ -155,7 +155,7 @@ keys (`{"host.name": ...}`).
 | Wazuh manager 的 `alerts.json` | `wazuh_alerts` | `wazuh:alert` | 所有 Wazuh 告警，含 `rule.level`、`rule.id`、`rule.groups`、`rule.mitre`、`agent.name`、`data.*`、`full_log` |
 | Wazuh manager 的 `archives.json`（選用） | `wazuh_alerts` | `wazuh:archive` | Wazuh 解碼的所有事件，不論是否告警 |
 | Wazuh 的 auditd 事件 | `wazuh_alerts` | `wazuh:audit` | 程式啟動，並加上 Sigma `process_creation` 欄位名稱，rust-soc 的 Linux 規則可直接使用 |
-| Logstash、Filebeat、Auditbeat、Elastic Agent | `ecs` | `ecs`、`ecs:process` | ECS 文件；程式啟動同樣加上 Sigma 欄位名稱 |
+| Logstash、Filebeat、Auditbeat、Elastic Agent | `ecs` | `ecs`、`ecs:process`、`ecs:web` | ECS 文件；程式啟動同樣加上 Sigma 欄位名稱；nginx/apache/iis 存取記錄（`event.dataset` 為 `*.access`）會套用 `webserver` 規則 |
 
 **欄位。** 兩個解析器都會填入事件欄位（主機、使用者、來源與目的地、URL 與方法、雲端
 帳號），並把原始記錄完整保留在 `raw_data`，因此 Sigma 規則與搜尋可直接使用 Wazuh 或
