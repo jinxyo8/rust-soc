@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 ## [Unreleased]
 
+### Fixed
+
+- **Program-start rules now fire on ECS and Wazuh data.** `linux_process_start` required the auditd-only `type: EXECVE` field, so `linux_command_burst` never fired on Auditbeat, Elastic Agent or Wazuh events. The rule now matches any program start (the parsers set `Image` only on starts). ECS nginx/apache/iis access logs (`event.dataset` `*.access`) get source type `ecs:web` and run the `webserver` rules, with `host.name` in `device_hostname`. / 程式啟動規則現在也能套用在 ECS 與 Wazuh 資料上：`linux_process_start` 不再要求 auditd 專有的 `type: EXECVE` 欄位，因此 `linux_command_burst` 在 Auditbeat、Elastic Agent 與 Wazuh 事件上也會觸發。ECS 的 nginx/apache/iis 存取記錄（`event.dataset` 為 `*.access`）改用來源類型 `ecs:web`，並套用 `webserver` 規則，`host.name` 寫入 `device_hostname`。
+
 ## [0.5.0] - 2026-12-07
 
 The standard SOC path: 22 more Linux detection rules (discovery, credential access and 14 common intrusion steps), rule exceptions with a policy, Wazuh and ELK intake, Slack and Telegram channels, Grafana through MCP, and alerts per rule per day on the Rules page. / 標準 SOC 路線：新增 22 條 Linux 偵測規則（偵察、憑證存取與 14 個常見入侵步驟）、含政策的規則例外、Wazuh 與 ELK 資料接入、Slack 與 Telegram 通道、透過 MCP 使用 Grafana，以及規則頁面上每條規則每天的告警數。

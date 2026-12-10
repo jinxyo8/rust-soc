@@ -225,7 +225,10 @@ fn has(v: &Value, p: &str, want: &str) -> bool {
 ///
 /// * `source_type` `ecs:process` for program starts (`event.category`
 ///   `process` and `event.type` `start`, or Auditbeat's `executed`), which
-///   also get the Sigma `process_creation` names; `ecs` otherwise.
+///   also get the Sigma `process_creation` names; `ecs:web` for web access
+///   logs (`event.dataset` `nginx.access`, `apache.access`, `apache2.access`,
+///   `iis.access`), which the Sigma `webserver` category covers; `ecs`
+///   otherwise.
 /// * Columns from the usual ECS fields: `host.name`, `user.name`,
 ///   `source.*`, `destination.*`, `url.*`, `http.*`, `user_agent.original`,
 ///   `cloud.*`, `event.action`, `event.outcome`, `message`.
@@ -253,11 +256,22 @@ impl Parser for EcsParser {
             .unwrap_or_else(Utc::now);
         let process_start = has(&v, "event.category", "process")
             && (has(&v, "event.type", "start") || has(&v, "event.action", "executed"));
-        let mut e = Event::new(
-            time,
-            source_name,
-            if process_start { "ecs:process" } else { "ecs" },
-        );
+        // Web access logs (Filebeat/Elastic Agent nginx, apache, iis modules)
+        // get their own source type so Sigma's `webserver` rules cover them.
+        let web_access = first(&v, &["event.dataset"]).is_some_and(|d| {
+            matches!(
+                d.as_str(),
+                "nginx.access" | "apache.access" | "apache2.access" | "iis.access"
+            )
+        });
+        let source_type = if process_start {
+            "ecs:process"
+        } else if web_access {
+            "ecs:web"
+        } else {
+            "ecs"
+        };
+        let mut e = Event::new(time, source_name, source_type);
         e.product_name = first(&v, &["agent.type", "event.module", "event.dataset"]);
         e.product_vendor_name = Some("Elastic".into());
         e.message = first(&v, &["message", "process.command_line", "event.original"]);
@@ -406,7 +420,8 @@ mod tests {
     fn ecs_web_and_auth_events() {
         let web = r#"{"@timestamp":"2026-12-04T10:23:00Z","source":{"ip":"198.51.100.7","port":40122},"url":{"original":"/portal/tools/diag.php"},"http":{"request":{"method":"POST"},"response":{"status_code":200}},"user_agent":{"original":"python-requests/2.31.0"},"host":{"name":"web01"},"event":{"dataset":"nginx.access"}}"#;
         let e = &EcsParser.parse("elk", web).unwrap()[0];
-        assert_eq!(e.source_type, "ecs");
+        assert_eq!(e.source_type, "ecs:web");
+        assert_eq!(e.device_hostname.as_deref(), Some("web01"));
         assert_eq!(e.class_uid, ocsf::class::HTTP_ACTIVITY);
         assert_eq!(e.http_request_method.as_deref(), Some("POST"));
         assert_eq!(e.http_response_code, Some(200));
@@ -415,6 +430,12 @@ mod tests {
         let e = &EcsParser.parse("elk", auth).unwrap()[0];
         assert_eq!(e.class_uid, ocsf::class::AUTHENTICATION);
         assert_eq!(e.status.as_deref(), Some("failure"));
+        // Other datasets stay plain `ecs`.
+        let other = web.replace("nginx.access", "nginx.error");
+        assert_eq!(
+            EcsParser.parse("elk", &other).unwrap()[0].source_type,
+            "ecs"
+        );
         assert!(EcsParser.parse("elk", "\"text\"").is_err());
     }
 }
