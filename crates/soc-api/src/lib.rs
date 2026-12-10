@@ -184,11 +184,38 @@ fn ct_eq(a: &str, b: &str) -> bool {
             == 0
 }
 
+const UI_CSS: &str = concat!(include_str!("ui/style.css"), include_str!("ui/motion.css"));
+const UI_JS: &str = concat!(
+    include_str!("ui/js/01-i18n.js"),
+    include_str!("ui/js/02-theme.js"),
+    include_str!("ui/js/03-modal.js"),
+    include_str!("ui/js/04-markdown.js"),
+    include_str!("ui/js/05-auth-nav.js"),
+    include_str!("ui/js/06-search.js"),
+    include_str!("ui/js/07-charts.js"),
+    include_str!("ui/js/08-shared-helpers.js"),
+    include_str!("ui/js/09-alerts.js"),
+    include_str!("ui/js/10-cases.js"),
+    include_str!("ui/js/11-hunting.js"),
+    include_str!("ui/js/12-rules.js"),
+    include_str!("ui/js/13-alert-volume.js"),
+    include_str!("ui/js/14-dashboards.js"),
+    include_str!("ui/js/15-discover.js"),
+    include_str!("ui/js/16-settings.js"),
+    include_str!("ui/js/17-health.js"),
+    include_str!("ui/js/18-motion.js"),
+);
+
 /// The search page, with a link to this server's source code: the AGPL asks
 /// that users of a network service can get its source. A modified build
 /// should set `repository` in the workspace `Cargo.toml` to its own source.
 fn index_source() -> String {
+    // The page is edited as separate files (ui/style.css, ui/motion.css, ui/js/*.js) and joined here into the one
+    // response, so the per-response label key still reaches every script.
+    // 頁面以多個檔案維護（ui/style.css、ui/motion.css、ui/js/*.js），在此合併為單一回應，因此每次回應的標籤金鑰仍涵蓋所有腳本。
     include_str!("ui/index.html")
+        .replace("<!--@css-->", UI_CSS.trim_end_matches('\n'))
+        .replace("<!--@js-->", UI_JS.trim_end_matches('\n'))
         .replace("__SOURCE_URL__", env!("CARGO_PKG_REPOSITORY"))
         .replace("__VERSION__", env!("CARGO_PKG_VERSION"))
 }
