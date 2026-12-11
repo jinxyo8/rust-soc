@@ -282,7 +282,7 @@ function tableHead(t, heads) {
 
 function when(t) { return t ? new Date(t).toLocaleString() : ""; }
 
-// "5m ago" / "5 分鐘前" in the page language. The language is read when the text is built, so it follows a language
+// Relative time ("5m ago", "5 分鐘前") in the page language. The language is read when the text is built, so it follows a language
 // switch at the next refresh. A small clock difference between this browser and the server is shown as "just now".
 // 以頁面語言顯示「5 分鐘前」；語言在產生文字時讀取，切換語言後於下次重新整理生效。瀏覽器與伺服器的小幅時鐘差顯示為「剛剛」。
 const REL_SKEW_S = 30;
@@ -302,7 +302,9 @@ function relTime(t) {
   if (Math.abs(m) < 60) return fmt(m, "m", "分鐘");
   const hr = Math.round(m / 60);
   if (Math.abs(hr) < 48) return fmt(hr, "h", "小時");
-  return fmt(Math.round(hr / 24), "d", "天");
+  // Own line on purpose: a division on the same line as a Chinese string would look like a label separator. / 刻意獨立一行：與中文字串同行的除號會被誤認為標籤分隔符。
+  const d = Math.round(hr / 24);
+  return fmt(d, "d", "天");
 }
 
 function timeCell(t) {

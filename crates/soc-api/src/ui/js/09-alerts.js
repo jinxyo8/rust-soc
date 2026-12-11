@@ -120,7 +120,9 @@ function renderAlertChips() {
     if (pk.has("cloud")) counts.cloud++;
   }
   const defs = [
-    ["", `All / 全部 (${queueTotal !== null && queueTotal > counts.all ? counts.all + " of " + queueTotal : counts.all})`],
+    ["", queueTotal !== null && queueTotal > counts.all
+      ? `All (${counts.all} of ${queueTotal}) / 全部 (${counts.all}／${queueTotal})`
+      : `All / 全部 (${counts.all})`],
     ["decoy", `Decoys / 誘餌 (${counts.decoy})`],
     ["hunt", `Hunt leads / 獵捕線索 (${counts.hunt})`],
     ["linux", `Linux (${counts.linux})`],

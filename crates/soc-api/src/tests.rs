@@ -3524,3 +3524,46 @@ fn page_labels_never_leave_a_stray_key() {
     }
     assert!(bad.is_empty(), "stray label keys: {bad:#?}");
 }
+
+#[test]
+fn label_marker_leaves_code_divisions_alone() {
+    let key = "k3y";
+    // A division on a line that also holds a Chinese string is code, not a label.
+    // 同一行含中文字串的除法是程式碼，不是標籤。
+    let line = "  return fmt(Math.round(hr / 24), \"d\", \"天\");\n";
+    assert_eq!(crate::mark_labels(line, key), line);
+    // Strings built by concatenation still count as labels.
+    // 以串接組成的字串仍視為標籤。
+    assert_eq!(
+        crate::mark_labels("x = n + \" event(s) / \" + n + \" 筆事件\";\n", key),
+        "x = n + \" event(s) /k3y \" + n + \" 筆事件\";\n"
+    );
+}
+
+/// The served page's script must parse: the label marker once turned a division into a syntax error
+/// and left the page blank. Skipped where `node` is not installed.
+/// 頁面腳本必須能解析：標籤標記器曾把除法改成語法錯誤，導致頁面空白。沒有 `node` 的環境略過。
+#[test]
+fn served_page_script_parses() {
+    let page = crate::render_index();
+    let start = page.find("<script>").expect("script tag") + "<script>".len();
+    let end = page.find("</script>").expect("script end");
+    let dir = std::env::temp_dir().join(format!("soc-page-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("page.js");
+    std::fs::write(&file, &page[start..end]).unwrap();
+    let out = match std::process::Command::new("node")
+        .arg("--check")
+        .arg(&file)
+        .output()
+    {
+        Ok(o) => o,
+        Err(_) => return,
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
