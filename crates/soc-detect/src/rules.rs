@@ -91,6 +91,19 @@ pub struct RuleState {
     pub fires: u64,
     /// Matches held back by the throttle.
     pub suppressed: u64,
+    /// Correlation rules: the bursts last reported, per group (see
+    /// [`Burst`]); keeps one burst from alerting on every run.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub bursts: std::collections::BTreeMap<String, Burst>,
+}
+
+/// A group's burst that a correlation rule already alerted on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Burst {
+    /// When the alert for this burst was raised.
+    pub alerted: DateTime<Utc>,
+    /// The newest event time of the latest match that continued it.
+    pub last: DateTime<Utc>,
 }
 
 /// A JSON file holding a value, written atomically (temp file, then rename).

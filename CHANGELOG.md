@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 ## [Unreleased]
 
+### Fixed
+
+- **A burst now alerts once, not on every run.** A Sigma correlation (such as `linux_command_burst`) slides its window over events it has already seen, so a host that kept meeting the condition (a busy host, a long script, an unattended upgrade) alerted again on every run and flooded the alert list and its case. A match that continues the previous burst of the same group (its first event is within one timespan of the last match's newest event) is now held back and counted as suppressed; the group alerts again after a quiet timespan, or after an hour of a sustained burst. Other groups are never held back. / **一次爆發只告警一次，不再每輪重複。** Sigma 關聯規則（例如 `linux_command_burst`）的視窗會滑過已看過的事件，所以持續滿足條件的主機（繁忙主機、長時間腳本、無人值守更新）每輪都會再告警，淹沒告警清單與案件。現在，延續同一群組上一次爆發的比對（第一個事件距上次比對的最新事件不超過一個 timespan）會被壓下並計入「已抑制」；該群組在安靜一個 timespan 後，或持續爆發滿一小時後，才會再告警。其他群組不受影響。
+
 ### Changed
 
 - **The web page is now edited as separate files, and has subtle motion.** `ui/index.html` (5,497 lines) is split into `ui/index.html` (markup), `ui/style.css`, `ui/motion.css` and 18 scripts in `ui/js/`; the server still joins them into one response, so the per-response label key and the CSP-free single page work as before. New motion: views and panels rise in, an active-tab underline, a light sweep on the top bar, button press feedback, critical severity badges pulse four times, modal and toast entrances, and stat numbers count up. All of it is off when the browser asks for reduced motion. / 網頁現在以多個檔案維護，並加入細緻動態效果：`ui/index.html`（5,497 行）拆成標記、`style.css`、`motion.css` 與 `ui/js/` 下 18 個腳本，伺服器仍合併為單一回應，因此每次回應的標籤金鑰運作如前。新增動態：檢視與面板淡入上移、目前分頁底線、頂部列流光、按鈕按壓回饋、嚴重等級標籤脈動四次、彈窗與提示進場、統計數字累加。瀏覽器要求減少動態時全部關閉。
