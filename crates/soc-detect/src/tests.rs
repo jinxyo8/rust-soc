@@ -652,3 +652,111 @@ async fn correlation_rules_fire_once_per_group_that_new_events_complete() {
     let o = s.svc.run_due(t("2026-11-27T03:05:00Z")).await;
     assert_eq!(o[0].1, Outcome::NoMatch { rows: 0 });
 }
+
+#[tokio::test]
+async fn a_burst_alerts_once_and_again_only_after_a_quiet_gap_or_an_hour() {
+    use soc_sigma::correlation::{Cmp, Kind, Plan};
+    let s = setup();
+    let plan = Plan {
+        kind: Kind::ValueCount,
+        timespan_secs: 60,
+        rules: vec!["Program Started".into()],
+        group_by: vec!["ComputerName".into()],
+        field: Some("CommandLine".into()),
+        condition: vec![(Cmp::Gte, 3)],
+    };
+    let mut m = managed(
+        "c2",
+        "SELECT time, received_time, uid, 1 AS sigma_rules, device_hostname AS group_0, message AS sigma_value \
+         FROM events WHERE time > now() - INTERVAL '8 days' AND received_time < $window_end \
+         AND time >= CAST($window_start AS TIMESTAMP) - INTERVAL '3660 seconds'",
+    );
+    m.interval_secs = 60;
+    m.correlation = Some(plan);
+    s.svc.sync_managed("sigma:", vec![m]).await.unwrap();
+    s.svc.set_enabled("c2", true).unwrap();
+    let row = |t: &str, host: &str, cmd: &str| {
+        vec![
+            serde_json::json!(t),
+            serde_json::json!(t),
+            serde_json::json!(format!("{host}-{t}-{cmd}")),
+            serde_json::json!(1),
+            serde_json::json!(host),
+            serde_json::json!(cmd),
+        ]
+    };
+    let feed = |rows: Vec<Vec<serde_json::Value>>| {
+        *s.store.canned.lock().unwrap() = Some(QueryResult {
+            columns: vec![],
+            rows,
+            truncated: false,
+        });
+    };
+    let fired = |o: &Vec<(String, Outcome)>| matches!(o[0].1, Outcome::Fired { .. });
+    // Run 1: a burst on web01.
+    let mut rows = vec![
+        row("2026-11-27T02:58:00.000", "web01", "a"),
+        row("2026-11-27T02:58:10.000", "web01", "b"),
+        row("2026-11-27T02:58:20.000", "web01", "c"),
+    ];
+    feed(rows.clone());
+    assert!(fired(&s.svc.run_due(t("2026-11-27T03:00:00Z")).await));
+    // Run 2: the burst goes on with new commands: still one alert.
+    rows.push(row("2026-11-27T03:00:30.000", "web01", "d"));
+    rows.push(row("2026-11-27T03:00:40.000", "web01", "e"));
+    feed(rows.clone());
+    let o = s.svc.run_due(t("2026-11-27T03:01:00Z")).await;
+    assert!(!fired(&o), "{o:?}");
+    // A different host is not held back.
+    rows.push(row("2026-11-27T03:01:10.000", "db01", "x"));
+    rows.push(row("2026-11-27T03:01:20.000", "db01", "y"));
+    rows.push(row("2026-11-27T03:01:30.000", "db01", "z"));
+    feed(rows.clone());
+    let o = s.svc.run_due(t("2026-11-27T03:02:00Z")).await;
+    assert!(fired(&o), "{o:?}");
+    assert_eq!(s.rec.got.lock().unwrap().last().unwrap().rows[0][0], "db01");
+    // After a quiet gap, a new burst on web01 alerts again.
+    rows.push(row("2026-11-27T03:20:00.000", "web01", "p"));
+    rows.push(row("2026-11-27T03:20:10.000", "web01", "q"));
+    rows.push(row("2026-11-27T03:20:20.000", "web01", "r"));
+    feed(rows.clone());
+    let o = s.svc.run_due(t("2026-11-27T03:21:00Z")).await;
+    assert!(fired(&o), "{o:?}");
+    assert_eq!(
+        s.rec.got.lock().unwrap().last().unwrap().rows[0][0],
+        "web01"
+    );
+    // A burst that goes on for over an hour alerts again.
+    for i in 0..70 {
+        let mm = 21 + i;
+        let (h, mi) = (3 + mm / 60, mm % 60);
+        rows.push(row(
+            &format!("2026-11-27T{h:02}:{mi:02}:10.000"),
+            "web01",
+            &format!("s{i}a"),
+        ));
+        rows.push(row(
+            &format!("2026-11-27T{h:02}:{mi:02}:20.000"),
+            "web01",
+            &format!("s{i}b"),
+        ));
+        rows.push(row(
+            &format!("2026-11-27T{h:02}:{mi:02}:30.000"),
+            "web01",
+            &format!("s{i}c"),
+        ));
+    }
+    feed(rows.clone());
+    let o = s.svc.run_due(t("2026-11-27T04:35:00Z")).await;
+    assert!(fired(&o), "{o:?}");
+    assert!(!s.svc.get("c2").unwrap().state.bursts.is_empty());
+    // Editing the rule's logic forgets the bursts of the old version.
+    let mut m = managed(
+        "c2",
+        "SELECT time, received_time, uid, 1 AS sigma_rules, device_hostname AS group_0, message AS sigma_value FROM events WHERE time > now() - INTERVAL '8 days' AND received_time < $window_end AND time >= CAST($window_start AS TIMESTAMP) - INTERVAL '120 seconds'",
+    );
+    m.interval_secs = 60;
+    m.correlation = s.svc.get("c2").unwrap().rule.correlation.clone();
+    s.svc.sync_managed("sigma:", vec![m]).await.unwrap();
+    assert!(s.svc.get("c2").unwrap().state.bursts.is_empty());
+}
