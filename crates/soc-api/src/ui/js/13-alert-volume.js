@@ -340,6 +340,8 @@ async function showRule(id) {
   if (r.state.last_error) h("div", { class: "banner err" }, box, I18N.join(": ", "Last error / 最近錯誤", r.state.last_error));
 
   const sources = extractSqlSources(r.sql);
+  // A short name keeps the Chinese within the 24 characters the label marker looks ahead. / 短名稱讓中文落在標記器向前檢查的 24 字元內。
+  const lastRows = r.state.last_row_count ?? 0;
   const pairs = [
     ["Interval / 週期", r.interval_secs + "s"],
     ["Threshold / 閾值", "> " + r.threshold + " row(s) / > " + r.threshold + " 筆"],
@@ -348,7 +350,7 @@ async function showRule(id) {
     ["Sources / 日誌來源", sources.join(", ") || "—"],
     ["Origin / 來源", r.origin || "Custom / 自訂"],
     ["Runs / 執行次數", `${r.state.runs} (fires ${r.state.fires}, suppressed ${r.state.suppressed}) / ${r.state.runs}（觸發 ${r.state.fires}，抑制 ${r.state.suppressed}）`],
-    ["Last run / 上次執行", r.state.last_run ? when(r.state.last_run) + ` (${r.state.last_row_count ?? 0} rows / ${r.state.last_row_count ?? 0} 筆)` : "—"],
+    ["Last run / 上次執行", r.state.last_run ? when(r.state.last_run) + ` (${lastRows} rows / ${lastRows} 筆)` : "—"],
     ["Last fired / 上次觸發", r.state.last_fired ? when(r.state.last_fired) : "—"],
   ];
   kv(box, pairs);

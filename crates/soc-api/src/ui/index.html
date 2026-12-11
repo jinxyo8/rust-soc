@@ -222,10 +222,12 @@ LIMIT 100</textarea>
       <button id="newcase" class="sm">New case from selected / 以所選建立案件</button>
       <button id="bulkack" type="button" class="secondary sm">Acknowledge / 確認</button>
       <button id="bulktp" type="button" class="secondary sm">Close TP / 真實威脅</button>
+      <button id="bulkbenign" type="button" class="secondary sm">Close Benign / 正常行為</button>
       <button id="bulkfp" type="button" class="secondary sm">Close FP / 誤報</button>
       <button id="bulkclear" type="button" class="secondary sm">Clear / 清除</button>
     </div>
     <div id="aerror" class="err" role="alert"></div>
+    <div id="atrunc" class="strip" hidden></div>
     <div id="pendingbox" class="strip" hidden></div>
     <div class="table-wrap"><table id="queue"></table></div>
   </section>
@@ -257,6 +259,7 @@ LIMIT 100</textarea>
       <button id="cnew" class="write">New case / 新建案件</button>
     </div>
     <div id="cerror" class="err" role="alert"></div>
+    <div id="ctrunc" class="strip" hidden></div>
     <div class="table-wrap"><table id="caselist"></table></div>
   </section>
   <aside class="detail" id="casedetail"><span class="muted">Pick a case / 選擇一個案件</span></aside>

@@ -120,7 +120,9 @@ function renderAlertChips() {
     if (pk.has("cloud")) counts.cloud++;
   }
   const defs = [
-    ["", `All / 全部 (${counts.all})`],
+    ["", queueTotal !== null && queueTotal > counts.all
+      ? `All (${counts.all} of ${queueTotal}) / 全部 (${counts.all}／${queueTotal})`
+      : `All / 全部 (${counts.all})`],
     ["decoy", `Decoys / 誘餌 (${counts.decoy})`],
     ["hunt", `Hunt leads / 獵捕線索 (${counts.hunt})`],
     ["linux", `Linux (${counts.linux})`],
@@ -245,6 +247,8 @@ function renderQueueTable() {
   updateAlertBulkBar();
 }
 
+let alertLimit = PAGE_STEP, queueTotal = null;
+
 async function loadQueue() {
   loadPending();
   $("aerror").textContent = "";
@@ -253,29 +257,32 @@ async function loadQueue() {
     const body = tableHead(t, ["", "Fired / 觸發時間", "Severity / 級別", "Rule & Source / 規則與來源", "Rows / 筆數", "Status & AI / 狀態與 AI", "Assignee / 負責人"]);
     renderEmptyRow(body, 7, "Loading alerts… / 載入告警中…");
   }
-  const q = new URLSearchParams({ limit: "200" });
+  const q = new URLSearchParams({ limit: String(alertLimit) });
   if ($("fstatus").value) q.set("status", $("fstatus").value);
   if (alertRule) q.set("rule_id", alertRule.id);
   if ($("fseverity").value) q.set("severity", $("fseverity").value);
   const a = $("fassignee").value;
   if (a) q.set("assignee", a === "me" ? principal.username : a);
   try {
-    const [items, rules] = await Promise.all([
-      api("GET", "/alerts/fired?" + q),
+    const [page, rules] = await Promise.all([
+      apiPage("GET", "/alerts/fired?" + q),
       rulesCache.length ? Promise.resolve(rulesCache) : api("GET", "/alerts/rules").catch(() => []),
     ]);
     if (rules.length && !rulesCache.length) rulesCache = rules;
     if (rules.length) {
       ruleById = new Map(rules.map((r) => [r.id, r]));
     }
+    const items = page.data;
     queueItems = items;
+    queueTotal = page.total;
+    truncBanner("atrunc", items.length, page.total, alertLimit, ["alerts", "告警"], (n) => { alertLimit = n; loadQueue(); });
     picked = new Set([...picked].filter((id) => queueItems.some((i) => i.alert.id === id)));
     refreshAlertSourceOptions();
     renderQueueTable();
   } catch (e) { $("aerror").textContent = e.message; }
   loadSummary();
 }
-for (const id of ["fstatus", "fseverity", "fassignee"]) $(id).onchange = loadQueue;
+for (const id of ["fstatus", "fseverity", "fassignee"]) $(id).onchange = () => { alertLimit = PAGE_STEP; loadQueue(); };
 if ($("fsource")) $("fsource").onchange = () => { alertFilterSource = $("fsource").value; if (alertFilterSource) alertFilterCat = ""; renderQueueTable(); };
 $("fsearch").oninput = renderQueueTable;
 $("arefresh").onclick = loadQueue;
@@ -294,6 +301,7 @@ async function bulkTriage(body) {
 }
 $("bulkack").onclick = () => bulkTriage({ status: "acknowledged" });
 $("bulktp").onclick = () => bulkTriage({ status: "closed", disposition: "true_positive" });
+$("bulkbenign").onclick = () => bulkTriage({ status: "closed", disposition: "benign" });
 $("bulkfp").onclick = () => bulkTriage({ status: "closed", disposition: "false_positive" });
 $("bulkclear").onclick = () => { picked.clear(); renderQueueTable(); updateAlertBulkBar(); };
 

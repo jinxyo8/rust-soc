@@ -238,11 +238,22 @@ fn mark_labels(src: &str, key: &str) -> String {
         let mut rest = line;
         while let Some(i) = rest.find(" / ") {
             let after = &rest[i + 3..];
-            let labelled = after
-                .chars()
-                .take(24)
-                .take_while(|c| *c != '\n')
-                .any(is_cjk);
+            // The same rule as the page script's `isStart`: Chinese within 24 characters, and no
+            // other " / " before it. Otherwise "pgaudit / MySQL) / 資料庫" would get its English
+            // slash marked too, and the script would show the key as text.
+            // 與頁面腳本 `isStart` 相同：24 字元內出現中文，且其前沒有另一個「 / 」；否則英文內的斜線
+            // 也會被標記，腳本便把金鑰當文字顯示出來。
+            let window: String = after.chars().take(24).take_while(|c| *c != '\n').collect();
+            let labelled = window.find(is_cjk).is_some_and(|at| {
+                let before = &window[..at];
+                // A separator sits inside a string, so the Chinese that follows is in the same string:
+                // the quotes crossed on the way must pair up. `hr / 24), "d", "天"` crosses three, so
+                // that slash is code (a division), not a label.
+                // 分隔符位於字串內，其後的中文也在同一字串：途中跨過的引號必須成對。
+                // `hr / 24), "d", "天"` 跨過三個引號，代表該斜線是程式碼（除法），不是標籤。
+                let quotes = before.chars().filter(|c| matches!(c, '"' | '`')).count();
+                !before.contains(" / ") && quotes % 2 == 0
+            });
             out.push_str(&rest[..i]);
             if labelled {
                 out.push_str(" /");

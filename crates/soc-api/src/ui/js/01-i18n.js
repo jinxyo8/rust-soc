@@ -175,7 +175,15 @@ const KNOWN_SOURCES = [
   { type: "nginx:access", label: "Nginx Access", short: "Nginx", pack: "cloud" },
 ];
 
-async function api(method, path, body) {
+// api() with the server's `X-Total-Count` (matches before the page limit), or null when the route sends none.
+// 同 api()，另回傳伺服器的 `X-Total-Count`（套用頁面上限前的符合筆數），該路由未提供時為 null。
+async function apiPage(method, path, body) {
+  let total = null;
+  const data = await api(method, path, body, (r) => { const t = r.headers.get("X-Total-Count"); total = t === null ? null : Number(t); });
+  return { data, total };
+}
+
+async function api(method, path, body, onResponse) {
   // The session is an HttpOnly cookie; X-SOC-Request guards against cross-site requests.
   const headers = { "Content-Type": "application/json", "X-SOC-Request": "1" };
   const r = await fetch("/api/v1" + path, {
@@ -184,6 +192,7 @@ async function api(method, path, body) {
     credentials: "same-origin",
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
+  if (onResponse) onResponse(r);
   if (r.status === 204) return null;
   const data = await r.json().catch(() => ({}));
   if (r.status === 401 && !path.startsWith("/auth/")) {
@@ -273,23 +282,54 @@ function tableHead(t, heads) {
 
 function when(t) { return t ? new Date(t).toLocaleString() : ""; }
 
+// Relative time ("5m ago", "5 分鐘前") in the page language. The language is read when the text is built, so it follows a language
+// switch at the next refresh. A small clock difference between this browser and the server is shown as "just now".
+// 以頁面語言顯示「5 分鐘前」；語言在產生文字時讀取，切換語言後於下次重新整理生效。瀏覽器與伺服器的小幅時鐘差顯示為「剛剛」。
+const REL_SKEW_S = 30;
 function relTime(t) {
   if (!t) return "";
   const ms = Date.now() - Date.parse(t);
   if (!isFinite(ms)) return "";
+  const zh = I18N.lang === "zh";
   const s = Math.round(ms / 1000);
-  if (Math.abs(s) < 60) return s >= 0 ? s + "s ago" : "in " + (-s) + "s";
+  if (s < 5 && s > -REL_SKEW_S) return zh ? "剛剛" : "just now";
+  const fmt = (n, en, cn) => {
+    const v = Math.abs(n);
+    return n >= 0 ? (zh ? v + " " + cn + "前" : v + en + " ago") : (zh ? v + " " + cn + "後" : "in " + v + en);
+  };
+  if (Math.abs(s) < 60) return fmt(s, "s", "秒");
   const m = Math.round(s / 60);
-  if (Math.abs(m) < 60) return m >= 0 ? m + "m ago" : "in " + (-m) + "m";
+  if (Math.abs(m) < 60) return fmt(m, "m", "分鐘");
   const hr = Math.round(m / 60);
-  if (Math.abs(hr) < 48) return hr >= 0 ? hr + "h ago" : "in " + (-hr) + "h";
+  if (Math.abs(hr) < 48) return fmt(hr, "h", "小時");
+  // Own line on purpose: a division on the same line as a Chinese string would look like a label separator. / 刻意獨立一行：與中文字串同行的除號會被誤認為標籤分隔符。
   const d = Math.round(hr / 24);
-  return d >= 0 ? d + "d ago" : "in " + (-d) + "d";
+  return fmt(d, "d", "天");
 }
 
 function timeCell(t) {
   const sp = h("span", { title: when(t) + (t ? "\n" + t : "") }, null, relTime(t) || when(t));
   return sp;
+}
+
+// "Showing 200 of 315" with a button for the next page; hidden when everything is on screen.
+// 「顯示 200／315」與載入更多按鈕；全部都已顯示時隱藏。
+const PAGE_STEP = 200, PAGE_MAX = 1000;
+function truncBanner(id, shown, total, limit, noun, onMore) {
+  const el = $(id);
+  if (!el) return;
+  el.replaceChildren();
+  const cut = total !== null && total > shown;
+  el.hidden = !cut;
+  if (!cut) return;
+  const [en, zh] = noun;
+  h("span", {}, el, `Showing ${shown} of ${total} ${en} / 顯示 ${shown}／${total} 筆${zh}`);
+  if (limit < PAGE_MAX) {
+    const b = h("button", { type: "button", class: "secondary sm" }, el, "Load more / 載入更多");
+    b.onclick = () => onMore(Math.min(PAGE_MAX, limit + PAGE_STEP));
+  } else {
+    h("span", { class: "muted" }, el, " · Narrow the filters to see the rest / 請縮小篩選條件以查看其餘");
+  }
 }
 
 function toast(msg, kind = "") {
