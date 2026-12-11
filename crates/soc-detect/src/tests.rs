@@ -749,4 +749,14 @@ async fn a_burst_alerts_once_and_again_only_after_a_quiet_gap_or_an_hour() {
     feed(rows.clone());
     let o = s.svc.run_due(t("2026-11-27T04:35:00Z")).await;
     assert!(fired(&o), "{o:?}");
+    assert!(!s.svc.get("c2").unwrap().state.bursts.is_empty());
+    // Editing the rule's logic forgets the bursts of the old version.
+    let mut m = managed(
+        "c2",
+        "SELECT time, received_time, uid, 1 AS sigma_rules, device_hostname AS group_0, message AS sigma_value FROM events WHERE time > now() - INTERVAL '8 days' AND received_time < $window_end AND time >= CAST($window_start AS TIMESTAMP) - INTERVAL '120 seconds'",
+    );
+    m.interval_secs = 60;
+    m.correlation = s.svc.get("c2").unwrap().rule.correlation.clone();
+    s.svc.sync_managed("sigma:", vec![m]).await.unwrap();
+    assert!(s.svc.get("c2").unwrap().state.bursts.is_empty());
 }

@@ -89,7 +89,8 @@ pub struct RuleState {
     pub consecutive_errors: u32,
     pub runs: u64,
     pub fires: u64,
-    /// Matches held back by the throttle.
+    /// Matches held back: by the throttle, or (correlation rules) because
+    /// they continued a burst that already alerted.
     pub suppressed: u64,
     /// Correlation rules: the bursts last reported, per group (see
     /// [`Burst`]); keeps one burst from alerting on every run.

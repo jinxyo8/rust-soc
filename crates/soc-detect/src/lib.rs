@@ -429,6 +429,7 @@ impl AlertService {
             good.push(m);
         }
         let keep: std::collections::HashSet<String> = good.iter().map(|m| m.id.clone()).collect();
+        let mut logic_changed: Vec<String> = Vec::new();
         let removed_ids = self.rules.update(|v| {
             let mut removed = Vec::new();
             v.retain(|r| {
@@ -452,6 +453,9 @@ impl AlertService {
                             || r.throttle_secs != m.throttle_secs
                             || r.origin.as_deref() != Some(&m.origin)
                             || r.correlation != m.correlation;
+                        if r.sql != m.sql || r.correlation != m.correlation {
+                            logic_changed.push(r.id.clone());
+                        }
                         if changed {
                             r.name = m.name.clone();
                             r.description = m.description.clone();
@@ -490,6 +494,17 @@ impl AlertService {
             removed
         })?;
         report.removed = removed_ids.len();
+        // A burst remembered under the old logic must not hold back the
+        // first alert of the new one.
+        if !logic_changed.is_empty() {
+            self.states.update(|s| {
+                for id in &logic_changed {
+                    if let Some(st) = s.get_mut(id) {
+                        st.bursts.clear();
+                    }
+                }
+            })?;
+        }
         if !removed_ids.is_empty() {
             self.states.update(|s| {
                 for id in &removed_ids {
@@ -843,10 +858,11 @@ fn dedupe_bursts(
             }
         }
     }
-    // Forget bursts that have ended.
+    // Forget bursts that have ended: kept for the re-alert period after its
+    // alert or its newest event, whichever is later.
     state
         .bursts
-        .retain(|_, b| now < b.last + BURST_REALERT.max(span * 2));
+        .retain(|_, b| now < b.last.max(b.alerted) + BURST_REALERT.max(span * 2));
     out
 }
 
