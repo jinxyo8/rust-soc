@@ -350,7 +350,7 @@ async function showRule(id) {
     ["Sources / 日誌來源", sources.join(", ") || "—"],
     ["Origin / 來源", r.origin || "Custom / 自訂"],
     ["Runs / 執行次數", `${r.state.runs} (fires ${r.state.fires}, suppressed ${r.state.suppressed}) / ${r.state.runs}（觸發 ${r.state.fires}，抑制 ${r.state.suppressed}）`],
-    ["Last run / 上次執行", r.state.last_run ? when(r.state.last_run) + ` (${lastRows} rows / ${lastRows} 筆)` : "—"],
+    ["Last run / 上次執行", r.state.last_run ? I18N.join(" ", when(r.state.last_run), `(${lastRows} rows) / (${lastRows} 筆)`) : "—"],
     ["Last fired / 上次觸發", r.state.last_fired ? when(r.state.last_fired) : "—"],
   ];
   kv(box, pairs);

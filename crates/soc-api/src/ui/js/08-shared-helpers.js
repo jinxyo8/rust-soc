@@ -137,12 +137,14 @@ function renderEntityChip(entityStr, extraNote) {
   const idx = String(entityStr || "").indexOf(":");
   const kind = idx > 0 ? entityStr.slice(0, idx) : "subject";
   const val = idx > 0 ? entityStr.slice(idx + 1) : String(entityStr || "");
-  const kLabel = ENTITY_KIND_LABELS[kind] || kind;
+  // The kind label is itself "Host / 主機": split it, or the tooltip nests one label in another and shows the key.
+  // 類型標籤本身就是「Host / 主機」：須先拆開，否則提示框會巢狀兩組標籤而露出金鑰。
+  const kRaw = ENTITY_KIND_LABELS[kind] || kind, kLabel = I18N.split(kRaw) || { en: kRaw, zh: kRaw };
   const b = btn(
     entityStr + (extraNote ? " · " + extraNote : ""),
     (e) => { if (e && e.stopPropagation) e.stopPropagation(); openEntityInDiscover(entityStr); },
     "chip",
-    `Search ${kLabel}: ${val} in Discover / 在日誌瀏覽中搜尋 ${kLabel}: ${val}`
+    `Search ${kLabel.en}: ${val} in Discover / 在日誌瀏覽中搜尋 ${kLabel.zh}: ${val}`
   );
   return b;
 }
