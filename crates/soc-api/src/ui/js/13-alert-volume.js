@@ -339,6 +339,11 @@ async function showRule(id) {
   if (r.description) h("div", { class: "muted", style: "white-space:pre-wrap; margin-bottom:6px" }, box, r.description);
   if (r.state.last_error) h("div", { class: "banner err" }, box, I18N.join(": ", "Last error / 最近錯誤", r.state.last_error));
 
+  // The time and the row count are separate text nodes: a long local time such as "12/10/2026, 11:47:12 PM"
+  // in front of " / " would push the Chinese past the 24 characters the splitter looks ahead, and the raw
+  // two-language text (with the key) would show. / 時間與筆數分成兩個文字節點：像「12/10/2026, 11:47:12 PM」
+  // 這樣的長時間若放在「 / 」前，中文會超出拆分器向前檢查的 24 字元，畫面便顯示帶金鑰的原始雙語文字。
+  const lastRunCell = (time, n) => { const c = h("span"); c.append(time, " ", `(${n} rows) / (${n} 筆)`); return c; };
   const sources = extractSqlSources(r.sql);
   // A short name keeps the Chinese within the 24 characters the label marker looks ahead. / 短名稱讓中文落在標記器向前檢查的 24 字元內。
   const lastRows = r.state.last_row_count ?? 0;
@@ -350,7 +355,7 @@ async function showRule(id) {
     ["Sources / 日誌來源", sources.join(", ") || "—"],
     ["Origin / 來源", r.origin || "Custom / 自訂"],
     ["Runs / 執行次數", `${r.state.runs} (fires ${r.state.fires}, suppressed ${r.state.suppressed}) / ${r.state.runs}（觸發 ${r.state.fires}，抑制 ${r.state.suppressed}）`],
-    ["Last run / 上次執行", r.state.last_run ? I18N.join(" ", when(r.state.last_run), `(${lastRows} rows) / (${lastRows} 筆)`) : "—"],
+    ["Last run / 上次執行", r.state.last_run ? lastRunCell(when(r.state.last_run), lastRows) : "—"],
     ["Last fired / 上次觸發", r.state.last_fired ? when(r.state.last_fired) : "—"],
   ];
   kv(box, pairs);

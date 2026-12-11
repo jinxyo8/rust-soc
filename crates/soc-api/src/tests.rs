@@ -3622,8 +3622,8 @@ const check = (s, en, zh) => {{
   if (p.en !== en || p.zh !== zh) bad.push({{ s, got: p, want: {{ en, zh }} }});
 }};
 for (const [s, en, zh] of {cases}) check(s, en, zh);
-const lastRows = 0, ts = "2026-12-11 08:00";
-check(I18N.join(" ", ts, `(${{lastRows}} rows)` + SEP + `(${{lastRows}} 筆)`), ts + " (0 rows)", ts + " (0 筆)");
+const lastRows = 0;
+check(`(${{lastRows}} rows)` + SEP + `(${{lastRows}} 筆)`, "(0 rows)", "(0 筆)");
 const kRaw = "Host" + SEP + "主機", k = I18N.split(kRaw), val = "web-1";
 check(`Search ${{k.en}}: ${{val}} in Discover` + SEP + `在日誌瀏覽中搜尋 ${{k.zh}}: ${{val}}`,
   "Search Host: web-1 in Discover", "在日誌瀏覽中搜尋 主機: web-1");
@@ -3634,7 +3634,8 @@ if (bad.length) {{ console.error(JSON.stringify(bad, null, 1)); process.exit(1);
     );
     // The page code that builds those two strings must match what the check above runs.
     // 頁面中組出這兩個字串的程式必須與上面的檢查一致。
-    assert!(page.contains("I18N.join(\" \", when(r.state.last_run), `(${lastRows} rows) /"));
+    assert!(page.contains("c.append(time, \" \", `(${n} rows) /"));
+    assert!(page.contains("lastRunCell(when(r.state.last_run), lastRows)"));
     assert!(page.contains("`Search ${kLabel.en}: ${val} in Discover /"));
     let dir = std::env::temp_dir().join(format!("soc-i18n-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
