@@ -3567,3 +3567,88 @@ fn served_page_script_parses() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+/// Runs the page's own `I18N` splitter in node on labels the UI builds, so text bugs show up in a
+/// test: "All (200 of 315)315)", a Last run cell reading "0 筆)", and an entity tooltip showing the
+/// key. Skipped where `node` is not installed.
+/// 以 node 執行頁面本身的 `I18N` 拆分器，檢查介面組出的標籤：曾出現「All (200 of 315)315)」、
+/// 上次執行只剩「0 筆)」、實體提示框露出金鑰。沒有 `node` 的環境略過。
+#[test]
+fn page_labels_split_into_clean_languages() {
+    let key = "0123456789abcdef0123456789abcdef";
+    let page = crate::mark_labels(&crate::index_source(), key);
+    let start = page.find("const I18N = (() => {").expect("I18N block");
+    let end = start + page[start..].find("\n})();").expect("I18N end") + "\n})();".len();
+    let m = |s: &str| {
+        crate::mark_labels(&format!("{s}\n"), key)
+            .trim_end()
+            .to_string()
+    };
+    // [marked text, English, Chinese]. Strings marked by the same marker the server applies.
+    // [標記後文字, 英文, 中文]，與伺服器使用相同的標記器。
+    let cases = serde_json::json!([
+        [
+            m("All (200 of 315) / 全部 (200／315)"),
+            "All (200 of 315)",
+            "全部 (200／315)"
+        ],
+        [m("Alerts / 告警 (3)"), "Alerts (3)", "告警 (3)"],
+        [
+            m("Verdict / 結論: benign"),
+            "Verdict: benign",
+            "結論: benign"
+        ],
+        [
+            m("Search Host: host:web-1 in Discover / 在日誌瀏覽中搜尋 主機: host:web-1"),
+            "Search Host: host:web-1 in Discover",
+            "在日誌瀏覽中搜尋 主機: host:web-1"
+        ],
+        [
+            m("Showing 200 of 315 alerts / 顯示 200／315 筆告警"),
+            "Showing 200 of 315 alerts",
+            "顯示 200／315 筆告警"
+        ],
+    ]);
+    // The Last run cell and the entity tooltip are built by page code, so run that code itself.
+    // 上次執行欄位與實體提示框由頁面程式組出，因此直接執行那段程式。
+    let script = format!(
+        r#"globalThis.localStorage = {{ getItem: () => null, setItem() {{}} }};
+globalThis.navigator = {{ language: "en" }};
+{i18n}
+const SEP = " /{key} ";
+const bad = [];
+const check = (s, en, zh) => {{
+  const p = I18N.split(s) || {{ en: s, zh: s }};
+  if (p.en !== en || p.zh !== zh) bad.push({{ s, got: p, want: {{ en, zh }} }});
+}};
+for (const [s, en, zh] of {cases}) check(s, en, zh);
+const lastRows = 0;
+check(`(${{lastRows}} rows)` + SEP + `(${{lastRows}} 筆)`, "(0 rows)", "(0 筆)");
+const kRaw = "Host" + SEP + "主機", k = I18N.split(kRaw), val = "web-1";
+check(`Search ${{k.en}}: ${{val}} in Discover` + SEP + `在日誌瀏覽中搜尋 ${{k.zh}}: ${{val}}`,
+  "Search Host: web-1 in Discover", "在日誌瀏覽中搜尋 主機: web-1");
+for (const b of bad) for (const v of [b.got.en, b.got.zh]) if (v.includes("{key}")) b.leak = true;
+if (bad.length) {{ console.error(JSON.stringify(bad, null, 1)); process.exit(1); }}
+"#,
+        i18n = &page[start..end],
+    );
+    // The page code that builds those two strings must match what the check above runs.
+    // 頁面中組出這兩個字串的程式必須與上面的檢查一致。
+    assert!(page.contains("c.append(time, \" \", `(${n} rows) /"));
+    assert!(page.contains("lastRunCell(when(r.state.last_run), lastRows)"));
+    assert!(page.contains("`Search ${kLabel.en}: ${val} in Discover /"));
+    let dir = std::env::temp_dir().join(format!("soc-i18n-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("i18n.js");
+    std::fs::write(&file, script).unwrap();
+    let out = match std::process::Command::new("node").arg(&file).output() {
+        Ok(o) => o,
+        Err(_) => return,
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

@@ -34,10 +34,13 @@ const I18N = (() => {
       }
       if (end >= 0) { zh += s.slice(z, end) + DOT; en += DOT; pos = end + DOT.length; continue; }
       // Last pair. A value after "label: " or a trailing "(3)" is shared by both languages. / 最後一組：「標籤: 值」的值與尾端「(3)」兩種語言共用。
-      const rest = s.slice(z), ci = rest.search(/[:：]\s+[^⺀-鿿＀-￯]+$/);
+      // Only when the English part has no value of its own: "Search Host: x in Discover / 搜尋 主機: x" must not
+      // gain a second ": x", and "All (200 of 315) / 全部 (200／315)" must not gain "315)". / 僅在英文部分本身沒有該值時共用：
+      // 「Search Host: x in Discover / 搜尋 主機: x」不可再多一個「: x」，「All (200 of 315) / 全部 (200／315)」不可多出「315)」。
+      const head = s.slice(pos, b), rest = s.slice(z), ci = rest.search(/[:：]\s+[^⺀-鿿＀-￯]+$/);
       const tail = rest.match(NOCJK_TAIL)[0];
-      if (ci > 0 && ci <= 14 && CJK.test(rest.slice(0, ci))) { const sh = rest.slice(ci + 1); en += ":" + sh; zh += rest.slice(0, ci + 1) + sh; }
-      else if (/^[\s(]*\d[\d\s)]*$/.test(tail) && CJK.test(rest.slice(0, rest.length - tail.length))) { en += tail; zh += rest; }
+      if (ci > 0 && ci <= 14 && CJK.test(rest.slice(0, ci)) && !/[:：]/.test(head)) { const sh = rest.slice(ci + 1); en += ":" + sh; zh += rest.slice(0, ci + 1) + sh; }
+      else if (/^\s*\(\d[\d\s]*\)\s*$|^\s+\d[\d\s]*$/.test(tail) && CJK.test(rest.slice(0, rest.length - tail.length)) && !/\d\)?\s*$/.test(head)) { en += tail; zh += rest; }
       else zh += rest;
       break;
     }
