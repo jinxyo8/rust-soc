@@ -238,11 +238,15 @@ fn mark_labels(src: &str, key: &str) -> String {
         let mut rest = line;
         while let Some(i) = rest.find(" / ") {
             let after = &rest[i + 3..];
-            let labelled = after
-                .chars()
-                .take(24)
-                .take_while(|c| *c != '\n')
-                .any(is_cjk);
+            // The same rule as the page script's `isStart`: Chinese within 24 characters, and no
+            // other " / " before it. Otherwise "pgaudit / MySQL) / 資料庫" would get its English
+            // slash marked too, and the script would show the key as text.
+            // 與頁面腳本 `isStart` 相同：24 字元內出現中文，且其前沒有另一個「 / 」；否則英文內的斜線
+            // 也會被標記，腳本便把金鑰當文字顯示出來。
+            let window: String = after.chars().take(24).take_while(|c| *c != '\n').collect();
+            let labelled = window
+                .find(is_cjk)
+                .is_some_and(|at| !window[..at].contains(" / "));
             out.push_str(&rest[..i]);
             if labelled {
                 out.push_str(" /");

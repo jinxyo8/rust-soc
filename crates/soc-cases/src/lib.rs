@@ -227,6 +227,10 @@ pub struct CaseUpdate {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct CaseFilter {
     pub status: Option<CaseStatus>,
+    /// Leave out closed cases (applied before `limit`, so the page is not cut short by closed ones).
+    /// 排除已結案案件（在 `limit` 之前套用，已結案者不會佔掉名額）。
+    #[serde(default)]
+    pub open: bool,
     pub assignee: Option<String>,
     #[serde(default = "default_limit")]
     pub limit: usize,
@@ -309,9 +313,16 @@ impl CaseService {
 
     /// Fired alerts with their triage, newest first.
     pub fn queue(&self, f: &QueueFilter) -> Result<Vec<QueueItem>> {
+        Ok(self.queue_page(f)?.0)
+    }
+
+    /// Like [`Self::queue`], plus how many alerts match the filter before `limit` cuts the list,
+    /// so a page can say "showing 200 of 315".
+    /// 同 [`Self::queue`]，另回傳套用 `limit` 前符合條件的總數，讓頁面能顯示「顯示 200／315」。
+    pub fn queue_page(&self, f: &QueueFilter) -> Result<(Vec<QueueItem>, usize)> {
         let triage = self.db.get().triage;
         let limit = f.limit.clamp(1, 1000);
-        Ok(self
+        let all: Vec<QueueItem> = self
             .history
             .recent(usize::MAX, f.rule_id.as_deref())?
             .into_iter()
@@ -331,8 +342,9 @@ impl CaseService {
                     .as_deref()
                     .is_none_or(|c| i.triage.case_id.as_deref() == Some(c))
             })
-            .take(limit)
-            .collect())
+            .collect();
+        let total = all.len();
+        Ok((all.into_iter().take(limit).collect(), total))
     }
 
     /// One fired alert with its triage.
@@ -434,12 +446,19 @@ impl CaseService {
 
     /// Cases, most recently updated first.
     pub fn cases(&self, f: &CaseFilter) -> Vec<Case> {
+        self.cases_page(f).0
+    }
+
+    /// Like [`Self::cases`], plus the number of matching cases before `limit` cuts the list.
+    /// 同 [`Self::cases`]，另回傳套用 `limit` 前符合條件的案件總數。
+    pub fn cases_page(&self, f: &CaseFilter) -> (Vec<Case>, usize) {
         let mut v: Vec<Case> = self
             .db
             .get()
             .cases
             .into_iter()
             .filter(|c| f.status.is_none_or(|s| c.status == s))
+            .filter(|c| !f.open || c.status != CaseStatus::Closed)
             .filter(|c| match f.assignee.as_deref() {
                 None => true,
                 Some("none") => c.assignee.is_none(),
@@ -447,8 +466,9 @@ impl CaseService {
             })
             .collect();
         v.sort_by_key(|c| std::cmp::Reverse(c.updated));
+        let total = v.len();
         v.truncate(f.limit.clamp(1, 1000));
-        v
+        (v, total)
     }
 
     pub fn case(&self, id: &str) -> Result<Case> {

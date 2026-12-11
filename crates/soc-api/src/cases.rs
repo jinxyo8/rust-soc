@@ -2,12 +2,12 @@
 //!
 //! | Method | Path | Purpose |
 //! |---|---|---|
-//! | GET | `/alerts/fired?status=&severity=&assignee=&rule_id=&case_id=&limit=` | Fired alerts with their triage, newest first |
+//! | GET | `/alerts/fired?status=&severity=&assignee=&rule_id=&case_id=&limit=` | Fired alerts with their triage, newest first; `X-Total-Count` is the match count before `limit` |
 //! | GET | `/alerts/fired/{id}` | One fired alert with its triage |
 //! | POST | `/alerts/fired/{id}/triage` | Change status, assignee or disposition, or add a note |
 //! | GET | `/alerts/summary` | Alert counts by status and open cases |
 //! | GET | `/alerts/volume?days=14&tz=UTC` | Alerts per rule per day (1 to 90 days, an IANA time zone), with how they were closed |
-//! | GET/POST | `/cases?status=&assignee=&limit=` | List or open cases |
+//! | GET/POST | `/cases?status=&open=&assignee=&limit=` | List or open cases; `open=true` leaves out closed ones |
 //! | GET/PATCH | `/cases/{id}` | Read or change a case |
 //! | POST | `/cases/{id}/comments` | Comment `{ "text": ... }` |
 //! | POST | `/cases/{id}/alerts` | `{ "add": [...], "remove": [...] }` alert ids |
@@ -79,11 +79,20 @@ pub(crate) fn write_routes() -> Router<AppState> {
         .route("/cases/{id}/investigate", post(investigate_case))
 }
 
+/// Header carrying how many rows matched before `limit` cut the list.
+/// 回應標頭：套用 `limit` 前符合條件的總筆數。
+const TOTAL_HEADER: &str = "x-total-count";
+
+fn total_header(total: usize) -> [(&'static str, String); 1] {
+    [(TOTAL_HEADER, total.to_string())]
+}
+
 async fn queue(
     State(s): State<AppState>,
     Query(f): Query<QueueFilter>,
-) -> ApiResult<Vec<QueueItem>> {
-    Ok(Json(s.cases.queue(&f)?))
+) -> Result<([(&'static str, String); 1], Json<Vec<QueueItem>>), ApiError> {
+    let (items, total) = s.cases.queue_page(&f)?;
+    Ok((total_header(total), Json(items)))
 }
 
 async fn alert(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<QueueItem> {
@@ -136,8 +145,12 @@ async fn triage(
     Ok(Json(item))
 }
 
-async fn list_cases(State(s): State<AppState>, Query(f): Query<CaseFilter>) -> Json<Vec<Case>> {
-    Json(s.cases.cases(&f))
+async fn list_cases(
+    State(s): State<AppState>,
+    Query(f): Query<CaseFilter>,
+) -> ([(&'static str, String); 1], Json<Vec<Case>>) {
+    let (cases, total) = s.cases.cases_page(&f);
+    (total_header(total), Json(cases))
 }
 
 async fn read_case(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Case> {

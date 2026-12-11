@@ -159,6 +159,15 @@ fn cases_group_alerts_and_closing_closes_them() {
         .len(),
         2
     );
+    // A page of one still reports how many matched, so the UI can say "showing 1 of 2".
+    let (page, total) = s
+        .queue_page(&QueueFilter {
+            case_id: Some(c.id.clone()),
+            limit: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!((page.len(), total), (1, 2));
 
     // An alert is in one case at a time.
     let other = s
@@ -239,6 +248,17 @@ fn cases_group_alerts_and_closing_closes_them() {
     assert!(
         s.update_case(&c.id, CaseUpdate::default(), "ana").is_err(),
         "nothing to change"
+    );
+    // `open` leaves closed cases out before the limit applies; the total counts what is left.
+    let (cases, total) = s.cases_page(&CaseFilter {
+        open: true,
+        limit: 1000,
+        ..Default::default()
+    });
+    assert!(cases.iter().all(|x| x.status != CaseStatus::Closed) && cases.len() == total);
+    assert!(
+        !cases.iter().any(|x| x.id == c.id),
+        "the closed case is left out"
     );
 
     assert_eq!(
