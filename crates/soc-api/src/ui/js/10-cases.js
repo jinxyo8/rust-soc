@@ -74,27 +74,29 @@ function renderCaseTable() {
   }
 }
 
+let caseLimit = PAGE_STEP;
+
 async function loadCases() {
   $("cerror").textContent = "";
   if (!casesCache.length) {
     const body = tableHead($("caselist"), ["Updated / 更新", "Severity / 級別", "Title & Grouping / 標題與歸組", "Status / 狀態", "Assignee / 負責人", "Alerts / 告警數"]);
     renderEmptyRow(body, 6, "Loading cases… / 載入案件中…");
   }
-  const q = new URLSearchParams({ limit: "200" });
+  const q = new URLSearchParams({ limit: String(caseLimit) });
   const st = $("cstatus").value;
-  if (st) q.set("status", st);
+  if (st) q.set("status", st); else q.set("open", "true");
   const asg = $("cassignee").value;
   if (asg) q.set("assignee", asg === "me" ? principal.username : asg);
   try {
-    let items = await api("GET", "/cases?" + q);
-    if (!st) items = items.filter((c) => c.status !== "closed");
-    casesCache = items;
+    const page = await apiPage("GET", "/cases?" + q);
+    casesCache = page.data;
+    truncBanner("ctrunc", page.data.length, page.total, caseLimit, ["cases", "案件"], (n) => { caseLimit = n; loadCases(); });
     renderCaseTable();
   } catch (e) { $("cerror").textContent = e.message; }
   loadSummary();
 }
-$("cstatus").onchange = loadCases;
-$("cassignee").onchange = loadCases;
+$("cstatus").onchange = () => { caseLimit = PAGE_STEP; loadCases(); };
+$("cassignee").onchange = () => { caseLimit = PAGE_STEP; loadCases(); };
 if ($("corigin")) $("corigin").onchange = renderCaseTable;
 $("csearch").oninput = renderCaseTable;
 $("crefresh").onclick = loadCases;

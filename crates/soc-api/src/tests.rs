@@ -1283,6 +1283,7 @@ async fn dashboards_run_panels_and_builtins_are_read_only() {
         e.src_endpoint_ip = Some(format!("203.0.113.{}", i % 2));
         e.actor_user_name = Some("alice".into());
         e.api_operation = (i % 2 == 0).then(|| "ConsoleLogin".to_string());
+        e.cloud_provider = (i % 2 == 0).then(|| "AWS".to_string());
         e.http_response_code = (i % 2 == 1).then_some(404);
         e.severity_id = if i == 0 { 5 } else { 1 };
         events.push(e);
@@ -3475,4 +3476,94 @@ fn page_is_assembled_from_its_parts() {
     assert_eq!(page.matches("<script>").count(), 1);
     assert_eq!(page.matches("</script>").count(), 1);
     assert_eq!(page.matches("<style>").count(), 1);
+}
+
+#[test]
+fn label_marker_skips_slashes_inside_english() {
+    let key = "k3y";
+    // The English slash inside the parentheses must stay plain; only the real separator is marked.
+    // 英文括號內的斜線維持原樣，只標記真正的分隔符。
+    assert_eq!(
+        crate::mark_labels("Database (pgaudit / MySQL) / 資料庫稽核\n", key),
+        "Database (pgaudit / MySQL) /k3y 資料庫稽核\n"
+    );
+    assert_eq!(
+        crate::mark_labels(
+            "Network logs (VPC Flow / Zeek / netfilter) / 網路日誌\n",
+            key
+        ),
+        "Network logs (VPC Flow / Zeek / netfilter) /k3y 網路日誌\n"
+    );
+    // Plain bilingual labels and non-bilingual text behave as before.
+    // 一般雙語標籤與非雙語文字不變。
+    assert_eq!(
+        crate::mark_labels("Search / 搜尋\n", key),
+        "Search /k3y 搜尋\n"
+    );
+    assert_eq!(crate::mark_labels("a / b\n", key), "a / b\n");
+}
+
+#[test]
+fn page_labels_never_leave_a_stray_key() {
+    // Every marker in the page must be followed by Chinese within 24 characters and without another
+    // marker or " / " first, the same test the page script applies; otherwise the key shows as text.
+    // 頁面中每個標記後的 24 字元內必須先出現中文，且之前沒有另一個標記或「 / 」，與頁面腳本一致；否則金鑰會顯示成文字。
+    let key = "0123456789abcdef0123456789abcdef";
+    let page = crate::mark_labels(&crate::index_source(), key);
+    let sep = format!(" /{key} ");
+    let mut bad = Vec::new();
+    for (at, _) in page.match_indices(&sep) {
+        let after = &page[at + sep.len()..];
+        let window: String = after.chars().take(24).take_while(|c| *c != '\n').collect();
+        let ok = window
+            .find(crate::is_cjk)
+            .is_some_and(|i| !window[..i].contains(&sep) && !window[..i].contains(" / "));
+        if !ok {
+            bad.push(page[at.saturating_sub(40)..at + sep.len() + 24].replace('\n', "⏎"));
+        }
+    }
+    assert!(bad.is_empty(), "stray label keys: {bad:#?}");
+}
+
+#[test]
+fn label_marker_leaves_code_divisions_alone() {
+    let key = "k3y";
+    // A division on a line that also holds a Chinese string is code, not a label.
+    // 同一行含中文字串的除法是程式碼，不是標籤。
+    let line = "  return fmt(Math.round(hr / 24), \"d\", \"天\");\n";
+    assert_eq!(crate::mark_labels(line, key), line);
+    // Strings built by concatenation still count as labels.
+    // 以串接組成的字串仍視為標籤。
+    assert_eq!(
+        crate::mark_labels("x = n + \" event(s) / \" + n + \" 筆事件\";\n", key),
+        "x = n + \" event(s) /k3y \" + n + \" 筆事件\";\n"
+    );
+}
+
+/// The served page's script must parse: the label marker once turned a division into a syntax error
+/// and left the page blank. Skipped where `node` is not installed.
+/// 頁面腳本必須能解析：標籤標記器曾把除法改成語法錯誤，導致頁面空白。沒有 `node` 的環境略過。
+#[test]
+fn served_page_script_parses() {
+    let page = crate::render_index();
+    let start = page.find("<script>").expect("script tag") + "<script>".len();
+    let end = page.find("</script>").expect("script end");
+    let dir = std::env::temp_dir().join(format!("soc-page-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("page.js");
+    std::fs::write(&file, &page[start..end]).unwrap();
+    let out = match std::process::Command::new("node")
+        .arg("--check")
+        .arg(&file)
+        .output()
+    {
+        Ok(o) => o,
+        Err(_) => return,
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

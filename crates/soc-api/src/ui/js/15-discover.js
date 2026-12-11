@@ -206,7 +206,9 @@ async function dsearch() {
   lastDiscSql = r.sql || "";
   lastDiscHist = r.histogram;
   show("dopensql", !!lastDiscSql);
-  $("dstatus").textContent = r.total + " event(s) / " + r.total + " 筆事件 · " + r.hits.rows.length + " shown / " + r.hits.rows.length + " 筆顯示 · " + r.elapsed_ms + " ms · interval " + r.interval + " / 間隔 " + r.interval;
+  // Short names keep the Chinese within the 24 characters the label marker looks ahead. / 短名稱讓中文落在標記器向前檢查的 24 字元內。
+  const tot = r.total, shown = r.hits.rows.length;
+  $("dstatus").textContent = tot + " event(s) / " + tot + " 筆事件 · " + shown + " shown / " + shown + " 筆顯示 · " + r.elapsed_ms + " ms · interval " + r.interval + " / 間隔 " + r.interval;
   const hist = $("dhist"); hist.replaceChildren();
   const spec = chartSpec(r.histogram);
   if (spec) lineChart(hist, r.histogram, spec);

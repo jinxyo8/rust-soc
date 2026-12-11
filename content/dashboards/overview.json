@@ -23,7 +23,7 @@
     },
     {
       "title": "Top cloud API calls / 云 API 调用排行",
-      "sql": "SELECT api_operation, count(*) AS events FROM events WHERE time >= $from AND time < $to AND api_operation IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 10"
+      "sql": "SELECT api_operation, count(*) AS events FROM events WHERE time >= $from AND time < $to AND api_operation IS NOT NULL AND cloud_provider IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 10"
     },
     {
       "title": "HTTP errors by status / 按状态码的 HTTP 错误",
