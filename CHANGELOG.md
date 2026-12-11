@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 ## [Unreleased]
 
+### Changed
+
+- **The web page is now edited as separate files, and has subtle motion.** `ui/index.html` (5,497 lines) is split into `ui/index.html` (markup), `ui/style.css`, `ui/motion.css` and 18 scripts in `ui/js/`; the server still joins them into one response, so the per-response label key and the CSP-free single page work as before. New motion: views and panels rise in, an active-tab underline, a light sweep on the top bar, button press feedback, critical severity badges pulse four times, modal and toast entrances, and stat numbers count up. All of it is off when the browser asks for reduced motion. / 網頁現在以多個檔案維護，並加入細緻動態效果：`ui/index.html`（5,497 行）拆成標記、`style.css`、`motion.css` 與 `ui/js/` 下 18 個腳本，伺服器仍合併為單一回應，因此每次回應的標籤金鑰運作如前。新增動態：檢視與面板淡入上移、目前分頁底線、頂部列流光、按鈕按壓回饋、嚴重等級標籤脈動四次、彈窗與提示進場、統計數字累加。瀏覽器要求減少動態時全部關閉。
+
 ### Fixed
 
 - **Program-start rules now fire on ECS and Wazuh data.** `linux_process_start` required the auditd-only `type: EXECVE` field, so `linux_command_burst` never fired on Auditbeat, Elastic Agent or Wazuh events. The rule now matches any program start (the parsers set `Image` only on starts). ECS nginx/apache/iis access logs (`event.dataset` `*.access`) get source type `ecs:web` and run the `webserver` rules, with `host.name` in `device_hostname`. / 程式啟動規則現在也能套用在 ECS 與 Wazuh 資料上：`linux_process_start` 不再要求 auditd 專有的 `type: EXECVE` 欄位，因此 `linux_command_burst` 在 Auditbeat、Elastic Agent 與 Wazuh 事件上也會觸發。ECS 的 nginx/apache/iis 存取記錄（`event.dataset` 為 `*.access`）改用來源類型 `ecs:web`，並套用 `webserver` 規則，`host.name` 寫入 `device_hostname`。

@@ -3465,3 +3465,14 @@ async fn analysts_list_and_run_hunts() {
     let (_, body) = call(&f.app, Method::GET, "/api/v1/hunts", None, None).await;
     assert!(body[0]["last_run"]["at"].is_string(), "{body}");
 }
+
+#[test]
+fn page_is_assembled_from_its_parts() {
+    let page = crate::render_index();
+    assert!(!page.contains("<!--@css-->") && !page.contains("<!--@js-->"));
+    assert!(!page.contains("__I18N_KEY__") && !page.contains("__VERSION__"));
+    assert!(page.contains("prefers-reduced-motion"));
+    assert_eq!(page.matches("<script>").count(), 1);
+    assert_eq!(page.matches("</script>").count(), 1);
+    assert_eq!(page.matches("<style>").count(), 1);
+}

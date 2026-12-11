@@ -1,0 +1,66 @@
+  /* Motion: short, ease-out, transform/opacity only. All of it is off under prefers-reduced-motion.
+     動態效果：短、緩出、只動 transform 與 opacity；使用者偏好減少動態時全部關閉。 */
+  @media (prefers-reduced-motion: no-preference) {
+    :root { --ease: cubic-bezier(0.22, 1, 0.36, 1); }
+
+    /* Views rise in when shown / 切換檢視時淡入上移 */
+    @keyframes rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+    main:not([hidden]) { animation: rise 240ms var(--ease) both; }
+    main:not([hidden]) .panel { animation: rise 280ms var(--ease) both; }
+    main:not([hidden]) .panel:nth-child(2) { animation-delay: 40ms; }
+    main:not([hidden]) .panel:nth-child(3) { animation-delay: 80ms; }
+    main:not([hidden]) .panel:nth-child(4) { animation-delay: 120ms; }
+    main:not([hidden]) .panel:nth-child(n+5) { animation-delay: 160ms; }
+
+    /* A slow light sweeps along the top bar / 頂部列下緣有緩慢流動的光 */
+    @keyframes sweep { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
+    header.topbar { position: relative; overflow: hidden; }
+    header.topbar::after {
+      content: "";
+      position: absolute;
+      left: 0; right: 0; bottom: 0;
+      height: 2px;
+      background: linear-gradient(90deg, transparent, var(--accent), transparent);
+      opacity: 0.7;
+      animation: sweep 6s linear infinite;
+      pointer-events: none;
+    }
+    .brand svg { transition: transform 320ms var(--ease); }
+    .brand:hover svg { transform: rotate(-12deg) scale(1.15); }
+
+    /* Nav: the active tab gets an underline that grows from the centre / 目前分頁底線由中央展開 */
+    nav button { position: relative; transition: background 160ms var(--ease), color 160ms var(--ease), border-color 160ms var(--ease); }
+    nav button::after {
+      content: "";
+      position: absolute;
+      left: 8px; right: 8px; bottom: 1px;
+      height: 2px;
+      border-radius: 2px;
+      background: var(--accent);
+      transform: scaleX(0);
+      transition: transform 240ms var(--ease);
+    }
+    nav button.on::after { transform: scaleX(1); }
+
+    /* Buttons and cards respond to the pointer / 按鈕與卡片的互動回饋 */
+    button { transition: transform 140ms var(--ease), background 160ms var(--ease), border-color 160ms var(--ease), opacity 160ms var(--ease); }
+    button:not(:disabled):active { transform: scale(0.97); }
+    .panel { transition: transform 200ms var(--ease), border-color 200ms var(--ease), box-shadow 200ms var(--ease); }
+    .panel:hover { transform: translateY(-2px); border-color: var(--accent); box-shadow: var(--shadow-lg); }
+    tr.pick { transition: background 140ms var(--ease); }
+
+    /* Critical alerts breathe a few times to draw the eye / 嚴重告警短暫呼吸提示 */
+    @keyframes ring { 0% { box-shadow: 0 0 0 0 var(--err-soft); } 70% { box-shadow: 0 0 0 7px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
+    .sev.critical { animation: ring 1.8s var(--ease) 4; }
+
+    /* Modals and toasts / 彈窗與提示 */
+    @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+    @keyframes pop { from { opacity: 0; transform: translateY(10px) scale(0.97); } to { opacity: 1; transform: none; } }
+    @keyframes slide-in { from { opacity: 0; transform: translateX(24px); } to { opacity: 1; transform: none; } }
+    .modal-bg { animation: fade 180ms var(--ease) both; }
+    .modal { animation: pop 240ms var(--ease) both; }
+    .toast { animation: slide-in 260ms var(--ease) both; }
+
+    /* Count-up stats settle in / 統計數字跳動後定位 */
+    .stat.counting { animation: fade 200ms var(--ease) both; }
+  }
