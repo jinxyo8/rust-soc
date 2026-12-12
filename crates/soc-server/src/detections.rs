@@ -304,13 +304,13 @@ when = { User = "scanner" }
             .iter()
             .find(|r| r.origin.ends_with("/linux_daemon_shell_commands.yml"))
             .unwrap();
-        assert!(ci.sql.contains("AND NOT ("), "{}", ci.sql);
+        assert!(ci.sql.contains("= 'jenkins')), FALSE)"), "{}", ci.sql);
         assert!(ci.description.as_deref().unwrap().contains("CI agents"));
         let scan = rules
             .iter()
             .find(|r| r.origin.ends_with("/linux_network_scanner.yml"))
             .unwrap();
-        assert!(!scan.sql.contains("AND NOT ("));
+        assert!(!scan.sql.contains("'scanner'"), "{}", scan.sql);
         assert_eq!(failed.len(), 1, "{failed:?}");
         assert!(failed[0].0.starts_with("exception 2"));
         assert!(failed[0].1.contains("expired"));
