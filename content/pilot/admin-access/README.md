@@ -65,9 +65,12 @@ See `REPORT.md` for the numbers. In short:
    is critical for every login followed by an admin action, so benign
    admins escalate (office NAT, mobile network). Grouping alerts per subject
    into cases, and escalating on combined signals, is the next step.
-5. **The WAF block rule never fires.** `pilot_waf_block_login` asks for the
-   native AWS WAF action `BLOCK`, but the parser stores only the normalized
-   `Denied` in the `action` column, which the Sigma mapping reads.
+5. **The WAF block rule fires (fixed).** `pilot_waf_block_login` asks for the
+   native AWS WAF action `BLOCK`. The Sigma mapping used to read the
+   normalized `Denied` in the `action` column, so the rule never fired; it
+   now reads `action` from the WAF record (`native: [action]` in
+   `content/sigma/mappings.yml`), and the blocked scanner is a true positive.
+   CAPTCHA and CHALLENGE, also `Denied`, do not match `BLOCK`.
 6. **Single-event signals mislead.** A Cloud Armor deny on `/login` looks
    like an attack in the false-block scenario; the useful signal (denials up,
    login completions down) needs a cross-source rate comparison.
@@ -129,8 +132,10 @@ rust-soc，记录目前检测到与漏掉的部分。没有使用任何真实日
    单一来源撞库与多来源喷洒，但也会把办公室 NAT 误判；会话重放能被抓到，只是因为
    受害者曾从同一个 NAT 地址登录（结果对、理由错）。要加上「之后出现新会话与敏感操作」
    的条件，就需要关联分析。
-4. **WAF 拦截规则从未触发**：规则依 AWS WAF 原生动作 `BLOCK` 比对，但解析器只在
-   `action` 栏位存正规化后的 `Denied`。这就是简报中「保留 AWS WAF 原生动作」的 P1 项目。
+4. **WAF 拦截规则现在会触发（已修正）**：规则依 AWS WAF 原生动作 `BLOCK` 比对。Sigma
+   对应过去读取 `action` 栏位中正规化后的 `Denied`，因此从未触发；现在改从 WAF 原始记录
+   读取 `action`（`content/sigma/mappings.yml` 中的 `native: [action]`），被拦截的扫描器
+   成为真阳性。同样是 `Denied` 的 CAPTCHA 与 CHALLENGE 不会符合 `BLOCK`。
 5. **单一事件讯号会误导**：在误挡情境中，Cloud Armor 对 `/login` 的拒绝看起来像攻击；
    真正有用的讯号（拒绝上升、登录完成下降）需要跨来源的比率比较。
 6. **rust-soc 不会回报缺漏或抽样的遥测**：标准答案有标出，时间轴检视应该显示出来。

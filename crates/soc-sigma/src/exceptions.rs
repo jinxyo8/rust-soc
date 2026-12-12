@@ -8,7 +8,10 @@
 //! files stay as shipped, so updates keep applying, and every exception
 //! carries its reason and is shown on the rules it changes.
 //!
-//! For a single-event rule the selection is added as `AND NOT (...)`. For a
+//! For a single-event rule the selection is added as
+//! `AND NOT COALESCE((...), FALSE)`: an event the selection cannot be decided
+//! on (a field it names is missing or null) is kept, as with Sigma's own
+//! `not`, and only events the selection matches are left out. For a
 //! correlation rule it is added to each base rule *inside that correlation
 //! only*: the events are not counted for it, but other rules built on the
 //! same base still see them. Fields are read through each rule's own log
@@ -97,7 +100,9 @@ fn excluded(e: &Exception, rule: &SigmaRule, mappings: &Mappings) -> Result<Stri
 fn with_exclusions(t: &Translated, sql: &[String]) -> Translated {
     let mut out = t.clone();
     for s in sql {
-        out.condition = format!("{} AND NOT ({s})", out.condition);
+        // A plain `NOT (...)` is NULL when a field the selection reads is
+        // missing, and the row would be dropped with the excluded ones.
+        out.condition = format!("{} AND NOT COALESCE(({s}), FALSE)", out.condition);
     }
     out
 }
@@ -158,8 +163,8 @@ pub fn live(exceptions: &[Exception], today: NaiveDate, policy: &Policy) -> Vec<
 }
 
 /// Applies `exceptions` to rules loaded with [`crate::load_all`]. An
-/// exception on a single rule adds `AND NOT (...)` to it, wherever it is
-/// used, correlations included. An exception on a correlation rule leaves
+/// exception on a single rule adds `AND NOT COALESCE((...), FALSE)` to it,
+/// wherever it is used, correlations included. An exception on a correlation rule leaves
 /// the events out of that correlation only.
 pub fn apply(
     loaded: &mut crate::Loaded,
