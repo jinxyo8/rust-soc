@@ -298,8 +298,10 @@ impl Wal {
         g.active_len += buf.len() as u64;
         g.next_seq += payloads.len() as u64;
         let last = g.next_seq - 1;
-        drop(g);
+        // Published under the lock: a writer that took the lock later has a
+        // later position, and must not be overwritten by this one.
         self.durable.store(last, Ordering::Release);
+        drop(g);
         self.notify.notify_waiters();
         Ok((first, last))
     }
@@ -517,6 +519,67 @@ mod tests {
 
     fn rec(i: u64) -> Vec<u8> {
         format!("event-{i}").into_bytes()
+    }
+
+    /// Many writers at once: the durable position only moves forward, and a
+    /// reader never sees a gap below it. Before the position was published
+    /// under the writer lock, a writer could publish an older position over
+    /// a newer one.
+    #[test]
+    fn concurrent_appends_publish_in_order() {
+        use std::sync::atomic::AtomicBool;
+        let dir = tempfile::tempdir().unwrap();
+        let wal = Wal::open(dir.path(), opts(1 << 16)).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let watcher = {
+            let (wal, done) = (wal.clone(), done.clone());
+            std::thread::spawn(move || {
+                let mut seen = 0;
+                let mut backwards = 0;
+                while !done.load(Ordering::Acquire) {
+                    let now = wal.last_seq();
+                    if now < seen {
+                        backwards += 1;
+                    }
+                    seen = seen.max(now);
+                }
+                backwards
+            })
+        };
+        let reader = {
+            let (wal, done) = (wal.clone(), done.clone());
+            std::thread::spawn(move || {
+                let mut r = wal.reader();
+                let mut next = 1;
+                loop {
+                    let finished = done.load(Ordering::Acquire);
+                    for (seq, _) in r.next_batch(1000).unwrap() {
+                        assert_eq!(seq, next, "records are read in order, with no gap");
+                        next += 1;
+                    }
+                    if finished && next > wal.last_seq() {
+                        return next - 1;
+                    }
+                }
+            })
+        };
+        let writers: Vec<_> = (0..8)
+            .map(|w| {
+                let wal = wal.clone();
+                std::thread::spawn(move || {
+                    for i in 0..2000 {
+                        wal.append(&[rec(w * 10_000 + i)]).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        done.store(true, Ordering::Release);
+        assert_eq!(watcher.join().unwrap(), 0, "the durable position went back");
+        assert_eq!(reader.join().unwrap(), 16_000);
+        assert_eq!(wal.last_seq(), 16_000);
     }
 
     #[test]

@@ -167,6 +167,14 @@ pub fn group_audit(lines: &[String], host: Option<&str>) -> Vec<String> {
     out
 }
 
+/// An agent id the server takes in [`ORIGIN_HEADER`].
+fn is_origin_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+}
+
 /// A host name that can go into `node=`: letters, digits, `-`, `.`, `_`.
 fn is_host_name(s: &str) -> bool {
     !s.is_empty()
@@ -315,6 +323,26 @@ fn created(m: &std::fs::Metadata) -> Option<(u64, u32)> {
 struct State {
     #[serde(default)]
     files: Vec<Position>,
+    /// This agent's id in [`ORIGIN_HEADER`]. Made on the first start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent_id: Option<String>,
+}
+
+/// The request header that says where each line came from:
+/// `v1 <agent id> <dev>:<inode>@<offset>+<records> ...`, one entry per file
+/// in the batch, in body order. A file's records start at that byte offset.
+/// When a batch is sent again (the answer was lost), it starts at the same
+/// offsets, so the server gives its events the same ids and stores them
+/// once.
+pub const ORIGIN_HEADER: &str = "x-soc-origin";
+
+/// A new agent id: unique enough to tell this agent's files from another
+/// host's with the same device and inode numbers.
+fn new_agent_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("{:016x}{:08x}", nanos as u64, std::process::id())
 }
 
 /// A file being followed.
@@ -363,6 +391,8 @@ impl Tracked {
 #[derive(Debug, Default)]
 struct Batch {
     lines: Vec<String>,
+    /// (file, offset its lines start at, how many lines), in line order.
+    segments: Vec<(FileId, u64, usize)>,
     bytes: usize,
     /// (file, offset, skipping there): committed when the batch is stored.
     upto: Vec<(FileId, u64, bool)>,
@@ -391,6 +421,8 @@ pub struct Agent {
     paused: HashMap<usize, (std::time::Instant, Duration)>,
     /// Put on audit records without `node=`.
     audit_host: Option<String>,
+    /// See [`ORIGIN_HEADER`].
+    agent_id: String,
     pub stats: Stats,
 }
 
@@ -424,9 +456,11 @@ impl Agent {
             .timeout(Duration::from_secs(cfg.timeout_secs.max(1)))
             .user_agent(concat!("soc-agent/", env!("CARGO_PKG_VERSION")))
             .build()?;
+        let mut agent_id = None;
         let (saved, first_start) = match std::fs::read(&cfg.state_file) {
             Ok(b) => {
                 let s: State = serde_json::from_slice(&b)?;
+                agent_id = s.agent_id.clone();
                 // A file that was followed but is not found again counts as
                 // let go from now on.
                 let now = now_secs();
@@ -447,6 +481,9 @@ impl Agent {
         let audit_host = cfg.audit_host()?;
         Ok(Self {
             audit_host,
+            agent_id: agent_id
+                .filter(|a| is_origin_token(a))
+                .unwrap_or_else(new_agent_id),
             cfg,
             http,
             tokens,
@@ -481,7 +518,19 @@ impl Agent {
     }
 
     async fn send(&self, input: usize, body: &str) -> Result<(), SendError> {
+        self.send_from(input, body, None).await
+    }
+
+    async fn send_from(
+        &self,
+        input: usize,
+        body: &str,
+        origin: Option<&str>,
+    ) -> Result<(), SendError> {
         let mut req = self.http.post(self.url(input)).body(body.to_string());
+        if let Some(o) = origin {
+            req = req.header(ORIGIN_HEADER, o);
+        }
         if let Some(t) = &self.tokens[input] {
             req = req.bearer_auth(t);
         }
@@ -651,6 +700,7 @@ impl Agent {
             };
             buf.truncate(n);
             let mut consumed = 0usize;
+            let (start, first_line) = (t.read, b.lines.len());
             if t.skipping {
                 // The rest of a line that was cut: drop it up to its newline.
                 match buf.iter().position(|c| *c == b'\n') {
@@ -710,6 +760,9 @@ impl Agent {
                 t.mark.extend_from_slice(&buf[consumed - keep..consumed]);
                 t.read += consumed as u64;
                 b.upto.push((id, t.read, t.skipping));
+                if b.lines.len() > first_line {
+                    b.segments.push((id, start, b.lines.len() - first_line));
+                }
             }
         }
         batches.retain(|_, b| !b.upto.is_empty());
@@ -736,10 +789,24 @@ impl Agent {
                 }
                 continue;
             }
-            let mut body = match self.cfg.inputs[input].format {
-                Format::Lines => batch.lines.join("\n"),
-                Format::Auditd => group_audit(&batch.lines, self.audit_host.as_deref()).join("\n"),
-            };
+            // Each file's lines on their own, so an audit event never joins
+            // lines of two files and each record has one origin.
+            let mut records: Vec<String> = Vec::with_capacity(batch.lines.len());
+            let mut origin = format!("v1 {}", self.agent_id);
+            let mut at = 0;
+            for ((dev, ino), start, n) in &batch.segments {
+                let lines = &batch.lines[at..at + n];
+                at += n;
+                let before = records.len();
+                match self.cfg.inputs[input].format {
+                    Format::Lines => records.extend(lines.iter().cloned()),
+                    Format::Auditd => {
+                        records.extend(group_audit(lines, self.audit_host.as_deref()))
+                    }
+                }
+                origin.push_str(&format!(" {dev}:{ino}@{start}+{}", records.len() - before));
+            }
+            let mut body = records.join("\n");
             body.push('\n');
             let result = if down {
                 Err(SendError {
@@ -747,7 +814,7 @@ impl Agent {
                     message: "the server is not reachable".into(),
                 })
             } else {
-                self.send(input, &body).await
+                self.send_from(input, &body, Some(&origin)).await
             };
             match result {
                 Ok(()) => {
@@ -856,7 +923,10 @@ impl Agent {
             .chain(self.saved.values().cloned())
             .collect();
         files.sort_by_key(|p| (p.dev, p.ino));
-        let state = State { files };
+        let state = State {
+            files,
+            agent_id: Some(self.agent_id.clone()),
+        };
         let path = &self.cfg.state_file;
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;

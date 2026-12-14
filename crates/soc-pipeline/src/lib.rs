@@ -4,13 +4,17 @@
 //! [`Transform`]s, converts them into one Arrow batch and writes it to the
 //! [`Store`]. Only after the store confirms does it commit the WAL, so a
 //! crash replays the uncommitted records instead of losing them. A failed
-//! store write is retried with backoff and never skipped.
+//! store write is retried with backoff and never skipped. A write that may
+//! repeat one already done (a retry, a replay) first asks the store which
+//! ids it holds, so each event is stored once.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
-use soc_schema::{Event, decode_event, to_record_batch};
+use std::collections::{HashSet, VecDeque};
+
+use soc_schema::{Event, decode_event, is_stable_uid, to_record_batch};
 use soc_store::Store;
 use soc_wal::{Wal, WalReader};
 use tokio_util::sync::CancellationToken;
@@ -47,6 +51,9 @@ pub struct PipelineMetrics {
     pub events_written: AtomicU64,
     pub batches_written: AtomicU64,
     pub decode_errors: AtomicU64,
+    /// Events left out because the store already held them (a retried or
+    /// replayed batch, a forwarder's resend).
+    pub duplicates_dropped: AtomicU64,
     pub store_errors: AtomicU64,
     /// The last write failed and is being retried.
     pub store_failing: std::sync::atomic::AtomicBool,
@@ -78,6 +85,7 @@ pub struct Pipeline {
     opts: PipelineOptions,
     transforms: Vec<Box<dyn Transform>>,
     metrics: Arc<PipelineMetrics>,
+    recent: std::sync::Mutex<RecentUids>,
 }
 
 impl Pipeline {
@@ -88,6 +96,7 @@ impl Pipeline {
             opts,
             transforms: Vec::new(),
             metrics: Arc::default(),
+            recent: Default::default(),
         }
     }
 
@@ -109,7 +118,15 @@ impl Pipeline {
     /// and replays on the next start.
     pub async fn run(self, shutdown: CancellationToken) {
         let mut reader = self.wal.reader();
-        tracing::info!(from = reader.position(), "pipeline started");
+        let run = RunInfo {
+            replay_until: self.wal.last_seq(),
+            cold_until: std::time::Instant::now() + COLD_START,
+        };
+        tracing::info!(
+            from = reader.position(),
+            replay_until = run.replay_until,
+            "pipeline started"
+        );
         'run: loop {
             // Everything durable at `sampled` has a sequence number up to
             // `target`. Once the reader is past it and the batch is stored,
@@ -117,7 +134,7 @@ impl Pipeline {
             let sampled = chrono::Utc::now();
             let target = self.wal.last_seq();
             let records = self.collect(&mut reader, &shutdown).await;
-            if !records.is_empty() && self.flush(records, &shutdown).await == Flush::Stopped {
+            if !records.is_empty() && self.flush(records, &shutdown, &run).await == Flush::Stopped {
                 break;
             }
             if reader.position() > target {
@@ -129,7 +146,8 @@ impl Pipeline {
                 // Drain what is already durable, then stop.
                 loop {
                     let rest = reader.next_batch(self.opts.batch_size).unwrap_or_default();
-                    if rest.is_empty() || self.flush(rest, &shutdown).await == Flush::Stopped {
+                    if rest.is_empty() || self.flush(rest, &shutdown, &run).await == Flush::Stopped
+                    {
                         break 'run;
                     }
                 }
@@ -169,45 +187,87 @@ impl Pipeline {
     /// Stores one batch and commits it. Retries with backoff until the store
     /// confirms, so it returns [`Flush::Stopped`] only on shutdown; the
     /// caller must then not read or commit anything after this batch.
-    async fn flush(&self, records: Vec<(u64, Vec<u8>)>, shutdown: &CancellationToken) -> Flush {
+    ///
+    /// Each event is stored once. Before a write that may repeat one already
+    /// done (a retry after a failed write, which may have stored part of the
+    /// batch; records replayed after a restart, which may have been stored
+    /// before it), the pipeline asks the store which ids it already holds
+    /// and leaves those out. Events a forwarder sent again (same
+    /// [`stable_uid`](soc_schema::stable_uid)) are left out when they were
+    /// stored in the last hour, or, in the first minutes after a start, when
+    /// the store already holds them.
+    async fn flush(
+        &self,
+        records: Vec<(u64, Vec<u8>)>,
+        shutdown: &CancellationToken,
+        run: &RunInfo,
+    ) -> Flush {
         let last_seq = records.last().map(|(s, _)| *s).unwrap_or(0);
         let mut events = Vec::with_capacity(records.len());
-        for (seq, payload) in &records {
-            match decode_event(payload) {
-                Ok(mut e) => {
-                    for t in &self.transforms {
-                        t.apply(&mut e);
+        // Ids to look up in the store before the first write.
+        let mut check: HashSet<String> = HashSet::new();
+        let cold = std::time::Instant::now() < run.cold_until;
+        {
+            let recent = self.recent.lock().expect("recent ids lock");
+            let mut seen: HashSet<String> = HashSet::new();
+            for (seq, payload) in &records {
+                match decode_event(payload) {
+                    Ok(mut e) => {
+                        for t in &self.transforms {
+                            t.apply(&mut e);
+                        }
+                        let stable = is_stable_uid(&e.uid);
+                        if (stable && recent.contains(&e.uid)) || !seen.insert(e.uid.clone()) {
+                            self.metrics
+                                .duplicates_dropped
+                                .fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        if *seq <= run.replay_until || (stable && cold) {
+                            check.insert(e.uid.clone());
+                        }
+                        events.push(e);
                     }
-                    events.push(e);
-                }
-                Err(err) => {
-                    // Sources only write valid events, so this means disk
-                    // corruption the CRC missed or a schema change. Skip it.
-                    self.metrics.decode_errors.fetch_add(1, Ordering::Relaxed);
-                    tracing::error!(seq, error = %err, "undecodable WAL record skipped");
+                    Err(err) => {
+                        // Sources only write valid events, so this means disk
+                        // corruption the CRC missed or a schema change. Skip it.
+                        self.metrics.decode_errors.fetch_add(1, Ordering::Relaxed);
+                        tracing::error!(seq, error = %err, "undecodable WAL record skipped");
+                    }
                 }
             }
         }
         if !events.is_empty() {
             let mut backoff = Duration::from_millis(200);
             // Built once and reused across write retries (cloning shares the
-            // column buffers).
+            // column buffers); built again when stored events are left out.
             let mut built: Option<soc_store::RecordBatch> = None;
             loop {
-                // A batch that cannot be built is held and retried like a
-                // failed write, never skipped: it stays in the WAL.
-                let batch = match &built {
-                    Some(b) => Ok(b.clone()),
-                    None => {
-                        to_record_batch(&events).map_err(|e| format!("could not build batch: {e}"))
+                let result = match self.leave_out_stored(&mut events, &check).await {
+                    Err(e) => Err(format!("could not check for stored events: {e}")),
+                    Ok(dropped) => {
+                        if dropped > 0 {
+                            built = None;
+                        }
+                        check.clear();
+                        if events.is_empty() {
+                            break;
+                        }
+                        // A batch that cannot be built is held and retried like
+                        // a failed write, never skipped: it stays in the WAL.
+                        let batch = match &built {
+                            Some(b) => Ok(b.clone()),
+                            None => to_record_batch(&events)
+                                .map_err(|e| format!("could not build batch: {e}")),
+                        };
+                        match batch {
+                            Ok(b) => {
+                                built = Some(b.clone());
+                                self.store.write(b).await.map_err(|e| e.to_string())
+                            }
+                            Err(e) => Err(e),
+                        }
                     }
-                };
-                let result = match batch {
-                    Ok(b) => {
-                        built = Some(b.clone());
-                        self.store.write(b).await.map_err(|e| e.to_string())
-                    }
-                    Err(e) => Err(e),
                 };
                 match result {
                     Ok(()) => {
@@ -215,6 +275,10 @@ impl Pipeline {
                         break;
                     }
                     Err(e) => {
+                        // The write may have stored part of the batch (a
+                        // backend that writes in chunks, a cut-off answer):
+                        // check every event before writing again.
+                        check = events.iter().map(|e| e.uid.clone()).collect();
                         self.metrics.store_errors.fetch_add(1, Ordering::Relaxed);
                         self.metrics.store_failing.store(true, Ordering::Relaxed);
                         if let Ok(mut last) = self.metrics.last_store_error.lock() {
@@ -237,16 +301,108 @@ impl Pipeline {
                     }
                 }
             }
-            self.metrics
-                .events_written
-                .fetch_add(events.len() as u64, Ordering::Relaxed);
-            self.metrics.batches_written.fetch_add(1, Ordering::Relaxed);
+            if !events.is_empty() {
+                self.metrics
+                    .events_written
+                    .fetch_add(events.len() as u64, Ordering::Relaxed);
+                self.metrics.batches_written.fetch_add(1, Ordering::Relaxed);
+                let mut recent = self.recent.lock().expect("recent ids lock");
+                for e in &events {
+                    if is_stable_uid(&e.uid) {
+                        recent.insert(e.uid.clone());
+                    }
+                }
+            }
         }
         if let Err(e) = self.wal.commit(last_seq) {
             // The data is stored, so a later commit covers these records.
             tracing::error!(error = %e, "WAL commit failed; records will replay");
         }
         Flush::Committed
+    }
+
+    /// Removes from `events` those in `check` that the store already holds;
+    /// returns how many.
+    async fn leave_out_stored(
+        &self,
+        events: &mut Vec<Event>,
+        check: &HashSet<String>,
+    ) -> soc_store::Result<usize> {
+        if check.is_empty() {
+            return Ok(0);
+        }
+        let (mut from, mut to) = (None, None);
+        let mut uids = Vec::with_capacity(check.len());
+        for e in events.iter().filter(|e| check.contains(&e.uid)) {
+            from = Some(from.map_or(e.time, |f: chrono::DateTime<chrono::Utc>| f.min(e.time)));
+            to = Some(to.map_or(e.time, |t: chrono::DateTime<chrono::Utc>| t.max(e.time)));
+            uids.push(e.uid.clone());
+        }
+        let (Some(from), Some(to)) = (from, to) else {
+            return Ok(0);
+        };
+        // A forwarder's resend is parsed again; a record without its own
+        // time gets the time it arrived, so its copy can differ by minutes.
+        let margin = chrono::Duration::hours(1);
+        let stored = self
+            .store
+            .stored_uids(&uids, from - margin, to + margin)
+            .await?;
+        if stored.is_empty() {
+            return Ok(0);
+        }
+        let before = events.len();
+        events.retain(|e| !stored.contains(&e.uid));
+        let dropped = before - events.len();
+        self.metrics
+            .duplicates_dropped
+            .fetch_add(dropped as u64, Ordering::Relaxed);
+        tracing::info!(dropped, "left out events the store already holds");
+        Ok(dropped)
+    }
+}
+
+/// What a run of the pipeline knows from its start.
+struct RunInfo {
+    /// Records up to here were in the WAL, not committed, when the run
+    /// started: the last run may have stored them before it stopped.
+    replay_until: u64,
+    /// Until then, forwarded events (stable ids) are also looked up in the
+    /// store: the ids stored before the start are not in memory.
+    cold_until: std::time::Instant,
+}
+
+/// How long forwarded events are looked up in the store after a start.
+const COLD_START: Duration = Duration::from_secs(600);
+
+/// The stable ids stored in the last hour (at most [`RECENT_MAX`]), so a
+/// forwarder's resend is stored once.
+#[derive(Default)]
+struct RecentUids {
+    set: HashSet<String>,
+    order: VecDeque<(std::time::Instant, String)>,
+}
+
+const RECENT_FOR: Duration = Duration::from_secs(3600);
+const RECENT_MAX: usize = 500_000;
+
+impl RecentUids {
+    fn contains(&self, uid: &str) -> bool {
+        self.set.contains(uid)
+    }
+
+    fn insert(&mut self, uid: String) {
+        let now = std::time::Instant::now();
+        while let Some((t, _)) = self.order.front() {
+            if self.order.len() < RECENT_MAX && now.duration_since(*t) < RECENT_FOR {
+                break;
+            }
+            let (_, old) = self.order.pop_front().expect("front");
+            self.set.remove(&old);
+        }
+        if self.set.insert(uid.clone()) {
+            self.order.push_back((now, uid));
+        }
     }
 }
 
@@ -582,6 +738,160 @@ mod tests {
             store.stored.lock().unwrap().as_slice(),
             ["1", "2", "3", "4", "5"]
         );
+    }
+
+    /// Each logical event once (trustworthy pilot item 5).
+    mod once {
+        use super::*;
+        use soc_store::local::LocalStore;
+
+        /// A local store whose first `cut` writes store the first half of
+        /// the batch and then fail, as a backend that writes in chunks does
+        /// when a later chunk fails.
+        struct CutStore {
+            inner: LocalStore,
+            cut: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl Store for CutStore {
+            fn name(&self) -> &'static str {
+                "cut"
+            }
+            async fn init(&self) -> soc_store::Result<()> {
+                self.inner.init().await
+            }
+            async fn write(&self, batch: soc_store::RecordBatch) -> soc_store::Result<()> {
+                if self.cut.load(Ordering::SeqCst) > 0 {
+                    self.cut.fetch_sub(1, Ordering::SeqCst);
+                    let half = batch.num_rows() / 2;
+                    self.inner.write(batch.slice(0, half)).await?;
+                    return Err(StoreError::Write("second chunk failed".into()));
+                }
+                self.inner.write(batch).await
+            }
+            async fn query(&self, sql: &str, max: usize) -> soc_store::Result<QueryResult> {
+                self.inner.query(sql, max).await
+            }
+            async fn health(&self) -> soc_store::Result<()> {
+                Ok(())
+            }
+        }
+
+        async fn store(dir: &std::path::Path, cut: usize) -> Arc<CutStore> {
+            let s = Arc::new(CutStore {
+                inner: LocalStore::new(dir.join("store")),
+                cut: AtomicUsize::new(cut),
+            });
+            s.init().await.unwrap();
+            s
+        }
+
+        /// (rows, distinct ids) in the store.
+        async fn counts(s: &CutStore) -> (i64, i64) {
+            let r = s
+                .query("SELECT count(*), count(DISTINCT uid) FROM events", 1)
+                .await
+                .unwrap();
+            (
+                r.rows[0][0].as_i64().unwrap(),
+                r.rows[0][1].as_i64().unwrap(),
+            )
+        }
+
+        fn quick() -> PipelineOptions {
+            PipelineOptions {
+                batch_size: 10,
+                flush_interval: Duration::from_millis(20),
+                max_backoff: Duration::from_millis(20),
+            }
+        }
+
+        async fn run_until(
+            wal: &Wal,
+            store: Arc<CutStore>,
+            committed: u64,
+        ) -> Arc<PipelineMetrics> {
+            let p = Pipeline::new(wal.clone(), store, quick());
+            let m = p.metrics();
+            let stop = CancellationToken::new();
+            let h = tokio::spawn(p.run(stop.clone()));
+            wait_until(|| wal.committed() >= committed).await;
+            stop.cancel();
+            h.await.unwrap();
+            m
+        }
+
+        /// The first half of a batch is stored, then the write fails; the
+        /// retry stores only the rest.
+        #[tokio::test]
+        async fn a_write_cut_off_midway_is_retried_without_storing_twice() {
+            let dir = tempfile::tempdir().unwrap();
+            let wal = open_wal(&dir.path().join("wal"));
+            wal.append(&events(10)).unwrap();
+            let s = store(dir.path(), 1).await;
+            let m = run_until(&wal, s.clone(), 10).await;
+            assert_eq!(counts(&s).await, (10, 10));
+            assert_eq!(m.duplicates_dropped.load(Ordering::Relaxed), 5);
+            assert_eq!(m.store_errors.load(Ordering::Relaxed), 1);
+        }
+
+        /// The server stopped after the store took a batch but before the
+        /// WAL committed it: on the next start the batch replays, and only
+        /// what the store does not hold is written.
+        #[tokio::test]
+        async fn records_stored_before_a_restart_are_not_stored_again() {
+            let dir = tempfile::tempdir().unwrap();
+            let s = store(dir.path(), 0).await;
+            {
+                let wal = open_wal(&dir.path().join("wal"));
+                let recs = events(10);
+                wal.append(&recs).unwrap();
+                let stored: Vec<Event> =
+                    recs[..6].iter().map(|r| decode_event(r).unwrap()).collect();
+                s.inner
+                    .write(to_record_batch(&stored).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(wal.committed(), 0);
+            }
+            let wal = open_wal(&dir.path().join("wal"));
+            let m = run_until(&wal, s.clone(), 10).await;
+            assert_eq!(counts(&s).await, (10, 10));
+            assert_eq!(m.duplicates_dropped.load(Ordering::Relaxed), 6);
+        }
+
+        /// A forwarder that did not hear the answer sends the same lines
+        /// again; they carry the same stable ids and are stored once, also
+        /// when the resend comes after a restart.
+        #[tokio::test]
+        async fn a_forwarders_resend_is_stored_once() {
+            let dir = tempfile::tempdir().unwrap();
+            let s = store(dir.path(), 0).await;
+            let sent = |lines: &[&str]| -> Vec<Vec<u8>> {
+                lines
+                    .iter()
+                    .map(|l| {
+                        let mut e = Event::new(Utc::now(), "agent", "syslog");
+                        e.uid = soc_schema::stable_uid(&["agent", "host-1", "7:42", "0", l]);
+                        e.message = Some(l.to_string());
+                        encode_event(&e)
+                    })
+                    .collect()
+            };
+            let wal = open_wal(&dir.path().join("wal"));
+            wal.append(&sent(&["a", "b", "c"])).unwrap();
+            // The resend, in the same run.
+            wal.append(&sent(&["a", "b", "c", "d"])).unwrap();
+            let m = run_until(&wal, s.clone(), 7).await;
+            assert_eq!(counts(&s).await, (4, 4));
+            assert_eq!(m.duplicates_dropped.load(Ordering::Relaxed), 3);
+            // The resend after a restart: the store is asked.
+            wal.append(&sent(&["c", "d", "e"])).unwrap();
+            let m = run_until(&wal, s.clone(), 10).await;
+            assert_eq!(counts(&s).await, (5, 5));
+            assert_eq!(m.duplicates_dropped.load(Ordering::Relaxed), 2);
+        }
     }
 
     #[tokio::test]
