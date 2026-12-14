@@ -5,6 +5,8 @@
 # `fields` maps Sigma field names to event columns. With `json: true` the
 # original record is JSON, so any other field is read from it by path
 # (for example userIdentity.type), using the vendor's own field names.
+# `native` lists fields read from the record even where an event column has
+# the same name, for a vendor value the column normalizes (AWS WAF action).
 # `delay` is how late these logs can arrive after they happen: minutes for
 # agents and syslog, up to an hour for logs read from buckets or APIs.
 # Correlation rules look this far back for events a late one completes
@@ -31,8 +33,15 @@ sources:
     source_types: [aws:waf]
     delay: 1h
     json: true
+    # Rules read WAF's own `action` from the record (ALLOW, BLOCK, COUNT,
+    # CAPTCHA, CHALLENGE). The event's action column holds the normalized
+    # Allowed/Denied, where CAPTCHA and CHALLENGE are Denied too, so
+    # `action: BLOCK` must not be read from it.
+    # 規則從原始記錄讀取 WAF 原生的 `action`（ALLOW、BLOCK、COUNT、CAPTCHA、
+    # CHALLENGE）。事件的 action 欄是正規化後的 Allowed/Denied，CAPTCHA 與
+    # CHALLENGE 也算 Denied，所以 `action: BLOCK` 不能讀這一欄。
+    native: [action]
     fields:
-      action: action
       httpRequest.clientIp: src_endpoint_ip
       httpRequest.uri: http_request_url
       httpRequest.httpMethod: http_request_method

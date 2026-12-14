@@ -783,6 +783,272 @@ mod content_pack {
         engine.run(&sql).await.unwrap().result.rows.len()
     }
 
+    /// A WAF rule reads WAF's own action (`BLOCK`), not the event's
+    /// normalized Allowed/Denied, so it matches the blocked request only,
+    /// and neither the allowed one nor a CAPTCHA (also Denied).
+    #[tokio::test]
+    async fn waf_rules_read_the_native_action() {
+        let parsers = ParserRegistry::with_builtins();
+        let now = chrono::Utc::now().timestamp_millis() - 60_000;
+        let mut events = Vec::new();
+        for (i, action) in ["ALLOW", "BLOCK", "CAPTCHA", "COUNT"].iter().enumerate() {
+            let line = serde_json::json!({
+                "timestamp": now + i as i64,
+                "action": action,
+                "httpRequest": {
+                    "clientIp": "198.51.100.7",
+                    "uri": "/login",
+                    "httpMethod": "POST",
+                    "requestId": format!("req-{action}"),
+                },
+            });
+            events.extend(
+                parsers
+                    .get("aws_waf")
+                    .unwrap()
+                    .parse("waf", &line.to_string())
+                    .unwrap(),
+            );
+        }
+        let normalized: Vec<_> = events.iter().map(|e| e.action.clone().unwrap()).collect();
+        assert_eq!(normalized, ["Allowed", "Denied", "Denied", "Allowed"]);
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(LocalStore::new(dir.path().join("store")));
+        store.init().await.unwrap();
+        store
+            .write(soc_schema::to_record_batch(&events).unwrap())
+            .await
+            .unwrap();
+        let engine = QueryEngine::new(store, QueryLimits::default());
+        let rule = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../content/pilot/admin-access/rules/pilot_waf_block_login.yml"
+        ))
+        .unwrap();
+        let all = load_all(
+            [("pilot_waf_block_login.yml".to_string(), rule)],
+            &Mappings::bundled(),
+        );
+        assert!(all.failed.is_empty(), "{:?}", all.failed);
+        let sql = format!(
+            "SELECT json_get_string(parse_json(raw_data), 'httpRequest.requestId') FROM events WHERE time > now() - INTERVAL '1 day' AND {} ORDER BY time",
+            all.rules[0].translated.condition
+        );
+        let rows = engine.run(&sql).await.unwrap().result.rows;
+        let ids: Vec<&str> = rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+        assert_eq!(ids, ["req-BLOCK"], "{sql}");
+    }
+
+    /// An exception leaves out only the events its selection matches. An
+    /// event that lacks a field the selection reads (missing, or null in
+    /// the log) is kept, for a single rule and inside a correlation, for a
+    /// field read from the log (`User`) and for a mapped column
+    /// (`ComputerName`): a plain `NOT (...)` would be NULL for it and drop
+    /// it with the excluded events.
+    #[tokio::test]
+    async fn exceptions_keep_events_that_lack_the_excepted_field() {
+        use crate::exceptions::{Exception, apply};
+        let now = chrono::Utc::now();
+        // (uid, host, raw User): Some(Some) a name, Some(None) an explicit
+        // null, None no User key at all.
+        type Case<'a> = (&'a str, Option<&'a str>, Option<Option<&'a str>>);
+        let cases: [Case; 6] = [
+            ("jenkins", Some("ci-01"), Some(Some("jenkins"))),
+            ("root", Some("app01"), Some(Some("root"))),
+            ("missing", Some("app01"), None),
+            ("null", Some("app01"), Some(None)),
+            ("nohost", None, Some(Some("root"))),
+            ("ci-host", Some("ci-01"), Some(Some("root"))),
+        ];
+        let events: Vec<soc_schema::Event> = cases
+            .iter()
+            .enumerate()
+            .map(|(i, (uid, host, user))| {
+                let mut e = soc_schema::Event::new(
+                    now - chrono::Duration::minutes(10) + chrono::Duration::seconds(i as i64),
+                    "audit",
+                    "linux:auditd",
+                );
+                e.uid = (*uid).into();
+                e.device_hostname = host.map(str::to_string);
+                let mut raw = serde_json::json!({
+                    "Image": "/usr/bin/curl",
+                    "CommandLine": format!("curl http://example.test/{uid}"),
+                });
+                if let Some(u) = user {
+                    raw["User"] = u.map_or(serde_json::Value::Null, |u| u.into());
+                }
+                e.raw_data = Some(raw.to_string());
+                e
+            })
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(LocalStore::new(dir.path().join("store")));
+        store.init().await.unwrap();
+        store
+            .write(soc_schema::to_record_batch(&events).unwrap())
+            .await
+            .unwrap();
+        let engine = QueryEngine::new(store, QueryLimits::default());
+
+        let base = r#"
+title: curl started
+id: 6f1d2c3e-0000-4000-8000-000000000001
+name: t_curl
+logsource:
+  product: linux
+  category: process_creation
+detection:
+  selection:
+    Image|endswith: /curl
+  condition: selection
+level: low
+"#;
+        let corr = r#"
+title: curl commands per host
+id: 6f1d2c3e-0000-4000-8000-000000000002
+name: t_curl_per_host
+correlation:
+  type: event_count
+  rules:
+    - t_curl
+  group-by:
+    - CommandLine
+  timespan: 1h
+  condition:
+    gte: 1
+level: medium
+"#;
+        let files = || {
+            [
+                ("t_curl.yml".to_string(), base.to_string()),
+                ("t_curl_per_host.yml".to_string(), corr.to_string()),
+            ]
+        };
+        let ex = |rules: &[&str], when: &str| Exception {
+            rules: rules.iter().map(|s| s.to_string()).collect(),
+            reason: "test".into(),
+            owner: None,
+            expires: None,
+            when: serde_yaml_ng::from_str(when).unwrap(),
+        };
+        let today = now.date_naive();
+        let kept = |all: crate::Loaded| {
+            let engine = &engine;
+            async move {
+                let r = &all.rules[0];
+                let sql = format!(
+                    "SELECT uid FROM events WHERE time > now() - INTERVAL '1 day' AND {} ORDER BY uid",
+                    r.translated.condition
+                );
+                let single: Vec<String> = engine
+                    .run(&sql)
+                    .await
+                    .unwrap()
+                    .result
+                    .rows
+                    .iter()
+                    .map(|row| row[0].as_str().unwrap().to_string())
+                    .collect();
+                let c = &all.correlations[0];
+                let lit = |t: chrono::DateTime<chrono::Utc>| {
+                    format!("'{}'", t.format("%Y-%m-%dT%H:%M:%S%.3fZ"))
+                };
+                let sql = c
+                    .translated
+                    .detection_sql()
+                    .replace("$window_start", &lit(now - chrono::Duration::hours(1)))
+                    .replace("$window_end", &lit(now + chrono::Duration::minutes(1)));
+                let out = engine.run(&sql).await.unwrap();
+                let mut groups: Vec<String> =
+                    correlation::evaluate(&c.translated.plan, &out.result.rows, None)
+                        .iter()
+                        .map(|m| {
+                            m.group[0]
+                                .as_deref()
+                                .unwrap()
+                                .rsplit('/')
+                                .next()
+                                .unwrap()
+                                .to_string()
+                        })
+                        .collect();
+                groups.sort();
+                (single, groups)
+            }
+        };
+        let all_six = ["ci-host", "jenkins", "missing", "nohost", "null", "root"];
+
+        // Without exceptions every event matches.
+        let plain = load_all(files(), &Mappings::bundled());
+        assert!(plain.failed.is_empty(), "{:?}", plain.failed);
+        let (single, groups) = kept(plain).await;
+        assert_eq!(single, all_six);
+        assert_eq!(groups, all_six);
+
+        // A field read from the log: only jenkins goes; the event without a
+        // User and the one whose User is null stay.
+        let want = ["ci-host", "missing", "nohost", "null", "root"];
+        let mut on_rule = load_all(files(), &Mappings::bundled());
+        let a = apply(
+            &mut on_rule,
+            &[ex(&["t_curl"], "User: jenkins")],
+            &Mappings::bundled(),
+            today,
+        );
+        assert!(a.problems.is_empty(), "{:?}", a.problems);
+        assert!(
+            on_rule.rules[0]
+                .translated
+                .condition
+                .contains("AND NOT COALESCE(("),
+            "{}",
+            on_rule.rules[0].translated.condition
+        );
+        let (single, groups) = kept(on_rule).await;
+        assert_eq!(single, want);
+        assert_eq!(groups, want);
+
+        // The same exception on the correlation only: the base rule keeps
+        // every event, the correlation counts all but jenkins.
+        let mut on_corr = load_all(files(), &Mappings::bundled());
+        let a = apply(
+            &mut on_corr,
+            &[ex(&["t_curl_per_host"], "User: jenkins")],
+            &Mappings::bundled(),
+            today,
+        );
+        assert!(a.problems.is_empty(), "{:?}", a.problems);
+        let (single, groups) = kept(on_corr).await;
+        assert_eq!(single, all_six);
+        assert_eq!(groups, want);
+
+        // A mapped column: the host-less event stays.
+        let mut by_host = load_all(files(), &Mappings::bundled());
+        apply(
+            &mut by_host,
+            &[ex(&["t_curl"], "ComputerName: ci-01")],
+            &Mappings::bundled(),
+            today,
+        );
+        let want = ["missing", "nohost", "null", "root"];
+        let (single, groups) = kept(by_host).await;
+        assert_eq!(single, want);
+        assert_eq!(groups, want);
+
+        // Two fields in one selection (AND): only jenkins on ci-01 goes;
+        // events where either field is missing stay.
+        let mut both = load_all(files(), &Mappings::bundled());
+        apply(
+            &mut both,
+            &[ex(&["t_curl"], "{User: jenkins, ComputerName: ci-01}")],
+            &Mappings::bundled(),
+            today,
+        );
+        let (single, _) = kept(both).await;
+        assert_eq!(single, ["ci-host", "missing", "nohost", "null", "root"]);
+    }
+
     #[tokio::test]
     async fn exceptions_leave_out_events_per_rule_and_per_correlation() {
         use crate::exceptions::{Exception, apply};

@@ -128,6 +128,12 @@ pub struct SourceMap {
     /// log types only.
     #[serde(default, rename = "where")]
     pub only: BTreeMap<String, String>,
+    /// Fields read from the original record even where an event column
+    /// has the same name: the vendor's value, not the normalized one (AWS
+    /// WAF `action` is `BLOCK`; the event's `action` column says `Denied`
+    /// for CAPTCHA and CHALLENGE too). JSON log types only.
+    #[serde(default)]
+    pub native: Vec<String>,
 }
 
 impl SourceMap {
@@ -294,12 +300,14 @@ enum Op {
 impl Ctx<'_> {
     /// SQL text expression for a Sigma field.
     fn field(&self, name: &str) -> Result<String> {
+        let native = self.map.json && self.map.native.iter().any(|n| n == name);
         let column = self
             .map
             .fields
             .get(name)
             .map(String::as_str)
-            .or_else(|| FIELDS.iter().find(|f| f.name == name).map(|f| f.name));
+            .or_else(|| FIELDS.iter().find(|f| f.name == name).map(|f| f.name))
+            .filter(|_| !native);
         if let Some(col) = column {
             let numeric = FIELDS
                 .iter()

@@ -25,7 +25,11 @@ when = { User = "jenkins", ComputerName = ["ci-01", "ci-02"] }
 
 - `when` is a Sigma selection, with modifiers (`"CommandLine|contains"`),
   translated through each rule's own log source like the rule itself, and
-  added as `AND NOT (...)`.
+  added as `AND NOT COALESCE((...), FALSE)`. An event the selection cannot
+  be decided on (a field it reads is missing or null) is kept, as with
+  Sigma's own `not`; only events the selection matches are left out.
+  (Until the trustworthy-pilot fix, a plain `AND NOT (...)` dropped such
+  events too.)
 - An exception on a **single rule** applies wherever the rule is used,
   correlations built on it included. On a **correlation**, it leaves the
   events out of that correlation only (its base rules are copied for it), so
@@ -79,7 +83,9 @@ policy (today `when` can hold one, but nothing demands it).
 **內容。** 在設定檔中加入 `[[detections.exceptions]]`（範例見上）：
 
 - `when` 是 Sigma 選擇式（可用修飾詞，如 `"CommandLine|contains"`），依每條規則自己的
-  日誌來源轉換，並以 `AND NOT (...)` 加入。
+  日誌來源轉換，並以 `AND NOT COALESCE((...), FALSE)` 加入。選擇式無法判定的事件
+  （它讀取的欄位缺少或為 null）會保留，與 Sigma 本身的 `not` 一致；只有符合選擇式的
+  事件會被排除。（在「可信試點」修正之前，單純的 `AND NOT (...)` 也會把這類事件一併丟掉。）
 - 加在**單一規則**上的例外，在該規則被使用的所有地方都生效（包含以它為基礎的關聯規則）；
   加在**關聯規則**上的例外只影響該關聯規則，其他使用同一基礎規則的規則不受影響。
 - 必須寫明**原因**，原因會附加到規則說明中，分析師與 AI 調查者都看得到排除了什麼、為什麼。

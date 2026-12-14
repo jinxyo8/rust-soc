@@ -97,6 +97,7 @@ fn pilot_mappings() -> Mappings {
         .into(),
         delay: None,
         only: Default::default(),
+        native: Vec::new(),
     });
     m.sources.push(SourceMap {
         product: Some("pilot".into()),
@@ -107,6 +108,7 @@ fn pilot_mappings() -> Mappings {
         fields: Default::default(),
         delay: None,
         only: Default::default(),
+        native: Vec::new(),
     });
     m
 }

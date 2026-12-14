@@ -31,7 +31,7 @@ Stored events found per stage, out of the events the ground truth lists. `missin
 |---|---|---|---|---|---|---|---|---|
 | atk-stuffing-mfa-fatigue | attack | yes | yes | yes | TP | yes (right) | 1 | pilot_accounts_per_source (high): 203.0.113.66; pilot_mfa_push_denied (medium); pilot_new_session_then_admin_action (critical): ops.intern@corp.example |
 | atk-distributed-spray | attack | yes | yes | yes | TP | yes (right) | 1 | pilot_new_session_then_admin_action (critical): finance.admin@corp.example; pilot_sources_per_account (high): finance.admin@corp.example |
-| atk-blocked-at-waf | attack | no | yes | no | FN | no (right) | 0 | - |
+| atk-blocked-at-waf | attack | no | yes | yes | TP | no (right) | 0 | pilot_waf_block_login (medium) |
 | atk-session-but-denied | attack | no | yes | no | FN | no (right) | 0 | - |
 | atk-session-replay | attack | yes | yes | yes | TP | yes (right) | 1 | pilot_new_session_then_admin_action (critical): carol@corp.example |
 | atk-gaps-in-telemetry | attack | yes | yes | yes | TP | yes (right) | 0 | pilot_new_session_then_admin_action (critical): helpdesk.lead@corp.example |
@@ -41,7 +41,7 @@ Stored events found per stage, out of the events the ground truth lists. `missin
 | ben-automation | benign | yes | no | no | TN | yes (right) | 12 | - |
 | ben-waf-false-block | benign | no | no | yes | FP | no (right) | 0 | pilot_cloud_armor_deny_login (medium) |
 
-Escalation: 4 TP, 2 FN, 3 FP, 2 TN. The pilot question was answered correctly for 11 of 11 scenarios.
+Escalation: 5 TP, 1 FN, 3 FP, 2 TN. The pilot question was answered correctly for 11 of 11 scenarios.
 
 ## Rules that fired / 觸發的規則
 
@@ -54,7 +54,7 @@ Escalation: 4 TP, 2 FN, 3 FP, 2 TN. The pilot question was answered correctly fo
 | pilot_login_success | informational | 29 | atk-stuffing-mfa-fatigue, atk-distributed-spray, atk-session-but-denied, atk-session-replay, atk-gaps-in-telemetry, ben-office-nat, ben-mobile-network, ben-sso-retries, ben-waf-false-block |
 | pilot_mfa_push_denied | medium | 3 | atk-stuffing-mfa-fatigue |
 | pilot_origin_admin_request | informational | 38 | atk-stuffing-mfa-fatigue, atk-distributed-spray, atk-session-but-denied, atk-session-replay, atk-gaps-in-telemetry, ben-office-nat, ben-mobile-network, ben-automation |
-| pilot_waf_block_login | medium | 0 | none |
+| pilot_waf_block_login | medium | 15 | atk-blocked-at-waf |
 | pilot_waf_request | informational | 211 | atk-stuffing-mfa-fatigue, atk-distributed-spray, atk-blocked-at-waf, atk-session-but-denied, atk-session-replay, atk-gaps-in-telemetry, ben-office-nat, ben-mobile-network, ben-sso-retries, ben-automation |
 | pilot_accounts_per_source (correlation) | high | 2 groups | atk-stuffing-mfa-fatigue, ben-office-nat |
 | pilot_admin_request_linked (correlation) | informational | 17 groups | atk-stuffing-mfa-fatigue, atk-distributed-spray, atk-session-replay, ben-office-nat, ben-mobile-network, ben-automation |
