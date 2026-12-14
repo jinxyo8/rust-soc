@@ -1275,6 +1275,45 @@ mod crash {
         assert_eq!(svc.get(&r.id).unwrap().state.fires, 1);
     }
 
+    /// A run wrote an alert, then failed before sending it (say a later
+    /// alert of the same run could not be written): the run is repeated,
+    /// finds the alert it wrote, and sends it to the channels still
+    /// waiting, without waiting for a restart.
+    #[tokio::test]
+    async fn a_written_alert_still_waiting_is_sent_when_the_run_is_repeated() {
+        let f = Files::new();
+        let svc = f.open();
+        let r = svc.create(input(WINDOWED)).await.unwrap();
+        *f.store.rows.lock().unwrap() = 2;
+        let state_before = std::fs::read(f.path("alert_state.json")).ok();
+        let at = t("2026-11-27T03:00:00Z");
+        svc.run_due(at).await;
+        drop(svc);
+        // Keep only the alert as first written ("delivering"), and the
+        // state from before the run, as a failed run leaves them.
+        let history = std::fs::read_to_string(f.path("alert_history.jsonl")).unwrap();
+        let first = history.lines().next().unwrap();
+        assert!(first.contains(DELIVERING), "{first}");
+        std::fs::write(f.path("alert_history.jsonl"), format!("{first}\n")).unwrap();
+        match &state_before {
+            Some(b) => std::fs::write(f.path("alert_state.json"), b).unwrap(),
+            None => std::fs::remove_file(f.path("alert_state.json")).unwrap(),
+        }
+        f.rec.got.lock().unwrap().clear();
+        let svc = f.open();
+        let o = svc.run_due(at).await;
+        let Outcome::Fired { deliveries, .. } = &o[0].1 else {
+            panic!("{o:?}")
+        };
+        assert_eq!(deliveries.len(), 1, "{deliveries:?}");
+        assert!(deliveries[0].ok, "{deliveries:?}");
+        assert_eq!(f.rec.got.lock().unwrap().len(), 1, "sent once");
+        let h = svc.history().recent(10, None).unwrap();
+        assert_eq!(h.len(), 1);
+        assert!(h[0].deliveries[0].ok, "{:?}", h[0].deliveries);
+        assert_eq!(svc.get(&r.id).unwrap().state.fires, 1);
+    }
+
     /// The alert history cannot be written: the run fails, its window is
     /// kept, and the next run (once the history can be written) raises the
     /// alert for that window. Before, the state was saved first and the

@@ -846,8 +846,17 @@ impl AlertService {
         let mut fired: Vec<(String, Vec<Delivery>)> = Vec::new();
         for alert in &alerts {
             if !new_alerts.iter().any(|a| a.id == alert.id) {
-                // Written by a run that stopped before saving its state.
-                fired.push((alert.id.clone(), Vec::new()));
+                // Written by a run that stopped, or failed, before saving
+                // its state: send it to the channels still waiting.
+                let deliveries = match self.history.find(&alert.id) {
+                    Ok(Some(e)) => self.finish_delivery(e).await.unwrap_or_default(),
+                    Ok(None) => Vec::new(),
+                    Err(e) => {
+                        tracing::error!(error = %e, alert = %alert.id, "reading a written alert");
+                        Vec::new()
+                    }
+                };
+                fired.push((alert.id.clone(), deliveries));
                 continue;
             }
             let deliveries = self.deliver_all(alert, &rule.channels).await;
@@ -910,30 +919,39 @@ impl AlertService {
             if e.alert.fired_at < since {
                 continue;
             }
-            let waiting: Vec<String> = e
-                .deliveries
-                .iter()
-                .filter(|d| !d.ok && d.error.as_deref() == Some(DELIVERING))
-                .map(|d| d.channel.clone())
-                .collect();
-            if waiting.is_empty() {
-                continue;
+            if self.finish_delivery(e).await.is_some() {
+                done += 1;
             }
-            let mut sent = self.deliver_all(&e.alert, &waiting).await;
-            let mut all: Vec<Delivery> = e
-                .deliveries
-                .into_iter()
-                .filter(|d| !waiting.contains(&d.channel))
-                .collect();
-            all.append(&mut sent);
-            all.sort_by(|a, b| a.channel.cmp(&b.channel));
-            if let Err(err) = self.history.update_deliveries(&e.alert.id, &all) {
-                tracing::error!(error = %err, "writing alert delivery results");
-            }
-            tracing::info!(alert = %e.alert.id, channels = ?waiting, "delivered an alert a stop had cut short");
-            done += 1;
         }
         done
+    }
+
+    /// Sends a written alert to the channels still marked "delivering" and
+    /// records the results. Returns all its deliveries, or `None` when no
+    /// channel was waiting.
+    async fn finish_delivery(&self, e: HistoryEntry) -> Option<Vec<Delivery>> {
+        let waiting: Vec<String> = e
+            .deliveries
+            .iter()
+            .filter(|d| !d.ok && d.error.as_deref() == Some(DELIVERING))
+            .map(|d| d.channel.clone())
+            .collect();
+        if waiting.is_empty() {
+            return None;
+        }
+        let mut sent = self.deliver_all(&e.alert, &waiting).await;
+        let mut all: Vec<Delivery> = e
+            .deliveries
+            .into_iter()
+            .filter(|d| !waiting.contains(&d.channel))
+            .collect();
+        all.append(&mut sent);
+        all.sort_by(|a, b| a.channel.cmp(&b.channel));
+        if let Err(err) = self.history.update_deliveries(&e.alert.id, &all) {
+            tracing::error!(error = %err, "writing alert delivery results");
+        }
+        tracing::info!(alert = %e.alert.id, channels = ?waiting, "delivered an alert a stop had cut short");
+        Some(all)
     }
 
     /// Delivers to all channels at once; one slow channel does not delay the others.
