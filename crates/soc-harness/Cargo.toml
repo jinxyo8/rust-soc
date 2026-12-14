@@ -16,11 +16,15 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 soc-cases.workspace = true
 soc-detect.workspace = true
 soc-ingest.workspace = true
 soc-query.workspace = true
 soc-schema.workspace = true
+# The replays load rules the way the server does. A dev-dependency only:
+# soc-server itself depends on this crate.
+soc-server.workspace = true
 soc-sigma.workspace = true
 soc-store.workspace = true
 serde_yaml_ng = "0.10"

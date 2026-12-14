@@ -133,10 +133,28 @@ counted: CyberStrike's three web-log alerts, which name no host, are now
 listed as alerts in the run that tie to no step, and each report has an
 Exposure table.
 
-**Known limits.** A replay runs a single-event rule once over the whole
-period, with no scheduler clock, so it has no latency, throttle or settle
-time (a replay on the real scheduler is the next step of the plan). Cases
-follow a replay clock. The live command has no events, so it cannot label:
+**Replays on the real scheduler (2026-12-14).** A replay no longer calls
+the correlation evaluator itself. It loads the rules the way the server
+does (`soc_server::detections::load`: building blocks left out,
+exceptions applied) and drives `soc_detect::AlertService::run_due` on a
+replay clock (`QueryEngine::with_clock` pins `now()` in every query to
+it). Each event counts as received when it happened; every rule runs each
+5 minutes with the 60 s settle delay, windows, burst suppression, the
+throttle and 20-row alert samples, and the scored alerts are what the
+alert history holds. Runs whose window received nothing, and rules whose
+query finds no event in the whole replay, are left out, which cannot
+change what is raised. Each report adds a "From match to message" table:
+per rule, the raw matches over the whole replay, the alerts stored, their
+rows, the notifications sent and the matches held back. The new baseline
+is lower, and is the true one: in the Discovery replay the burst
+suppression of #102 holds back the background-process burst's later
+matches and with them the only evidence of steps 9 to 13 (11 of 16
+detected, was 16), and the benign interval shows one long burst alerting
+twice. Both are the next fix's to remove.
+
+**Known limits.** Replays have no latency: alerts fire on the replay
+clock, and events are received when they happen. Cases follow a replay
+clock. The live command has no events, so it cannot label:
 it reports host-and-time-only alerts as ambiguous instead of detected, and
 its JSON card is nested under `operations`.
 
@@ -244,7 +262,18 @@ T1190、T1041，以及在另一台主機放置的 web shell），沒有漏掉，
 意義與計入的範圍：CyberStrike 沒有主機名稱的 3 個網站記錄告警，現在列為演練期間
 未對應任何步驟的告警，每份報告也多了「曝險」表。
 
-**已知限制。** 重播對單一事件規則整段期間只執行一次，沒有排程器的時鐘，因此
-沒有延遲、節流或等待時間（以真正的排程器重播是計畫的下一步）。案件依重播時鐘
-計算。實際執行的指令沒有事件，無法標註：它會把只有主機與時間相符的告警標為
+**以真正的排程器重播（2026-12-14）。** 重播不再自行呼叫關聯評估。它以伺服器
+的方式載入規則（`soc_server::detections::load`：不含建構用規則、套用例外），並在
+重播時鐘上驅動 `soc_detect::AlertService::run_due`（`QueryEngine::with_clock` 把
+每個查詢中的 `now()` 固定為該時間）。每個事件視為在發生時收到；每條規則每 5 分鐘
+執行一次，套用 60 秒等待延遲、視窗、突發抑制、節流與每則告警 20 列的樣本，評分的
+告警即告警歷史中的內容。視窗內沒有收到事件的執行，以及在整段重播中查不到任何事件的
+規則會略過，這不會改變產生的告警。每份報告新增「從比對到通知」表：每條規則在整段
+重播的原始比對數、存入的告警、其列數、送出的通知與被壓下的比對。新的基準較低，但是
+真實的：在 Discovery 重播中，#102 的突發抑制壓下了背景程序突發後續的比對，連帶
+步驟 9 到 13 唯一的證據（偵測 16 個中的 11 個，原為 16）；正常區間重播也顯示一段
+長時間突發告警了兩次。這兩點由下一個修正處理。
+
+**已知限制。** 重播沒有延遲：告警在重播時鐘上觸發，事件在發生時收到。案件依重播
+時鐘計算。實際執行的指令沒有事件，無法標註：它會把只有主機與時間相符的告警標為
 不明確，而不是已偵測，它的 JSON 評分表也改為放在 `operations` 之下。

@@ -17,30 +17,24 @@ use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
 use soc_cases::grouping::GroupOptions;
 use soc_cases::{CaseFilter, CaseService};
-use soc_detect::{AlertHistory, HistoryEntry};
+use soc_detect::{AlertHistory, AlertService, DetectOptions, HistoryEntry};
 use soc_harness::report::{Source, markdown};
 use soc_harness::{
     Campaign, CaseRecord, Context, Detection, Labels, Manifest, Options, ProcessEvent, Scorecard,
     score,
 };
 use soc_ingest::parsers::ParserRegistry;
-use soc_notify::{Alert, Severity};
-use soc_query::{QueryEngine, QueryLimits, QueryOutput};
+use soc_notify::{Alert, Channels, Notifier, RetryPolicy, Severity};
+use soc_query::{QueryEngine, QueryLimits};
 use soc_schema::Event;
-use soc_sigma::correlation::{evaluate, match_columns, match_row};
-use soc_sigma::{BUNDLED_RULES, Mappings, load_all};
+use soc_server::config::DetectionsConfig;
+use soc_server::detections;
+use soc_sigma::correlation::evaluate;
 use soc_store::Store;
 use soc_store::local::LocalStore;
 
-/// How often the scheduler runs a rule (`[detections] interval_secs`).
-const TICK_SECS: i64 = 300;
-
 /// How far behind now a scheduler run's window ends (`settle`).
 const SETTLE_SECS: i64 = 60;
-
-/// The columns a live Sigma detection returns (`soc-server` detections.rs).
-const COLUMNS: &str = "time, source_type, severity_id, device_hostname, actor_user_name, \
-                       src_endpoint_ip, api_operation, http_request_url, message, uid";
 
 pub fn severity(level: Option<&str>) -> Severity {
     match soc_sigma::severity(level) {
@@ -98,6 +92,8 @@ pub struct Output {
     pub detections: Vec<Detection>,
     pub events: Vec<Event>,
     pub lines: usize,
+    /// Per rule, from raw matches to notifications.
+    pub pipeline: Vec<RuleStats>,
 }
 
 /// The replay's campaign, read from its manifest.
@@ -112,19 +108,15 @@ pub fn campaign(dir: &str) -> Campaign {
         .unwrap()
 }
 
-fn lit(t: DateTime<Utc>) -> String {
-    format!("TIMESTAMP '{}'", t.format("%Y-%m-%d %H:%M:%S%.3f"))
-}
-
-/// Runs the queries side by side and returns their outputs in order. A
-/// replay is hundreds of small queries that do not depend on each other; the
-/// order of the outputs, not of the work, decides the order of the alerts.
+/// Runs the queries side by side and returns their outputs in order.
 ///
 /// At most one query per CPU runs at a time. Each query's timeout (the query
 /// guard's 30 s) starts when the query does, so on a slow machine a long
-/// replay takes longer but no query times out while it only waits for a CPU;
-/// started all at once, the last of 300 queries timed out on a CI runner.
-async fn query_all(engine: &QueryEngine, queries: Vec<(String, String)>) -> Vec<QueryOutput> {
+/// replay takes longer but no query times out while it only waits for a CPU.
+async fn query_all(
+    engine: &QueryEngine,
+    queries: Vec<(String, String)>,
+) -> Vec<soc_query::QueryOutput> {
     let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
     let slots = Arc::new(tokio::sync::Semaphore::new(cpus));
     let tasks: Vec<_> = queries
@@ -148,8 +140,57 @@ async fn query_all(engine: &QueryEngine, queries: Vec<(String, String)>) -> Vec<
     outs
 }
 
-/// Parses the logs, runs every bundled rule over the campaign's period and
-/// returns what they raised.
+/// The notification channel every replayed rule sends to; it records what
+/// it was sent.
+struct Recorder {
+    sent: std::sync::Mutex<Vec<Alert>>,
+}
+
+#[async_trait::async_trait]
+impl Notifier for Recorder {
+    fn name(&self) -> &str {
+        CHANNEL
+    }
+    fn kind(&self) -> &'static str {
+        "replay"
+    }
+    async fn send(&self, a: &Alert) -> Result<(), soc_notify::NotifyError> {
+        self.sent.lock().unwrap().push(a.clone());
+        Ok(())
+    }
+}
+
+const CHANNEL: &str = "replay";
+
+/// What one rule did in a replay, at each stage from a match to a message.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RuleStats {
+    pub name: String,
+    pub correlation: bool,
+    /// Matching events (single-event rule) or groups that met the
+    /// correlation, over the whole replay at once, with no scheduler.
+    pub raw: usize,
+    /// The raw query hit the row limit, so `raw` is a lower bound.
+    pub raw_truncated: bool,
+    /// Alerts the scheduler stored in the alert history.
+    pub alerts: usize,
+    /// Rows in those alerts: events, or correlation groups.
+    pub alert_rows: usize,
+    /// Alerts delivered to the notification channel.
+    pub notified: usize,
+    /// Matches the scheduler held back (throttle, or a burst that already
+    /// alerted).
+    pub suppressed: u64,
+}
+
+/// Parses the logs and replays them through rust-soc's own alert scheduler
+/// (`soc_detect::AlertService::run_due`), on a clock that the replay
+/// drives: the Sigma rules are loaded the way the server loads them
+/// (`soc_server::detections::load`, building blocks left out, exceptions
+/// applied), each event counts as received when it happened, and the
+/// scheduler runs every rule each `interval_secs` with its usual settle
+/// delay, windows, correlation burst suppression and throttle. The alerts
+/// are what the alert history holds afterwards.
 pub async fn run(r: &Replay<'_>) -> Output {
     let Replay {
         dir,
@@ -158,8 +199,10 @@ pub async fn run(r: &Replay<'_>) -> Output {
         ..
     } = *r;
     let campaign = campaign(dir);
-    let (from, to) = campaign.period.expect("a replay's manifest has a period");
-    let range = format!("time >= {} AND time < {}", lit(from), lit(to));
+    assert!(
+        campaign.period.is_some(),
+        "a replay's manifest has a period"
+    );
     let parsers = ParserRegistry::with_builtins();
     let mut events = Vec::new();
     let mut lines = 0;
@@ -187,121 +230,156 @@ pub async fn run(r: &Replay<'_>) -> Output {
         .write(soc_schema::to_record_batch(&events).unwrap())
         .await
         .unwrap();
-    let engine = QueryEngine::new(store, QueryLimits::default());
 
-    let files = BUNDLED_RULES
-        .iter()
-        .map(|(n, y)| (n.to_string(), y.to_string()));
-    let mut loaded = load_all(files, &Mappings::bundled());
-    assert!(loaded.failed.is_empty(), "{:?}", loaded.failed);
-    let applied = soc_sigma::exceptions::apply(
-        &mut loaded,
-        exceptions,
-        &Mappings::bundled(),
-        chrono::NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
-    );
-    assert!(applied.problems.is_empty(), "{:?}", applied.problems);
-    let settle = Duration::seconds(SETTLE_SECS);
-    let mut alerts: Vec<Alert> = Vec::new();
-    let mut raise = |mut a: Alert, fired: DateTime<Utc>| {
-        // One id per alert, as in a real history.
-        a.id = format!("{}#{}", a.rule_name, alerts.len() + 1);
-        a.fired_at = fired + settle;
-        alerts.push(a);
+    let first = events.iter().map(|e| e.received_time).min().unwrap();
+    let last = events.iter().map(|e| e.received_time).max().unwrap();
+    let clock = Arc::new(std::sync::Mutex::new(first));
+    let engine = {
+        let clock = clock.clone();
+        QueryEngine::new(store, QueryLimits::default())
+            .with_clock(Arc::new(move || *clock.lock().unwrap()))
     };
-    // Single-event rules, as the scheduler runs those that alert. The replay
-    // has no clock for them: each rule runs once over the whole period, and
-    // its alert is taken as fired when its last evidence happened.
-    let standalone = loaded.standalone();
-    let outs = query_all(
+
+    let cfg = DetectionsConfig {
+        exceptions: exceptions.to_vec(),
+        channels: vec![CHANNEL.into()],
+        ..Default::default()
+    };
+    let (rules, failed) = detections::load(&cfg).unwrap();
+    assert!(failed.is_empty(), "{failed:?}");
+    let step = Duration::seconds(cfg.interval_secs as i64);
+    let settle = Duration::seconds(SETTLE_SECS);
+
+    // Each rule over the whole replay at once, with no scheduler: what it
+    // matches before windows, suppression and sampling.
+    *clock.lock().unwrap() = last + step + settle;
+    let raw_outs = query_all(
         &engine,
-        standalone
+        rules
             .iter()
-            .map(|r| {
+            .map(|m| {
                 (
-                    r.origin.to_string(),
-                    format!(
-                        "SELECT {COLUMNS} FROM events WHERE {range} AND ({}) ORDER BY time",
-                        r.translated.condition
-                    ),
+                    m.origin.clone(),
+                    soc_detect::fill_window(&m.sql, first, last + Duration::milliseconds(1)),
                 )
             })
             .collect(),
     )
     .await;
-    for (r, out) in standalone.iter().zip(outs) {
-        if out.result.rows.is_empty() {
-            continue;
-        }
-        let columns = out.result.columns.iter().map(|c| c.name.clone()).collect();
-        let a = alert(
-            &r.rule.title,
-            r.rule.level.as_deref(),
-            columns,
-            out.result.rows,
-        );
-        let last = Detection::from_alert(&a)
-            .hits
-            .iter()
-            .map(|h| h.to)
-            .max()
-            .unwrap_or(from);
-        raise(a, last);
+
+    // The scheduler. A rule whose query finds no event in the whole replay
+    // finds none in any window of it, so it is left out: it could only
+    // return no rows on every run. The rest are spread over one scheduler
+    // per CPU, all on the same clock; a rule's runs depend only on its own
+    // state, so this changes how long the replay takes, not what it raises.
+    let live: Vec<_> = rules
+        .iter()
+        .zip(&raw_outs)
+        .filter(|(_, o)| !o.result.rows.is_empty())
+        .map(|(m, _)| m.clone())
+        .collect();
+    let recorder = Arc::new(Recorder {
+        sent: Default::default(),
+    });
+    let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let mut shards = Vec::new();
+    for i in 0..cpus.min(live.len()).max(1) {
+        let mut channels = Channels::default();
+        channels.insert(recorder.clone());
+        let opts = DetectOptions {
+            settle: settle.to_std().unwrap(),
+            retry: RetryPolicy {
+                attempts: 1,
+                first_backoff: std::time::Duration::ZERO,
+            },
+            ..Default::default()
+        };
+        let service = AlertService::in_memory(engine.clone(), channels, opts);
+        let mine: Vec<_> = live.iter().skip(i).step_by(cpus).cloned().collect();
+        let sync = service
+            .sync_managed(detections::ORIGIN_PREFIX, mine)
+            .await
+            .unwrap();
+        assert!(sync.failed.is_empty(), "{:?}", sync.failed);
+        shards.push(service);
     }
-    // Correlation rules, as the scheduler runs them: every 5 minutes over the
-    // events received since the last run, looking back one timespan, so a
-    // run that keeps going raises a new alert each time. Replayed events are
-    // taken as received when they happened.
-    let first = events.iter().map(|e| e.time).min().unwrap();
-    let last = events.iter().map(|e| e.time).max().unwrap();
-    let step = Duration::seconds(TICK_SECS);
+
+    // The scheduler's runs: every interval, the first one's window starting
+    // at the interval the first event falls in. A run whose window received
+    // nothing is left out: it cannot raise anything, the next run's window
+    // starts where the last real one ended, so the alerts are the same, and
+    // a replay with hours of quiet in it takes seconds, not minutes.
     let received: Vec<DateTime<Utc>> = events.iter().map(|e| e.received_time).collect();
-    // The runs, as (rule, when the run started, when it ended, its SQL).
-    let mut runs = Vec::new();
-    for (ci, c) in loaded.correlations.iter().enumerate() {
-        let back =
-            Duration::seconds((c.translated.plan.timespan_secs + c.translated.lag_secs) as i64);
-        let mut end = first - Duration::seconds(first.timestamp() % TICK_SECS) + step;
-        while end <= last + step {
-            let start = end - step;
-            // A run that received nothing since the last one cannot raise a
-            // new match, so it is left out: the alerts are the same, and a
-            // replay with hours of quiet in it takes seconds, not minutes.
-            if received.iter().any(|t| *t >= start && *t < end) {
-                let bounds = format!(
-                    "{range} AND received_time < {} AND time >= {}",
-                    lit(end),
-                    lit(start - back)
-                );
-                runs.push((ci, start, end, c.translated.sql(&bounds)));
+    let mut now = first - Duration::seconds(first.timestamp() % step.num_seconds()) + step + settle;
+    while now - settle - step <= last {
+        let (a, b) = (now - settle - step, now - settle);
+        if received.iter().any(|t| *t >= a && *t < b) {
+            *clock.lock().unwrap() = now;
+            let runs: Vec<_> = shards
+                .iter()
+                .map(|s| {
+                    let s = s.clone();
+                    tokio::spawn(async move { s.run_due(now).await })
+                })
+                .collect();
+            for r in runs {
+                for (rule, outcome) in r.await.expect("a scheduler task panicked") {
+                    if let soc_detect::Outcome::Error(e) = outcome {
+                        panic!("{rule} at {now}: {e}");
+                    }
+                }
             }
-            end += step;
         }
+        now += step;
     }
-    let outs = query_all(
-        &engine,
-        runs.iter()
-            .map(|(ci, _, _, sql)| (loaded.correlations[*ci].origin.to_string(), sql.clone()))
-            .collect(),
-    )
-    .await;
-    for ((ci, start, end, _), out) in runs.iter().zip(outs) {
-        let c = &loaded.correlations[*ci];
-        let plan = &c.translated.plan;
-        assert!(!out.result.truncated, "{}", c.origin);
-        let matches = evaluate(plan, &out.result.rows, Some(*start));
-        if !matches.is_empty() {
-            raise(
-                alert(
-                    &c.rule.title,
-                    c.rule.level.as_deref(),
-                    match_columns(plan),
-                    matches.iter().map(|m| match_row(plan, m)).collect(),
-                ),
-                *end,
-            );
-        }
+
+    // The alert history, oldest first, with one stable id per alert (the
+    // stored ids are random, and the schedulers' histories are merged).
+    let mut stored: Vec<Alert> = Vec::new();
+    for s in &shards {
+        stored.extend(
+            s.history()
+                .recent(usize::MAX, None)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.alert),
+        );
     }
+    stored.sort_by(|a, b| (a.fired_at, &a.rule_name).cmp(&(b.fired_at, &b.rule_name)));
+    let mut alerts: Vec<Alert> = Vec::new();
+    for mut a in stored {
+        a.id = format!("{}#{}", a.rule_name, alerts.len() + 1);
+        alerts.push(a);
+    }
+    let notified = recorder.sent.lock().unwrap().clone();
+
+    let views: Vec<_> = shards.iter().flat_map(|s| s.list()).collect();
+    let mut pipeline = Vec::new();
+    for (m, out) in rules.iter().zip(&raw_outs) {
+        let raw = match &m.correlation {
+            Some(plan) => evaluate(plan, &out.result.rows, None).len(),
+            None => out.result.rows.len(),
+        };
+        let mine = |a: &&Alert| a.rule_id == m.id;
+        let suppressed = views
+            .iter()
+            .find(|v| v.rule.id == m.id)
+            .map(|v| v.state.suppressed)
+            .unwrap_or_default();
+        pipeline.push(RuleStats {
+            name: m.name.clone(),
+            correlation: m.correlation.is_some(),
+            raw,
+            raw_truncated: out.result.truncated,
+            alerts: alerts.iter().filter(mine).count(),
+            alert_rows: alerts.iter().filter(mine).map(|a| a.row_count).sum(),
+            notified: notified.iter().filter(mine).count(),
+            suppressed,
+        });
+    }
+    pipeline.retain(|p| p.raw > 0 || p.alerts > 0);
+    pipeline.sort_by(|a, b| a.name.cmp(&b.name));
+
     // Replays fire nothing, so there is no latency.
     let detections = alerts
         .iter()
@@ -317,6 +395,7 @@ pub async fn run(r: &Replay<'_>) -> Output {
         detections,
         events,
         lines,
+        pipeline,
     }
 }
 
@@ -442,17 +521,57 @@ pub fn report(r: &Replay<'_>, out: &Output) -> String {
     report.push_str(&markdown(
         &card,
         Source::Replay(&format!(
-            "{lines} log lines from `logs/` went through rust-soc's parsers and every bundled \
-             Sigma rule, single-event and correlation, the way the alert scheduler runs them, \
-             except that a single-event rule runs once over the whole period, so one alert holds \
-             all of its matches and counts as fired at its last evidence. Cases are opened by \
-             rust-soc's own grouper.{en_labels} / `logs/` 的 {lines} 行記錄經過 rust-soc \
-             的解析器與所有內建 Sigma 規則（單一事件與關聯），方式與告警排程器相同，但單一事件\
-             規則對整段期間只執行一次，因此一個告警包含它的所有命中，並視為在最後一筆證據發生\
-             時觸發。案件由 rust-soc 自己的歸組器開啟。{zh_labels}"
+            "{lines} log lines from `logs/` went through rust-soc's parsers and its own alert \
+             scheduler, on a replay clock: the Sigma rules are loaded as the server loads them \
+             (building blocks left out), each event counts as received when it happened, and \
+             every rule runs each 5 minutes over the events received since its last run, with \
+             the usual settle delay, burst suppression and 20-row alert samples. The alerts are \
+             what the alert history holds. Cases are opened by rust-soc's own \
+             grouper.{en_labels} / `logs/` 的 {lines} 行記錄經過 rust-soc 的解析器與它自己的\
+             告警排程器，在重播時鐘上執行：Sigma 規則的載入方式與伺服器相同（不含建構用規則），\
+             每個事件視為在發生時收到，每條規則每 5 分鐘處理上次執行後收到的事件，並套用一般的\
+             等待延遲、突發抑制與每則告警 20 列的樣本。告警即告警歷史中的內容。案件由 rust-soc \
+             自己的歸組器開啟。{zh_labels}"
         )),
     ));
+    report.push_str(&pipeline_table(&out.pipeline));
     report
+}
+
+/// Per rule: what it matched over the whole replay, what the scheduler
+/// stored and notified, and what it held back.
+fn pipeline_table(rows: &[RuleStats]) -> String {
+    let mut t = String::from(
+        "\n## From match to message / 從比對到通知\n\n\
+         *Raw* is what a rule matches over the whole replay at once (events, or groups that met a \
+         correlation), before windows, burst suppression and sampling. *Alerts* are what the \
+         scheduler stored in the alert history (rows: events or groups in them), *notified* what \
+         it sent to the notification channel, *held back* the matches it suppressed. Rules that \
+         matched nothing are left out. / *原始*：規則一次看完整段重播的比對結果（事件數，或符合\
+         關聯條件的群組數），尚未經過視窗、突發抑制與取樣。*告警*：排程器存入告警歷史的數量\
+         （列數為其中的事件或群組），*已通知*：送到通知通道的數量，*壓下*：被抑制的比對。沒有\
+         比對到任何事件的規則不列出。\n\n\
+         | Rule / 規則 | Raw / 原始 | Alerts / 告警 | Rows / 列數 | Notified / 已通知 | Held back / 壓下 |\n\
+         |---|---:|---:|---:|---:|---:|\n",
+    );
+    for r in rows {
+        let kind = if r.correlation { " (correlation)" } else { "" };
+        let more = if r.raw_truncated { "+" } else { "" };
+        t.push_str(&format!(
+            "| {}{kind} | {}{more} | {} | {} | {} | {} |\n",
+            r.name, r.raw, r.alerts, r.alert_rows, r.notified, r.suppressed
+        ));
+    }
+    let sum = |f: fn(&RuleStats) -> usize| rows.iter().map(f).sum::<usize>();
+    t.push_str(&format!(
+        "| **Total / 合計** | {} | {} | {} | {} | {} |\n",
+        sum(|r| r.raw),
+        sum(|r| r.alerts),
+        sum(|r| r.alert_rows),
+        sum(|r| r.notified),
+        rows.iter().map(|r| r.suppressed).sum::<u64>()
+    ));
+    t
 }
 
 /// Compares the report with the committed one, or rewrites it when

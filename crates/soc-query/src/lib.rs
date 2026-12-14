@@ -246,12 +246,16 @@ pub struct QueryOutput {
     pub elapsed_ms: u64,
 }
 
+/// What time it is for [`QueryEngine::with_clock`].
+pub type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+
 /// Checks and runs queries against a [`Store`].
 #[derive(Clone)]
 pub struct QueryEngine {
     catalog: Catalog,
     store: Arc<dyn Store>,
     limits: QueryLimits,
+    clock: Option<Clock>,
 }
 
 impl QueryEngine {
@@ -260,6 +264,30 @@ impl QueryEngine {
             catalog: Catalog::with_functions(store.functions()),
             store,
             limits,
+            clock: None,
+        }
+    }
+
+    /// Runs every query as if it were the time `clock` says: `now()` in a
+    /// query becomes that time before the store sees it, and time ranges
+    /// are checked against it. For replays, which drive the alert scheduler
+    /// through recorded logs on their own clock; a server uses the wall
+    /// clock and never sets this.
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    /// The time queries run at: the clock's, or the wall clock's.
+    pub fn now(&self) -> DateTime<Utc> {
+        self.clock.as_ref().map_or_else(Utc::now, |c| c())
+    }
+
+    /// `sql` with `now()` pinned to the clock's time, when there is a clock.
+    fn pinned(&self, sql: &str) -> Result<String> {
+        match &self.clock {
+            None => Ok(sql.to_string()),
+            Some(c) => pin_now(sql, c()),
         }
     }
 
@@ -293,8 +321,9 @@ impl QueryEngine {
             )));
         }
         let state = self.catalog.ctx.state();
+        let planned = self.pinned(&sql)?;
         let plan = state
-            .create_logical_plan(&sql)
+            .create_logical_plan(&planned)
             .await
             .map_err(|e| QueryError::Plan(clean_df_error(&e.to_string())))?;
         if !is_read_only(&plan) {
@@ -310,7 +339,7 @@ impl QueryEngine {
         let optimized = state
             .optimize(&plan)
             .map_err(|e| QueryError::Plan(clean_df_error(&e.to_string())))?;
-        let now = Utc::now();
+        let now = self.now();
         let (from, to) = time_range(&optimized, now)?;
         let got = (to - from).num_seconds().max(0) as u64;
         if got > self.limits.max_range.as_secs() {
@@ -337,7 +366,7 @@ impl QueryEngine {
     async fn execute(&self, checked: CheckedQuery) -> Result<QueryOutput> {
         let started = Instant::now();
         // Cap rows inside the backend, not only after the fact.
-        let capped = with_row_cap(&checked.sql, self.limits.max_rows + 1)?;
+        let capped = with_row_cap(&self.pinned(&checked.sql)?, self.limits.max_rows + 1)?;
         let fut = self.store.query(&capped, self.limits.max_rows);
         let result = tokio::time::timeout(self.limits.timeout, fut)
             .await
@@ -349,6 +378,50 @@ impl QueryEngine {
             elapsed_ms: started.elapsed().as_millis() as u64,
         })
     }
+}
+
+/// Replaces every `now()` (and `current_timestamp`) in `sql` with the
+/// timestamp literal `now`.
+fn pin_now(sql: &str, now: DateTime<Utc>) -> Result<String> {
+    use sqlparser::ast::{Expr as SqlExpr, VisitMut, VisitorMut};
+    struct Pin(SqlExpr);
+    impl VisitorMut for Pin {
+        type Break = ();
+        fn post_visit_expr(&mut self, e: &mut SqlExpr) -> ControlFlow<()> {
+            if let SqlExpr::Function(f) = e {
+                let name = f.name.to_string().to_ascii_lowercase();
+                if name == "now" || name == "current_timestamp" {
+                    *e = self.0.clone();
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let lit = format!(
+        "SELECT CAST('{}' AS TIMESTAMP)",
+        now.format("%Y-%m-%dT%H:%M:%S%.3f")
+    );
+    let pinned = match Parser::parse_sql(&GenericDialect {}, &lit)
+        .ok()
+        .and_then(|mut v| v.pop())
+    {
+        Some(Statement::Query(q)) => match *q.body {
+            sqlparser::ast::SetExpr::Select(s) => match s.projection.into_iter().next() {
+                Some(sqlparser::ast::SelectItem::UnnamedExpr(e)) => e,
+                _ => unreachable!("one expression"),
+            },
+            _ => unreachable!("a select"),
+        },
+        _ => unreachable!("valid SQL"),
+    };
+    let mut stmts = Parser::parse_sql(&GenericDialect {}, sql)
+        .map_err(|e| QueryError::Syntax(e.to_string()))?;
+    let _ = VisitMut::visit(&mut stmts, &mut Pin(pinned));
+    Ok(stmts
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>()
+        .join("; "))
 }
 
 /// Sets the outer `LIMIT` to `cap`, or keeps a smaller one already there.
@@ -674,6 +747,52 @@ mod tests {
             ..Default::default()
         };
         (QueryEngine::new(store, limits), dir)
+    }
+
+    /// With a clock, `now()` is the clock's time, for the range check and
+    /// for the store; the SQL a caller saves stays as written.
+    #[tokio::test]
+    async fn a_clock_sets_what_now_means() {
+        let (e, _d) = engine().await;
+        let sql = "SELECT count(*) AS n FROM events WHERE time > now() - INTERVAL '90 minutes'";
+        let count = |e: QueryEngine| async move {
+            e.run(sql).await.unwrap().result.rows[0][0]
+                .as_i64()
+                .unwrap()
+        };
+        // Events are 1, 2 and 3 hours old.
+        assert_eq!(count(e.clone()).await, 1);
+        // Whole milliseconds, as the store keeps time.
+        let then = DateTime::from_timestamp_millis(
+            (Utc::now() - CDuration::minutes(150)).timestamp_millis(),
+        )
+        .unwrap();
+        let past = e.clone().with_clock(Arc::new(move || then));
+        assert_eq!(past.now(), then);
+        // 90 minutes before the clock's time is 4 hours ago: all three.
+        assert_eq!(count(past.clone()).await, 3);
+        let checked = past.check(sql).await.unwrap();
+        assert_eq!(checked.sql, sql);
+        assert_eq!(checked.to, then);
+        assert_eq!(checked.from, then - CDuration::minutes(90));
+        // `current_timestamp` too: between 4 and 2.5 hours ago, one event.
+        let out = past
+            .run("SELECT count(*) AS n FROM events WHERE time > current_timestamp - INTERVAL '90 minutes' AND time < current_timestamp")
+            .await
+            .unwrap();
+        assert_eq!(out.result.rows[0][0].as_i64(), Some(1));
+        // A year ahead, none is recent; the range check uses the clock too.
+        let later = Utc::now() + CDuration::days(365);
+        let ahead = e.with_clock(Arc::new(move || later));
+        assert_eq!(count(ahead.clone()).await, 0);
+        assert_eq!(
+            ahead
+                .check("SELECT * FROM events WHERE time > TIMESTAMP '2020-01-01 00:00:00'")
+                .await
+                .map(|_| ())
+                .map_err(|e| matches!(e, QueryError::RangeTooLong { .. })),
+            Err(true)
+        );
     }
 
     #[tokio::test]

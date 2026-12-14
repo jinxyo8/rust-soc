@@ -397,7 +397,7 @@ impl AlertService {
         if let Some(c) = m.channels.iter().find(|c| !self.channels.contains(c)) {
             return Err(format!("no notification channel named `{c}`"));
         }
-        let now = Utc::now();
+        let now = self.engine.now();
         let interval = m.interval_secs.clamp(MIN_INTERVAL_SECS, MAX_INTERVAL_SECS);
         let sample = fill_window(
             &m.sql,
@@ -550,7 +550,7 @@ impl AlertService {
     pub async fn test(&self, id: &str) -> Result<TestResult> {
         let v = self.get(id)?;
         // A test while the store is behind checks the last interval instead.
-        let now = Utc::now();
+        let now = self.engine.now();
         let (from, to) = self.window(&v.rule, &v.state, now).unwrap_or_else(|| {
             let end = v.state.last_window_end.unwrap_or(now);
             (
@@ -806,7 +806,7 @@ impl AlertService {
     pub async fn run(self, shutdown: CancellationToken) {
         tracing::info!(rules = self.rules.get().len(), "alert scheduler started");
         loop {
-            self.run_due(Utc::now()).await;
+            self.run_due(self.engine.now()).await;
             tokio::select! {
                 _ = tokio::time::sleep(self.opts.tick) => {}
                 _ = shutdown.cancelled() => return,
