@@ -14,6 +14,10 @@
 //!   environment variable of the same name, so existing setups keep working.
 //!
 //! Values are never logged and never returned by the API; only names are listed.
+//! Text that leaves the server goes through [`redact`] first.
+
+pub mod redact;
+pub use redact::{redact, redact_json};
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

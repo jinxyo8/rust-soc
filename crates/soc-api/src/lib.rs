@@ -83,6 +83,10 @@ pub struct AppState {
     pub health: HealthFn,
     /// Service credential with the admin role (`SOC_API_TOKEN`).
     pub api_token: Option<String>,
+    /// Whether the ingest route takes the API token as well as a source's
+    /// own token. Off on a reachable server in the production profile, so
+    /// forwarders never hold a credential that can query events.
+    pub ingest_takes_api_token: bool,
     pub auth: AuthService,
     /// Mark the session cookie `Secure` (serve over HTTPS).
     pub cookie_secure: bool,
@@ -447,12 +451,17 @@ async fn ingest(
     };
     // The whole server is open only with no users and no API token.
     let open = s.api_token.is_none() && !s.auth.has_users();
-    match r.authorize(bearer(&headers), s.api_token.as_deref(), open) {
+    let api_token = s.api_token.as_deref().filter(|_| s.ingest_takes_api_token);
+    match r.authorize(bearer(&headers), api_token, open) {
         Ok(()) => {}
         Err(soc_ingest::sources::http::Refused::WrongToken) => {
             return Err(ApiError(
                 StatusCode::UNAUTHORIZED,
-                "missing or wrong token: send the source's token or the API token as Authorization: Bearer".into(),
+                if api_token.is_some() {
+                    "missing or wrong token: send the source's token or the API token as Authorization: Bearer".into()
+                } else {
+                    "missing or wrong token: send the source's own token (token_secret) as Authorization: Bearer".into()
+                },
             ));
         }
         Err(soc_ingest::sources::http::Refused::NoTokenConfigured) => {

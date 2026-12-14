@@ -41,9 +41,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Secrets for this run only
         run: |
-          t=$(openssl rand -hex 16); p=$(openssl rand -hex 12)
-          echo "::add-mask::$t"; echo "::add-mask::$p"
+          t=$(openssl rand -hex 32); p=$(openssl rand -hex 12); v=$(openssl rand -hex 32)
+          echo "::add-mask::$t"; echo "::add-mask::$p"; echo "::add-mask::$v"
           echo "SOC_API_TOKEN=$t" >> "$GITHUB_ENV"; echo "SOC_ADMIN_PASSWORD=$p" >> "$GITHUB_ENV"
+          echo "SOC_VECTOR_TOKEN=$v" >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       # Cached between runs: the dependency layer is rebuilt only when
       # Cargo.lock or the manifests change.
@@ -64,7 +65,7 @@ jobs:
           SOC_URL: http://127.0.0.1:8080
           SOC_SYSLOG: 127.0.0.1:5514
           SOC_ADMIN: admin
-        run: scripts/smoke.sh
+        run: SOC_INGEST_TOKEN="$SOC_VECTOR_TOKEN" scripts/smoke.sh
       - name: Logs
         if: failure()
         run: docker compose logs --tail 200

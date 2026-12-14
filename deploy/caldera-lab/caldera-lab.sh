@@ -193,6 +193,10 @@ SOC_MASTER_KEY=$(rand_hex 32)
 SOC_AI_API_KEY=
 EOF
   fi
+  # The docker config's "vector" source needs its own token (0.6 and later).
+  # docker 配置的 "vector" 資料源需要自己的令牌（0.6 起）。
+  grep -q '^SOC_VECTOR_TOKEN=' "$LAB_DIR/soc/.env" \
+    || printf 'SOC_VECTOR_TOKEN=%s\n' "$(rand_hex 24)" >>"$LAB_DIR/soc/.env"
   if [ ! -f "$LAB_DIR/agent.env" ]; then
     printf 'SOC_AUDIT_TOKEN=%s\nSOC_AUTH_TOKEN=%s\n' "$(rand_hex 24)" "$(rand_hex 24)" >"$LAB_DIR/agent.env"
   fi

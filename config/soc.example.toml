@@ -6,9 +6,24 @@ data_dir = "./data"
 
 [api]
 listen = "127.0.0.1:8080"
+# When listen is reachable from other machines (not 127.0.0.1 / localhost),
+# the "production" profile (default) refuses to start with: no users and no
+# API token, an API token under 32 characters, or an HTTP source without a
+# token of its own (token_secret, at least 16 characters) or with
+# allow_anonymous. The API token is then not accepted on /api/v1/ingest.
+# "lab" only logs these as warnings.
+# 当 listen 可被其他机器访问（不是 127.0.0.1 / localhost）时，"production" 配置（默认）
+# 在以下情况拒绝启动：没有用户也没有 API 令牌、API 令牌少于 32 个字符、HTTP 数据源没有
+# 自己的令牌（token_secret，至少 16 个字符）或开启了 allow_anonymous。此时 /api/v1/ingest
+# 不接受 API 令牌。"lab" 只把这些记录为警告。
+# profile = "production"
 
 [wal]
 segment_bytes = 67108864   # 64 MiB
+# Events waiting in the WAL above which /health says "degraded"; a backlog
+# that grows for five minutes running is reported as well.
+# WAL 中等待的事件超过此数时 /health 显示 "degraded"；连续五分钟增长的积压也会报告。
+# backlog_limit = 100000
 
 [pipeline]
 batch_size = 1000
