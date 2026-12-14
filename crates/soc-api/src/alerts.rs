@@ -27,7 +27,9 @@ impl From<DetectError> for ApiError {
             DetectError::Invalid(m) => ApiError(StatusCode::BAD_REQUEST, m),
             DetectError::Query(q) => q.into(),
             DetectError::NotFound(_) => ApiError(StatusCode::NOT_FOUND, e.to_string()),
-            DetectError::Io(_) => ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            DetectError::Io(_) | DetectError::Incomplete(_) => {
+                ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+            }
         }
     }
 }

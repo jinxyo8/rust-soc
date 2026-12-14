@@ -179,9 +179,14 @@ impl TranslatedCorrelation {
     /// The query with extra `AND` bounds (time range, window). Newest
     /// first: when the row limit cuts the result, the oldest events (the
     /// context) are the ones left out, never the new ones that complete a
-    /// group. [`evaluate`] puts each group back in time order.
+    /// group. [`evaluate`] puts each group back in time order. The order is
+    /// total (rows it leaves tied are the same event), so the scheduler can
+    /// read the query in pages (`soc_query::QueryEngine::run_paged`).
     pub fn sql(&self, bounds: &str) -> String {
-        format!("{} AND {bounds} ORDER BY time DESC", self.select)
+        format!(
+            "{} AND {bounds} ORDER BY time DESC, uid DESC, received_time DESC",
+            self.select
+        )
     }
 
     /// The query for the alert scheduler. It reads events received before

@@ -363,6 +363,50 @@ impl QueryEngine {
         self.execute(checked).await
     }
 
+    /// Checks and runs SQL a page of [`QueryLimits::max_rows`] at a time,
+    /// until every row is read or there are more than `max_total`: then the
+    /// first `max_total` rows come back with `truncated` set. The query must
+    /// have an `ORDER BY` that orders its rows fully (rows it leaves tied
+    /// must be the same row), and no `LIMIT`. `now()` is pinned once, so
+    /// every page sees the same time range.
+    ///
+    /// For a caller that must see every row, such as a correlation that
+    /// groups events itself: one capped query would silently leave rows out.
+    pub async fn run_paged(&self, sql: &str, max_total: usize) -> Result<QueryOutput> {
+        let started = Instant::now();
+        let checked = self.check(sql).await?;
+        let base = pin_now(&checked.sql, self.now())?;
+        let page = self.limits.max_rows.max(1);
+        let mut first: Option<QueryOutput> = None;
+        let mut rows = Vec::new();
+        loop {
+            // One row past max_total shows that there are more.
+            let want = page.min(max_total.saturating_add(1) - rows.len());
+            let sql = with_page(&base, want, rows.len())?;
+            let mut out = self
+                .execute(CheckedQuery {
+                    sql,
+                    from: checked.from,
+                    to: checked.to,
+                })
+                .await?;
+            let got = std::mem::take(&mut out.result.rows);
+            let n = got.len();
+            rows.extend(got);
+            first.get_or_insert(out);
+            if n < want || rows.len() > max_total {
+                break;
+            }
+        }
+        let mut out = first.expect("at least one page");
+        out.result.truncated = rows.len() > max_total;
+        rows.truncate(max_total);
+        out.result.rows = rows;
+        out.query = checked;
+        out.elapsed_ms = started.elapsed().as_millis() as u64;
+        Ok(out)
+    }
+
     async fn execute(&self, checked: CheckedQuery) -> Result<QueryOutput> {
         let started = Instant::now();
         // Cap rows inside the backend, not only after the fact.
@@ -422,6 +466,37 @@ fn pin_now(sql: &str, now: DateTime<Utc>) -> Result<String> {
         .map(|s| s.to_string())
         .collect::<Vec<_>>()
         .join("; "))
+}
+
+/// `sql` with `LIMIT limit OFFSET offset`. Refuses a query without an
+/// `ORDER BY` (its pages could overlap or skip rows) or with its own limit.
+fn with_page(sql: &str, limit: usize, offset: usize) -> Result<String> {
+    use sqlparser::ast::{Expr as SqlExpr, LimitClause, Offset, OffsetRows, Value};
+    let mut stmts = Parser::parse_sql(&GenericDialect {}, sql)
+        .map_err(|e| QueryError::Syntax(e.to_string()))?;
+    let Some(Statement::Query(q)) = stmts.first_mut() else {
+        return Err(QueryError::NotReadOnly);
+    };
+    if q.order_by.is_none() {
+        return Err(QueryError::Plan(
+            "a query read in pages needs an ORDER BY".into(),
+        ));
+    }
+    if q.limit_clause.is_some() {
+        return Err(QueryError::Plan(
+            "a query read in pages cannot set its own LIMIT".into(),
+        ));
+    }
+    let n = |v: usize| SqlExpr::value(Value::Number(v.to_string(), false));
+    q.limit_clause = Some(LimitClause::LimitOffset {
+        limit: Some(n(limit)),
+        offset: (offset > 0).then(|| Offset {
+            value: n(offset),
+            rows: OffsetRows::None,
+        }),
+        limit_by: vec![],
+    });
+    Ok(q.to_string())
 }
 
 /// Sets the outer `LIMIT` to `cap`, or keeps a smaller one already there.
@@ -821,6 +896,51 @@ mod tests {
         assert_eq!(
             with_row_cap("SELECT a FROM t LIMIT 500 OFFSET 2", 11).unwrap(),
             "SELECT a FROM t LIMIT 11 OFFSET 2"
+        );
+    }
+
+    /// Pages of max_rows (2 here) read every row, in order; past max_total
+    /// the result says it was cut.
+    #[tokio::test]
+    async fn pages_read_every_row_or_say_they_were_cut() {
+        let (e, _d) = engine().await;
+        let sql = "SELECT actor_user_name, time FROM events \
+                   WHERE time >= now() - INTERVAL '1 day' ORDER BY time DESC";
+        let users = |o: &QueryOutput| -> Vec<String> {
+            o.result
+                .rows
+                .iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect()
+        };
+        for max_total in [3, 4, 100] {
+            let out = e.run_paged(sql, max_total).await.unwrap();
+            assert_eq!(users(&out), ["alice", "bob", "alice"], "{max_total}");
+            assert!(!out.result.truncated, "{max_total}");
+        }
+        let out = e.run_paged(sql, 2).await.unwrap();
+        assert_eq!(users(&out), ["alice", "bob"]);
+        assert!(out.result.truncated);
+        for bad in [
+            "SELECT uid FROM events WHERE time >= now() - INTERVAL '1 day'",
+            "SELECT uid FROM events WHERE time >= now() - INTERVAL '1 day' ORDER BY time LIMIT 5",
+        ] {
+            assert!(
+                matches!(e.run_paged(bad, 10).await, Err(QueryError::Plan(_))),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn pages_set_limit_and_offset() {
+        assert_eq!(
+            with_page("SELECT a FROM t ORDER BY a", 10, 0).unwrap(),
+            "SELECT a FROM t ORDER BY a LIMIT 10"
+        );
+        assert_eq!(
+            with_page("SELECT a FROM t ORDER BY a", 10, 20).unwrap(),
+            "SELECT a FROM t ORDER BY a LIMIT 10 OFFSET 20"
         );
     }
 

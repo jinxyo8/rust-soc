@@ -129,6 +129,10 @@ enabled = true
 tick_secs = 10           # how often to look for due rules / 检查到期规则的间隔
 settle_secs = 60         # $window_end lags now by this much / $window_end 比当前时间晚多少
 max_catch_up_hours = 24  # longest backlog a rule catches up on / 规则最多补跑多长时间
+# A correlation run reads every matching event, in pages of [query] max_rows. With
+# more than this it fails and retries its window instead of missing groups.
+# 关联规则每次运行读取全部匹配事件（按 [query] max_rows 分页）；超过此数则本次失败并重试同一窗口，而不是漏掉分组。
+max_correlation_events = 250000
 
 # Related alerts into cases: alerts about the same host, session, user or
 # source within the window go into one case, raised a level once 3 rules agree.

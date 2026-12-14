@@ -602,7 +602,8 @@ async fn correlation_rules_fire_once_per_group_that_new_events_complete() {
         "c1",
         "SELECT time, received_time, uid, 1 AS sigma_rules, device_hostname AS group_0, message AS sigma_value \
          FROM events WHERE time > now() - INTERVAL '8 days' AND received_time < $window_end \
-         AND time >= CAST($window_start AS TIMESTAMP) - INTERVAL '3660 seconds'",
+         AND time >= CAST($window_start AS TIMESTAMP) - INTERVAL '3660 seconds' \
+         ORDER BY time DESC, uid DESC, received_time DESC",
     );
     m.correlation = Some(plan);
     s.svc.sync_managed("sigma:", vec![m]).await.unwrap();
@@ -669,7 +670,8 @@ async fn a_burst_alerts_once_and_again_only_after_a_quiet_gap_or_an_hour() {
         "c2",
         "SELECT time, received_time, uid, 1 AS sigma_rules, device_hostname AS group_0, message AS sigma_value \
          FROM events WHERE time > now() - INTERVAL '8 days' AND received_time < $window_end \
-         AND time >= CAST($window_start AS TIMESTAMP) - INTERVAL '3660 seconds'",
+         AND time >= CAST($window_start AS TIMESTAMP) - INTERVAL '3660 seconds' \
+         ORDER BY time DESC, uid DESC, received_time DESC",
     );
     m.interval_secs = 60;
     m.correlation = Some(plan);
@@ -753,7 +755,7 @@ async fn a_burst_alerts_once_and_again_only_after_a_quiet_gap_or_an_hour() {
     // Editing the rule's logic forgets the bursts of the old version.
     let mut m = managed(
         "c2",
-        "SELECT time, received_time, uid, 1 AS sigma_rules, device_hostname AS group_0, message AS sigma_value FROM events WHERE time > now() - INTERVAL '8 days' AND received_time < $window_end AND time >= CAST($window_start AS TIMESTAMP) - INTERVAL '120 seconds'",
+        "SELECT time, received_time, uid, 1 AS sigma_rules, device_hostname AS group_0, message AS sigma_value FROM events WHERE time > now() - INTERVAL '8 days' AND received_time < $window_end AND time >= CAST($window_start AS TIMESTAMP) - INTERVAL '120 seconds' ORDER BY time DESC, uid DESC, received_time DESC",
     );
     m.interval_secs = 60;
     m.correlation = s.svc.get("c2").unwrap().rule.correlation.clone();
@@ -781,7 +783,8 @@ mod bursts {
             "burst",
             "SELECT time, received_time, uid, 1 AS sigma_rules, device_hostname AS group_0, message AS sigma_value \
              FROM events WHERE time > now() - INTERVAL '8 days' AND received_time < $window_end \
-             AND time >= CAST($window_start AS TIMESTAMP) - INTERVAL '3660 seconds'",
+             AND time >= CAST($window_start AS TIMESTAMP) - INTERVAL '3660 seconds' \
+         ORDER BY time DESC, uid DESC, received_time DESC",
         );
         m.interval_secs = 60;
         m.correlation = Some(Plan {
@@ -990,4 +993,217 @@ async fn separate_bursts_and_many_hosts_in_one_run_each_get_an_alert() {
         .collect();
     assert_eq!(hosts.len(), 21);
     assert!(alerts.iter().all(|a| a.row_count == 1 && a.rows.len() == 1));
+}
+
+/// Correlations over more events than one query returns (item 4 of the
+/// trustworthy pilot): the scheduler reads them all, in pages, or fails the
+/// run and keeps its window.
+mod correlation_scale {
+    use super::*;
+    use soc_schema::Event;
+    use soc_sigma::correlation::{Cmp, Kind, Plan, evaluate, match_row};
+    use soc_store::local::LocalStore;
+
+    /// 300 hosts with 100 commands each in one five-minute window: 30,000
+    /// matching events. Even hosts run 100 different commands within a
+    /// minute (a match); odd hosts repeat 30 (no match). The newest events
+    /// come from the highest hosts, so a cut that keeps the newest 10,000
+    /// keeps only a third of the hosts.
+    const HOSTS: usize = 300;
+    const PER_HOST: usize = 100;
+
+    fn rule() -> ManagedRule {
+        let mut m = managed(
+            "scale",
+            "SELECT time, received_time, uid, 1 AS sigma_rules, device_hostname AS group_0, \
+             message AS sigma_value FROM events WHERE source_type = 'test:cmd' \
+             AND time > now() - INTERVAL '8 days' AND received_time < $window_end \
+             AND time >= CAST($window_start AS TIMESTAMP) - INTERVAL '120 seconds' \
+             ORDER BY time DESC, uid DESC, received_time DESC",
+        );
+        m.correlation = Some(Plan {
+            kind: Kind::ValueCount,
+            timespan_secs: 60,
+            rules: vec!["Program Started".into()],
+            group_by: vec!["ComputerName".into()],
+            field: Some("CommandLine".into()),
+            condition: vec![(Cmp::Gte, 60)],
+        });
+        m
+    }
+
+    struct Fixture {
+        engine: QueryEngine,
+        store: Arc<LocalStore>,
+        /// When the scheduler runs: its first window is the five minutes
+        /// before `run - 60 s`.
+        run: DateTime<Utc>,
+        _dir: tempfile::TempDir,
+    }
+
+    async fn fixture() -> Fixture {
+        let base = DateTime::from_timestamp(Utc::now().timestamp() / 60 * 60, 0).unwrap()
+            - chrono::Duration::minutes(30);
+        // The window is [base, base + 300 s); each host gets 40 seconds of it.
+        let mut events = Vec::with_capacity(HOSTS * PER_HOST);
+        for h in 0..HOSTS {
+            let start = base + chrono::Duration::milliseconds((h * 850) as i64);
+            for i in 0..PER_HOST {
+                let t = start + chrono::Duration::milliseconds((i * 400) as i64);
+                let mut e = Event::new(t, "cmd", "test:cmd");
+                e.received_time = t + chrono::Duration::milliseconds(5);
+                e.device_hostname = Some(format!("host{h:03}"));
+                let cmd = if h % 2 == 0 { i } else { i % 30 };
+                e.message = Some(format!("cmd{cmd}"));
+                events.push(e);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(LocalStore::new(dir.path().join("store")));
+        store.init().await.unwrap();
+        store
+            .write(soc_schema::to_record_batch(&events).unwrap())
+            .await
+            .unwrap();
+        let run = base + chrono::Duration::seconds(360);
+        let engine = QueryEngine::new(store.clone(), QueryLimits::default())
+            .with_clock(Arc::new(move || run));
+        Fixture {
+            engine,
+            store,
+            run,
+            _dir: dir,
+        }
+    }
+
+    fn service(
+        f: &Fixture,
+        dir: &std::path::Path,
+        max_events: usize,
+    ) -> (AlertService, Arc<Recorder>) {
+        let rec = Arc::new(Recorder::default());
+        let mut ch = Channels::default();
+        ch.insert(rec.clone());
+        let opts = DetectOptions {
+            settle: Duration::from_secs(60),
+            max_correlation_events: max_events,
+            ..Default::default()
+        };
+        (
+            AlertService::open(f.engine.clone(), ch, dir, opts).unwrap(),
+            rec,
+        )
+    }
+
+    /// The groups an uncapped read of the window finds, as alert rows.
+    async fn reference(
+        f: &Fixture,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Vec<serde_json::Value> {
+        let r = rule();
+        let plan = r.correlation.unwrap();
+        let uncapped = QueryEngine::new(
+            f.store.clone(),
+            QueryLimits {
+                max_rows: 1_000_000,
+                ..Default::default()
+            },
+        )
+        .with_clock({
+            let run = f.run;
+            Arc::new(move || run)
+        });
+        let out = uncapped.run(&fill_window(&r.sql, from, to)).await.unwrap();
+        assert_eq!(out.result.rows.len(), HOSTS * PER_HOST);
+        let mut v: Vec<_> = evaluate(&plan, &out.result.rows, Some(from))
+            .iter()
+            .map(|m| serde_json::json!(match_row(&plan, m)))
+            .collect();
+        v.sort_by_key(|x| x.to_string());
+        v
+    }
+
+    #[tokio::test]
+    async fn thirty_thousand_events_give_the_same_groups_as_an_uncapped_read() {
+        let f = fixture().await;
+        let from = f.run - chrono::Duration::seconds(360);
+        let to = f.run - chrono::Duration::seconds(60);
+        let want = reference(&f, from, to).await;
+        assert_eq!(want.len(), HOSTS / 2, "every even host matches");
+
+        // One capped query (the old way) keeps the newest 10,000 events
+        // and misses most groups.
+        let plan = rule().correlation.unwrap();
+        let capped = f
+            .engine
+            .run(&fill_window(&rule().sql, from, to))
+            .await
+            .unwrap();
+        assert!(capped.result.truncated);
+        assert!(evaluate(&plan, &capped.result.rows, Some(from)).len() < want.len() / 2);
+
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, rec) = service(&f, dir.path(), MAX_CORRELATION_EVENTS);
+        svc.sync_managed("sigma:", vec![rule()]).await.unwrap();
+        let out = svc.run_due(f.run).await;
+        assert!(matches!(out[0].1, Outcome::Fired { .. }), "{out:?}");
+        let mut got: Vec<_> = svc
+            .history()
+            .recent(1000, None)
+            .unwrap()
+            .into_iter()
+            .map(|e| {
+                assert_eq!((e.alert.window_from, e.alert.window_to), (from, to));
+                assert!(!e.alert.truncated);
+                serde_json::json!(e.alert.rows[0])
+            })
+            .collect();
+        got.sort_by_key(|x| x.to_string());
+        assert_eq!(got, want);
+        assert_eq!(rec.got.lock().unwrap().len(), want.len());
+    }
+
+    #[tokio::test]
+    async fn too_many_events_fail_the_run_and_keep_its_window() {
+        let f = fixture().await;
+        let from = f.run - chrono::Duration::seconds(360);
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let (svc, rec) = service(&f, dir.path(), 20_000);
+            svc.sync_managed("sigma:", vec![rule()]).await.unwrap();
+            let out = svc.run_due(f.run).await;
+            let Outcome::Error(e) = &out[0].1 else {
+                panic!("{out:?}")
+            };
+            assert!(e.contains("more than 20000"), "{e}");
+            let v = &svc.list()[0];
+            assert_eq!(
+                v.state.last_window_end,
+                Some(from),
+                "the window did not move"
+            );
+            assert_eq!(v.state.consecutive_errors, 1);
+            assert!(
+                v.state
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("not evaluated"))
+            );
+            let health = svc.health();
+            assert_eq!(health["failing"], serde_json::json!(["Rule scale"]));
+            assert!(svc.history().recent(10, None).unwrap().is_empty());
+            assert!(rec.got.lock().unwrap().is_empty());
+        }
+        // With a limit that fits, the next run covers the kept window.
+        let (svc, _rec) = service(&f, dir.path(), MAX_CORRELATION_EVENTS);
+        svc.sync_managed("sigma:", vec![rule()]).await.unwrap();
+        let later = f.run + chrono::Duration::seconds(300);
+        let out = svc.run_due(later).await;
+        assert!(matches!(out[0].1, Outcome::Fired { .. }), "{out:?}");
+        let alerts = svc.history().recent(1000, None).unwrap();
+        assert_eq!(alerts.len(), HOSTS / 2);
+        assert!(alerts.iter().all(|e| e.alert.window_from == from));
+        assert!(svc.list()[0].state.last_error.is_none());
+    }
 }

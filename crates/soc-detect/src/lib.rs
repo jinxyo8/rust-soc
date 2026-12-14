@@ -38,7 +38,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use soc_notify::{Alert, Channels, Delivery, MAX_SAMPLE_ROWS, RetryPolicy, deliver};
-use soc_query::{QueryEngine, QueryError};
+use soc_query::{QueryEngine, QueryError, QueryOutput};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -59,6 +59,9 @@ pub enum DetectError {
     Query(#[from] QueryError),
     #[error("no alert rule with id {0}")]
     NotFound(String),
+    /// A run could not read all of its input.
+    #[error("{0}")]
+    Incomplete(String),
     #[error("saving alert rules: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -79,7 +82,16 @@ pub struct DetectOptions {
     /// WAL accepted but the pipeline has not stored yet (a slow or failing
     /// store). `None` trusts `settle` alone.
     pub stored_through: Option<StoredThrough>,
+    /// The most events a correlation rule reads in one run. Its query is
+    /// read in pages of the query row limit until every event is in; with
+    /// more than this, the run is not evaluated: it fails, its window does
+    /// not move, and the rule shows the error. A partial input could miss
+    /// groups without anyone knowing.
+    pub max_correlation_events: usize,
 }
+
+/// The default [`DetectOptions::max_correlation_events`].
+pub const MAX_CORRELATION_EVENTS: usize = 250_000;
 
 impl Default for DetectOptions {
     fn default() -> Self {
@@ -89,6 +101,7 @@ impl Default for DetectOptions {
             max_catch_up: Duration::from_secs(86_400),
             retry: RetryPolicy::default(),
             stored_through: None,
+            max_correlation_events: MAX_CORRELATION_EVENTS,
         }
     }
 }
@@ -549,6 +562,25 @@ impl AlertService {
         Some((start, end))
     }
 
+    /// Runs a rule's query. A correlation reads every event of its window
+    /// (in pages), or fails: it groups the events itself, so a cut input
+    /// would miss groups without saying so.
+    async fn query(&self, rule: &AlertRule, sql: &str) -> Result<QueryOutput> {
+        if rule.correlation.is_none() {
+            return Ok(self.engine.run(sql).await?);
+        }
+        let max = self.opts.max_correlation_events;
+        let out = self.engine.run_paged(sql, max).await?;
+        if out.result.truncated {
+            return Err(DetectError::Incomplete(format!(
+                "correlation not evaluated: more than {max} matching events in this run's \
+                 window; the window is kept and retried. Narrow the rule, add exceptions, or \
+                 raise [alerts] max_correlation_events"
+            )));
+        }
+        Ok(out)
+    }
+
     /// Runs a rule once without notifying or changing its state.
     pub async fn test(&self, id: &str) -> Result<TestResult> {
         let v = self.get(id)?;
@@ -562,7 +594,15 @@ impl AlertService {
             )
         });
         let sql = fill_window(&v.rule.sql, from, to);
-        let out = self.engine.run(&sql).await?;
+        let out = match &v.rule.correlation {
+            // A test shows a cut input (truncated) instead of failing.
+            Some(_) => {
+                self.engine
+                    .run_paged(&sql, self.opts.max_correlation_events)
+                    .await?
+            }
+            None => self.engine.run(&sql).await?,
+        };
         let (columns, rows) = match &v.rule.correlation {
             Some(plan) => {
                 use soc_sigma::correlation::{evaluate, match_columns, match_row};
@@ -627,7 +667,7 @@ impl AlertService {
         state.last_run = Some(now);
         state.runs += 1;
 
-        let output = match self.engine.run(&sql).await {
+        let output = match self.query(rule, &sql).await {
             Ok(o) => o,
             Err(e) => {
                 // The window does not move, so the next run retries these events.
@@ -674,9 +714,6 @@ impl AlertService {
             use soc_sigma::correlation::{
                 evaluate as correlate, match_columns, match_row, ungrouped,
             };
-            if output.result.truncated {
-                tracing::warn!(rule = %rule.name, "correlation input was cut at the row limit; the oldest events were left out, so groups that need them may be missed");
-            }
             // Only this window's events, so one such event is reported once.
             let skipped = ungrouped(plan, &output.result.rows, uses_window.then_some(from));
             if skipped > 0 {
