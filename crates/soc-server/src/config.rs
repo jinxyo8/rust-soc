@@ -228,6 +228,11 @@ pub struct AlertsConfig {
     /// A rule that fell further behind than this resumes from now minus this.
     #[serde(default = "default_catch_up")]
     pub max_catch_up_hours: u64,
+    /// The most events one correlation run reads, in pages of
+    /// `[query] max_rows`. Past it the run fails and retries its window,
+    /// rather than evaluate a cut input.
+    #[serde(default = "default_correlation_events")]
+    pub max_correlation_events: usize,
 }
 
 impl Default for AlertsConfig {
@@ -237,6 +242,7 @@ impl Default for AlertsConfig {
             tick_secs: default_tick(),
             settle_secs: default_settle(),
             max_catch_up_hours: default_catch_up(),
+            max_correlation_events: default_correlation_events(),
         }
     }
 }
@@ -345,6 +351,9 @@ fn default_settle() -> u64 {
 }
 fn default_catch_up() -> u64 {
     24
+}
+fn default_correlation_events() -> usize {
+    soc_detect::MAX_CORRELATION_EVENTS
 }
 
 fn default_data_dir() -> PathBuf {

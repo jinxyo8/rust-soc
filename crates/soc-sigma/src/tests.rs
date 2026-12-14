@@ -637,7 +637,10 @@ mod content_pack {
         assert_eq!(burst.translated.lag_secs, 300);
         let sql = burst.translated.detection_sql();
         assert!(sql.contains("INTERVAL '360 seconds'"), "{sql}");
-        assert!(sql.ends_with("ORDER BY time DESC"), "{sql}");
+        assert!(
+            sql.ends_with("ORDER BY time DESC, uid DESC, received_time DESC"),
+            "{sql}"
+        );
         // A mapping without a delay keeps one hour; a bad one is refused.
         let m = Mappings::from_yaml("sources:\n  - product: x\n    source_types: [x]\n").unwrap();
         assert_eq!(m.sources[0].delay_secs().unwrap(), 3600);

@@ -115,21 +115,24 @@ pub fn campaign(dir: &str) -> Campaign {
 /// replay takes longer but no query times out while it only waits for a CPU.
 async fn query_all(
     engine: &QueryEngine,
-    queries: Vec<(String, String)>,
+    queries: Vec<(String, String, bool)>,
 ) -> Vec<soc_query::QueryOutput> {
     let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
     let slots = Arc::new(tokio::sync::Semaphore::new(cpus));
     let tasks: Vec<_> = queries
         .into_iter()
-        .map(|(origin, sql)| {
+        .map(|(origin, sql, paged)| {
             let engine = engine.clone();
             let slots = slots.clone();
             tokio::spawn(async move {
                 let _slot = slots.acquire_owned().await.expect("never closed");
-                engine
-                    .run(&sql)
-                    .await
-                    .unwrap_or_else(|e| panic!("{origin}: {e}"))
+                // A correlation reads every event, as the scheduler does.
+                let out = if paged {
+                    engine.run_paged(&sql, usize::MAX - 1).await
+                } else {
+                    engine.run(&sql).await
+                };
+                out.unwrap_or_else(|e| panic!("{origin}: {e}"))
             })
         })
         .collect();
@@ -261,6 +264,7 @@ pub async fn run(r: &Replay<'_>) -> Output {
                 (
                     m.origin.clone(),
                     soc_detect::fill_window(&m.sql, first, last + Duration::milliseconds(1)),
+                    m.correlation.is_some(),
                 )
             })
             .collect(),
