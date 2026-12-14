@@ -508,6 +508,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
                     "store_failing": store_failing,
                     "last_store_error": pm.last_store_error.lock().ok().and_then(|l| l.clone()),
                     "decode_errors": pm.decode_errors.load(Ordering::Relaxed),
+                    "duplicates_dropped": pm.duplicates_dropped.load(Ordering::Relaxed),
                 },
                 "dead_letter": dl.count(),
                 "sources": sources,

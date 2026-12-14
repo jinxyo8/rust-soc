@@ -449,7 +449,15 @@ pub fn evaluate(
 ) -> Vec<Match> {
     let ng = plan.group_by.len();
     let mut groups: BTreeMap<Vec<Option<String>>, Vec<Row>> = BTreeMap::new();
+    // An event stored twice (a replay the store had already taken) counts
+    // once.
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for r in rows {
+        if let Some(uid) = r.get(2).and_then(|v| v.as_str()).filter(|u| !u.is_empty())
+            && !seen.insert(uid)
+        {
+            continue;
+        }
         let (Some(time), Some(received)) = (
             r.first().and_then(parse_time),
             r.get(1).and_then(parse_time),
@@ -731,6 +739,25 @@ mod tests {
                 ]
             })
             .collect()
+    }
+
+    /// An event stored twice (same id) counts once.
+    #[test]
+    fn an_event_stored_twice_counts_once() {
+        let p = plan(Kind::EventCount, 1, 60, vec![(Cmp::Gte, 3)]);
+        let mut r = rows(&[(0, 0, 1, "h", ""), (10, 10, 1, "h", "")]);
+        assert!(evaluate(&p, &r, None).is_empty());
+        r.push(r[1].clone());
+        assert!(
+            evaluate(&p, &r, None).is_empty(),
+            "the copy is not a third event"
+        );
+        r.extend(
+            rows(&[(0, 0, 1, "h", ""), (0, 0, 1, "h", ""), (20, 20, 1, "h", "")]).split_off(2),
+        );
+        let m = evaluate(&p, &r, None);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0].events, 3);
     }
 
     #[test]

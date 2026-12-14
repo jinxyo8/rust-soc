@@ -145,6 +145,22 @@ impl Event {
     }
 }
 
+/// Namespace of [`stable_uid`]s.
+const STABLE_UID_NS: uuid::Uuid = uuid::Uuid::from_u128(0x6c1f_3a7e_52d4_4b0e_9a61_0f2c_8e35_d7b9);
+
+/// An event id made from where the event came from and what it says (a
+/// name-based UUID, version 5): the same source record sent again (an agent
+/// that did not hear the server's answer) gets the same id, so the pipeline
+/// can store it once. [`Event::new`] gives random ids (version 7).
+pub fn stable_uid(parts: &[&str]) -> String {
+    uuid::Uuid::new_v5(&STABLE_UID_NS, parts.join("\u{1f}").as_bytes()).to_string()
+}
+
+/// True for an id made by [`stable_uid`].
+pub fn is_stable_uid(uid: &str) -> bool {
+    uuid::Uuid::parse_str(uid).is_ok_and(|u| u.get_version_num() == 5)
+}
+
 /// Encodes an event for the WAL (JSON, one record per event).
 pub fn encode_event(e: &Event) -> Vec<u8> {
     serde_json::to_vec(e).expect("events always serialize")

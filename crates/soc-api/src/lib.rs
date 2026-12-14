@@ -465,8 +465,9 @@ async fn ingest(
         }
     }
     // The reply is sent only after the WAL stored the events.
+    let origin = headers.get("x-soc-origin").and_then(|v| v.to_str().ok());
     let summary = r
-        .ingest(&body)
+        .ingest_from(&body, origin)
         .await
         .map_err(|e| ApiError(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
     Ok(Json(

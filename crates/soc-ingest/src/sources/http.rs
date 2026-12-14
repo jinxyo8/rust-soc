@@ -109,6 +109,15 @@ impl HttpReceiver {
     /// Parses a body of newline-delimited records, or one JSON array of
     /// records, and stores the events. Unparseable records go to dead letter.
     pub async fn ingest(&self, body: &str) -> Result<IngestSummary> {
+        self.ingest_from(body, None).await
+    }
+
+    /// [`ingest`](Self::ingest) for a body a forwarder sent with an
+    /// [`Origin`] (the `x-soc-origin` header): each event's id is made from
+    /// where its record came from and what it says, so a batch sent again
+    /// gives the same ids and the pipeline stores it once. An origin that
+    /// does not fit the body (another record count) is not used.
+    pub async fn ingest_from(&self, body: &str, origin: Option<&str>) -> Result<IngestSummary> {
         self.ctx
             .metrics
             .bytes
@@ -131,11 +140,33 @@ impl HttpReceiver {
         } else {
             lines()
         };
+        let origin = origin.and_then(Origin::parse).filter(|o| {
+            let fits = o.records() == records.len();
+            if !fits {
+                tracing::debug!(source = %self.name, "origin header does not fit the body; ids not kept");
+            }
+            fits
+        });
         let mut summary = IngestSummary::default();
         let mut events = Vec::new();
-        for r in &records {
+        for (i, r) in records.iter().enumerate() {
             match self.parser.parse(&self.name, r) {
-                Ok(ev) => {
+                Ok(mut ev) => {
+                    if let Some((file, offset, n)) = origin.as_ref().and_then(|o| o.locate(i)) {
+                        let agent = &origin.as_ref().expect("origin").agent;
+                        let (offset, n) = (offset.to_string(), n.to_string());
+                        for (j, e) in ev.iter_mut().enumerate() {
+                            e.uid = soc_schema::stable_uid(&[
+                                &self.name,
+                                agent,
+                                file,
+                                &offset,
+                                &n,
+                                &j.to_string(),
+                                r,
+                            ]);
+                        }
+                    }
                     summary.accepted += ev.len();
                     events.extend(ev);
                 }
@@ -147,6 +178,58 @@ impl HttpReceiver {
         }
         self.ctx.out.send(events).await?;
         Ok(summary)
+    }
+}
+
+/// Where a forwarder's records came from: the `x-soc-origin` header,
+/// `v1 <agent> <file>@<offset>+<records> ...`. The files' records follow
+/// each other in the body, in this order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    pub agent: String,
+    /// (file, byte offset its records start at, how many records).
+    pub files: Vec<(String, u64, usize)>,
+}
+
+impl Origin {
+    pub fn parse(s: &str) -> Option<Self> {
+        let token = |t: &str| {
+            !t.is_empty()
+                && t.len() <= 64
+                && t.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._:".contains(&b))
+        };
+        let mut parts = s.split_ascii_whitespace();
+        if parts.next()? != "v1" {
+            return None;
+        }
+        let agent = parts.next().filter(|a| token(a))?.to_string();
+        let mut files = Vec::new();
+        for p in parts.take(10_000) {
+            let (file, rest) = p.split_once('@')?;
+            let (offset, n) = rest.split_once('+')?;
+            if !token(file) {
+                return None;
+            }
+            files.push((file.to_string(), offset.parse().ok()?, n.parse().ok()?));
+        }
+        Some(Self { agent, files })
+    }
+
+    fn records(&self) -> usize {
+        self.files.iter().map(|(_, _, n)| n).sum()
+    }
+
+    /// The file, its offset and the record's place among that file's
+    /// records, for the body's `i`th record.
+    fn locate(&self, mut i: usize) -> Option<(&str, u64, usize)> {
+        for (file, offset, n) in &self.files {
+            if i < *n {
+                return Some((file, *offset, i));
+            }
+            i -= n;
+        }
+        None
     }
 }
 
@@ -205,6 +288,27 @@ impl Source for HttpSource {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn origins_parse_and_locate_records() {
+        let o = Origin::parse("v1 a1b2 64769:1201@0+2 64769:1305@4096+1").unwrap();
+        assert_eq!(o.agent, "a1b2");
+        assert_eq!(o.records(), 3);
+        assert_eq!(o.locate(0), Some(("64769:1201", 0, 0)));
+        assert_eq!(o.locate(1), Some(("64769:1201", 0, 1)));
+        assert_eq!(o.locate(2), Some(("64769:1305", 4096, 0)));
+        assert_eq!(o.locate(3), None);
+        for bad in [
+            "",
+            "v2 a 1:2@0+1",
+            "v1 a 1:2@x+1",
+            "v1 a 1:2+1",
+            "v1 a b/c@0+1",
+            "v1",
+        ] {
+            assert!(Origin::parse(bad).is_none(), "{bad}");
+        }
+    }
     use super::*;
     use crate::registry::SourceRegistry;
     use soc_wal::{Wal, WalOptions};

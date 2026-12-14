@@ -4662,7 +4662,9 @@ version = "0.5.0"
 dependencies = [
  "arrow",
  "async-trait",
+ "axum",
  "chrono",
+ "serde_json",
  "soc-schema",
  "soc-store",
  "soc-wal",
@@ -4670,6 +4672,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -4780,6 +4783,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "soc-agent",
  "soc-ai",
  "soc-api",
  "soc-auth",

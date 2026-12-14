@@ -77,6 +77,47 @@ pub trait Store: Send + Sync + 'static {
     /// at most `max_rows` rows.
     async fn query(&self, sql: &str, max_rows: usize) -> Result<QueryResult>;
 
+    /// Which of `uids` are already stored, among events whose `time` is
+    /// between `from` and `to` (inclusive). The pipeline asks before it
+    /// writes a batch that may have been stored already (a retry after a
+    /// failed or cut-off write, records replayed after a crash), so a row
+    /// is stored once.
+    async fn stored_uids(
+        &self,
+        uids: &[String],
+        from: chrono::DateTime<chrono::Utc>,
+        to: chrono::DateTime<chrono::Utc>,
+    ) -> Result<std::collections::HashSet<String>> {
+        let mut out = std::collections::HashSet::new();
+        let lit = |t: chrono::DateTime<chrono::Utc>| {
+            format!(
+                "CAST('{}' AS TIMESTAMP)",
+                t.format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            )
+        };
+        for chunk in uids.chunks(500) {
+            let list = chunk
+                .iter()
+                .map(|u| format!("'{}'", u.replace('\'', "''")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT uid FROM {} WHERE time >= {} AND time <= {} AND uid IN ({list})",
+                soc_schema::EVENTS_TABLE,
+                lit(from),
+                lit(to)
+            );
+            let r = self.query(&sql, chunk.len() * 4).await?;
+            out.extend(
+                r.rows
+                    .into_iter()
+                    .filter_map(|row| row.into_iter().next())
+                    .filter_map(|v| v.as_str().map(str::to_string)),
+            );
+        }
+        Ok(out)
+    }
+
     /// The functions from [`functions::BACKEND_FUNCTIONS`] this backend can
     /// run. Checked SQL may call these; the query layer refuses the others.
     fn functions(&self) -> &'static [SqlFunction] {

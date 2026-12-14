@@ -41,6 +41,8 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+# The forwarder, for the lost-acknowledgement test.
+soc-agent.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 tempfile.workspace = true

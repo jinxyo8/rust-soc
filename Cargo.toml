@@ -33,6 +33,7 @@ soc-script = { path = "crates/soc-script" }
 soc-mcp = { path = "crates/soc-mcp" }
 soc-harness = { path = "crates/soc-harness" }
 soc-server = { path = "crates/soc-server" }
+soc-agent = { path = "crates/soc-agent" }
 
 anyhow = "1"
 async-trait = "0.1"
