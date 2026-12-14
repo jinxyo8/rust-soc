@@ -124,10 +124,25 @@ pub struct QueueFilter {
     pub case_id: Option<String>,
     #[serde(default = "default_limit")]
     pub limit: usize,
+    /// The next page: the alerts after this one (the last of the page
+    /// before, as `x-next-cursor` gave it). Alerts that fire in between go
+    /// at the top and do not move the pages that follow.
+    #[serde(default)]
+    pub after: Option<String>,
 }
 
 fn default_limit() -> usize {
     100
+}
+
+/// One page of the alert queue.
+#[derive(Debug, Clone)]
+pub struct QueuePage {
+    pub items: Vec<QueueItem>,
+    /// Alerts that match the filter, on every page.
+    pub total: usize,
+    /// Pass as `after` for the next page; `None` on the last.
+    pub next: Option<String>,
 }
 
 /// Where a case is.
@@ -313,13 +328,13 @@ impl CaseService {
 
     /// Fired alerts with their triage, newest first.
     pub fn queue(&self, f: &QueueFilter) -> Result<Vec<QueueItem>> {
-        Ok(self.queue_page(f)?.0)
+        Ok(self.queue_page(f)?.items)
     }
 
     /// Like [`Self::queue`], plus how many alerts match the filter before `limit` cuts the list,
     /// so a page can say "showing 200 of 315".
     /// 同 [`Self::queue`]，另回傳套用 `limit` 前符合條件的總數，讓頁面能顯示「顯示 200／315」。
-    pub fn queue_page(&self, f: &QueueFilter) -> Result<(Vec<QueueItem>, usize)> {
+    pub fn queue_page(&self, f: &QueueFilter) -> Result<QueuePage> {
         let triage = self.db.get().triage;
         let limit = f.limit.clamp(1, 1000);
         let all: Vec<QueueItem> = self
@@ -344,7 +359,24 @@ impl CaseService {
             })
             .collect();
         let total = all.len();
-        Ok((all.into_iter().take(limit).collect(), total))
+        let start = match f.after.as_deref() {
+            None => 0,
+            Some(a) => {
+                all.iter()
+                    .position(|i| i.entry.alert.id == a)
+                    .ok_or_else(|| {
+                        CaseError::Invalid(format!(
+                            "cursor {a}: no such alert in this list (closed or changed since, or no longer kept); start again without `after`"
+                        ))
+                    })?
+                    + 1
+            }
+        };
+        let items: Vec<QueueItem> = all.into_iter().skip(start).take(limit).collect();
+        let next = (start + items.len() < total)
+            .then(|| items.last().map(|i| i.entry.alert.id.clone()))
+            .flatten();
+        Ok(QueuePage { items, total, next })
     }
 
     /// One fired alert with its triage.

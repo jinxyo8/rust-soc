@@ -2,7 +2,7 @@
 //!
 //! | Method | Path | Purpose |
 //! |---|---|---|
-//! | GET | `/alerts/fired?status=&severity=&assignee=&rule_id=&case_id=&limit=` | Fired alerts with their triage, newest first; `X-Total-Count` is the match count before `limit` |
+//! | GET | `/alerts/fired?status=&severity=&assignee=&rule_id=&case_id=&limit=&after=` | Fired alerts with their triage, newest first; `X-Total-Count` is the match count before `limit`; `X-Next-Cursor`, passed as `after`, gives the next page, which alerts fired meanwhile do not shift |
 //! | GET | `/alerts/fired/{id}` | One fired alert with its triage |
 //! | POST | `/alerts/fired/{id}/triage` | Change status, assignee or disposition, or add a note |
 //! | GET | `/alerts/summary` | Alert counts by status and open cases |
@@ -90,10 +90,19 @@ fn total_header(total: usize) -> [(&'static str, String); 1] {
 async fn queue(
     State(s): State<AppState>,
     Query(f): Query<QueueFilter>,
-) -> Result<([(&'static str, String); 1], Json<Vec<QueueItem>>), ApiError> {
-    let (items, total) = s.cases.queue_page(&f)?;
-    Ok((total_header(total), Json(items)))
+) -> Result<(axum::http::HeaderMap, Json<Vec<QueueItem>>), ApiError> {
+    let page = s.cases.queue_page(&f)?;
+    let mut h = axum::http::HeaderMap::new();
+    let [(name, value)] = total_header(page.total);
+    h.insert(name, value.parse().expect("a number"));
+    if let Some(next) = page.next.as_deref().and_then(|n| n.parse().ok()) {
+        h.insert(NEXT_HEADER, next);
+    }
+    Ok((h, Json(page.items)))
 }
+
+/// The cursor for the next page of `/alerts/fired`: pass it as `after`.
+const NEXT_HEADER: &str = "x-next-cursor";
 
 async fn alert(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<QueueItem> {
     Ok(Json(s.cases.alert(&id)?))

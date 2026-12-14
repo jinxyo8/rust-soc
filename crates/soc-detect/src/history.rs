@@ -83,6 +83,8 @@ pub struct AlertHistory {
     /// Rotations done by this process, so readers know to finish the old file.
     rotations: Arc<AtomicU64>,
     rotate_bytes: u64,
+    /// Ids of the alerts kept, read from the files on first use.
+    ids: Arc<Mutex<Option<std::collections::HashSet<String>>>>,
 }
 
 impl AlertHistory {
@@ -96,6 +98,7 @@ impl AlertHistory {
             memory: Arc::default(),
             rotations: Arc::default(),
             rotate_bytes: ROTATE_BYTES,
+            ids: Arc::default(),
         }
     }
 
@@ -105,6 +108,7 @@ impl AlertHistory {
             memory: Arc::default(),
             rotations: Arc::default(),
             rotate_bytes: ROTATE_BYTES,
+            ids: Arc::default(),
         }
     }
 
@@ -113,7 +117,28 @@ impl AlertHistory {
             self.memory.lock().expect("history lock").push(e.clone());
             return Ok(());
         }
-        self.append_line(serde_json::to_vec(e).map_err(std::io::Error::other)?)
+        self.contains(&e.alert.id)?;
+        self.append_line(serde_json::to_vec(e).map_err(std::io::Error::other)?)?;
+        if let Some(ids) = self.ids.lock().expect("ids lock").as_mut() {
+            ids.insert(e.alert.id.clone());
+        }
+        Ok(())
+    }
+
+    /// True when an alert with this id is kept. The scheduler gives an
+    /// alert an id made from its rule, window and group, so a run repeated
+    /// after a crash (its state was not saved) finds the alert it already
+    /// wrote instead of writing it twice.
+    pub fn contains(&self, alert_id: &str) -> std::io::Result<bool> {
+        if self.path.is_none() {
+            let mem = self.memory.lock().expect("history lock");
+            return Ok(mem.iter().any(|e| e.alert.id == alert_id));
+        }
+        let mut ids = self.ids.lock().expect("ids lock");
+        if ids.is_none() {
+            *ids = Some(self.kept()?.alerts.into_iter().map(|a| a.id).collect());
+        }
+        Ok(ids.as_ref().expect("loaded").contains(alert_id))
     }
 
     /// Records the delivery results of an alert already appended.
@@ -277,7 +302,10 @@ impl AlertHistory {
             .find(|e| e.alert.id == alert_id))
     }
 
-    /// Newest first, optionally for one rule.
+    /// Newest first, optionally for one rule. Reads the rotated file and the
+    /// current one, so every alert [`AlertHistory::kept`] counts can be
+    /// found, with its latest deliveries and evidence (an update can be in
+    /// the current file while its alert is in the rotated one).
     pub fn recent(
         &self,
         limit: usize,
@@ -285,37 +313,35 @@ impl AlertHistory {
     ) -> std::io::Result<Vec<HistoryEntry>> {
         let all: Vec<HistoryEntry> = match &self.path {
             None => self.memory.lock().expect("history lock").clone(),
-            Some(path) => match std::fs::File::open(path) {
-                Ok(f) => {
-                    let mut all: Vec<HistoryEntry> = Vec::new();
-                    let mut updates: std::collections::HashMap<String, Vec<Delivery>> =
-                        Default::default();
-                    let mut evidence: std::collections::HashMap<String, EvidenceUpdate> =
-                        Default::default();
-                    for l in std::io::BufReader::new(f).lines().map_while(Result::ok) {
-                        if let Ok(e) = serde_json::from_str::<HistoryEntry>(&l) {
-                            all.push(e);
-                        } else if let Ok(u) = serde_json::from_str::<DeliveryUpdate>(&l) {
-                            updates.insert(u.deliveries_for, u.deliveries);
-                        } else if let Ok(u) = serde_json::from_str::<EvidenceUpdate>(&l) {
-                            evidence.insert(u.evidence_for.clone(), u);
-                        }
-                    }
-                    for e in &mut all {
-                        if let Some(d) = updates.remove(&e.alert.id) {
-                            e.deliveries = d;
-                        }
-                        if let Some(u) = evidence.remove(&e.alert.id) {
-                            e.alert.rows = u.rows;
-                            e.alert.row_count = u.row_count;
-                            e.alert.window_to = u.window_to;
-                        }
-                    }
-                    all
+            Some(path) => {
+                // The current file first, as in `kept`: a rotation between
+                // the two reads then shows lines twice, never hides them.
+                let mut newer = Lines::default();
+                newer.read(path)?;
+                let mut all = Lines::default();
+                all.read(&path.with_extension("jsonl.1"))?;
+                if newer
+                    .entries
+                    .first()
+                    .is_some_and(|n| all.entries.iter().any(|o| o.alert.id == n.alert.id))
+                {
+                    newer = Lines::default();
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                Err(e) => return Err(e),
-            },
+                all.entries.extend(newer.entries);
+                all.deliveries.extend(newer.deliveries);
+                all.evidence.extend(newer.evidence);
+                for e in &mut all.entries {
+                    if let Some(d) = all.deliveries.remove(&e.alert.id) {
+                        e.deliveries = d;
+                    }
+                    if let Some(u) = all.evidence.remove(&e.alert.id) {
+                        e.alert.rows = u.rows;
+                        e.alert.row_count = u.row_count;
+                        e.alert.window_to = u.window_to;
+                    }
+                }
+                all.entries
+            }
         };
         Ok(all
             .into_iter()
@@ -323,6 +349,34 @@ impl AlertHistory {
             .filter(|e| rule_id.is_none_or(|r| e.alert.rule_id == r))
             .take(limit)
             .collect())
+    }
+}
+
+/// The lines of history files: alerts, and the latest update of each.
+#[derive(Default)]
+struct Lines {
+    entries: Vec<HistoryEntry>,
+    deliveries: std::collections::HashMap<String, Vec<Delivery>>,
+    evidence: std::collections::HashMap<String, EvidenceUpdate>,
+}
+
+impl Lines {
+    fn read(&mut self, path: &Path) -> std::io::Result<()> {
+        let f = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        for l in std::io::BufReader::new(f).lines().map_while(Result::ok) {
+            if let Ok(e) = serde_json::from_str::<HistoryEntry>(&l) {
+                self.entries.push(e);
+            } else if let Ok(u) = serde_json::from_str::<DeliveryUpdate>(&l) {
+                self.deliveries.insert(u.deliveries_for, u.deliveries);
+            } else if let Ok(u) = serde_json::from_str::<EvidenceUpdate>(&l) {
+                self.evidence.insert(u.evidence_for.clone(), u);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -517,6 +571,51 @@ mod read_tests {
         let k = AlertHistory::open(&path).kept().unwrap();
         let got: Vec<&str> = k.alerts.iter().map(|a| a.id.as_str()).collect();
         assert_eq!(got, ["b1", "b2", "b3"]);
+    }
+
+    /// Every alert that `kept` counts (the volume chart) can be found and
+    /// listed, also from the rotated file, with updates written after the
+    /// rotation; ids written before a restart are known after it.
+    #[test]
+    fn every_kept_alert_can_be_found_across_a_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alert_history.jsonl");
+        let mut h = AlertHistory::open(&path);
+        h.rotate_bytes = 1200;
+        let mut n = 0;
+        while h.rotations.load(Ordering::SeqCst) == 0 {
+            n += 1;
+            h.append(&entry(&format!("a{n}"))).unwrap();
+        }
+        // a1 is in the rotated file; its updates go to the current one.
+        h.update_deliveries(
+            "a1",
+            &[Delivery {
+                channel: "slack".into(),
+                ok: true,
+                attempts: 1,
+                error: None,
+            }],
+        )
+        .unwrap();
+        h.update_evidence("a1", vec![vec![serde_json::json!("more")]], 7, Utc::now())
+            .unwrap();
+        let kept: Vec<String> = h.kept().unwrap().alerts.into_iter().map(|a| a.id).collect();
+        let listed: Vec<String> = h
+            .recent(usize::MAX, None)
+            .unwrap()
+            .into_iter()
+            .rev()
+            .map(|e| e.alert.id)
+            .collect();
+        assert_eq!(listed, kept);
+        let a1 = h.find("a1").unwrap().expect("in the rotated file");
+        assert!(a1.deliveries[0].ok);
+        assert_eq!(a1.alert.row_count, 7);
+        let again = AlertHistory::open(&path);
+        assert!(again.contains("a1").unwrap());
+        assert!(again.contains(&format!("a{n}")).unwrap());
+        assert!(!again.contains("never").unwrap());
     }
 
     #[test]

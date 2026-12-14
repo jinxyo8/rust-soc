@@ -664,6 +664,9 @@ impl AlertService {
             None => return Outcome::Waiting,
         };
         let sql = fill_window(&rule.sql, from, to);
+        // As it was before this run: saved with the error if the alerts
+        // cannot be written, so the window is tried again.
+        let before = state.clone();
         state.last_run = Some(now);
         state.runs += 1;
 
@@ -738,7 +741,9 @@ impl AlertService {
                 self.save_state(&rule.id, state);
                 return Outcome::Suppressed { rows };
             }
-            let (fresh, continued) = track_bursts(plan, matches, &mut state, now);
+            let (fresh, continued) = track_bursts(plan, matches, &mut state, now, |key| {
+                alert_id(&rule.id, window_from, window_to, key)
+            });
             // A burst that goes on adds its new events to its alert, and
             // notifies no one again.
             for (id, m) in &continued {
@@ -775,7 +780,7 @@ impl AlertService {
                 return Outcome::Suppressed { rows };
             }
             raise.push((
-                uuid::Uuid::now_v7().to_string(),
+                alert_id(&rule.id, window_from, window_to, ""),
                 std::mem::take(&mut output.result.rows),
                 rows,
             ));
@@ -799,13 +804,21 @@ impl AlertService {
                 sql: rule.sql.clone(),
             })
             .collect();
-        // Record the fire before delivering, so a crash mid-delivery does not fire twice.
-        state.last_fired = Some(now);
-        state.fires += alerts.len() as u64;
-        self.save_state(&rule.id, state);
-
-        let mut fired: Vec<(String, Vec<Delivery>)> = Vec::new();
+        // Into the history first, then the state, then out to the channels.
+        // A stop before the state is saved repeats this run, which makes
+        // the same alert ids, so the alerts already written are not written
+        // again; a stop before delivery leaves them "delivering", and the
+        // next start delivers them (`resume_deliveries`). Before, the state
+        // was saved first, and a stop or a failed write in between lost the
+        // alerts with their window.
+        // 先寫入告警歷史，再存狀態，最後送出通知。
+        let mut new_alerts = Vec::with_capacity(alerts.len());
         for alert in &alerts {
+            match self.history.contains(&alert.id) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => return self.history_failed(rule, before, now, from, uses_window, e),
+            }
             // Into the history before delivering: triage and the responder
             // read it, and should not wait for slow channels and their retries.
             let pending: Vec<Delivery> = rule
@@ -822,10 +835,21 @@ impl AlertService {
                 alert: alert.clone(),
                 deliveries: pending,
             }) {
-                tracing::error!(error = %e, "writing alert history");
+                return self.history_failed(rule, before, now, from, uses_window, e);
             }
+            new_alerts.push(alert);
         }
+        state.last_fired = Some(now);
+        state.fires += alerts.len() as u64;
+        self.save_state(&rule.id, state);
+
+        let mut fired: Vec<(String, Vec<Delivery>)> = Vec::new();
         for alert in &alerts {
+            if !new_alerts.iter().any(|a| a.id == alert.id) {
+                // Written by a run that stopped before saving its state.
+                fired.push((alert.id.clone(), Vec::new()));
+                continue;
+            }
             let deliveries = self.deliver_all(alert, &rule.channels).await;
             if !rule.channels.is_empty()
                 && let Err(e) = self.history.update_deliveries(&alert.id, &deliveries)
@@ -842,6 +866,74 @@ impl AlertService {
             deliveries,
             also: fired.map(|(id, _)| id).collect(),
         }
+    }
+
+    /// The alerts of a run could not be written: the run counts as failed,
+    /// with its state as it was before, so its window is tried again.
+    fn history_failed(
+        &self,
+        rule: &AlertRule,
+        mut state: RuleState,
+        now: DateTime<Utc>,
+        from: DateTime<Utc>,
+        uses_window: bool,
+        e: std::io::Error,
+    ) -> Outcome {
+        let msg = format!("could not write the alert history; the run will be repeated: {e}");
+        tracing::error!(rule = %rule.name, error = %e, "writing alert history");
+        state.last_run = Some(now);
+        state.runs += 1;
+        if uses_window && state.last_window_end.is_none() {
+            state.last_window_end = Some(from);
+        }
+        state.last_error = Some(msg.clone());
+        state.consecutive_errors += 1;
+        self.save_state(&rule.id, state);
+        Outcome::Error(msg)
+    }
+
+    /// Delivers the alerts that a stop left "delivering" (written to the
+    /// history, not yet sent), for alerts fired within `max_age`, to the
+    /// channels still waiting. The scheduler calls it when it starts.
+    /// Returns how many alerts it delivered.
+    pub async fn resume_deliveries(&self, max_age: chrono::Duration) -> usize {
+        let since = self.engine.now() - max_age;
+        let entries = match self.history.recent(usize::MAX, None) {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::error!(error = %e, "reading alert history to resume deliveries");
+                return 0;
+            }
+        };
+        let mut done = 0;
+        for e in entries.into_iter().rev() {
+            if e.alert.fired_at < since {
+                continue;
+            }
+            let waiting: Vec<String> = e
+                .deliveries
+                .iter()
+                .filter(|d| !d.ok && d.error.as_deref() == Some(DELIVERING))
+                .map(|d| d.channel.clone())
+                .collect();
+            if waiting.is_empty() {
+                continue;
+            }
+            let mut sent = self.deliver_all(&e.alert, &waiting).await;
+            let mut all: Vec<Delivery> = e
+                .deliveries
+                .into_iter()
+                .filter(|d| !waiting.contains(&d.channel))
+                .collect();
+            all.append(&mut sent);
+            all.sort_by(|a, b| a.channel.cmp(&b.channel));
+            if let Err(err) = self.history.update_deliveries(&e.alert.id, &all) {
+                tracing::error!(error = %err, "writing alert delivery results");
+            }
+            tracing::info!(alert = %e.alert.id, channels = ?waiting, "delivered an alert a stop had cut short");
+            done += 1;
+        }
+        done
     }
 
     /// Delivers to all channels at once; one slow channel does not delay the others.
@@ -897,6 +989,7 @@ impl AlertService {
     /// The scheduler loop. Stops when `shutdown` is cancelled.
     pub async fn run(self, shutdown: CancellationToken) {
         tracing::info!(rules = self.rules.get().len(), "alert scheduler started");
+        self.resume_deliveries(chrono::Duration::hours(24)).await;
         loop {
             self.run_due(self.engine.now()).await;
             tokio::select! {
@@ -929,6 +1022,7 @@ fn track_bursts(
     matches: Vec<soc_sigma::correlation::Match>,
     state: &mut RuleState,
     now: DateTime<Utc>,
+    id_for: impl Fn(&str) -> String,
 ) -> (Tracked, Tracked) {
     use soc_sigma::correlation::sample_uids;
     let span = chrono::Duration::seconds(plan.timespan_secs as i64);
@@ -974,7 +1068,9 @@ fn track_bursts(
                 continued.push((id, whole));
             }
             _ => {
-                let id = uuid::Uuid::now_v7().to_string();
+                // One group can have two bursts in one run: the burst's
+                // first event tells them apart.
+                let id = id_for(&format!("{key}\u{1f}{}", m.first.timestamp_millis()));
                 state.bursts.insert(
                     key,
                     crate::rules::Burst {
@@ -997,6 +1093,21 @@ fn track_bursts(
         .bursts
         .retain(|_, b| now < b.last.max(b.alerted) + BURST_REALERT.max(span * 2));
     (fresh, continued)
+}
+
+/// Namespace of [`alert_id`]s.
+const ALERT_ID_NS: uuid::Uuid = uuid::Uuid::from_u128(0x2f0b_91c4_7d3e_4a85_b6d2_59e1_0c7a_43f8);
+
+/// An alert's id, made from its rule, its window and its group (empty for a
+/// single-event rule): a run repeated after a stop gives its alerts the
+/// same ids. A version 5 UUID.
+pub fn alert_id(rule_id: &str, from: DateTime<Utc>, to: DateTime<Utc>, group: &str) -> String {
+    let name = format!(
+        "{rule_id}\u{1f}{}\u{1f}{}\u{1f}{group}",
+        from.timestamp_millis(),
+        to.timestamp_millis()
+    );
+    uuid::Uuid::new_v5(&ALERT_ID_NS, name.as_bytes()).to_string()
 }
 
 /// Replaces `$window_start` / `$window_end` with timestamp literals.
