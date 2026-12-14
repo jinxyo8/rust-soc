@@ -51,6 +51,19 @@ struct DeliveryUpdate {
     deliveries: Vec<Delivery>,
 }
 
+/// A later line that replaces the evidence of an alert written earlier: a
+/// correlation burst that goes on after its alert adds its new events to
+/// that alert instead of raising another (and notifying again). Readers of
+/// new alerts skip it, like a [`DeliveryUpdate`]; [`AlertHistory::recent`]
+/// and [`AlertHistory::find`] show the alert with its latest evidence.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EvidenceUpdate {
+    evidence_for: String,
+    rows: Vec<Vec<serde_json::Value>>,
+    row_count: usize,
+    window_to: DateTime<Utc>,
+}
+
 /// Rotate the history file when it grows past this size (one old file kept).
 const ROTATE_BYTES: u64 = 20 * 1024 * 1024;
 
@@ -119,6 +132,33 @@ impl AlertHistory {
         let u = DeliveryUpdate {
             deliveries_for: alert_id.to_string(),
             deliveries: deliveries.to_vec(),
+        };
+        self.append_line(serde_json::to_vec(&u).map_err(std::io::Error::other)?)
+    }
+
+    /// Replaces the evidence (rows, row count, window end) of an alert
+    /// already appended, without changing anything else about it.
+    pub fn update_evidence(
+        &self,
+        alert_id: &str,
+        rows: Vec<Vec<serde_json::Value>>,
+        row_count: usize,
+        window_to: DateTime<Utc>,
+    ) -> std::io::Result<()> {
+        if self.path.is_none() {
+            let mut mem = self.memory.lock().expect("history lock");
+            if let Some(e) = mem.iter_mut().rev().find(|e| e.alert.id == alert_id) {
+                e.alert.rows = rows;
+                e.alert.row_count = row_count;
+                e.alert.window_to = window_to;
+            }
+            return Ok(());
+        }
+        let u = EvidenceUpdate {
+            evidence_for: alert_id.to_string(),
+            rows,
+            row_count,
+            window_to,
         };
         self.append_line(serde_json::to_vec(&u).map_err(std::io::Error::other)?)
     }
@@ -250,16 +290,25 @@ impl AlertHistory {
                     let mut all: Vec<HistoryEntry> = Vec::new();
                     let mut updates: std::collections::HashMap<String, Vec<Delivery>> =
                         Default::default();
+                    let mut evidence: std::collections::HashMap<String, EvidenceUpdate> =
+                        Default::default();
                     for l in std::io::BufReader::new(f).lines().map_while(Result::ok) {
                         if let Ok(e) = serde_json::from_str::<HistoryEntry>(&l) {
                             all.push(e);
                         } else if let Ok(u) = serde_json::from_str::<DeliveryUpdate>(&l) {
                             updates.insert(u.deliveries_for, u.deliveries);
+                        } else if let Ok(u) = serde_json::from_str::<EvidenceUpdate>(&l) {
+                            evidence.insert(u.evidence_for.clone(), u);
                         }
                     }
                     for e in &mut all {
                         if let Some(d) = updates.remove(&e.alert.id) {
                             e.deliveries = d;
+                        }
+                        if let Some(u) = evidence.remove(&e.alert.id) {
+                            e.alert.rows = u.rows;
+                            e.alert.row_count = u.row_count;
+                            e.alert.window_to = u.window_to;
                         }
                     }
                     all

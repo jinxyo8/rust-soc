@@ -368,8 +368,26 @@ pub struct Match {
     /// For value_count: distinct values in the span.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub distinct: Option<usize>,
-    /// Ids of the events in the span (at most [`MAX_UIDS`]).
+    /// Ids of the events in the span (at most [`MAX_UIDS`]: the first and
+    /// the last ones of a longer span).
     pub uids: Vec<String>,
+    /// Events in the span received at or after `new_since` (all of them
+    /// without it): what this run adds to a burst already reported.
+    #[serde(skip)]
+    pub new_events: usize,
+}
+
+/// At most [`MAX_UIDS`] of `uids`: all of them, or the first and the last
+/// halves, so a long burst keeps how it began and what it does now.
+pub fn sample_uids(uids: impl IntoIterator<Item = String>) -> Vec<String> {
+    let all: Vec<String> = uids.into_iter().collect();
+    if all.len() <= MAX_UIDS {
+        return all;
+    }
+    let half = MAX_UIDS / 2;
+    let mut out = all[..half].to_vec();
+    out.extend_from_slice(&all[all.len() - (MAX_UIDS - half)..]);
+    out
 }
 
 /// Event ids kept per match.
@@ -412,8 +430,13 @@ pub fn parse_time(v: &serde_json::Value) -> Option<DateTime<Utc>> {
 /// (columns: [`FIXED_COLUMNS`], one per group-by field, then the value for
 /// `value_count`). With `new_since`, a group counts only if its matching
 /// span holds an event received at or after it, so each scheduler run
-/// reports what new events completed. One match per group: the first span
-/// that meets the condition.
+/// reports what new events completed.
+///
+/// For event_count and value_count, a match is a whole burst: every window
+/// that meets the condition, joined while they overlap or follow each other
+/// within one timespan, so a match holds all of the burst's events and two
+/// bursts apart from each other are two matches. Temporal kinds give one
+/// match per group: the first span that meets the condition.
 pub fn evaluate(
     plan: &Plan,
     rows: &[Vec<serde_json::Value>],
@@ -455,24 +478,28 @@ pub fn evaluate(
     for (key, mut rows) in groups {
         rows.sort_by_key(|r| r.time);
         let found = match plan.kind {
-            Kind::EventCount | Kind::ValueCount => count_window(plan, &rows, span, new_since),
-            Kind::Temporal => temporal(plan, &rows, span, new_since, false),
-            Kind::TemporalOrdered => temporal(plan, &rows, span, new_since, true),
+            Kind::EventCount | Kind::ValueCount => count_bursts(plan, &rows, span, new_since),
+            Kind::Temporal => temporal(plan, &rows, span, new_since, false)
+                .into_iter()
+                .collect(),
+            Kind::TemporalOrdered => temporal(plan, &rows, span, new_since, true)
+                .into_iter()
+                .collect(),
         };
-        if let Some((idx, distinct)) = found {
+        for (idx, distinct) in found {
             let first = rows[idx[0]].time;
             let last = rows[*idx.last().expect("non-empty")].time;
             out.push(Match {
-                group: key,
+                group: key.clone(),
                 first,
                 last,
                 events: idx.len(),
                 distinct,
-                uids: idx
+                uids: sample_uids(idx.iter().map(|i| rows[*i].uid.clone())),
+                new_events: idx
                     .iter()
-                    .take(MAX_UIDS)
-                    .map(|i| rows[*i].uid.clone())
-                    .collect(),
+                    .filter(|i| new_since.is_none_or(|t| rows[**i].received >= t))
+                    .count(),
             });
         }
     }
@@ -511,13 +538,44 @@ fn is_new(rows: &[Row], idx: &[usize], new_since: Option<DateTime<Utc>>) -> bool
     new_since.is_none_or(|t| idx.iter().any(|i| rows[*i].received >= t))
 }
 
-/// event_count / value_count: windows ending at each event.
-fn count_window(
+/// event_count / value_count: the bursts, each the rows from the first to
+/// the last window that meets the condition, joining windows that overlap
+/// or follow within `span`; only bursts with a new event.
+fn count_bursts(
     plan: &Plan,
     rows: &[Row],
     span: chrono::Duration,
     new_since: Option<DateTime<Utc>>,
-) -> Option<(Vec<usize>, Option<usize>)> {
+) -> Vec<(Vec<usize>, Option<usize>)> {
+    let mut bursts: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in count_windows(plan, rows, span) {
+        match bursts.last_mut() {
+            Some((_, e)) if start <= *e || rows[start].time - rows[*e].time <= span => {
+                *e = end;
+            }
+            _ => bursts.push((start, end)),
+        }
+    }
+    bursts
+        .into_iter()
+        .map(|(s, e)| (s..=e).collect::<Vec<usize>>())
+        .filter(|idx| is_new(rows, idx, new_since))
+        .map(|idx| {
+            let distinct = (plan.kind == Kind::ValueCount).then(|| {
+                idx.iter()
+                    .filter_map(|i| rows[*i].value.as_deref())
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+            });
+            (idx, distinct)
+        })
+        .collect()
+}
+
+/// event_count / value_count: every window, ending at an event, that meets
+/// the condition, as (first row, last row).
+fn count_windows(plan: &Plan, rows: &[Row], span: chrono::Duration) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
     let mut start = 0;
     let mut counts: HashMap<&str, usize> = HashMap::new();
     for end in 0..rows.len() {
@@ -540,14 +598,10 @@ fn count_window(
             _ => (end - start + 1) as u64,
         };
         if plan.condition.iter().all(|(c, v)| c.holds(n, *v)) {
-            let idx: Vec<usize> = (start..=end).collect();
-            if is_new(rows, &idx, new_since) {
-                let distinct = (plan.kind == Kind::ValueCount).then_some(counts.len());
-                return Some((idx, distinct));
-            }
+            out.push((start, end));
         }
     }
-    None
+    out
 }
 
 /// temporal / temporal_ordered: every base rule within one timespan.

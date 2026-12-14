@@ -41,5 +41,5 @@ No operation ran at these times, so every one is benign by construction: the fal
 
 | Rule / 規則 | Raw / 原始 | Alerts / 告警 | Rows / 列數 | Notified / 已通知 | Held back / 壓下 |
 |---|---:|---:|---:|---:|---:|
-| One Background Process Ran Many Different Shell Commands (correlation) | 1 | 2 | 2 | 2 | 2 |
-| **Total / 合計** | 1 | 2 | 2 | 2 | 2 |
+| One Background Process Ran Many Different Shell Commands (correlation) | 2 | 2 | 2 | 2 | 2 |
+| **Total / 合計** | 2 | 2 | 2 | 2 | 2 |

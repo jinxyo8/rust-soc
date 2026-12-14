@@ -760,3 +760,234 @@ async fn a_burst_alerts_once_and_again_only_after_a_quiet_gap_or_an_hour() {
     s.svc.sync_managed("sigma:", vec![m]).await.unwrap();
     assert!(s.svc.get("c2").unwrap().state.bursts.is_empty());
 }
+
+/// A value_count rule (3 different commands per host within 60 s) on a
+/// store that returns the rows received before each run's window end, as
+/// the real query does.
+mod bursts {
+    use super::*;
+    use soc_sigma::correlation::{Cmp, Kind, Plan};
+
+    pub(super) struct Rig {
+        pub svc: AlertService,
+        pub store: Arc<FakeStore>,
+        pub rec: Arc<Recorder>,
+        pub rows: Vec<Vec<serde_json::Value>>,
+        dir: Option<std::path::PathBuf>,
+    }
+
+    fn rule() -> ManagedRule {
+        let mut m = managed(
+            "burst",
+            "SELECT time, received_time, uid, 1 AS sigma_rules, device_hostname AS group_0, message AS sigma_value \
+             FROM events WHERE time > now() - INTERVAL '8 days' AND received_time < $window_end \
+             AND time >= CAST($window_start AS TIMESTAMP) - INTERVAL '3660 seconds'",
+        );
+        m.interval_secs = 60;
+        m.correlation = Some(Plan {
+            kind: Kind::ValueCount,
+            timespan_secs: 60,
+            rules: vec!["Program Started".into()],
+            group_by: vec!["ComputerName".into()],
+            field: Some("CommandLine".into()),
+            condition: vec![(Cmp::Gte, 3)],
+        });
+        m
+    }
+
+    impl Rig {
+        pub async fn new(dir: Option<&std::path::Path>) -> Self {
+            let store = Arc::new(FakeStore::default());
+            let rec = Arc::new(Recorder::default());
+            let mut r = Rig {
+                svc: setup().svc,
+                store,
+                rec,
+                rows: Vec::new(),
+                dir: dir.map(|d| d.to_path_buf()),
+            };
+            r.restart().await;
+            r
+        }
+
+        /// A new service on the same files (a server restart), or a fresh
+        /// in-memory one.
+        pub async fn restart(&mut self) {
+            let engine = QueryEngine::new(self.store.clone(), QueryLimits::default());
+            let mut ch = Channels::default();
+            ch.insert(self.rec.clone());
+            let opts = DetectOptions {
+                settle: Duration::from_secs(60),
+                ..Default::default()
+            };
+            self.svc = match &self.dir {
+                Some(d) => AlertService::open(engine, ch, d, opts).unwrap(),
+                None => AlertService::in_memory(engine, ch, opts),
+            };
+            self.svc.sync_managed("sigma:", vec![rule()]).await.unwrap();
+        }
+
+        /// One command on `host` that happened at `time` and arrived at `received`.
+        pub fn event(
+            &mut self,
+            time: DateTime<Utc>,
+            received: DateTime<Utc>,
+            host: &str,
+            cmd: &str,
+        ) {
+            let f =
+                |t: DateTime<Utc>| serde_json::json!(t.format("%Y-%m-%dT%H:%M:%S%.3f").to_string());
+            self.rows.push(vec![
+                f(time),
+                f(received),
+                serde_json::json!(format!("{host}/{cmd}")),
+                serde_json::json!(1),
+                serde_json::json!(host),
+                serde_json::json!(cmd),
+            ]);
+        }
+
+        pub async fn run(&self, now: DateTime<Utc>) -> Vec<(String, Outcome)> {
+            let end = now - chrono::Duration::seconds(60);
+            let rows = self
+                .rows
+                .iter()
+                .filter(|r| soc_sigma::correlation::parse_time(&r[1]).is_some_and(|t| t < end))
+                .cloned()
+                .collect();
+            *self.store.canned.lock().unwrap() = Some(QueryResult {
+                columns: vec![],
+                rows,
+                truncated: false,
+            });
+            self.svc.run_due(now).await
+        }
+
+        /// The alerts in the history, oldest first.
+        pub fn alerts(&self) -> Vec<Alert> {
+            let mut v: Vec<Alert> = self
+                .svc
+                .history()
+                .recent(usize::MAX, None)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.alert)
+                .collect();
+            v.reverse();
+            v
+        }
+
+        pub fn notified(&self) -> usize {
+            self.rec.got.lock().unwrap().len()
+        }
+    }
+
+    pub(super) fn uids(a: &Alert) -> Vec<String> {
+        a.rows[0]
+            .last()
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .split(',')
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+/// A burst that goes on across runs and a restart raises one alert and one
+/// notification, and every later event is added to that alert's evidence;
+/// a burst whose events arrive late alerts once they arrive.
+#[tokio::test]
+async fn a_continuing_burst_keeps_one_alert_and_all_its_evidence_across_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = bursts::Rig::new(Some(dir.path())).await;
+    let start = t("2026-11-27T02:57:00Z");
+    // One new command every 10 s from 02:57:00 to 03:04:50 on web01.
+    for i in 0..48 {
+        let at = start + chrono::Duration::seconds(10 * i);
+        r.event(at, at, "web01", &format!("cmd{i}"));
+    }
+    let mut now = t("2026-11-27T02:59:30Z");
+    for run in 0..8 {
+        if run == 4 {
+            r.restart().await;
+        }
+        let o = r.run(now).await;
+        assert!(
+            !o.iter().any(|(_, o)| matches!(o, Outcome::Error(_))),
+            "{o:?}"
+        );
+        now += chrono::Duration::seconds(60);
+    }
+    let alerts = r.alerts();
+    assert_eq!(alerts.len(), 1, "{alerts:#?}");
+    assert_eq!(r.notified(), 1);
+    let a = &alerts[0];
+    // group, first_time, last_time, events, distinct, uids
+    assert_eq!(a.rows[0][0], "web01");
+    assert_eq!(a.rows[0][1], "2026-11-27T02:57:00+00:00");
+    assert_eq!(a.rows[0][2], "2026-11-27T03:04:50+00:00");
+    assert_eq!(a.rows[0][3], 48, "{:?}", a.rows[0]);
+    let ids = bursts::uids(a);
+    assert_eq!(ids.len(), 48);
+    assert!(ids.contains(&"web01/cmd47".to_string()));
+    assert!(r.svc.get("burst").unwrap().state.suppressed > 0);
+
+    // Three commands on db01 at 03:30 that only arrive at 03:40.
+    for i in 0..3 {
+        let at = t("2026-11-27T03:30:00Z") + chrono::Duration::seconds(10 * i);
+        r.event(at, t("2026-11-27T03:40:00Z"), "db01", &format!("late{i}"));
+    }
+    r.run(t("2026-11-27T03:35:00Z")).await;
+    assert_eq!(r.alerts().len(), 1, "not arrived yet");
+    r.run(t("2026-11-27T03:41:30Z")).await;
+    let alerts = r.alerts();
+    assert_eq!(alerts.len(), 2);
+    assert_eq!(alerts[1].rows[0][0], "db01");
+    assert_eq!(r.notified(), 2);
+}
+
+/// Two bursts of one host that one run sees, a quiet minute apart, are two
+/// alerts; 21 hosts that meet the rule at once are 21 alerts, each with its
+/// own host and evidence.
+#[tokio::test]
+async fn separate_bursts_and_many_hosts_in_one_run_each_get_an_alert() {
+    let mut r = bursts::Rig::new(None).await;
+    // Everything arrives in one batch at 03:02, inside the first run's window.
+    let base = t("2026-11-27T03:00:00Z");
+    let arrived = t("2026-11-27T03:02:00Z");
+    for (offset, tag) in [(0, "a"), (90, "b")] {
+        for i in 0..3 {
+            let at = base + chrono::Duration::seconds(offset + 5 * i);
+            r.event(at, arrived, "web01", &format!("{tag}{i}"));
+        }
+    }
+    for h in 0..21 {
+        for i in 0..3 {
+            let at = base + chrono::Duration::seconds(30 + i);
+            r.event(at, arrived, &format!("host{h:02}"), &format!("c{i}"));
+        }
+    }
+    let o = r.run(t("2026-11-27T03:03:30Z")).await;
+    let Outcome::Fired { also, .. } = &o[0].1 else {
+        panic!("{o:?}");
+    };
+    assert_eq!(also.len(), 22);
+    let alerts = r.alerts();
+    assert_eq!(alerts.len(), 23);
+    assert_eq!(r.notified(), 23);
+    let web: Vec<&Alert> = alerts.iter().filter(|a| a.rows[0][0] == "web01").collect();
+    assert_eq!(web.len(), 2);
+    let mut firsts: Vec<&str> = web.iter().map(|a| a.rows[0][1].as_str().unwrap()).collect();
+    firsts.sort();
+    assert_eq!(
+        firsts,
+        ["2026-11-27T03:00:00+00:00", "2026-11-27T03:01:30+00:00"]
+    );
+    let hosts: std::collections::BTreeSet<&str> = alerts
+        .iter()
+        .filter_map(|a| a.rows[0][0].as_str())
+        .filter(|h| h.starts_with("host"))
+        .collect();
+    assert_eq!(hosts.len(), 21);
+    assert!(alerts.iter().all(|a| a.row_count == 1 && a.rows.len() == 1));
+}
