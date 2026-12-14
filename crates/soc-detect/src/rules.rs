@@ -105,6 +105,19 @@ pub struct Burst {
     pub alerted: DateTime<Utc>,
     /// The newest event time of the latest match that continued it.
     pub last: DateTime<Utc>,
+    /// The alert raised for it, which later matches add their evidence to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alert_id: Option<String>,
+    /// The burst's evidence so far, as its alert row shows it: oldest event
+    /// time, events, distinct values (value_count) and sampled event ids.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub events: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distinct: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uids: Vec<String>,
 }
 
 /// A JSON file holding a value, written atomically (temp file, then rename).

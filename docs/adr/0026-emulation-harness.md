@@ -150,7 +150,9 @@ is lower, and is the true one: in the Discovery replay the burst
 suppression of #102 holds back the background-process burst's later
 matches and with them the only evidence of steps 9 to 13 (11 of 16
 detected, was 16), and the benign interval shows one long burst alerting
-twice. Both are the next fix's to remove.
+twice. The next fix (per-group burst evidence, 2026-12-14) brought the
+Discovery replay back to 16 of 16, and showed the benign interval's two
+alerts to be two separate builds.
 
 **Known limits.** Replays have no latency: alerts fire on the replay
 clock, and events are received when they happen. Cases follow a replay
@@ -272,7 +274,8 @@ T1190、T1041，以及在另一台主機放置的 web shell），沒有漏掉，
 重播的原始比對數、存入的告警、其列數、送出的通知與被壓下的比對。新的基準較低，但是
 真實的：在 Discovery 重播中，#102 的突發抑制壓下了背景程序突發後續的比對，連帶
 步驟 9 到 13 唯一的證據（偵測 16 個中的 11 個，原為 16）；正常區間重播也顯示一段
-長時間突發告警了兩次。這兩點由下一個修正處理。
+長時間突發告警了兩次。下一個修正（每組爆發的證據，2026-12-14）使 Discovery 重播
+恢復為 16 個全部偵測，並顯示正常區間的兩則告警其實是兩次不同的建置。
 
 **已知限制。** 重播沒有延遲：告警在重播時鐘上觸發，事件在發生時收到。案件依重播
 時鐘計算。實際執行的指令沒有事件，無法標註：它會把只有主機與時間相符的告警標為

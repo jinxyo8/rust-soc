@@ -13,11 +13,11 @@ Campaign `caldera-discovery-replay`, period 2026-12-03 00:00:00 to 2026-12-04 00
 |---|---|
 | Operations with a detected step / 有已偵測步驟的演練 | 1 of 1 |
 | Steps that ran / 已執行步驟 | 16 |
-| Detected / 已偵測 | **11** (11 by labelled event / 依標註事件, 0 by command / 依指令) |
+| Detected / 已偵測 | **16** (16 by labelled event / 依標註事件, 0 by command / 依指令) |
 | Ambiguous (alert on the step's host and time, nothing ties it to the step) / 不明確（同主機同時間的告警，無證據連到該步驟） | 0 |
 | Possible (alert names no host) / 可能（告警無主機） | 0 |
-| Missed / 漏掉 | 5 |
-| ATT&CK techniques detected / 偵測到的 ATT&CK 技術 | 10 of 13 |
+| Missed / 漏掉 | 0 |
+| ATT&CK techniques detected / 偵測到的 ATT&CK 技術 | 13 of 13 |
 | Alerts during a run tied to no step / 演練期間未對應任何步驟的告警 | 1 |
 | Alerts outside every run, benign by construction / 不在任何演練期間的告警（依定義屬正常） | 0 |
 | Evidence rows tied to no step, in alerts that tie to one / 已對應告警中未對應步驟的證據列 | 0 |
@@ -45,35 +45,35 @@ The total counts each alert once; an alert about two hosts is in both rows. A ca
 | 1 | 2026-12-03 06:02:30 | lab01 | discovery | T1033 | Identify active user | success | **detected** (labelled event) | Many Discovery Tools Run by One Account (low, labelled event); One Background Process Ran Many Different Shell Commands (medium, labelled event) |
 | 2 | 2026-12-03 06:03:13 | lab01 | discovery | T1087.001 | Find local users | success | **detected** (labelled event) | Many Discovery Tools Run by One Account (low, labelled event); One Background Process Ran Many Different Shell Commands (medium, labelled event) |
 | 3 | 2026-12-03 06:04:03 | lab01 | discovery | T1082 | Discover system information | success | **detected** (labelled event) | Many Discovery Tools Run by One Account (low, labelled event); One Background Process Ran Many Different Shell Commands (medium, labelled event) |
-| 4 | 2026-12-03 06:05:00 | lab01 | discovery | T1082 | Find OS version | success | **detected** (labelled event) | One Background Process Ran Many Different Shell Commands (medium, labelled event) |
-| 5 | 2026-12-03 06:06:05 | lab01 | discovery | T1016 | Find network interfaces | success | **detected** (labelled event) | One Background Process Ran Many Different Shell Commands (medium, labelled event) |
-| 6 | 2026-12-03 06:06:45 | lab01 | discovery | T1018 | Collect ARP details | success | **detected** (labelled event) | One Background Process Ran Many Different Shell Commands (medium, labelled event) |
-| 7 | 2026-12-03 06:07:32 | lab01 | discovery | T1049 | Find network connections | success | **detected** (labelled event) | One Background Process Ran Many Different Shell Commands (medium, labelled event) |
-| 8 | 2026-12-03 06:08:27 | lab01 | discovery | T1057 | Find user processes | success | **detected** (labelled event) | One Background Process Ran Many Different Shell Commands (medium, labelled event) |
-| 9 | 2026-12-03 06:09:28 | lab01 | discovery | T1057 | Find user processes | success | missed | - |
-| 10 | 2026-12-03 06:10:05 | lab01 | discovery | T1057 | Find user processes | success | missed | - |
-| 11 | 2026-12-03 06:10:50 | lab01 | discovery | T1518.001 | Security software discovery | success | missed | - |
-| 12 | 2026-12-03 06:11:41 | lab01 | discovery | T1007 | Discover running services | success | missed | - |
-| 13 | 2026-12-03 06:12:39 | lab01 | discovery | T1083 | Find writable directories | success | missed | - |
-| 14 | 2026-12-03 06:14:03 | lab01 | credential-access | T1552.005 | Ask the metadata service for the instance role's keys | success | **detected** (labelled event) | Command Asked the Cloud Metadata Service for Credentials (high, labelled event) |
-| 15 | 2026-12-03 06:14:45 | lab01 | credential-access | T1552.004 | Search for private keys and cloud credentials | success | **detected** (labelled event) | Search for Private Keys or Cloud Credential Files (high, labelled event) |
-| 16 | 2026-12-03 06:15:52 | lab01 | discovery | T1046 | Scan the local network for SSH and databases | success | **detected** (labelled event) | Network Scanner Started (medium, labelled event) |
+| 4 | 2026-12-03 06:05:00 | lab01 | discovery | T1082 | Find OS version | success | **detected** (labelled event) | Many Discovery Tools Run by One Account (low, labelled event); One Background Process Ran Many Different Shell Commands (medium, labelled event) |
+| 5 | 2026-12-03 06:06:05 | lab01 | discovery | T1016 | Find network interfaces | success | **detected** (labelled event) | Many Discovery Tools Run by One Account (low, labelled event); One Background Process Ran Many Different Shell Commands (medium, labelled event) |
+| 6 | 2026-12-03 06:06:45 | lab01 | discovery | T1018 | Collect ARP details | success | **detected** (labelled event) | Many Discovery Tools Run by One Account (low, labelled event); One Background Process Ran Many Different Shell Commands (medium, labelled event) |
+| 7 | 2026-12-03 06:07:32 | lab01 | discovery | T1049 | Find network connections | success | **detected** (labelled event) | Many Discovery Tools Run by One Account (low, labelled event); One Background Process Ran Many Different Shell Commands (medium, labelled event) |
+| 8 | 2026-12-03 06:08:27 | lab01 | discovery | T1057 | Find user processes | success | **detected** (labelled event) | Many Discovery Tools Run by One Account (low, labelled event); One Background Process Ran Many Different Shell Commands (medium, labelled event) |
+| 9 | 2026-12-03 06:09:28 | lab01 | discovery | T1057 | Find user processes | success | **detected** (labelled event) | Many Discovery Tools Run by One Account (low, labelled event); One Background Process Ran Many Different Shell Commands (medium, labelled event) |
+| 10 | 2026-12-03 06:10:05 | lab01 | discovery | T1057 | Find user processes | success | **detected** (labelled event) | Many Discovery Tools Run by One Account (low, labelled event); One Background Process Ran Many Different Shell Commands (medium, labelled event) |
+| 11 | 2026-12-03 06:10:50 | lab01 | discovery | T1518.001 | Security software discovery | success | **detected** (labelled event) | Many Discovery Tools Run by One Account (low, labelled event); One Background Process Ran Many Different Shell Commands (medium, labelled event) |
+| 12 | 2026-12-03 06:11:41 | lab01 | discovery | T1007 | Discover running services | success | **detected** (labelled event) | One Background Process Ran Many Different Shell Commands (medium, labelled event); 1 more / 另有 1 個 |
+| 13 | 2026-12-03 06:12:39 | lab01 | discovery | T1083 | Find writable directories | success | **detected** (labelled event) | One Background Process Ran Many Different Shell Commands (medium, labelled event); 1 more / 另有 1 個 |
+| 14 | 2026-12-03 06:14:03 | lab01 | credential-access | T1552.005 | Ask the metadata service for the instance role's keys | success | **detected** (labelled event) | Command Asked the Cloud Metadata Service for Credentials (high, labelled event); One Background Process Ran Many Different Shell Commands (medium, labelled event) |
+| 15 | 2026-12-03 06:14:45 | lab01 | credential-access | T1552.004 | Search for private keys and cloud credentials | success | **detected** (labelled event) | Search for Private Keys or Cloud Credential Files (high, labelled event); One Background Process Ran Many Different Shell Commands (medium, labelled event) |
+| 16 | 2026-12-03 06:15:52 | lab01 | discovery | T1046 | Scan the local network for SSH and databases | success | **detected** (labelled event) | Network Scanner Started (medium, labelled event); One Background Process Ran Many Different Shell Commands (medium, labelled event) |
 
 ## Techniques / 技術覆蓋
 
 | Technique | Name | Tactic | Steps run | Steps detected |
 |---|---|---|---|---|
-| T1007 | System Service Discovery | discovery | 1 | 0 |
+| T1007 | System Service Discovery | discovery | 1 | **1** |
 | T1016 | System Network Configuration Discovery | discovery | 1 | **1** |
 | T1018 | Remote System Discovery | discovery | 1 | **1** |
 | T1033 | System Owner/User Discovery | discovery | 1 | **1** |
 | T1046 | Network Service Discovery | discovery | 1 | **1** |
 | T1049 | System Network Connections Discovery | discovery | 1 | **1** |
-| T1057 | Process Discovery | discovery | 3 | **1** |
+| T1057 | Process Discovery | discovery | 3 | **3** |
 | T1082 | System Information Discovery | discovery | 2 | **2** |
-| T1083 | File and Directory Discovery | discovery | 1 | 0 |
+| T1083 | File and Directory Discovery | discovery | 1 | **1** |
 | T1087.001 | Account Discovery: Local Account | discovery | 1 | **1** |
-| T1518.001 | Software Discovery: Security Software Discovery | discovery | 1 | 0 |
+| T1518.001 | Software Discovery: Security Software Discovery | discovery | 1 | **1** |
 | T1552.004 | Unsecured Credentials: Private Keys | credential-access | 1 | **1** |
 | T1552.005 | Unsecured Credentials: Cloud Instance Metadata API | credential-access | 1 | **1** |
 

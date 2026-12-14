@@ -175,6 +175,9 @@ pub enum Outcome {
     Fired {
         alert_id: String,
         deliveries: Vec<Delivery>,
+        /// Further alerts the same run raised: a correlation raises one per
+        /// group (and burst) that met it.
+        also: Vec<String>,
     },
     Suppressed {
         rows: usize,
@@ -652,6 +655,21 @@ impl AlertService {
             .into_iter()
             .map(|c| c.name)
             .collect();
+        let (window_from, window_to) = if uses_window {
+            (from, to)
+        } else {
+            (output.query.from, output.query.to)
+        };
+        let throttled = |state: &RuleState| {
+            rule.throttle_secs > 0
+                && state
+                    .last_fired
+                    .is_some_and(|t| now < t + chrono::Duration::seconds(rule.throttle_secs as i64))
+        };
+        // The alerts to raise, each with its id and rows: one for a
+        // single-event rule's run, one per new burst for a correlation.
+        let mut raise: Vec<(String, Vec<Vec<serde_json::Value>>, usize)> = Vec::new();
+        let rows;
         if let Some(plan) = &rule.correlation {
             use soc_sigma::correlation::{
                 evaluate as correlate, match_columns, match_row, ungrouped,
@@ -670,85 +688,122 @@ impl AlertService {
                 );
             }
             let matches = correlate(plan, &output.result.rows, uses_window.then_some(from));
-            let matches = dedupe_bursts(plan, matches, &mut state, now);
+            rows = matches.len();
             columns = match_columns(plan);
-            output.result.rows = matches.iter().map(|m| match_row(plan, m)).collect();
-        }
-        let rows = output.result.rows.len();
-        state.last_row_count = Some(rows);
-
-        if rows <= rule.threshold {
-            self.save_state(&rule.id, state);
-            return Outcome::NoMatch { rows };
-        }
-        let throttled = rule.throttle_secs > 0
-            && state
-                .last_fired
-                .is_some_and(|t| now < t + chrono::Duration::seconds(rule.throttle_secs as i64));
-        if throttled {
-            state.suppressed += 1;
-            self.save_state(&rule.id, state);
-            return Outcome::Suppressed { rows };
-        }
-
-        let (window_from, window_to) = if uses_window {
-            (from, to)
+            if rows <= rule.threshold {
+                state.last_row_count = Some(rows);
+                self.save_state(&rule.id, state);
+                return Outcome::NoMatch { rows };
+            }
+            if throttled(&state) {
+                state.suppressed += rows as u64;
+                state.last_row_count = Some(rows);
+                self.save_state(&rule.id, state);
+                return Outcome::Suppressed { rows };
+            }
+            let (fresh, continued) = track_bursts(plan, matches, &mut state, now);
+            // A burst that goes on adds its new events to its alert, and
+            // notifies no one again.
+            for (id, m) in &continued {
+                if let Err(e) =
+                    self.history
+                        .update_evidence(id, vec![match_row(plan, m)], 1, window_to)
+                {
+                    tracing::error!(error = %e, "writing alert evidence");
+                }
+            }
+            raise = fresh
+                .iter()
+                .map(|(id, m)| (id.clone(), vec![match_row(plan, m)], 1))
+                .collect();
+            state.last_row_count = Some(rows);
+            if raise.is_empty() {
+                self.save_state(&rule.id, state);
+                return if rows == 0 {
+                    Outcome::NoMatch { rows }
+                } else {
+                    Outcome::Suppressed { rows }
+                };
+            }
         } else {
-            (output.query.from, output.query.to)
-        };
-        let alert = Alert {
-            id: uuid::Uuid::now_v7().to_string(),
-            rule_id: rule.id.clone(),
-            rule_name: rule.name.clone(),
-            severity: rule.severity,
-            description: rule.description.clone(),
-            fired_at: now,
-            window_from,
-            window_to,
-            row_count: rows,
-            truncated: output.result.truncated,
-            columns,
-            rows: output
-                .result
-                .rows
-                .into_iter()
-                .take(MAX_SAMPLE_ROWS)
-                .collect(),
-            sql: rule.sql.clone(),
-        };
-        // Record the fire before delivering, so a crash mid-delivery does not fire twice.
-        state.last_fired = Some(now);
-        state.fires += 1;
-        self.save_state(&rule.id, state);
+            rows = output.result.rows.len();
+            state.last_row_count = Some(rows);
+            if rows <= rule.threshold {
+                self.save_state(&rule.id, state);
+                return Outcome::NoMatch { rows };
+            }
+            if throttled(&state) {
+                state.suppressed += 1;
+                self.save_state(&rule.id, state);
+                return Outcome::Suppressed { rows };
+            }
+            raise.push((
+                uuid::Uuid::now_v7().to_string(),
+                std::mem::take(&mut output.result.rows),
+                rows,
+            ));
+        }
 
-        // Into the history before delivering: triage and the responder read
-        // it, and should not wait for slow channels and their retries.
-        let pending: Vec<Delivery> = rule
-            .channels
-            .iter()
-            .map(|c| Delivery {
-                channel: c.clone(),
-                ok: false,
-                attempts: 0,
-                error: Some(DELIVERING.into()),
+        let alerts: Vec<Alert> = raise
+            .into_iter()
+            .map(|(id, rows, row_count)| Alert {
+                id,
+                rule_id: rule.id.clone(),
+                rule_name: rule.name.clone(),
+                severity: rule.severity,
+                description: rule.description.clone(),
+                fired_at: now,
+                window_from,
+                window_to,
+                row_count,
+                truncated: output.result.truncated,
+                columns: columns.clone(),
+                rows: rows.into_iter().take(MAX_SAMPLE_ROWS).collect(),
+                sql: rule.sql.clone(),
             })
             .collect();
-        if let Err(e) = self.history.append(&HistoryEntry {
-            alert: alert.clone(),
-            deliveries: pending,
-        }) {
-            tracing::error!(error = %e, "writing alert history");
+        // Record the fire before delivering, so a crash mid-delivery does not fire twice.
+        state.last_fired = Some(now);
+        state.fires += alerts.len() as u64;
+        self.save_state(&rule.id, state);
+
+        let mut fired: Vec<(String, Vec<Delivery>)> = Vec::new();
+        for alert in &alerts {
+            // Into the history before delivering: triage and the responder
+            // read it, and should not wait for slow channels and their retries.
+            let pending: Vec<Delivery> = rule
+                .channels
+                .iter()
+                .map(|c| Delivery {
+                    channel: c.clone(),
+                    ok: false,
+                    attempts: 0,
+                    error: Some(DELIVERING.into()),
+                })
+                .collect();
+            if let Err(e) = self.history.append(&HistoryEntry {
+                alert: alert.clone(),
+                deliveries: pending,
+            }) {
+                tracing::error!(error = %e, "writing alert history");
+            }
         }
-        let deliveries = self.deliver_all(&alert, &rule.channels).await;
-        if !rule.channels.is_empty()
-            && let Err(e) = self.history.update_deliveries(&alert.id, &deliveries)
-        {
-            tracing::error!(error = %e, "writing alert delivery results");
+        for alert in &alerts {
+            let deliveries = self.deliver_all(alert, &rule.channels).await;
+            if !rule.channels.is_empty()
+                && let Err(e) = self.history.update_deliveries(&alert.id, &deliveries)
+            {
+                tracing::error!(error = %e, "writing alert delivery results");
+            }
+            tracing::info!(rule = %rule.name, rows = alert.row_count, alert = %alert.id, "alert fired");
+            fired.push((alert.id.clone(), deliveries));
         }
-        tracing::info!(rule = %rule.name, rows, alert = %alert.id, "alert fired");
+        let mut fired = fired.into_iter();
+        let (alert_id, deliveries) = fired.next().expect("at least one alert");
         Outcome::Fired {
-            alert_id: alert.id,
+            alert_id,
             deliveries,
+            also: fired.map(|(id, _)| id).collect(),
         }
     }
 
@@ -818,22 +873,30 @@ impl AlertService {
 /// How long one sustained burst stays a single alert before it alerts again.
 pub const BURST_REALERT: chrono::Duration = chrono::Duration::hours(1);
 
-/// Keeps one burst from alerting on every run. Each run slides the
-/// correlation window over events it has already seen, so a group that keeps
-/// meeting the condition (a busy host, a long script, an unattended upgrade)
-/// matches again and again. A match whose first event comes no later than one
-/// timespan after the previous match's newest event continues that burst: it
-/// is left out and only extends the burst. A group alerts again when it was
-/// quiet for a timespan, or when a burst has gone on for [`BURST_REALERT`].
-/// Other groups are never held back.
-fn dedupe_bursts(
+/// Keeps one burst from alerting on every run, and keeps its evidence.
+/// Each run slides the correlation window over events it has already seen,
+/// so a group that keeps meeting the condition (a busy host, a long script,
+/// an unattended upgrade) matches again and again. A match whose first
+/// event comes no later than one timespan after the previous match's newest
+/// event continues that burst: it raises no new alert and notifies no one,
+/// but its new events are added to the burst's alert (returned in the
+/// second list, with the alert's id and the whole burst so far). A group
+/// alerts again when it was quiet for a timespan, or when a burst has gone
+/// on for [`BURST_REALERT`]. Other groups are never held back.
+///
+/// Returns the matches to raise, each with the id its alert gets, and the
+/// bursts that went on, each with its alert's id.
+type Tracked = Vec<(String, soc_sigma::correlation::Match)>;
+fn track_bursts(
     plan: &soc_sigma::correlation::Plan,
     matches: Vec<soc_sigma::correlation::Match>,
     state: &mut RuleState,
     now: DateTime<Utc>,
-) -> Vec<soc_sigma::correlation::Match> {
+) -> (Tracked, Tracked) {
+    use soc_sigma::correlation::sample_uids;
     let span = chrono::Duration::seconds(plan.timespan_secs as i64);
-    let mut out = Vec::new();
+    let mut fresh = Vec::new();
+    let mut continued = Vec::new();
     for m in matches {
         let key = m
             .group
@@ -843,18 +906,51 @@ fn dedupe_bursts(
             .join("\u{1f}");
         match state.bursts.get_mut(&key) {
             Some(b) if m.first <= b.last + span && now < b.alerted + BURST_REALERT => {
-                b.last = b.last.max(m.last);
                 state.suppressed += 1;
+                b.last = b.last.max(m.last);
+                let Some(id) = b.alert_id.clone() else {
+                    // Remembered by a version that kept no evidence.
+                    continue;
+                };
+                let mut uids = b.uids.clone();
+                for u in &m.uids {
+                    if !uids.contains(u) {
+                        uids.push(u.clone());
+                    }
+                }
+                b.uids = sample_uids(uids);
+                b.first = Some(b.first.map_or(m.first, |f| f.min(m.first)));
+                b.events += m.new_events;
+                b.distinct = match (b.distinct, m.distinct) {
+                    (Some(a), Some(c)) => Some(a.max(c)),
+                    (a, c) => a.or(c),
+                };
+                let whole = soc_sigma::correlation::Match {
+                    group: m.group.clone(),
+                    first: b.first.unwrap_or(m.first),
+                    last: b.last,
+                    events: b.events,
+                    distinct: b.distinct,
+                    uids: b.uids.clone(),
+                    new_events: m.new_events,
+                };
+                continued.push((id, whole));
             }
             _ => {
+                let id = uuid::Uuid::now_v7().to_string();
                 state.bursts.insert(
                     key,
                     crate::rules::Burst {
                         alerted: now,
                         last: m.last,
+                        alert_id: Some(id.clone()),
+                        first: Some(m.first),
+                        events: m.events,
+                        distinct: m.distinct,
+                        uids: m.uids.clone(),
                     },
                 );
-                out.push(m);
+                fresh.push((id, m));
             }
         }
     }
@@ -863,7 +959,7 @@ fn dedupe_bursts(
     state
         .bursts
         .retain(|_, b| now < b.last.max(b.alerted) + BURST_REALERT.max(span * 2));
-    out
+    (fresh, continued)
 }
 
 /// Replaces `$window_start` / `$window_end` with timestamp literals.
