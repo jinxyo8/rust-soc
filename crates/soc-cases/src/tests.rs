@@ -160,14 +160,14 @@ fn cases_group_alerts_and_closing_closes_them() {
         2
     );
     // A page of one still reports how many matched, so the UI can say "showing 1 of 2".
-    let (page, total) = s
+    let page = s
         .queue_page(&QueueFilter {
             case_id: Some(c.id.clone()),
             limit: 1,
             ..Default::default()
         })
         .unwrap();
-    assert_eq!((page.len(), total), (1, 2));
+    assert_eq!((page.items.len(), page.total), (1, 2));
 
     // An alert is in one case at a time.
     let other = s
@@ -741,5 +741,67 @@ fn escalation_opens_or_raises_a_case_once_and_never_lowers_or_reopens() {
     assert!(
         s.escalate("nope", Severity::High, "", "AI triage", &[], page)
             .is_err()
+    );
+}
+
+/// 21 hosts met a rule at once: 21 alerts, each triaged on its own, read
+/// in pages while more alerts fire. Every one of the 21 comes once.
+#[test]
+fn cursor_pages_hold_still_while_alerts_fire() {
+    let h = AlertHistory::in_memory();
+    for i in 0..21 {
+        h.append(&alert(&format!("host{i:02}"), Severity::High))
+            .unwrap();
+    }
+    let s = CaseService::in_memory(h.clone());
+    // Triage two of them; the others stay new.
+    s.triage(
+        "host03",
+        upd(serde_json::json!({"status": "acknowledged"})),
+        "ana",
+    )
+    .unwrap();
+    s.triage(
+        "host17",
+        upd(serde_json::json!({"status": "closed", "disposition": "benign"})),
+        "ana",
+    )
+    .unwrap();
+    let mut seen = Vec::new();
+    let mut after = None;
+    let mut pages = 0;
+    loop {
+        let p = s
+            .queue_page(&QueueFilter {
+                limit: 5,
+                after: after.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+        pages += 1;
+        seen.extend(p.items.iter().map(|i| i.entry.alert.id.clone()));
+        // A new alert between pages goes on top and shifts nothing.
+        h.append(&alert(&format!("late{pages}"), Severity::Low))
+            .unwrap();
+        match p.next {
+            Some(n) => after = Some(n),
+            None => break,
+        }
+    }
+    let want: Vec<String> = (0..21).rev().map(|i| format!("host{i:02}")).collect();
+    assert_eq!(seen, want);
+    assert_eq!(pages, 5);
+    let t = |id: &str| s.alert(id).unwrap().triage.status;
+    assert_eq!(t("host03"), AlertStatus::Acknowledged);
+    assert_eq!(t("host17"), AlertStatus::Closed);
+    assert_eq!(t("host04"), AlertStatus::New);
+    // A cursor that is not in the list is refused, not read as the start.
+    assert!(
+        s.queue_page(&QueueFilter {
+            limit: 5,
+            after: Some("gone".into()),
+            ..Default::default()
+        })
+        .is_err()
     );
 }

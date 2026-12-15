@@ -1207,3 +1207,215 @@ mod correlation_scale {
         assert!(svc.list()[0].state.last_error.is_none());
     }
 }
+
+/// Stops and failed writes around a run (trustworthy pilot item 6).
+mod crash {
+    use super::*;
+
+    struct Files {
+        dir: tempfile::TempDir,
+        store: Arc<FakeStore>,
+        rec: Arc<Recorder>,
+    }
+
+    impl Files {
+        fn new() -> Self {
+            Self {
+                dir: tempfile::tempdir().unwrap(),
+                store: Arc::new(FakeStore::default()),
+                rec: Arc::new(Recorder::default()),
+            }
+        }
+
+        /// The service on these files, as after a (re)start.
+        fn open(&self) -> AlertService {
+            let mut ch = Channels::default();
+            ch.insert(self.rec.clone());
+            AlertService::open(
+                QueryEngine::new(self.store.clone(), QueryLimits::default()),
+                ch,
+                self.dir.path(),
+                DetectOptions::default(),
+            )
+            .unwrap()
+        }
+
+        fn path(&self, name: &str) -> std::path::PathBuf {
+            self.dir.path().join(name)
+        }
+    }
+
+    /// The server stops after a run wrote its alert but before it saved
+    /// its state: the next start runs the same window again, finds the
+    /// alert it wrote (same id) and neither stores nor sends it again.
+    #[tokio::test]
+    async fn a_stop_before_the_state_is_saved_does_not_repeat_the_alert() {
+        let f = Files::new();
+        let svc = f.open();
+        let r = svc.create(input(WINDOWED)).await.unwrap();
+        *f.store.rows.lock().unwrap() = 2;
+        let state_before = std::fs::read(f.path("alert_state.json")).ok();
+        let o = svc.run_due(t("2026-11-27T03:00:00Z")).await;
+        assert!(matches!(o[0].1, Outcome::Fired { .. }));
+        // The state as it was before the run: the save never happened.
+        match &state_before {
+            Some(b) => std::fs::write(f.path("alert_state.json"), b).unwrap(),
+            None => std::fs::remove_file(f.path("alert_state.json")).unwrap(),
+        }
+        drop(svc);
+        let svc = f.open();
+        assert_eq!(svc.get(&r.id).unwrap().state.fires, 0);
+        let o = svc.run_due(t("2026-11-27T03:00:00Z")).await;
+        let Outcome::Fired { deliveries, .. } = &o[0].1 else {
+            panic!("{o:?}")
+        };
+        assert!(deliveries.is_empty(), "not delivered again");
+        assert_eq!(svc.history().recent(10, None).unwrap().len(), 1);
+        assert_eq!(f.rec.got.lock().unwrap().len(), 1);
+        assert_eq!(svc.get(&r.id).unwrap().state.fires, 1);
+    }
+
+    /// A run wrote an alert, then failed before sending it (say a later
+    /// alert of the same run could not be written): the run is repeated,
+    /// finds the alert it wrote, and sends it to the channels still
+    /// waiting, without waiting for a restart.
+    #[tokio::test]
+    async fn a_written_alert_still_waiting_is_sent_when_the_run_is_repeated() {
+        let f = Files::new();
+        let svc = f.open();
+        let r = svc.create(input(WINDOWED)).await.unwrap();
+        *f.store.rows.lock().unwrap() = 2;
+        let state_before = std::fs::read(f.path("alert_state.json")).ok();
+        let at = t("2026-11-27T03:00:00Z");
+        svc.run_due(at).await;
+        drop(svc);
+        // Keep only the alert as first written ("delivering"), and the
+        // state from before the run, as a failed run leaves them.
+        let history = std::fs::read_to_string(f.path("alert_history.jsonl")).unwrap();
+        let first = history.lines().next().unwrap();
+        assert!(first.contains(DELIVERING), "{first}");
+        std::fs::write(f.path("alert_history.jsonl"), format!("{first}\n")).unwrap();
+        match &state_before {
+            Some(b) => std::fs::write(f.path("alert_state.json"), b).unwrap(),
+            None => std::fs::remove_file(f.path("alert_state.json")).unwrap(),
+        }
+        f.rec.got.lock().unwrap().clear();
+        let svc = f.open();
+        let o = svc.run_due(at).await;
+        let Outcome::Fired { deliveries, .. } = &o[0].1 else {
+            panic!("{o:?}")
+        };
+        assert_eq!(deliveries.len(), 1, "{deliveries:?}");
+        assert!(deliveries[0].ok, "{deliveries:?}");
+        assert_eq!(f.rec.got.lock().unwrap().len(), 1, "sent once");
+        let h = svc.history().recent(10, None).unwrap();
+        assert_eq!(h.len(), 1);
+        assert!(h[0].deliveries[0].ok, "{:?}", h[0].deliveries);
+        assert_eq!(svc.get(&r.id).unwrap().state.fires, 1);
+    }
+
+    /// The alert history cannot be written: the run fails, its window is
+    /// kept, and the next run (once the history can be written) raises the
+    /// alert for that window. Before, the state was saved first and the
+    /// alert was lost with its window.
+    #[tokio::test]
+    async fn a_failed_history_write_keeps_the_window() {
+        let f = Files::new();
+        let svc = f.open();
+        let r = svc.create(input(WINDOWED)).await.unwrap();
+        *f.store.rows.lock().unwrap() = 2;
+        // A folder where the file should be: every append fails.
+        std::fs::create_dir(f.path("alert_history.jsonl")).unwrap();
+        let first = t("2026-11-27T03:00:00Z");
+        let o = svc.run_due(first).await;
+        let Outcome::Error(e) = &o[0].1 else {
+            panic!("{o:?}")
+        };
+        assert!(e.contains("alert history"), "{e}");
+        let st = svc.get(&r.id).unwrap().state;
+        let from = st.last_window_end.expect("the window start is kept");
+        assert_eq!(st.fires, 0);
+        assert!(f.rec.got.lock().unwrap().is_empty());
+        std::fs::remove_dir(f.path("alert_history.jsonl")).unwrap();
+        let o = svc.run_due(first + chrono::Duration::minutes(5)).await;
+        assert!(matches!(o[0].1, Outcome::Fired { .. }), "{o:?}");
+        let h = svc.history().recent(10, None).unwrap();
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].alert.window_from, from, "the kept window");
+        assert_eq!(f.rec.got.lock().unwrap().len(), 1);
+    }
+
+    /// The server stops after an alert is in the history but before it
+    /// was sent: the next start sends it, to the channels still waiting.
+    #[tokio::test]
+    async fn deliveries_a_stop_cut_short_are_sent_on_the_next_start() {
+        let f = Files::new();
+        let h = AlertHistory::open(f.path("alert_history.jsonl"));
+        let now = Utc::now();
+        let entry = |id: &str, fired_at: DateTime<Utc>, d: Vec<Delivery>| HistoryEntry {
+            alert: Alert {
+                id: id.into(),
+                rule_id: "r".into(),
+                rule_name: "R".into(),
+                severity: Severity::High,
+                description: None,
+                fired_at,
+                window_from: fired_at,
+                window_to: fired_at,
+                row_count: 1,
+                truncated: false,
+                columns: vec![],
+                rows: vec![],
+                sql: "SELECT 1".into(),
+            },
+            deliveries: d,
+        };
+        let waiting = |c: &str| Delivery {
+            channel: c.into(),
+            ok: false,
+            attempts: 0,
+            error: Some(DELIVERING.into()),
+        };
+        let sent = |c: &str| Delivery {
+            channel: c.into(),
+            ok: true,
+            attempts: 1,
+            error: None,
+        };
+        // Cut short; half sent (one channel done); done; too old to send now.
+        h.append(&entry("cut", now, vec![waiting("rec")])).unwrap();
+        h.append(&entry("half", now, vec![sent("other"), waiting("rec")]))
+            .unwrap();
+        h.append(&entry("done", now, vec![sent("rec")])).unwrap();
+        h.append(&entry(
+            "old",
+            now - chrono::Duration::days(3),
+            vec![waiting("rec")],
+        ))
+        .unwrap();
+        let svc = f.open();
+        assert_eq!(svc.resume_deliveries(chrono::Duration::hours(24)).await, 2);
+        let got: Vec<String> = f
+            .rec
+            .got
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|a| a.id.clone())
+            .collect();
+        assert_eq!(got, ["cut", "half"]);
+        let find = |id: &str| svc.history().find(id).unwrap().unwrap().deliveries;
+        assert!(find("cut")[0].ok);
+        let half = find("half");
+        assert_eq!(half.len(), 2);
+        assert!(half.iter().all(|d| d.ok), "{half:?}");
+        assert!(!find("old")[0].ok, "too old to send now");
+        // Nothing is left to send on the next start.
+        assert_eq!(
+            f.open()
+                .resume_deliveries(chrono::Duration::hours(24))
+                .await,
+            0
+        );
+    }
+}
