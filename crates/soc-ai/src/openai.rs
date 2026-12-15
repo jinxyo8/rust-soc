@@ -100,9 +100,22 @@ impl LlmProvider for OpenAiCompatible {
             "{}/chat/completions",
             self.cfg.base_url.trim_end_matches('/')
         );
+        // Credentials in log text never go to an outside provider; masking
+        // (which can be turned off) only covers IPs, emails and accounts.
+        let messages: Vec<Message> = if self.cfg.external {
+            req.messages
+                .iter()
+                .map(|m| Message {
+                    role: m.role,
+                    content: soc_secrets::redact(&m.content).into_owned(),
+                })
+                .collect()
+        } else {
+            req.messages
+        };
         let body = ChatRequest {
             model: &self.cfg.model,
-            messages: &req.messages,
+            messages: &messages,
             temperature: req.temperature,
             stream: false,
         };
@@ -215,5 +228,89 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("larger than 1024 KiB"), "{err}");
+    }
+
+    /// Answers one chat request and hands back the request it read.
+    async fn recording_server() -> (String, tokio::sync::oneshot::Receiver<String>) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut got = Vec::new();
+            let mut buf = vec![0u8; 64 * 1024];
+            // Read the head, then the body up to its content-length.
+            loop {
+                let n = s.read(&mut buf).await.unwrap();
+                got.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&got).to_string();
+                if let Some(i) = text.find("\r\n\r\n") {
+                    let len: usize = text[..i]
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())?
+                        })
+                        .unwrap_or(0);
+                    if got.len() >= i + 4 + len {
+                        let _ = tx.send(text[i + 4..].to_string());
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            let body = r#"{"choices":[{"message":{"content":"ok"}}]}"#;
+            let _ = s
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        });
+        (format!("http://{addr}/v1"), rx)
+    }
+
+    async fn sent(external: bool, text: &str) -> String {
+        let (base_url, rx) = recording_server().await;
+        let p = OpenAiCompatible::new(OpenAiConfig {
+            base_url,
+            model: "m".into(),
+            api_key: None,
+            timeout: Duration::from_secs(10),
+            external,
+        })
+        .unwrap();
+        let reply = p
+            .complete(Prompt {
+                messages: vec![Message {
+                    role: crate::Role::User,
+                    content: text.into(),
+                }],
+                temperature: 0.0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply, "ok");
+        rx.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn canary_secrets_never_reach_an_outside_provider() {
+        let log = "Accepted for bob: mysql --password=Canary-Pw-1x; \
+                   Authorization: Bearer CanaryBearer2xxxxxxxxxx; key AKIACANARY0000000003";
+        let out = sent(true, log).await;
+        assert!(!out.contains("Canary"), "{out}");
+        assert!(!out.contains("CANARY"), "{out}");
+        assert!(out.contains("[REDACTED]"), "{out}");
+        assert!(out.contains("Accepted for bob"), "{out}");
+        // A model on your own network gets the text as it is.
+        let out = sent(false, log).await;
+        assert!(out.contains("Canary-Pw-1x"), "{out}");
     }
 }

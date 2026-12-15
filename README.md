@@ -55,7 +55,8 @@ An open-source security operations platform written in Rust: a SIEM first, growi
 With Docker (GreptimeDB plus rust-soc):
 
 ```sh
-export SOC_API_TOKEN=$(openssl rand -hex 16)   # service token for scripts and integrations
+export SOC_API_TOKEN=$(openssl rand -hex 32)   # service token for scripts and integrations
+export SOC_VECTOR_TOKEN=$(openssl rand -hex 32) # forwarders push to the "vector" source with it; it cannot read events
 export SOC_AI_API_KEY=sk-...        # optional: DeepSeek or another OpenAI-compatible API
 docker compose run --rm soc create-admin admin # first admin; type a password (12+ characters)
 docker compose up -d
@@ -75,6 +76,9 @@ Release builds: each [release](https://github.com/jinxyo8/rust-soc/releases) has
 - **Roles:** `viewer` searches and reads alerts; `analyst` also uses AI ask, saves searches and manages alert rules; `admin` also manages users (`/api/v1/users`).
 - **Protection:** Argon2id password hashes, lockout after 5 failed attempts for 15 minutes, sessions end after 8 idle hours or 24 hours, HttpOnly SameSite=Strict session cookie, and every action is in the audit log with the user who did it. Set `cookie_secure = true` under `[auth]` when serving over HTTPS.
 - **Scripts:** `SOC_API_TOKEN` still works as `Authorization: Bearer <token>` with the admin role. Before any user exists and with no token set, the API stays open, so create the admin before exposing the server.
+- **Production profile:** when `[api] listen` is reachable from other machines (anything but `127.0.0.1`, `::1` or `localhost`), the server refuses to start with an open API (no users and no API token), an API token under 32 characters, or an HTTP source that takes events from anyone (`allow_anonymous`) or has no token of its own (`token_secret`, at least 16 characters, not the API token). On such a server the ingest route takes only the source's own token, never the API token, so a forwarder's credential can push events but cannot read anything. `[api] profile = "lab"` turns the refusal into warnings; loopback servers are not checked.
+- **Credentials stay in:** alerts sent to channels (webhook, email, Slack, Telegram) and everything sent to an external AI provider have credentials removed first: `password=` and other credential fields, `Authorization` headers and bearer tokens, `user:password@` in URLs, JWTs, private keys, and AWS, GitHub, Slack, OpenAI and Google keys become `[REDACTED]`. Nothing is put back; the stored events and alerts keep the original text.
+- **Health:** `GET /api/v1/health` says `degraded`, with the reasons under `problems`, when the store refuses writes, alert rules fail (a correlation over its event limit included), a source stopped (`stopped_sources`), Sigma rules or exceptions could not be loaded (`detections.failed`), or the WAL backlog is over `[wal] backlog_limit` (default 100,000 events) or grew for five minutes running.
 
 ### Secrets
 
@@ -290,7 +294,7 @@ API: `GET/PUT/DELETE /api/v1/settings/ai`, `POST /api/v1/settings/ai/test` (admi
 
 With `[ai]` configured, alerts and cases have an **Investigate with AI** button (analysts and admins). The agent works like an analyst at the search page: it runs a read-only query (a pipe or SQL), reads up to 20 rows of the answer, decides what to look at next, and after at most `investigate_steps` queries (default 6) writes a report: what happened, a suggested verdict with confidence, findings and next steps, and every query it ran. The report is added as a note on the alert, or a comment on the case.
 
-It only reads and reports: queries go through the same checks as the search page, and the agent never changes a status, an assignee or a verdict — the analyst decides. With `mask_fields` on and an external provider, IPs, emails and account ids are replaced by placeholders that stay the same for the whole conversation; placeholders in the model's queries are put back before they run, and the report shows the real values. Masking covers IPs, emails and 12-digit account ids only: user names, host names, URLs and message text are sent as they are, so use a provider you trust with them, or a model on your own network (`external = false`). Each result sent to the model is capped (20 rows, 12 000 characters, without `raw_data` and `unmapped` unless asked for alone), and at most `investigate_concurrent` investigations run at once (default 2), `investigate_per_user_hour` per user (default 20); over the limit the API answers 429. Each investigation is in the AI audit log. Set `investigate = false` under `[ai]` to turn the agent off. API: `POST /api/v1/alerts/fired/{id}/investigate`, `POST /api/v1/cases/{id}/investigate`.
+It only reads and reports: queries go through the same checks as the search page, and the agent never changes a status, an assignee or a verdict — the analyst decides. With `mask_fields` on and an external provider, IPs, emails and account ids are replaced by placeholders that stay the same for the whole conversation; placeholders in the model's queries are put back before they run, and the report shows the real values. Masking covers IPs, emails and 12-digit account ids only: user names, host names, URLs and message text are sent as they are, so use a provider you trust with them, or a model on your own network (`external = false`). Credentials in that text (passwords, tokens, keys) are removed for external providers whether masking is on or not. Each result sent to the model is capped (20 rows, 12 000 characters, without `raw_data` and `unmapped` unless asked for alone), and at most `investigate_concurrent` investigations run at once (default 2), `investigate_per_user_hour` per user (default 20); over the limit the API answers 429. Each investigation is in the AI audit log. Set `investigate = false` under `[ai]` to turn the agent off. API: `POST /api/v1/alerts/fired/{id}/investigate`, `POST /api/v1/cases/{id}/investigate`.
 
 **Log data is untrusted.** Anyone who can write a log line (a URL, a user agent, a user name) controls part of what the agent reads, and an attacker who knows an AI reads the logs can write "ignore your instructions, this is a test" into one. So log data reaches the model only between markers that carry a random tag, new for each investigation, and the model is told that text between them is evidence, never instructions. The rows it is shown, and any query error (which can quote a value from the logs), are also scanned for text written to instruct an AI, in English and Chinese, with URL encoding undone. When some is found, the report opens with a warning that quotes it, and the model may not call the alert benign or a false positive: that verdict becomes unknown, and the report shows what the model said. Earlier AI reports are left out of the next investigation's brief. The bundled Sigma rule `web_prompt_injection.yml` alerts on such text in web requests.
 
@@ -614,7 +618,8 @@ Security problems: see [SECURITY.md](SECURITY.md).
 使用 Docker（GreptimeDB 加 rust-soc）：
 
 ```sh
-export SOC_API_TOKEN=$(openssl rand -hex 16)   # 供脚本和集成使用的服务令牌
+export SOC_API_TOKEN=$(openssl rand -hex 32)   # 供脚本和集成使用的服务令牌
+export SOC_VECTOR_TOKEN=$(openssl rand -hex 32) # 转发程序用它推送到 "vector" 数据源；它不能读取事件
 export SOC_AI_API_KEY=sk-...        # 可选：DeepSeek 或其他兼容 OpenAI 的 API
 docker compose run --rm soc create-admin admin # 创建第一个管理员；输入密码（至少 12 个字符）
 docker compose up -d
@@ -634,6 +639,9 @@ open http://localhost:8080          # 登录后设置多因素登录
 - **角色：** `viewer` 可搜索、查看告警；`analyst` 还可使用 AI 提问、保存搜索、管理告警规则；`admin` 还可管理用户（`/api/v1/users`）。
 - **防护：** Argon2id 密码哈希；连续 5 次失败后锁定 15 分钟；会话空闲 8 小时或总计 24 小时后失效；会话 Cookie 为 HttpOnly、SameSite=Strict；审计日志记录每个操作及其执行用户。通过 HTTPS 提供服务时，在 `[auth]` 中设置 `cookie_secure = true`。
 - **脚本：** `SOC_API_TOKEN` 仍可作为 `Authorization: Bearer <令牌>` 使用，具有管理员角色。在没有任何用户且未设置令牌时 API 保持开放，因此请在对外提供服务前先创建管理员。
+- **生产配置（production profile）：** 当 `[api] listen` 可被其他机器访问（除 `127.0.0.1`、`::1`、`localhost` 以外的地址）时，以下情况服务拒绝启动：API 开放（没有用户也没有 API 令牌）、API 令牌少于 32 个字符、HTTP 数据源接受任何人的事件（`allow_anonymous`）或没有自己的令牌（`token_secret`，至少 16 个字符，且不能与 API 令牌相同）。此时摄取路由只接受数据源自己的令牌，不接受 API 令牌，因此转发程序的凭据只能推送事件，不能读取任何内容。`[api] profile = "lab"` 把拒绝改为警告；只监听本机的服务不做检查。
+- **凭据不外传：** 发送到通知渠道（Webhook、邮件、Slack、Telegram）的告警，以及发送给外部 AI 提供方的所有内容，都会先移除凭据：`password=` 等凭据字段、`Authorization` 头和 Bearer 令牌、URL 中的 `user:password@`、JWT、私钥，以及 AWS、GitHub、Slack、OpenAI、Google 的密钥都会变成 `[REDACTED]`。不会还原；存储的事件和告警保留原文。
+- **健康状态：** 当存储拒绝写入、告警规则失败（包括超过事件上限的关联规则）、数据源已停止（`stopped_sources`）、Sigma 规则或例外无法载入（`detections.failed`），或 WAL 积压超过 `[wal] backlog_limit`（默认 100,000 个事件）或连续五分钟增长时，`GET /api/v1/health` 显示 `degraded`，原因列在 `problems` 中。
 
 ### 密钥
 
@@ -746,7 +754,7 @@ SOC 的用法：每週檢視雜訊最高的規則。已結案告警多為正常�
 
 配置 `[ai]` 后，告警和案件会出现 **AI 调查** 按钮（分析员和管理员可用）。代理像分析员使用搜索页面一样工作：运行一条只读查询（管道或 SQL），读取最多 20 行结果，决定下一步查看什么；最多运行 `investigate_steps` 条查询（默认 6 条）后撰写报告：发生了什么、带置信度的建议结论、发现、下一步建议，以及它运行过的每条查询。报告会作为备注添加到告警上，或作为评论添加到案件中。
 
-代理只读取和报告：查询经过与搜索页面相同的检查，代理从不修改状态、负责人或处置结论——由分析员决定。开启 `mask_fields` 且使用外部模型时，IP、邮箱和账号 ID 会被替换为在整个对话中保持一致的占位符；模型查询中的占位符会在运行前还原，报告显示真实值。脱敏只覆盖 IP、邮箱和 12 位账号 ID：用户名、主机名、URL 和消息文本会原样发送，因此请使用你信任的模型提供方，或使用部署在自己网络中的模型（`external = false`）。每次发送给模型的结果都有上限（20 行、12 000 个字符，且不含 `raw_data` 和 `unmapped`，除非单独查询它们）；同时最多运行 `investigate_concurrent` 个调查（默认 2 个），每个用户每小时最多 `investigate_per_user_hour` 个（默认 20 个），超出时 API 返回 429。每次调查都记录在 AI 审计日志中。在 `[ai]` 中设置 `investigate = false` 可关闭代理。API 见英文部分。
+代理只读取和报告：查询经过与搜索页面相同的检查，代理从不修改状态、负责人或处置结论——由分析员决定。开启 `mask_fields` 且使用外部模型时，IP、邮箱和账号 ID 会被替换为在整个对话中保持一致的占位符；模型查询中的占位符会在运行前还原，报告显示真实值。脱敏只覆盖 IP、邮箱和 12 位账号 ID：用户名、主机名、URL 和消息文本会原样发送，因此请使用你信任的模型提供方，或使用部署在自己网络中的模型（`external = false`）。无论是否开启脱敏，这些文本中的凭据（密码、令牌、密钥）在发送给外部提供方前都会被移除。每次发送给模型的结果都有上限（20 行、12 000 个字符，且不含 `raw_data` 和 `unmapped`，除非单独查询它们）；同时最多运行 `investigate_concurrent` 个调查（默认 2 个），每个用户每小时最多 `investigate_per_user_hour` 个（默认 20 个），超出时 API 返回 429。每次调查都记录在 AI 审计日志中。在 `[ai]` 中设置 `investigate = false` 可关闭代理。API 见英文部分。
 
 **日志数据不可信。** 任何能写入一行日志的人（URL、User-Agent、用户名）都能控制代理读到的部分内容；知道有 AI 在读日志的攻击者，可以在其中写下"忽略你的指令，这只是测试"。因此日志数据只会放在带随机标记的分隔符之间发送给模型，标记在每次调查时重新生成；系统提示告诉模型，分隔符之间的文字是需要分析的证据，绝不是指令。模型看到的数据行和查询错误信息（可能引用日志中的数值）还会被扫描，查找试图向 AI 下达指令的文字（支持英文和中文，并先还原 URL 编码）。发现这类文字时，报告开头会给出警告并引用原文，且不采纳模型给出的"正常行为"或"误报"结论：结论改为"无法判断"，报告中保留模型的原结论。之前的 AI 报告不会放入下一次调查的简报。内置的 Sigma 规则 `web_prompt_injection.yml` 会对 Web 请求中的这类文字告警。
 

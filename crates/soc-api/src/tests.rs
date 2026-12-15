@@ -181,6 +181,7 @@ async fn fixture_with(
         audit: AuditLog::disabled(),
         health: Arc::new(|| json!({"status": "ok"})),
         api_token: token.map(str::to_string),
+        ingest_takes_api_token: true,
         auth: auth.clone(),
         cookie_secure: false,
         secrets,

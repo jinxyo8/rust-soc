@@ -3,7 +3,11 @@
 # 冒烟测试：按新用户首次使用的流程检查正在运行的 rust-soc。
 #
 #   SOC_URL=http://127.0.0.1:8080 SOC_API_TOKEN=... SOC_SYSLOG=127.0.0.1:5514 \
-#   SOC_HTTP_SOURCE=vector SOC_ADMIN=admin SOC_ADMIN_PASSWORD=... scripts/smoke.sh
+#   SOC_HTTP_SOURCE=vector SOC_INGEST_TOKEN=... SOC_ADMIN=admin SOC_ADMIN_PASSWORD=... scripts/smoke.sh
+#
+# SOC_INGEST_TOKEN is the HTTP source's own token (default: the API token);
+# when it differs, the script also checks that it cannot read events.
+# SOC_INGEST_TOKEN 是 HTTP 数据源自己的令牌（默认为 API 令牌）；两者不同时，脚本还会检查它不能读取事件。
 #
 # Checks: health; sign-in; events over syslog (UDP) and HTTP reach storage;
 # SQL, piped and Discover searches find them; an alert rule fires on them;
@@ -17,6 +21,7 @@ API="$URL/api/v1"
 TOKEN="${SOC_API_TOKEN:?set SOC_API_TOKEN}"
 SYSLOG="${SOC_SYSLOG:-127.0.0.1:5514}"
 HTTP_SOURCE="${SOC_HTTP_SOURCE:-vector}"
+INGEST_TOKEN="${SOC_INGEST_TOKEN:-$TOKEN}"
 ADMIN="${SOC_ADMIN:-}"
 ADMIN_PASSWORD="${SOC_ADMIN_PASSWORD:-}"
 ALERT_WAIT="${SOC_ALERT_WAIT_SECS:-300}"
@@ -59,9 +64,17 @@ for i in range(5):
 s.sendto(f"<38>1 {now} {run} sshd 200 - - Accepted publickey for smoke from 198.51.100.5 port 50999 ssh2".encode(), (host, port))
 PY
 now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-r=$(api POST "/ingest/$HTTP_SOURCE" "$(printf '{"time":"%s","user":"%s","message":"smoke http 1"}\n{"time":"%s","user":"%s","message":"smoke http 2"}' "$now" "$RUN" "$now" "$RUN")")
+r=$(curl -sS -X POST -H "authorization: Bearer $INGEST_TOKEN" -H 'content-type: application/json' \
+  --data-binary "$(printf '{"time":"%s","user":"%s","message":"smoke http 1"}\n{"time":"%s","user":"%s","message":"smoke http 2"}' "$now" "$RUN" "$now" "$RUN")" \
+  "$API/ingest/$HTTP_SOURCE")
 echo "$r" | jq -c .
 [ "$(echo "$r" | jq -r .accepted)" = 2 ] || fail "HTTP ingest: $r"
+if [ "$INGEST_TOKEN" != "$TOKEN" ]; then
+  code=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "authorization: Bearer $INGEST_TOKEN" \
+    -H 'content-type: application/json' -d '{"sql":"SELECT 1"}' "$API/query")
+  [ "$code" = 401 ] || fail "the ingest token can query (HTTP $code)"
+  echo "the ingest token cannot query (401)"
+fi
 
 step "events reach storage"
 q="SELECT count(*) AS n FROM events WHERE time > now() - INTERVAL '1 hour' AND (device_hostname = '$RUN' OR actor_user_name = '$RUN')"

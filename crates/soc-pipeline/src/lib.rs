@@ -953,20 +953,25 @@ mod tests {
         let p = Pipeline::new(wal.clone(), store.clone(), opts());
         let m = p.metrics();
         let stop = CancellationToken::new();
+        let started = chrono::Utc::now();
         let h = tokio::spawn(p.run(stop.clone()));
         // The store is down: the backlog is not stored, so not caught up.
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(m.caught_up(), None);
         // It recovers: once the backlog is stored the mark is set, and it
-        // keeps moving while the pipeline is idle.
-        let before = chrono::Utc::now();
+        // keeps moving while the pipeline is idle. The first mark is the
+        // time the batch that was retried was read, which is after the
+        // pipeline started (so it covers the backlog) but may be well
+        // before the store recovered: the retries took that long. Before,
+        // this asserted a mark within a second of the recovery, which a
+        // loaded machine (slow sleeps and retries) broke.
         store.fail.store(0, Ordering::SeqCst);
         wait_until(|| wal.committed() == 3).await;
         wait_until(|| m.caught_up().is_some()).await;
         let first = m.caught_up().unwrap();
         assert!(
-            first >= before - chrono::Duration::seconds(1),
-            "{first} {before}"
+            first >= started - chrono::Duration::milliseconds(1),
+            "{first} {started}"
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(m.caught_up().unwrap() > first);

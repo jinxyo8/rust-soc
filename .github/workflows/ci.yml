@@ -35,8 +35,10 @@ jobs:
           sed -e "s#/var/lib/soc#$d/data#" -e 's#0.0.0.0:8080#127.0.0.1:8080#' -e 's#0.0.0.0:5514#127.0.0.1:5514#' \
               -e 's#^url = "http://greptimedb:4000"#url = "http://127.0.0.1:4000"\ndatabase = "smoke"#' \
               config/soc.docker.toml > "$d/soc.toml"
-          export SOC_API_TOKEN=$(openssl rand -hex 16) SOC_ADMIN_PASSWORD=$(openssl rand -hex 12)
-          echo "::add-mask::$SOC_API_TOKEN"; echo "::add-mask::$SOC_ADMIN_PASSWORD"
+          export SOC_API_TOKEN=$(openssl rand -hex 32) SOC_ADMIN_PASSWORD=$(openssl rand -hex 12)
+          export SOC_VECTOR_TOKEN=$(openssl rand -hex 32)
+          export SOC_INGEST_TOKEN=$SOC_VECTOR_TOKEN
+          echo "::add-mask::$SOC_API_TOKEN"; echo "::add-mask::$SOC_ADMIN_PASSWORD"; echo "::add-mask::$SOC_VECTOR_TOKEN"
           target/debug/soc-server create-admin admin --config "$d/soc.toml"
           target/debug/soc-server --config "$d/soc.toml" > "$d/server.log" 2>&1 &
           SOC_URL=http://127.0.0.1:8080 SOC_SYSLOG=127.0.0.1:5514 SOC_ADMIN=admin scripts/smoke.sh \

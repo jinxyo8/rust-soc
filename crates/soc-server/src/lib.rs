@@ -1,14 +1,16 @@
 //! Wires the modules into one server. Each module is switched on by its
 //! config section; add-ons register extra sources, parsers or stores here.
 
+pub mod backlog;
 pub mod cloud;
 pub mod config;
 pub mod decoys;
 pub mod detections;
+pub mod exposure;
 pub mod harness;
 pub mod volume;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -227,6 +229,32 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
 
     // Secrets first: everything below may need one.
     let secrets = Arc::new(open_secrets(&cfg)?);
+    // Then who may call the API: a reachable server with unsafe settings
+    // stops here in the production profile, before anything listens.
+    let auth = open_accounts(&cfg, &secrets)?;
+    let api_token = secrets.get(&cfg.api.token_env).filter(|t| !t.is_empty());
+    let exposed = !exposure::is_loopback(&cfg.api.listen);
+    let unsafe_settings = exposure::problems(
+        &cfg,
+        api_token.as_deref(),
+        auth.has_users(),
+        secrets.as_ref(),
+    );
+    if !unsafe_settings.is_empty() {
+        match cfg.api.profile {
+            config::Profile::Production => anyhow::bail!(
+                "refusing to start: the API listens on {}, which other machines can reach, and:\n  - {}\n\
+                 Fix these, listen on 127.0.0.1, or set [api] profile = \"lab\" to start anyway",
+                cfg.api.listen,
+                unsafe_settings.join("\n  - ")
+            ),
+            config::Profile::Lab => {
+                for p in &unsafe_settings {
+                    tracing::warn!(listen = %cfg.api.listen, "unsafe on a reachable server (lab profile): {p}");
+                }
+            }
+        }
+    }
     // Parsers next, so a VRL program that does not compile stops startup early.
     let mut registry = build_registry(&cfg)?;
     // MCP servers: started on first use, by a source or an investigator.
@@ -298,6 +326,8 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
     let dead_letter = DeadLetter::new(cfg.data_dir.join("dead_letter"));
     let sink = EventSink::new(wal.clone());
     let mut source_metrics: Vec<(String, Arc<SourceMetrics>)> = Vec::new();
+    // Sources that ended before shutdown, with why; health reports them.
+    let stopped_sources: Arc<std::sync::Mutex<BTreeMap<String, String>>> = Arc::default();
     let mut source_tasks = JoinSet::new();
     // A source keeps its position and seen records under its name: two
     // with one name would move each other's position.
@@ -324,9 +354,20 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
             shutdown: shutdown.clone(),
         };
         let name = sc.name.clone();
+        let stopped = stopped_sources.clone();
+        let stopping = shutdown.clone();
         source_tasks.spawn(async move {
-            if let Err(e) = source.run(ctx).await {
-                tracing::error!(source = %name, error = %e, "source stopped with an error");
+            let why = match source.run(ctx).await {
+                Err(e) => {
+                    tracing::error!(source = %name, error = %e, "source stopped with an error");
+                    format!("stopped with an error: {e}")
+                }
+                Ok(()) => "stopped".to_string(),
+            };
+            if !stopping.is_cancelled()
+                && let Ok(mut m) = stopped.lock()
+            {
+                m.insert(name, why);
             }
         });
     }
@@ -458,6 +499,27 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
     }
 
     // Health.
+    let backlog = Arc::new(std::sync::Mutex::new(backlog::BacklogWatch::default()));
+    {
+        let wal = wal.clone();
+        let backlog = backlog.clone();
+        let stop = shutdown.clone();
+        tasks.spawn(async move {
+            let mut every = tokio::time::interval(backlog::SAMPLE_EVERY);
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = every.tick() => {
+                        let w = wal.stats();
+                        if let Ok(mut b) = backlog.lock() {
+                            b.push(w.next_seq.saturating_sub(w.committed + 1));
+                        }
+                    }
+                }
+            }
+        });
+    }
+    let backlog_limit = cfg.wal.backlog_limit;
     let health = {
         let alerts = alerts.clone();
         let wal = wal.clone();
@@ -495,12 +557,41 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
             if failing_rules > 0 {
                 problems.push(format!("{failing_rules} alert rule(s) failing"));
             }
+            let stopped = stopped_sources
+                .lock()
+                .map(|m| m.clone())
+                .unwrap_or_default();
+            for (name, why) in &stopped {
+                problems.push(format!(
+                    "source {name} {why}; restart the server once it is fixed"
+                ));
+            }
+            let detections_now = detections.lock().map(|d| d.clone()).unwrap_or_default();
+            if let Some(e) = detections_now["error"].as_str() {
+                problems.push(format!("Sigma detections not loaded: {e}"));
+            }
+            let skipped = detections_now["failed"].as_array().map_or(0, |a| a.len());
+            if skipped > 0 {
+                problems.push(format!(
+                    "{skipped} Sigma rule(s) could not be loaded and do not run (see detections.failed)"
+                ));
+            }
+            let backlog_now = w.next_seq.saturating_sub(w.committed + 1);
+            if backlog_now > backlog_limit {
+                problems.push(format!(
+                    "{backlog_now} events wait in the WAL (limit {backlog_limit}); the store is not keeping up"
+                ));
+            } else if let Some(grew) = backlog.lock().ok().and_then(|b| b.growing()) {
+                problems.push(format!(
+                    "the WAL backlog grew by {grew} events over five minutes; the store is not keeping up"
+                ));
+            }
             json!({
                 "status": if problems.is_empty() { "ok" } else { "degraded" },
                 "problems": problems,
                 "store": store_name,
                 "wal": { "next_seq": w.next_seq, "committed": w.committed, "segments": w.segments,
-                         "backlog": w.next_seq.saturating_sub(w.committed + 1) },
+                         "backlog": backlog_now, "backlog_limit": backlog_limit },
                 "pipeline": {
                     "events_written": pm.events_written.load(Ordering::Relaxed),
                     "batches_written": pm.batches_written.load(Ordering::Relaxed),
@@ -512,16 +603,15 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
                 },
                 "dead_letter": dl.count(),
                 "sources": sources,
+                "stopped_sources": stopped,
                 "alerts": alerts_health,
-                "detections": detections.lock().map(|d| d.clone()).unwrap_or_default(),
+                "detections": detections_now,
                 "decoys": decoys,
             })
         })
     };
 
     // Accounts and API.
-    let auth = open_accounts(&cfg, &secrets)?;
-    let api_token = secrets.get(&cfg.api.token_env).filter(|t| !t.is_empty());
     if api_token.is_none() && !auth.has_users() {
         tracing::warn!(
             "no users and no API token ({}): the API is open. Create the first admin with `soc-server create-admin <name>` while the server is stopped",
@@ -649,6 +739,9 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         audit,
         health,
         api_token,
+        // On a reachable production server the admin token is not a
+        // forwarder credential: pushes need the source's own token.
+        ingest_takes_api_token: !(exposed && cfg.api.profile == config::Profile::Production),
         auth,
         cookie_secure: cfg.auth.cookie_secure,
         secrets: secrets.as_ref().clone(),

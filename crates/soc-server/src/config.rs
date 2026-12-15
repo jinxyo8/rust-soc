@@ -369,6 +369,21 @@ pub struct ApiConfig {
     /// empty, the API is open (bind to localhost only).
     #[serde(default = "default_token_env")]
     pub token_env: String,
+    /// `production` (the default): when `listen` is beyond loopback, unsafe
+    /// authentication settings stop startup, and the API token is not taken
+    /// on the ingest route (forwarders use their source's token). `lab`:
+    /// those settings are only logged as warnings.
+    #[serde(default)]
+    pub profile: Profile,
+}
+
+/// How strict a reachable server is; see [`ApiConfig::profile`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Profile {
+    #[default]
+    Production,
+    Lab,
 }
 
 impl Default for ApiConfig {
@@ -376,6 +391,7 @@ impl Default for ApiConfig {
         Self {
             listen: default_listen(),
             token_env: default_token_env(),
+            profile: Profile::default(),
         }
     }
 }
@@ -395,6 +411,10 @@ pub struct WalConfig {
     /// Only for tests and benchmarks: skips fsync and may lose data.
     #[serde(default = "yes")]
     pub sync: bool,
+    /// Events waiting in the WAL above which health is `degraded`. A
+    /// backlog that grows for five minutes running is reported too.
+    #[serde(default = "default_backlog_limit")]
+    pub backlog_limit: u64,
 }
 
 impl Default for WalConfig {
@@ -402,8 +422,13 @@ impl Default for WalConfig {
         Self {
             segment_bytes: default_segment(),
             sync: true,
+            backlog_limit: default_backlog_limit(),
         }
     }
+}
+
+fn default_backlog_limit() -> u64 {
+    100_000
 }
 
 fn default_segment() -> u64 {

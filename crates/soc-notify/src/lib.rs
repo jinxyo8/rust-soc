@@ -81,6 +81,40 @@ pub struct Alert {
 /// Rows copied into an alert; the rest stay one query away.
 pub const MAX_SAMPLE_ROWS: usize = 20;
 
+impl Alert {
+    /// The alert with credentials removed from its text: rows, title,
+    /// description and SQL (see [`soc_secrets::redact`]). Every channel
+    /// gets this copy, so a password in a log line does not reach a chat,
+    /// a webhook receiver or a mailbox. Ids and times are kept.
+    pub fn redacted(&self) -> Alert {
+        let text = |s: &str| soc_secrets::redact(s).into_owned();
+        Alert {
+            rule_name: text(&self.rule_name),
+            description: self.description.as_deref().map(text),
+            columns: self.columns.iter().map(|c| text(c)).collect(),
+            rows: self
+                .rows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .zip(self.columns.iter().map(Some).chain(std::iter::repeat(None)))
+                        .map(|(v, col)| match col {
+                            Some(c)
+                                if soc_secrets::redact::is_credential_name(c) && !v.is_null() =>
+                            {
+                                Value::String(soc_secrets::redact::REDACTED.into())
+                            }
+                            _ => soc_secrets::redact_json(v),
+                        })
+                        .collect()
+                })
+                .collect(),
+            sql: text(&self.sql),
+            ..self.clone()
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum NotifyError {
     #[error("channel config: {0}")]
@@ -203,7 +237,9 @@ impl Default for RetryPolicy {
 }
 
 /// Sends with retries on transient errors (backoff doubles each time).
+/// The channel gets the [redacted](Alert::redacted) alert.
 pub async fn deliver(n: &dyn Notifier, alert: &Alert, policy: &RetryPolicy) -> Delivery {
+    let alert = &alert.redacted();
     let mut backoff = policy.first_backoff;
     let attempts = policy.attempts.max(1);
     let mut last = None;
@@ -362,6 +398,7 @@ pub(crate) fn sample_alert() -> Alert {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::sync::Mutex;
 
     #[test]
@@ -483,5 +520,62 @@ mod tests {
         .await;
         assert!(!d.ok);
         assert_eq!(d.attempts, 3);
+    }
+
+    /// Records what a channel was given.
+    struct Recorder(Mutex<Vec<Alert>>);
+
+    #[async_trait]
+    impl Notifier for Recorder {
+        fn name(&self) -> &str {
+            "rec"
+        }
+        fn kind(&self) -> &'static str {
+            "rec"
+        }
+        async fn send(&self, alert: &Alert) -> Result<(), NotifyError> {
+            self.0.lock().unwrap().push(alert.clone());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn canary_secrets_never_reach_a_channel() {
+        let mut a = sample_alert();
+        a.columns = vec!["message".into(), "password".into(), "raw".into()];
+        a.rows = vec![
+            vec![
+                json!("mysql -u root --password=Canary-Pw-1x"),
+                json!("Canary-Pw-2x"),
+                json!({"headers": {"Authorization": "Bearer CanaryBearer3xxxxxxxxxx"}}),
+            ],
+            vec![
+                json!("GET https://admin:Canary-Url-4x@db/x key AKIACANARY0000000005"),
+                json!(null),
+                json!("export SOC_API_TOKEN=Canary-Tok-6x"),
+            ],
+        ];
+        a.description = Some("seen token=Canary-Tok-7x".into());
+        let rec = Recorder(Mutex::new(Vec::new()));
+        let d = deliver(&rec, &a, &RetryPolicy::default()).await;
+        assert!(d.ok);
+        let sent = rec.0.lock().unwrap().pop().unwrap();
+        let chat = chat::render(&sent);
+        for out in [
+            serde_json::to_string(&sent).unwrap(),
+            render_text(&sent),
+            format!(
+                "{}{}{}",
+                chat.head,
+                chat.table.unwrap_or_default(),
+                chat.tail
+            ),
+        ] {
+            assert!(!out.contains("Canary"), "{out}");
+            assert!(!out.contains("CANARY"), "{out}");
+            assert!(out.contains("[REDACTED]"), "{out}");
+        }
+        assert_eq!(sent.id, a.id);
+        assert_eq!(sent.rows[1][1], json!(null));
     }
 }

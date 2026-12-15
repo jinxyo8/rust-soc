@@ -12,7 +12,12 @@ services:
     depends_on:
       - greptimedb
     environment:
+      # At least 32 characters each (openssl rand -hex 32); the server refuses shorter ones.
+      # 各至少 32 个字符（openssl rand -hex 32）；更短的会被拒绝。
       SOC_API_TOKEN: ${SOC_API_TOKEN:?set SOC_API_TOKEN}
+      # Token of the "vector" HTTP source: forwarders push with it and cannot read events.
+      # "vector" HTTP 数据源的令牌：转发程序用它推送，不能读取事件。
+      SOC_VECTOR_TOKEN: ${SOC_VECTOR_TOKEN:?set SOC_VECTOR_TOKEN}
       SOC_AI_API_KEY: ${SOC_AI_API_KEY:-}
       # Master key for the secret store; keep it outside the data volume (openssl rand -hex 32).
       SOC_MASTER_KEY: ${SOC_MASTER_KEY:-}
