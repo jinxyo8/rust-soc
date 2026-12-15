@@ -31,11 +31,12 @@ pub fn clean(s: &str) -> String {
 
 pub fn render(a: &Alert) -> ChatText {
     let mut head = format!("[{}] {}\n", a.severity.label(), clean(&a.rule_name));
+    if let Some(e) = &a.entity {
+        head.push_str(&format!("About: {}\n", clean(e)));
+    }
     head.push_str(&format!(
-        "{}{} row{} between {} and {} UTC",
-        a.row_count,
-        if a.truncated { "+" } else { "" },
-        if a.row_count == 1 { "" } else { "s" },
+        "{} between {} and {} UTC",
+        a.count_text(),
         a.window_from.format("%Y-%m-%d %H:%M"),
         a.window_to.format("%H:%M"),
     ));
@@ -46,10 +47,20 @@ pub fn render(a: &Alert) -> ChatText {
     let shown: Vec<Vec<Value>> = a.rows.iter().take(CHAT_ROWS).cloned().collect();
     let table = (!shown.is_empty()).then(|| clean(&render_table(&a.columns, &shown)));
     let mut tail = String::new();
-    if a.row_count > shown.len() {
+    let total = if a.digest_of.is_empty() {
+        a.row_count
+    } else {
+        a.digest_of.len()
+    };
+    if total > shown.len() {
         tail.push_str(&format!(
-            "{} more rows in the web UI.\n",
-            a.row_count - shown.len()
+            "{} more {} in the web UI.\n",
+            total - shown.len(),
+            if a.digest_of.is_empty() {
+                "rows"
+            } else {
+                "alerts"
+            }
         ));
     }
     tail.push_str(&format!("Alert ID: {}", clean(&a.id)));

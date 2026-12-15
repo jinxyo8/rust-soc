@@ -1006,6 +1006,7 @@ fn fired(id: &str, severity: soc_notify::Severity) -> soc_detect::HistoryEntry {
             columns: vec!["actor_user_name".into()],
             rows: vec![vec![json!("root")]],
             sql: "SELECT 1".into(),
+            ..Default::default()
         },
         deliveries: vec![],
     }
@@ -2617,6 +2618,46 @@ async fn auto_triage_investigates_new_serious_alerts_once() {
     assert!(notes_of(&t.cases, "taken").is_empty());
     assert_eq!(notes_of(&t.cases, "done").len(), 2);
     assert_eq!(notes_of(&t.cases, "fresh").len(), 1);
+}
+
+/// An alert that keeps gaining evidence after its automatic report (its
+/// host kept matching, ADR 0031) gets one second look once its rows have
+/// doubled; never a third.
+#[tokio::test]
+async fn auto_triage_takes_a_second_look_when_an_alert_doubles() {
+    use soc_notify::Severity::*;
+    let t = triage_fixture().await;
+    let stop = tokio_util::sync::CancellationToken::new();
+    *t.level.lock().unwrap() = Some((High, 10));
+    let mut a = fired_at("grow", "r1", High, 1);
+    a.alert.row_count = 2;
+    t.history.append(&a).unwrap();
+    assert!(t.triage.tick(&stop).await);
+    assert_eq!(notes_of(&t.cases, "grow").len(), 1);
+    let now = chrono::Utc::now();
+    // One more row: not doubled yet.
+    t.history.add_evidence("grow", vec![], 1, now).unwrap();
+    assert!(!t.triage.tick(&stop).await);
+    // Four rows now, twice what the report saw.
+    t.history
+        .add_evidence("grow", vec![], 1, now + chrono::Duration::minutes(5))
+        .unwrap();
+    assert!(t.triage.tick(&stop).await);
+    let notes = notes_of(&t.cases, "grow");
+    assert_eq!(notes.len(), 2);
+    assert!(
+        notes[1]
+            .text
+            .contains("Second look: the alert grew from 2 to 4 rows"),
+        "{}",
+        notes[1].text
+    );
+    // It keeps growing: no third look.
+    t.history
+        .add_evidence("grow", vec![], 20, now + chrono::Duration::minutes(10))
+        .unwrap();
+    assert!(!t.triage.tick(&stop).await);
+    assert_eq!(notes_of(&t.cases, "grow").len(), 2);
 }
 
 #[tokio::test]

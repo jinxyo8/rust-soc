@@ -148,6 +148,15 @@ max_catch_up_hours = 24  # longest backlog a rule catches up on / 规则最多�
 # more than this it fails and retries its window instead of missing groups.
 # 关联规则每次运行读取全部匹配事件（按 [query] max_rows 分页）；超过此数则本次失败并重试同一窗口，而不是漏掉分组。
 max_correlation_events = 250000
+# A single-event rule raises one alert per host, session, user or source IP in a
+# run; activity that goes on adds to the open alert. Past this many alerts in one
+# run the rest share one summary alert (0 = no limit). With digest, a run that
+# raises several alerts sends each channel one message listing them.
+# 單一事件規則每次執行對每個主機、session、使用者或來源 IP 各產生一則告警；持續的活動
+# 會加入已開的告警。單次超過此數時其餘合併為一則摘要告警（0 = 不限）。digest 開啟時，
+# 一次執行產生多則告警只會對每個通道送出一則彙整通知。
+max_entity_alerts = 50
+digest = true
 
 # Related alerts into cases: alerts about the same host, session, user or
 # source within the window go into one case, raised a level once 3 rules agree.

@@ -206,6 +206,7 @@ pub fn managed_correlation(
         throttle_secs: cfg.throttle_secs,
         enabled_when_new: cfg.enable_new,
         correlation: Some(p.clone()),
+        group_by: None,
     }
 }
 
@@ -245,6 +246,7 @@ pub fn managed_rule(l: &LoadedRule, cfg: &DetectionsConfig) -> ManagedRule {
         throttle_secs: cfg.throttle_secs,
         enabled_when_new: cfg.enable_new,
         correlation: None,
+        group_by: l.rule.group_by.clone(),
     }
 }
 

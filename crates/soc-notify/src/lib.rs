@@ -55,7 +55,7 @@ impl Severity {
 }
 
 /// One fired alert, as delivered to every channel.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Alert {
     pub id: String,
     pub rule_id: String,
@@ -76,6 +76,40 @@ pub struct Alert {
     pub rows: Vec<Vec<Value>>,
     /// The rule's SQL, so a receiver can rerun it.
     pub sql: String,
+    /// What the alert is about, as `kind:value` (`host:web01`,
+    /// `user:alice`, `ip:203.0.113.7`), or `column=value` pairs for a rule
+    /// that names its own group-by columns. A single-event rule raises one
+    /// alert per entity in a run (ADR 0031). Unset for alerts about no
+    /// entity, summaries and digests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity: Option<String>,
+    /// Set on a summary alert: a run matched more entities than the per-run
+    /// cap, and this one alert stands for the rest. How many entities it
+    /// covers; its rows hold the first row of each.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_of: Option<usize>,
+    /// Set on a digest: one notification for several alerts of one run, so
+    /// a channel gets one message per run instead of one per entity. The
+    /// ids of the alerts it stands for; each row is one of them. Digests
+    /// are only sent, never kept in the alert history.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub digest_of: Vec<String>,
+}
+
+impl Alert {
+    /// "7 rows", "1 row", "3 alerts" (a digest), with `+` when cut.
+    pub fn count_text(&self) -> String {
+        let (n, one, many) = if self.digest_of.is_empty() {
+            (self.row_count, "row", "rows")
+        } else {
+            (self.digest_of.len(), "alert", "alerts")
+        };
+        format!(
+            "{n}{} {}",
+            if self.truncated { "+" } else { "" },
+            if n == 1 { one } else { many }
+        )
+    }
 }
 
 /// Rows copied into an alert; the rest stay one query away.
@@ -110,6 +144,7 @@ impl Alert {
                 })
                 .collect(),
             sql: text(&self.sql),
+            entity: self.entity.as_deref().map(text),
             ..self.clone()
         }
     }
@@ -305,11 +340,12 @@ pub fn render_text(a: &Alert) -> String {
         "Fired at: {}\n",
         a.fired_at.format("%Y-%m-%d %H:%M:%S UTC")
     ));
+    if let Some(e) = &a.entity {
+        s.push_str(&format!("About: {e}\n"));
+    }
     s.push_str(&format!(
-        "Results: {}{} row{}, events from {} to {}\n",
-        a.row_count,
-        if a.truncated { "+" } else { "" },
-        if a.row_count == 1 { "" } else { "s" },
+        "Results: {}, events from {} to {}\n",
+        a.count_text(),
         a.window_from.format("%Y-%m-%d %H:%M UTC"),
         a.window_to.format("%Y-%m-%d %H:%M UTC"),
     ));
@@ -392,6 +428,7 @@ pub(crate) fn sample_alert() -> Alert {
             vec![Value::from("203.0.113.7"), Value::from(6)],
         ],
         sql: "SELECT src_endpoint_ip AS src_ip, count(*) AS failures FROM events WHERE time > now() - INTERVAL '5 minutes' GROUP BY 1".into(),
+        ..Default::default()
     }
 }
 

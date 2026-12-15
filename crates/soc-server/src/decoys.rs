@@ -288,6 +288,7 @@ pub fn rules(
             throttle_secs: cfg.throttle_secs,
             enabled_when_new: true,
             correlation: None,
+            group_by: None,
         });
     }
     Ok(out)

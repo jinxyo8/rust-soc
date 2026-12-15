@@ -313,6 +313,7 @@ async fn investigate_case(
                 columns: vec![],
                 rows: vec![],
                 sql: String::new(),
+                ..Default::default()
             },
         })
         .collect();

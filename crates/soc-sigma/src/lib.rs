@@ -82,6 +82,12 @@ pub struct SigmaRule {
     pub references: Vec<String>,
     #[serde(default)]
     pub author: Option<String>,
+    /// rust-soc's own key: how the rule's matches split into alerts. Unset,
+    /// one alert per host, session, user or source address; a list of kinds
+    /// (`host`, `session`, `user`, `ip`) or detection result columns; or `[]`
+    /// for one alert per run. See ADR 0031.
+    #[serde(default, rename = "group-by")]
+    pub group_by: Option<Vec<String>>,
 }
 
 pub fn parse_rule(yaml: &str) -> Result<SigmaRule> {

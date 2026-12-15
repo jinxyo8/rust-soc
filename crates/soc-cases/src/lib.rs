@@ -180,12 +180,31 @@ pub struct TimelineEntry {
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum CaseEvent {
     Created,
-    Comment { text: String },
-    Status { from: CaseStatus, to: CaseStatus },
-    Assigned { to: Option<String> },
-    Edited { fields: Vec<String> },
-    AlertsAdded { ids: Vec<String> },
-    AlertsRemoved { ids: Vec<String> },
+    Comment {
+        text: String,
+    },
+    Status {
+        from: CaseStatus,
+        to: CaseStatus,
+    },
+    Assigned {
+        to: Option<String>,
+    },
+    Edited {
+        fields: Vec<String>,
+    },
+    AlertsAdded {
+        ids: Vec<String>,
+    },
+    AlertsRemoved {
+        ids: Vec<String>,
+    },
+    /// An alert in the case gained evidence: its entity or burst kept
+    /// matching (ADR 0031). `rows` is its row count now.
+    EvidenceAdded {
+        id: String,
+        rows: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

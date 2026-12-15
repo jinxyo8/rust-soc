@@ -585,6 +585,7 @@ pub fn lead(
             from.format("%Y-%m-%dT%H:%M:%S%.3fZ"),
             to.format("%Y-%m-%dT%H:%M:%S%.3fZ"),
         ),
+        ..Default::default()
     })
 }
 

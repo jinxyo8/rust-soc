@@ -18,11 +18,11 @@ Campaign `cyberstrike-replay`, period 2026-12-01 00:00:00 to 2026-12-04 00:00:00
 | Possible (alert names no host) / 可能（告警無主機） | 3 |
 | Missed / 漏掉 | 0 |
 | ATT&CK techniques detected / 偵測到的 ATT&CK 技術 | 11 of 14 |
-| Alerts during a run tied to no step / 演練期間未對應任何步驟的告警 | 4 |
+| Alerts during a run tied to no step / 演練期間未對應任何步驟的告警 | 3 |
 | Alerts outside every run, benign by construction / 不在任何演練期間的告警（依定義屬正常） | 0 |
 | Evidence rows tied to no step, in alerts that tie to one / 已對應告警中未對應步驟的證據列 | 0 |
-| Alerts in the period / 期間內的告警 | 16 (12 tied to a step / 12 個對應步驟), in 3 entities / 3 個實體 |
-| Cases opened / 開啟的案件 | 3 |
+| Alerts in the period / 期間內的告警 | 15 (12 tied to a step / 12 個對應步驟), in 3 entities / 3 個實體 |
+| Cases opened / 開啟的案件 | 2 |
 | Busiest entity and day / 告警最多的實體與日期 | `host:web01` on 2026-12-02: 11 alerts / 11 個告警 |
 | Time to first alert / 首個告警延遲 | n/a in a replay / 重播無此數據 |
 
@@ -32,10 +32,10 @@ Every alert at `low` or above between 2026-12-01 00:00:00 and 2026-12-04 00:00:0
 
 | Entity / 實體 | Day (UTC) / 日期 | Alerts / 告警 | Rules / 規則 | Tied to a step / 對應步驟 | Not tied / 未對應 | Cases / 案件 |
 |---|---|---|---|---|---|---|
-| (no host) | 2026-12-02 | 4 | 3 | 0 | 4 | 2 |
+| (no host) | 2026-12-02 | 3 | 3 | 0 | 3 | 1 |
 | host:web01 | 2026-12-02 | 11 | 11 | 11 | 0 | 1 |
 | host:web02 | 2026-12-02 | 1 | 1 | 1 | 0 | 0 |
-| **Total / 合計** | | **16** | | **12** | **4** | **3** |
+| **Total / 合計** | | **15** | | **12** | **3** | **2** |
 
 The total counts each alert once; an alert about two hosts is in both rows. A case is counted for its subject on the day it opened. / 合計中每個告警只算一次；涉及兩台主機的告警會出現在兩列。案件算在其對象、開啟當天。
 
@@ -53,7 +53,7 @@ The total counts each alert once; an alert about two hosts is in both rows. A ca
 | 8 | 2026-12-02 03:02:02 | web01 | exfiltration | T1567.004 | Send collected data to a notification service | success | **detected** (labelled event) | Command Sends Data to a Notification or Webhook Service (high, labelled event); Web Server Shell Followed by Data Sent Out (critical, labelled event); 3 more / 另有 3 個 |
 | 9 | 2026-12-02 03:02:59 | web01 | discovery | T1046 | Probe the network, 24 commands in a minute | success | **detected** (labelled event) | Web Server Account Started a Shell (high, labelled event); Program Started from /dev/shm or a Hidden Temporary Folder (high, labelled event); Burst of Different Commands on One Host (high, labelled event) |
 | 10 | 2026-12-02 03:07:09 | lab-attacker | exfiltration | T1041 | Pull the collected data back through the diagnostics page | success | possible (time only) | Large Reply to a POST Request (low, time only) |
-| 11 | 2026-12-02 03:09:29 | web01 | lateral-movement | T1505.003 | Plant web shells on a peer through its upload form | success | possible (time only) | PHP File Run From an Upload Folder (high, time only); PHP File Run From an Upload Folder (high, time only) |
+| 11 | 2026-12-02 03:09:29 | web01 | lateral-movement | T1505.003 | Plant web shells on a peer through its upload form | success | possible (time only) | PHP File Run From an Upload Folder (high, time only) |
 | 12 | 2026-12-02 03:14:09 | web01 | persistence | T1053.003 | Install a cron job | success | **detected** (labelled event) | Service Account Changed a Cron Table (high, labelled event) |
 | 13 | 2026-12-02 03:15:00 | web01 | lateral-movement | T1021.004 | Log in to a peer with a stolen deploy key | success | **detected** (labelled event) | Web Server Account Started SSH (high, labelled event) |
 | 14 | 2026-12-02 03:15:39 | web02 | privilege-escalation | T1548.001 | Search for setuid programs | success | **detected** (labelled event) | Search for SUID Programs (high, labelled event) |
@@ -87,7 +87,6 @@ Other activity during a run, false positives, or alerts that only coincide with 
 | Burst of POSTs from One Client to One Script Page | medium | 2026-12-02 03:00:04 | ? | - | cyberstrike-replay#1, cyberstrike-replay#2, cyberstrike-replay#3, cyberstrike-replay#4, 1 more / 另有 1 個 |
 | Large Reply to a POST Request | low | 2026-12-02 03:07:10 | ? | `POST /portal/tools/diag.php 200` | cyberstrike-replay#10 |
 | PHP File Run From an Upload Folder | high | 2026-12-02 03:09:33 | ? | `GET /portal/media/files/thumb_7f3a.php?c=id 200` | cyberstrike-replay#11 |
-| PHP File Run From an Upload Folder | high | 2026-12-02 03:11:05 | ? | `GET /portal/media/files/thumb_91c2.php?c=uname+-a 200` | cyberstrike-replay#11 |
 
 ## Alerts outside every run / 不在任何演練期間的告警
 
@@ -104,7 +103,7 @@ None. / 無。
 | Command Changes SSH authorized_keys | 1 | 1 | 1 | 1 | 0 |
 | Command Sends Data to a Notification or Webhook Service | 1 | 1 | 1 | 1 | 0 |
 | Large Reply to a POST Request | 1 | 1 | 1 | 1 | 0 |
-| PHP File Run From an Upload Folder | 3 | 2 | 3 | 2 | 0 |
+| PHP File Run From an Upload Folder | 3 | 1 | 3 | 1 | 1 |
 | Program Started from /dev/shm or a Hidden Temporary Folder | 24 | 1 | 24 | 1 | 0 |
 | Search for SUID Programs | 2 | 1 | 2 | 1 | 0 |
 | Service Account Changed a Cron Table | 1 | 1 | 1 | 1 | 0 |
@@ -114,4 +113,4 @@ None. / 無。
 | Web Server Shell Followed by Data Sent Out (correlation) | 1 | 1 | 1 | 1 | 0 |
 | Web Server Shell Followed by an SSH Key Change (correlation) | 1 | 1 | 1 | 1 | 0 |
 | pkexec Refused | 1 | 1 | 1 | 1 | 0 |
-| **Total / 合計** | 45 | 16 | 45 | 16 | 0 |
+| **Total / 合計** | 45 | 15 | 45 | 15 | 1 |

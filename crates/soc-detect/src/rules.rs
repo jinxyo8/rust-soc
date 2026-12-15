@@ -41,6 +41,16 @@ pub struct AlertRule {
     /// `soc_sigma::correlation`). Managed rules only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub correlation: Option<soc_sigma::correlation::Plan>,
+    /// How a single-event rule splits a run's rows into alerts (ADR 0031).
+    /// Unset: one alert per entity (host, session, user, source address, in
+    /// that order, as automatic cases use) when `threshold` is 0, and one
+    /// alert per run for a rule with a threshold (a volume rule). Empty: one
+    /// alert per run. Otherwise kinds (`host`, `session`, `user`, `ip`) or
+    /// result columns: one alert per distinct value, and a threshold then
+    /// counts the rows of each group. Correlations group by their own
+    /// `group-by`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_by: Option<Vec<String>>,
 }
 
 /// Fields a client sends to create or replace a rule.
@@ -63,6 +73,9 @@ pub struct RuleInput {
     pub throttle_secs: u64,
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// See [`AlertRule::group_by`].
+    #[serde(default)]
+    pub group_by: Option<Vec<String>>,
 }
 
 fn default_interval() -> u64 {
@@ -96,6 +109,23 @@ pub struct RuleState {
     /// [`Burst`]); keeps one burst from alerting on every run.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub bursts: std::collections::BTreeMap<String, Burst>,
+    /// Single-event rules: the entities (groups) that alerted lately, so
+    /// activity that goes on adds evidence to the open alert instead of
+    /// raising a new one (ADR 0031). Keyed by the group (`host:web01`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub entities: std::collections::BTreeMap<String, EntitySeen>,
+}
+
+/// An entity a single-event rule alerted on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EntitySeen {
+    /// The alert its activity is added to: its own, or the run's summary
+    /// alert when the run went over the cap.
+    pub alert_id: String,
+    /// When that alert was raised.
+    pub alerted: DateTime<Utc>,
+    /// The last run that matched it.
+    pub seen: DateTime<Utc>,
 }
 
 /// A group's burst that a correlation rule already alerted on.

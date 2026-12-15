@@ -18,6 +18,7 @@ fn alert(id: &str, severity: Severity) -> HistoryEntry {
             columns: vec![],
             rows: vec![],
             sql: "SELECT 1".into(),
+            ..Default::default()
         },
         deliveries: vec![],
     }
@@ -347,6 +348,71 @@ mod grouping_tests {
         assert_eq!(subject(&e.alert).as_deref(), Some("host:web02"));
         let e = on("x", "r", Severity::Low, &["message"], &["hello"]);
         assert_eq!(subject(&e.alert), None);
+    }
+
+    /// Two rules alert per host on 21 hosts (ADR 0031): 21 host cases, and
+    /// a summary alert joins none. Evidence an alert gains later shows in
+    /// its case: the row count, and one timeline line updated in place.
+    #[test]
+    fn per_entity_alerts_make_one_case_per_host_and_evidence_shows() {
+        let h = AlertHistory::in_memory();
+        let s = CaseService::in_memory(h.clone());
+        let mut g = Grouper::new(s.clone(), h.clone(), GroupOptions::default());
+        for rule in ["r1", "r2"] {
+            for n in 0..21 {
+                let mut e = on(
+                    &format!("{rule}-{n}"),
+                    rule,
+                    Severity::Medium,
+                    &["device_hostname", "actor_user_name"],
+                    &[&format!("host{n:02}"), "root"],
+                );
+                e.alert.entity = Some(format!("host:host{n:02}"));
+                h.append(&e).unwrap();
+            }
+        }
+        let mut sum = on(
+            "sum",
+            "r1",
+            Severity::Medium,
+            &["device_hostname"],
+            &["host00"],
+        );
+        sum.alert.summary_of = Some(30);
+        h.append(&sum).unwrap();
+        let out = g.tick().unwrap();
+        let opened = out
+            .iter()
+            .filter(|o| matches!(o, Grouped::Opened { .. }))
+            .count();
+        assert_eq!(opened, 21);
+        assert_eq!(
+            out.last(),
+            Some(&Grouped::Skipped),
+            "the summary joins no case"
+        );
+        let case_id = s.alert("r2-0").unwrap().triage.case_id.unwrap();
+        h.add_evidence("r2-0", vec![], 4, Utc::now()).unwrap();
+        g.tick().unwrap();
+        h.add_evidence("r2-0", vec![], 2, Utc::now() + chrono::Duration::minutes(5))
+            .unwrap();
+        g.tick().unwrap();
+        let c = s.case(&case_id).unwrap();
+        let a = c.alerts.iter().find(|a| a.id == "r2-0").unwrap();
+        assert_eq!(a.row_count, 3 + 4 + 2);
+        let lines: Vec<&TimelineEntry> = c
+            .timeline
+            .iter()
+            .filter(|e| matches!(e.event, CaseEvent::EvidenceAdded { .. }))
+            .collect();
+        assert_eq!(lines.len(), 1, "one line, updated in place");
+        assert_eq!(
+            lines[0].event,
+            CaseEvent::EvidenceAdded {
+                id: "r2-0".into(),
+                rows: 9
+            }
+        );
     }
 
     #[test]

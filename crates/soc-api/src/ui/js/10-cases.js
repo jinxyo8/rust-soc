@@ -118,6 +118,7 @@ function eventText(e) {
     case "edited": return I18N.join(": ", "edited / 已編輯", e.fields.join(", "));
     case "alerts_added": return I18N.join(": ", "added alerts / 新增告警", e.ids.length);
     case "alerts_removed": return I18N.join(": ", "removed alerts / 移除告警", e.ids.length);
+    case "evidence_added": return I18N.join(": ", "alert kept matching, rows now / 告警持續命中，目前筆數", e.rows);
     default: return e.event;
   }
 }

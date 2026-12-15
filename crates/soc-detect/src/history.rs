@@ -51,17 +51,85 @@ struct DeliveryUpdate {
     deliveries: Vec<Delivery>,
 }
 
-/// A later line that replaces the evidence of an alert written earlier: a
-/// correlation burst that goes on after its alert adds its new events to
-/// that alert instead of raising another (and notifying again). Readers of
-/// new alerts skip it, like a [`DeliveryUpdate`]; [`AlertHistory::recent`]
-/// and [`AlertHistory::find`] show the alert with its latest evidence.
+/// A later line that changes the evidence of an alert written earlier:
+/// activity that goes on after its alert adds to that alert instead of
+/// raising another (and notifying again). A correlation burst replaces the
+/// alert's row with the whole burst so far; a single-event rule adds the
+/// entity's new rows (`add`, ADR 0031). [`AlertHistory::recent`] and
+/// [`AlertHistory::find`] show the alert with its latest evidence, and
+/// [`AlertHistory::read_since_with_evidence`] hands the updates to readers
+/// that follow the history (cases, AI triage).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct EvidenceUpdate {
     evidence_for: String,
     rows: Vec<Vec<serde_json::Value>>,
+    /// The alert's new row count; with `add`, the rows added.
     row_count: usize,
     window_to: DateTime<Utc>,
+    /// Add `rows` to the sample and `row_count` to the count, instead of
+    /// replacing them. A line repeated for the same `window_to` (a run
+    /// repeated after a stop) counts once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    add: bool,
+}
+
+impl EvidenceUpdate {
+    fn note(&self) -> EvidenceNote {
+        EvidenceNote {
+            alert_id: self.evidence_for.clone(),
+            added: self.add,
+            row_count: self.row_count,
+            window_to: self.window_to,
+        }
+    }
+}
+
+/// An evidence update, as [`AlertHistory::read_since_with_evidence`] reports it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EvidenceNote {
+    pub alert_id: String,
+    /// True: `row_count` rows were added. False: the alert now has
+    /// `row_count` rows (a correlation burst's whole evidence).
+    pub added: bool,
+    pub row_count: usize,
+    /// The end of the window the new evidence came from.
+    pub window_to: DateTime<Utc>,
+}
+
+/// Adds `new` rows to an alert's sample, leaving out rows it already has.
+/// Past [`soc_notify::MAX_SAMPLE_ROWS`] it keeps the first half (how it
+/// started) and the newest rows (how it goes on).
+pub fn merge_rows(rows: &mut Vec<Vec<serde_json::Value>>, new: Vec<Vec<serde_json::Value>>) {
+    for r in new {
+        if !rows.contains(&r) {
+            rows.push(r);
+        }
+    }
+    let max = soc_notify::MAX_SAMPLE_ROWS;
+    if rows.len() > max {
+        let head = max / 2;
+        let tail = rows.len() - (max - head);
+        rows.drain(head..tail);
+    }
+}
+
+/// Applies evidence updates to an alert, in the order they were written.
+fn apply_evidence(a: &mut Alert, updates: &[EvidenceUpdate]) {
+    let mut added: Vec<DateTime<Utc>> = Vec::new();
+    for u in updates {
+        if u.add {
+            if added.contains(&u.window_to) {
+                continue;
+            }
+            added.push(u.window_to);
+            merge_rows(&mut a.rows, u.rows.clone());
+            a.row_count += u.row_count;
+        } else {
+            a.rows = u.rows.clone();
+            a.row_count = u.row_count;
+        }
+        a.window_to = a.window_to.max(u.window_to);
+    }
 }
 
 /// Rotate the history file when it grows past this size (one old file kept).
@@ -74,12 +142,16 @@ pub struct HistoryPos {
     generation: u64,
     /// Bytes read in the current file (entries, for in-memory history).
     offset: u64,
+    /// Evidence updates read (in-memory history only).
+    notes: u64,
 }
 
 #[derive(Clone)]
 pub struct AlertHistory {
     path: Option<PathBuf>,
     memory: Arc<Mutex<Vec<HistoryEntry>>>,
+    /// Evidence updates of an in-memory history, for readers that follow it.
+    memory_notes: Arc<Mutex<Vec<EvidenceNote>>>,
     /// Rotations done by this process, so readers know to finish the old file.
     rotations: Arc<AtomicU64>,
     rotate_bytes: u64,
@@ -96,6 +168,7 @@ impl AlertHistory {
         Self {
             path: Some(path.into()),
             memory: Arc::default(),
+            memory_notes: Arc::default(),
             rotations: Arc::default(),
             rotate_bytes: ROTATE_BYTES,
             ids: Arc::default(),
@@ -106,6 +179,7 @@ impl AlertHistory {
         Self {
             path: None,
             memory: Arc::default(),
+            memory_notes: Arc::default(),
             rotations: Arc::default(),
             rotate_bytes: ROTATE_BYTES,
             ids: Arc::default(),
@@ -171,12 +245,14 @@ impl AlertHistory {
         window_to: DateTime<Utc>,
     ) -> std::io::Result<()> {
         if self.path.is_none() {
-            let mut mem = self.memory.lock().expect("history lock");
-            if let Some(e) = mem.iter_mut().rev().find(|e| e.alert.id == alert_id) {
-                e.alert.rows = rows;
-                e.alert.row_count = row_count;
-                e.alert.window_to = window_to;
-            }
+            let u = EvidenceUpdate {
+                evidence_for: alert_id.to_string(),
+                rows,
+                row_count,
+                window_to,
+                add: false,
+            };
+            self.update_memory(u);
             return Ok(());
         }
         let u = EvidenceUpdate {
@@ -184,8 +260,42 @@ impl AlertHistory {
             rows,
             row_count,
             window_to,
+            add: false,
         };
         self.append_line(serde_json::to_vec(&u).map_err(std::io::Error::other)?)
+    }
+
+    /// Adds evidence to an alert already appended: `rows` join its sample
+    /// (see [`merge_rows`]), `added` is added to its row count and its
+    /// window end moves to `window_to`. A single-event rule calls it when an
+    /// entity it alerted on matches again (ADR 0031).
+    pub fn add_evidence(
+        &self,
+        alert_id: &str,
+        rows: Vec<Vec<serde_json::Value>>,
+        added: usize,
+        window_to: DateTime<Utc>,
+    ) -> std::io::Result<()> {
+        let u = EvidenceUpdate {
+            evidence_for: alert_id.to_string(),
+            rows,
+            row_count: added,
+            window_to,
+            add: true,
+        };
+        if self.path.is_none() {
+            self.update_memory(u);
+            return Ok(());
+        }
+        self.append_line(serde_json::to_vec(&u).map_err(std::io::Error::other)?)
+    }
+
+    fn update_memory(&self, u: EvidenceUpdate) {
+        let mut mem = self.memory.lock().expect("history lock");
+        if let Some(e) = mem.iter_mut().rev().find(|e| e.alert.id == u.evidence_for) {
+            apply_evidence(&mut e.alert, std::slice::from_ref(&u));
+        }
+        self.memory_notes.lock().expect("notes lock").push(u.note());
     }
 
     fn append_line(&self, mut line: Vec<u8>) -> std::io::Result<()> {
@@ -217,20 +327,37 @@ impl AlertHistory {
         &self,
         pos: Option<HistoryPos>,
     ) -> std::io::Result<(Vec<HistoryEntry>, HistoryPos)> {
+        let (entries, _, pos) = self.read_since_with_evidence(pos)?;
+        Ok((entries, pos))
+    }
+
+    /// Like [`AlertHistory::read_since`], with the evidence updates written
+    /// since `pos` too, oldest first: an alert whose activity went on (a
+    /// correlation burst, or an entity a single-event rule alerted on)
+    /// changes without a new alert, and readers such as cases and AI triage
+    /// should know.
+    pub fn read_since_with_evidence(
+        &self,
+        pos: Option<HistoryPos>,
+    ) -> std::io::Result<(Vec<HistoryEntry>, Vec<EvidenceNote>, HistoryPos)> {
         // Appends hold this lock, so the files are not mid-write or rotating.
         let mem = self.memory.lock().expect("history lock");
         let generation = self.rotations.load(Ordering::SeqCst);
         let Some(path) = &self.path else {
             let from = pos.map_or(0, |p| p.offset as usize).min(mem.len());
+            let notes = self.memory_notes.lock().expect("notes lock");
+            let nfrom = pos.map_or(0, |p| p.notes as usize).min(notes.len());
             return Ok((
                 mem[from..].to_vec(),
+                notes[nfrom..].to_vec(),
                 HistoryPos {
                     generation,
                     offset: mem.len() as u64,
+                    notes: notes.len() as u64,
                 },
             ));
         };
-        let mut out = Vec::new();
+        let mut out = NewLines::default();
         let mut from = match pos {
             None => 0,
             Some(p) if p.generation == generation => p.offset,
@@ -251,7 +378,15 @@ impl AlertHistory {
             from = 0;
         }
         let offset = read_lines(path, from, &mut out)?;
-        Ok((out, HistoryPos { generation, offset }))
+        Ok((
+            out.entries,
+            out.notes,
+            HistoryPos {
+                generation,
+                offset,
+                notes: 0,
+            },
+        ))
     }
 
     /// Every kept alert without its rows, oldest first, for counting. Reads
@@ -329,15 +464,15 @@ impl AlertHistory {
                 }
                 all.entries.extend(newer.entries);
                 all.deliveries.extend(newer.deliveries);
-                all.evidence.extend(newer.evidence);
+                for (id, mut u) in newer.evidence {
+                    all.evidence.entry(id).or_default().append(&mut u);
+                }
                 for e in &mut all.entries {
                     if let Some(d) = all.deliveries.remove(&e.alert.id) {
                         e.deliveries = d;
                     }
                     if let Some(u) = all.evidence.remove(&e.alert.id) {
-                        e.alert.rows = u.rows;
-                        e.alert.row_count = u.row_count;
-                        e.alert.window_to = u.window_to;
+                        apply_evidence(&mut e.alert, &u);
                     }
                 }
                 all.entries
@@ -352,12 +487,13 @@ impl AlertHistory {
     }
 }
 
-/// The lines of history files: alerts, and the latest update of each.
+/// The lines of history files: alerts, the latest deliveries of each and
+/// every evidence update, in order.
 #[derive(Default)]
 struct Lines {
     entries: Vec<HistoryEntry>,
     deliveries: std::collections::HashMap<String, Vec<Delivery>>,
-    evidence: std::collections::HashMap<String, EvidenceUpdate>,
+    evidence: std::collections::HashMap<String, Vec<EvidenceUpdate>>,
 }
 
 impl Lines {
@@ -373,7 +509,10 @@ impl Lines {
             } else if let Ok(u) = serde_json::from_str::<DeliveryUpdate>(&l) {
                 self.deliveries.insert(u.deliveries_for, u.deliveries);
             } else if let Ok(u) = serde_json::from_str::<EvidenceUpdate>(&l) {
-                self.evidence.insert(u.evidence_for.clone(), u);
+                self.evidence
+                    .entry(u.evidence_for.clone())
+                    .or_default()
+                    .push(u);
             }
         }
         Ok(())
@@ -407,8 +546,15 @@ fn read_heads(path: &Path, out: &mut Vec<AlertHead>) -> std::io::Result<bool> {
     Ok(true)
 }
 
+/// What a reader following the history gets: new alerts and evidence updates.
+#[derive(Default)]
+struct NewLines {
+    entries: Vec<HistoryEntry>,
+    notes: Vec<EvidenceNote>,
+}
+
 /// Parses complete lines from `from`; returns the offset after the last one.
-fn read_lines(path: &Path, from: u64, out: &mut Vec<HistoryEntry>) -> std::io::Result<u64> {
+fn read_lines(path: &Path, from: u64, out: &mut NewLines) -> std::io::Result<u64> {
     let mut f = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(from),
@@ -422,7 +568,9 @@ fn read_lines(path: &Path, from: u64, out: &mut Vec<HistoryEntry>) -> std::io::R
     };
     for line in buf[..last].split(|c| *c == b'\n') {
         if let Ok(e) = serde_json::from_slice(line) {
-            out.push(e);
+            out.entries.push(e);
+        } else if let Ok(u) = serde_json::from_slice::<EvidenceUpdate>(line) {
+            out.notes.push(u.note());
         }
     }
     Ok(from + last as u64 + 1)
@@ -450,6 +598,7 @@ mod read_tests {
                 columns: vec![],
                 rows: vec![],
                 sql: "SELECT 1".into(),
+                ..Default::default()
             },
             deliveries: vec![],
         }
@@ -626,5 +775,64 @@ mod read_tests {
         h.append(&entry("m2")).unwrap();
         let (b, _) = h.read_since(Some(pos)).unwrap();
         assert_eq!((ids(&a), ids(&b)), (vec!["m1"], vec!["m2"]));
+    }
+
+    /// Added evidence: rows join the sample (no repeats, first half and the
+    /// newest kept), counts add up, a line repeated for one window counts
+    /// once, a later alert line in the rotated file still gets its updates,
+    /// and followers read the updates as notes.
+    #[test]
+    fn added_evidence_merges_across_files_and_reads_as_notes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = AlertHistory::open(dir.path().join("h.jsonl"));
+        h.rotate_bytes = 1500;
+        let mut e = entry("a");
+        e.alert.rows = vec![vec![serde_json::json!(0)]];
+        h.append(&e).unwrap();
+        let (_, _, pos) = h.read_since_with_evidence(None).unwrap();
+        let w = |m: i64| e.alert.window_to + chrono::Duration::minutes(m);
+        let rows =
+            |r: std::ops::Range<i32>| r.map(|i| vec![serde_json::json!(i)]).collect::<Vec<_>>();
+        h.add_evidence("a", rows(0..15), 15, w(5)).unwrap();
+        h.add_evidence("a", rows(15..30), 15, w(10)).unwrap();
+        // The same window again (a run repeated after a stop): ignored.
+        h.add_evidence("a", rows(15..30), 15, w(10)).unwrap();
+        // Filler alerts, until the file rotates once: "a" is in the rotated file.
+        let mut fillers = 0;
+        while !dir.path().join("h.jsonl.1").exists() {
+            h.append(&entry(&format!("f{fillers}"))).unwrap();
+            fillers += 1;
+        }
+        h.add_evidence("a", rows(30..31), 1, w(15)).unwrap();
+        assert!(dir.path().join("h.jsonl.1").exists());
+        let a = h.find("a").unwrap().unwrap().alert;
+        assert_eq!(a.row_count, 1 + 15 + 15 + 1);
+        assert_eq!(a.window_to, w(15));
+        assert_eq!(a.rows.len(), soc_notify::MAX_SAMPLE_ROWS);
+        assert_eq!(
+            a.rows[0],
+            vec![serde_json::json!(0)],
+            "the first rows are kept"
+        );
+        assert_eq!(
+            a.rows.last().unwrap(),
+            &vec![serde_json::json!(30)],
+            "and the newest"
+        );
+        let (entries, notes, _) = h.read_since_with_evidence(Some(pos)).unwrap();
+        assert_eq!(entries.len(), fillers);
+        assert_eq!(notes.len(), 4);
+        assert!(notes.iter().all(|n| n.alert_id == "a" && n.added));
+    }
+
+    #[test]
+    fn merge_rows_skips_repeats_and_keeps_head_and_tail() {
+        let mut r: Vec<Vec<serde_json::Value>> = vec![vec![1.into()]];
+        merge_rows(&mut r, vec![vec![1.into()], vec![2.into()]]);
+        assert_eq!(r.len(), 2);
+        merge_rows(&mut r, (3..40).map(|i| vec![i.into()]).collect());
+        assert_eq!(r.len(), soc_notify::MAX_SAMPLE_ROWS);
+        assert_eq!(r[9], vec![serde_json::Value::from(10)]);
+        assert_eq!(r[10], vec![serde_json::Value::from(30)]);
     }
 }

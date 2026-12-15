@@ -129,6 +129,7 @@ mod tests {
                 .to_vec(),
             rows: vec![vec![time.into(), "web01".into(), cmd.into()]],
             sql: String::new(),
+            ..Default::default()
         }
     }
 

@@ -109,6 +109,7 @@ fn input(sql: &str) -> RuleInput {
         channels: vec!["rec".into()],
         throttle_secs: 0,
         enabled: true,
+        group_by: None,
     }
 }
 
@@ -348,6 +349,7 @@ fn managed(id: &str, sql: &str) -> ManagedRule {
         throttle_secs: 0,
         enabled_when_new: true,
         correlation: None,
+        group_by: None,
     }
 }
 
@@ -491,6 +493,7 @@ fn file_history_merges_delivery_results_and_readers_see_each_alert_once() {
         columns: vec![],
         rows: vec![],
         sql: "SELECT 1".into(),
+        ..Default::default()
     };
     let pending = Delivery {
         channel: "c".into(),
@@ -977,7 +980,8 @@ async fn separate_bursts_and_many_hosts_in_one_run_each_get_an_alert() {
     assert_eq!(also.len(), 22);
     let alerts = r.alerts();
     assert_eq!(alerts.len(), 23);
-    assert_eq!(r.notified(), 23);
+    // One digest of the run's 23 alerts (ADR 0031).
+    assert_eq!(r.notified(), 1);
     let web: Vec<&Alert> = alerts.iter().filter(|a| a.rows[0][0] == "web01").collect();
     assert_eq!(web.len(), 2);
     let mut firsts: Vec<&str> = web.iter().map(|a| a.rows[0][1].as_str().unwrap()).collect();
@@ -1161,7 +1165,10 @@ mod correlation_scale {
             .collect();
         got.sort_by_key(|x| x.to_string());
         assert_eq!(got, want);
-        assert_eq!(rec.got.lock().unwrap().len(), want.len());
+        // One digest for the run's alerts.
+        let sent = rec.got.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].digest_of.len(), want.len());
     }
 
     #[tokio::test]
@@ -1253,7 +1260,7 @@ mod crash {
         let f = Files::new();
         let svc = f.open();
         let r = svc.create(input(WINDOWED)).await.unwrap();
-        *f.store.rows.lock().unwrap() = 2;
+        *f.store.rows.lock().unwrap() = 1;
         let state_before = std::fs::read(f.path("alert_state.json")).ok();
         let o = svc.run_due(t("2026-11-27T03:00:00Z")).await;
         assert!(matches!(o[0].1, Outcome::Fired { .. }));
@@ -1284,7 +1291,7 @@ mod crash {
         let f = Files::new();
         let svc = f.open();
         let r = svc.create(input(WINDOWED)).await.unwrap();
-        *f.store.rows.lock().unwrap() = 2;
+        *f.store.rows.lock().unwrap() = 1;
         let state_before = std::fs::read(f.path("alert_state.json")).ok();
         let at = t("2026-11-27T03:00:00Z");
         svc.run_due(at).await;
@@ -1323,7 +1330,7 @@ mod crash {
         let f = Files::new();
         let svc = f.open();
         let r = svc.create(input(WINDOWED)).await.unwrap();
-        *f.store.rows.lock().unwrap() = 2;
+        *f.store.rows.lock().unwrap() = 1;
         // A folder where the file should be: every append fails.
         std::fs::create_dir(f.path("alert_history.jsonl")).unwrap();
         let first = t("2026-11-27T03:00:00Z");
@@ -1355,7 +1362,8 @@ mod crash {
         let entry = |id: &str, fired_at: DateTime<Utc>, d: Vec<Delivery>| HistoryEntry {
             alert: Alert {
                 id: id.into(),
-                rule_id: "r".into(),
+                // A rule each: one run's alerts would go out as one digest.
+                rule_id: format!("r-{id}"),
                 rule_name: "R".into(),
                 severity: Severity::High,
                 description: None,
@@ -1367,6 +1375,7 @@ mod crash {
                 columns: vec![],
                 rows: vec![],
                 sql: "SELECT 1".into(),
+                ..Default::default()
             },
             deliveries: d,
         };
@@ -1417,5 +1426,299 @@ mod crash {
                 .await,
             0
         );
+    }
+}
+
+/// One alert per entity for single-event rules (ADR 0031).
+mod per_entity {
+    use super::*;
+    use serde_json::json;
+
+    /// Rows about `hosts` hosts, `per` rows each, with a user and an IP.
+    fn rows(hosts: usize, per: usize, tag: &str) -> QueryResult {
+        let mut rows = Vec::new();
+        for h in 0..hosts {
+            for i in 0..per {
+                rows.push(vec![
+                    json!(format!("host{h:03}")),
+                    json!("root"),
+                    json!("203.0.113.9"),
+                    json!(format!("{tag} {i}")),
+                ]);
+            }
+        }
+        let col = |n: &str| ColumnInfo {
+            name: n.into(),
+            data_type: "Utf8".into(),
+        };
+        QueryResult {
+            columns: vec![
+                col("device_hostname"),
+                col("actor_user_name"),
+                col("src_endpoint_ip"),
+                col("message"),
+            ],
+            rows,
+            truncated: false,
+        }
+    }
+
+    fn rig(opts: DetectOptions) -> Setup {
+        let store = Arc::new(FakeStore::default());
+        let engine = QueryEngine::new(store.clone(), QueryLimits::default());
+        let rec = Arc::new(Recorder::default());
+        let mut ch = Channels::default();
+        ch.insert(rec.clone());
+        Setup {
+            svc: AlertService::in_memory(engine, ch, opts),
+            store,
+            rec,
+        }
+    }
+
+    fn give(s: &Setup, r: QueryResult) {
+        *s.store.canned.lock().unwrap() = Some(r);
+    }
+
+    /// 21 hosts match one rule in one run: 21 alerts, each about its host,
+    /// and one notification (a digest listing them) per channel.
+    #[tokio::test]
+    async fn twenty_one_hosts_give_twenty_one_alerts_and_one_digest() {
+        let s = rig(DetectOptions::default());
+        let r = s.svc.create(input(WINDOWED)).await.unwrap();
+        give(&s, rows(21, 2, "a"));
+        let o = s.svc.run_due(t("2026-11-27T03:00:00Z")).await;
+        let Outcome::Fired {
+            also, deliveries, ..
+        } = &o[0].1
+        else {
+            panic!("{o:?}")
+        };
+        assert_eq!(also.len(), 20);
+        assert!(deliveries[0].ok);
+        let h = s.svc.history().recent(100, None).unwrap();
+        assert_eq!(h.len(), 21);
+        let mut entities: Vec<String> = h.iter().filter_map(|e| e.alert.entity.clone()).collect();
+        entities.sort();
+        assert_eq!(entities[0], "host:host000");
+        assert_eq!(entities[20], "host:host020");
+        for e in &h {
+            assert_eq!(e.alert.row_count, 2);
+            assert!(
+                e.alert
+                    .rows
+                    .iter()
+                    .all(|r| Some(format!("host:{}", r[0].as_str().unwrap())) == e.alert.entity)
+            );
+            assert!(
+                e.deliveries[0].ok,
+                "the digest's delivery is recorded on each alert"
+            );
+        }
+        let sent = s.rec.got.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "one digest");
+        assert_eq!(sent[0].digest_of.len(), 21);
+        assert_eq!(sent[0].rows.len(), MAX_SAMPLE_ROWS);
+        assert_eq!(sent[0].columns, ["entity", "rows", "alert_id"]);
+        let st = s.svc.get(&r.id).unwrap().state;
+        assert_eq!((st.fires, st.entities.len()), (21, 21));
+    }
+
+    /// Without the digest each alert is its own message.
+    #[tokio::test]
+    async fn without_the_digest_each_alert_is_sent() {
+        let s = rig(DetectOptions {
+            digest: false,
+            ..Default::default()
+        });
+        s.svc.create(input(WINDOWED)).await.unwrap();
+        give(&s, rows(3, 1, "a"));
+        s.svc.run_due(t("2026-11-27T03:00:00Z")).await;
+        let sent = s.rec.got.lock().unwrap().clone();
+        assert_eq!(sent.len(), 3);
+        assert!(
+            sent.iter()
+                .all(|a| a.digest_of.is_empty() && a.entity.is_some())
+        );
+    }
+
+    /// An entity that keeps matching adds its rows to its open alert and
+    /// notifies no one; after a quiet spell it alerts again; after an hour
+    /// it alerts again as a reminder.
+    #[tokio::test]
+    async fn continuing_activity_adds_evidence_until_quiet() {
+        let s = rig(DetectOptions::default());
+        let r = s.svc.create(input(WINDOWED)).await.unwrap();
+        let base = t("2026-11-27T03:00:00Z");
+        give(&s, rows(2, 1, "first"));
+        s.svc.run_due(base).await;
+        assert_eq!(s.rec.got.lock().unwrap().len(), 1);
+        // Five minutes later: the same two hosts, new rows.
+        give(&s, rows(2, 3, "second"));
+        let o = s.svc.run_due(base + chrono::Duration::minutes(5)).await;
+        assert_eq!(o[0].1, Outcome::Suppressed { rows: 6 });
+        assert_eq!(s.rec.got.lock().unwrap().len(), 1, "no new notification");
+        let h = s.svc.history().recent(10, None).unwrap();
+        assert_eq!(h.len(), 2, "no new alert");
+        for e in &h {
+            assert_eq!(e.alert.row_count, 4);
+            assert_eq!(e.alert.rows.len(), 4);
+            assert_eq!(e.alert.window_to, base + chrono::Duration::minutes(4));
+        }
+        // Read by a follower: the evidence updates come with it.
+        let (_, notes, _) = s.svc.history().read_since_with_evidence(None).unwrap();
+        assert_eq!(notes.len(), 2);
+        assert!(notes.iter().all(|n| n.added && n.row_count == 3));
+        assert_eq!(s.svc.get(&r.id).unwrap().state.suppressed, 2);
+        // 20 minutes without a match (quiet is 15 minutes): a new alert.
+        give(&s, rows(0, 0, ""));
+        s.svc.run_due(base + chrono::Duration::minutes(10)).await;
+        give(&s, rows(1, 1, "third"));
+        s.svc.run_due(base + chrono::Duration::minutes(30)).await;
+        assert_eq!(s.svc.history().recent(10, None).unwrap().len(), 3);
+        assert_eq!(s.rec.got.lock().unwrap().len(), 2);
+        // Matching every five minutes for over an hour: a reminder alert.
+        give(&s, rows(1, 1, "again"));
+        let mut at = base + chrono::Duration::minutes(30);
+        while at < base + chrono::Duration::minutes(95) {
+            at += chrono::Duration::minutes(5);
+            s.svc.run_due(at).await;
+        }
+        let host0 = s
+            .svc
+            .history()
+            .recent(100, None)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.alert.entity.as_deref() == Some("host:host000"))
+            .count();
+        assert_eq!(host0, 3, "first, after quiet, and the hourly reminder");
+    }
+
+    /// Past the cap the rest of a run's entities share one summary alert,
+    /// and their later activity adds to it. Other rules still run.
+    #[tokio::test]
+    async fn over_the_cap_the_rest_share_a_summary() {
+        let s = rig(DetectOptions {
+            max_entity_alerts: 50,
+            ..Default::default()
+        });
+        s.svc.create(input(WINDOWED)).await.unwrap();
+        let mut other = input(WINDOWED);
+        other.name = "Other".into();
+        s.svc.create(other).await.unwrap();
+        let base = t("2026-11-27T03:00:00Z");
+        give(&s, rows(500, 1, "a"));
+        let o = s.svc.run_due(base).await;
+        assert_eq!(o.len(), 2, "both rules ran");
+        let h = s.svc.history().recent(1000, None).unwrap();
+        assert_eq!(h.len(), 2 * 51);
+        let summaries: Vec<&HistoryEntry> =
+            h.iter().filter(|e| e.alert.summary_of.is_some()).collect();
+        assert_eq!(summaries.len(), 2);
+        let sum = &summaries[0].alert;
+        assert_eq!(sum.summary_of, Some(450));
+        assert_eq!(sum.row_count, 450);
+        assert_eq!(sum.rows.len(), MAX_SAMPLE_ROWS);
+        assert!(sum.entity.is_none());
+        assert!(
+            sum.description
+                .as_deref()
+                .unwrap()
+                .starts_with("Summary: 450 more")
+        );
+        assert_eq!(entity::subject(sum), None, "a summary joins no case");
+        assert_eq!(
+            s.rec.got.lock().unwrap().len(),
+            2,
+            "one digest per rule run"
+        );
+        // host499 (in the summary) goes on: it adds to the summary.
+        give(&s, rows(500, 1, "b"));
+        s.svc.run_due(base + chrono::Duration::minutes(5)).await;
+        let h = s.svc.history().recent(1000, None).unwrap();
+        assert_eq!(h.len(), 2 * 51, "no new alerts");
+        let sum = h.iter().find(|e| e.alert.summary_of.is_some()).unwrap();
+        assert_eq!(sum.alert.row_count, 900);
+    }
+
+    /// Kinds or columns name the groups; a threshold then counts each
+    /// group; an empty list keeps one alert per run; a volume rule (a
+    /// threshold, no group_by) raises one alert.
+    #[tokio::test]
+    async fn rules_can_name_their_groups() {
+        let base = t("2026-11-27T03:00:00Z");
+        let run = |group_by: Option<Vec<&'static str>>, threshold: usize| async move {
+            let s = rig(DetectOptions::default());
+            let mut i = input(WINDOWED);
+            i.group_by = group_by.map(|g| g.into_iter().map(String::from).collect());
+            i.threshold = threshold;
+            s.svc.create(i).await.unwrap();
+            give(&s, rows(4, 2, "a"));
+            s.svc.run_due(base).await;
+            s.svc
+                .history()
+                .recent(100, None)
+                .unwrap()
+                .into_iter()
+                .map(|e| (e.alert.entity, e.alert.row_count))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            run(Some(vec!["user"]), 0).await,
+            [(Some("user:root".into()), 8)]
+        );
+        assert_eq!(run(Some(vec![]), 0).await, [(None, 8)]);
+        assert_eq!(run(None, 3).await, [(None, 8)], "volume rule");
+        assert_eq!(
+            run(Some(vec!["host"]), 2).await.len(),
+            0,
+            "2 rows per host is not more than 2"
+        );
+        assert_eq!(run(Some(vec!["host"]), 1).await.len(), 4);
+        let pairs = run(Some(vec!["host", "message"]), 0).await;
+        assert_eq!(pairs.len(), 8);
+        assert!(
+            pairs
+                .iter()
+                .any(|(e, _)| e.as_deref() == Some("host=host000, message=a 1"))
+        );
+        let s = rig(DetectOptions::default());
+        let mut i = input(WINDOWED);
+        i.group_by = Some(vec!["not a column".into()]);
+        assert!(s.svc.create(i).await.is_err());
+    }
+
+    /// Rows that name no entity share one alert, with the id a run had
+    /// before per-entity alerts.
+    #[tokio::test]
+    async fn rows_about_no_entity_keep_one_alert_per_run() {
+        let s = rig(DetectOptions::default());
+        let r = s.svc.create(input(WINDOWED)).await.unwrap();
+        give(
+            &s,
+            QueryResult {
+                columns: vec![ColumnInfo {
+                    name: "api_operation".into(),
+                    data_type: "Utf8".into(),
+                }],
+                rows: (0..3).map(|i| vec![json!(format!("op{i}"))]).collect(),
+                truncated: false,
+            },
+        );
+        let o = s.svc.run_due(t("2026-11-27T03:00:00Z")).await;
+        let Outcome::Fired {
+            alert_id: id, also, ..
+        } = &o[0].1
+        else {
+            panic!("{o:?}")
+        };
+        assert!(also.is_empty());
+        let st = s.svc.get(&r.id).unwrap().state;
+        let to = st.last_window_end.unwrap();
+        let from = to - chrono::Duration::seconds(300);
+        assert_eq!(id, &alert_id(&r.id, from, to, ""));
+        let a = &s.svc.history().recent(1, None).unwrap()[0].alert;
+        assert_eq!((a.entity.as_deref(), a.row_count), (None, 3));
     }
 }
