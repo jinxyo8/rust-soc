@@ -394,9 +394,12 @@ mod grouping_tests {
         let case_id = s.alert("r2-0").unwrap().triage.case_id.unwrap();
         h.add_evidence("r2-0", vec![], 4, Utc::now()).unwrap();
         g.tick().unwrap();
-        h.add_evidence("r2-0", vec![], 2, Utc::now() + chrono::Duration::minutes(5))
-            .unwrap();
+        let later = Utc::now() + chrono::Duration::minutes(5);
+        h.add_evidence("r2-0", vec![], 2, later).unwrap();
+        // The same window again (a run repeated after a failed write): once.
+        h.add_evidence("r2-0", vec![], 2, later).unwrap();
         g.tick().unwrap();
+        assert_eq!(s.alert("r2-0").unwrap().entry.alert.row_count, 3 + 4 + 2);
         let c = s.case(&case_id).unwrap();
         let a = c.alerts.iter().find(|a| a.id == "r2-0").unwrap();
         assert_eq!(a.row_count, 3 + 4 + 2);

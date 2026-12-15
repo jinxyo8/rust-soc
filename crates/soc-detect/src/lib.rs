@@ -829,7 +829,16 @@ impl AlertService {
             // notifies no one again. A windowed rule sees each event once, so
             // the rows are added; a lookback rule sees the same events again,
             // so its latest look replaces them.
+            // Entities that share an alert (a summary) write one line for
+            // the run: a line repeated for one window counts once.
+            let mut by_alert: Vec<(String, Vec<Row>)> = Vec::new();
             for (id, rows) in planned.continued {
+                match by_alert.iter_mut().find(|(a, _)| *a == id) {
+                    Some((_, r)) => r.extend(rows),
+                    None => by_alert.push((id, rows)),
+                }
+            }
+            for (id, rows) in by_alert {
                 let n = rows.len();
                 let w = if uses_window {
                     self.history.add_evidence(&id, rows, n, window_to)

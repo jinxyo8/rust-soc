@@ -287,7 +287,14 @@ pub struct Grouper {
     history: AlertHistory,
     opts: GroupOptions,
     pos: Option<HistoryPos>,
+    /// Added evidence already counted, by alert and window end: a run
+    /// repeated after a failed write writes its lines again, and the
+    /// history counts such a line once, so cases do too.
+    counted: std::collections::VecDeque<(String, DateTime<Utc>)>,
 }
+
+/// Added-evidence lines remembered for [`Grouper::counted`].
+const COUNTED: usize = 10_000;
 
 impl Grouper {
     pub fn new(cases: CaseService, history: AlertHistory, opts: GroupOptions) -> Self {
@@ -296,6 +303,7 @@ impl Grouper {
             history,
             opts,
             pos: None,
+            counted: Default::default(),
         }
     }
 
@@ -305,6 +313,23 @@ impl Grouper {
         let (entries, notes, next) = self.history.read_since_with_evidence(self.pos)?;
         self.pos = Some(next);
         let now = Utc::now();
+        let notes: Vec<EvidenceNote> = notes
+            .into_iter()
+            .filter(|n| {
+                if !n.added {
+                    return true;
+                }
+                let key = (n.alert_id.clone(), n.window_to);
+                if self.counted.contains(&key) {
+                    return false;
+                }
+                if self.counted.len() >= COUNTED {
+                    self.counted.pop_front();
+                }
+                self.counted.push_back(key);
+                true
+            })
+            .collect();
         if !notes.is_empty() {
             self.cases.note_evidence(&notes, now)?;
         }

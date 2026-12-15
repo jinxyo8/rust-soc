@@ -292,10 +292,16 @@ impl AlertHistory {
 
     fn update_memory(&self, u: EvidenceUpdate) {
         let mut mem = self.memory.lock().expect("history lock");
-        if let Some(e) = mem.iter_mut().rev().find(|e| e.alert.id == u.evidence_for) {
+        let mut notes = self.memory_notes.lock().expect("notes lock");
+        // A line repeated for one window counts once, as in the files.
+        let repeat = u.add
+            && notes
+                .iter()
+                .any(|n| n.added && n.alert_id == u.evidence_for && n.window_to == u.window_to);
+        if !repeat && let Some(e) = mem.iter_mut().rev().find(|e| e.alert.id == u.evidence_for) {
             apply_evidence(&mut e.alert, std::slice::from_ref(&u));
         }
-        self.memory_notes.lock().expect("notes lock").push(u.note());
+        notes.push(u.note());
     }
 
     fn append_line(&self, mut line: Vec<u8>) -> std::io::Result<()> {
