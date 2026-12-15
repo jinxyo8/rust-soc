@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-15
+
+The trustworthy pilot: alerts, events and correlations you can count on before real data arrives. Rule exceptions no longer hide events with a missing field, AWS WAF rules read WAF's own action, replays run on the real alert scheduler, correlation bursts keep their evidence and alert once per group, correlations read past the row limit, each event is stored once, alerts survive a stop mid-run, and reachable servers start only with safe authentication, redact credentials and report what stops work. Also the split web page, its fixes, one alert per burst, and program-start rules on ECS and Wazuh data. Read the upgrade notes first: a server other machines can reach may refuse to start. / 可信試點：在接入真實資料前，讓告警、事件與關聯結果都可信。規則例外不再隱藏缺少欄位的事件，AWS WAF 規則改讀 WAF 原生動作，重播改走真正的告警排程器，關聯爆發保留證據且每個群組只告警一次，關聯規則能讀超過列數上限，每個事件只存一次，執行中停機告警也不遺失，可連線的伺服器只在驗證設定安全時啟動、會遮蔽憑證並回報會停止工作的問題。另含網頁拆分與修正、一次爆發只告警一次，以及在 ECS 與 Wazuh 資料上的程式啟動規則。請先閱讀升級說明：其他機器可連線的伺服器可能拒絕啟動。
+
 ### Upgrade notes
 
 - **A server other machines can reach may refuse to start.** With `[api] listen` beyond loopback (the Docker image listens on `0.0.0.0:8080`), the new production profile stops startup on an open API, an API token under 32 characters, or an HTTP source without its own token (`token_secret`) or with `allow_anonymous`; the message lists each problem. On such a server forwarders must push with their source's token, not the API token. The Docker config's `vector` source now has `token_secret = "SOC_VECTOR_TOKEN"`, so set `SOC_VECTOR_TOKEN` (`openssl rand -hex 32`) next to `SOC_API_TOKEN`. To keep the old behaviour while you change things, set `[api] profile = "lab"`. / **其他機器可連線的伺服器可能拒絕啟動。** `[api] listen` 不是本機位址時（Docker 映像監聽 `0.0.0.0:8080`），新的 production 設定在以下情況停止啟動：API 開放、API 令牌少於 32 個字元，或 HTTP 資料源沒有自己的令牌（`token_secret`）或開啟 `allow_anonymous`；訊息會列出每個問題。這類伺服器上，轉發程式必須用資料源自己的令牌推送，不能用 API 令牌。Docker 設定的 `vector` 資料源現在有 `token_secret = "SOC_VECTOR_TOKEN"`，請在 `SOC_API_TOKEN` 旁設定 `SOC_VECTOR_TOKEN`（`openssl rand -hex 32`）。調整期間若要維持舊行為，設定 `[api] profile = "lab"`。
@@ -302,6 +306,8 @@ The first release. / 首个版本。
 - HTTP 数据源需要令牌：数据源自己的令牌（`token_secret`）或 API 令牌。之前向没有令牌的数据源推送数据的发送方，现在必须发送 API 令牌，除非该数据源设置了 `allow_anonymous = true`。没有用户也没有 API 令牌的服务器保持开放。
 - 搜索：`status` 与数字比较时表示 HTTP 状态码（`status>=400`，`| where` 中也一样）；否则表示事件自身的 `status` 列（`status=Failure`、`stats by status`）。
 
+[0.6.0]: https://github.com/jinxyo8/rust-soc/releases/tag/v0.6.0
+[0.5.0]: https://github.com/jinxyo8/rust-soc/releases/tag/v0.5.0
 [0.4.1]: https://github.com/jinxyo8/rust-soc/releases/tag/v0.4.1
 [0.4.0]: https://github.com/jinxyo8/rust-soc/releases/tag/v0.4.0
 [0.3.1]: https://github.com/jinxyo8/rust-soc/releases/tag/v0.3.1
