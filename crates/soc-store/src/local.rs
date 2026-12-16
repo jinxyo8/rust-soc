@@ -28,7 +28,8 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use soc_schema::{EVENTS_TABLE, arrow_schema};
 
 use crate::functions::{
-    JSON_GET_STRING, MATCHES_TERM, PARSE_JSON, SqlFunction, json_udfs, matches_term_udf,
+    IPV4_IN_RANGE, IPV6_IN_RANGE, JSON_GET_STRING, MATCHES_TERM, PARSE_JSON, SqlFunction, ip_udfs,
+    json_udfs, matches_term_udf,
 };
 use crate::{QueryResult, Result, Store, StoreError, batches_to_result};
 
@@ -174,7 +175,7 @@ impl Store for LocalStore {
         ctx.register_table(EVENTS_TABLE, Arc::new(table))
             .map_err(|e| StoreError::Query(e.to_string()))?;
         ctx.register_udf(matches_term_udf());
-        for udf in json_udfs() {
+        for udf in json_udfs().into_iter().chain(ip_udfs()) {
             ctx.register_udf(udf);
         }
         let df = ctx
@@ -194,7 +195,13 @@ impl Store for LocalStore {
     /// `matches_term` runs here with GreptimeDB's rules, without an index.
     /// GreptimeDB's `matches` query syntax is not implemented.
     fn functions(&self) -> &'static [SqlFunction] {
-        &[MATCHES_TERM, PARSE_JSON, JSON_GET_STRING]
+        &[
+            MATCHES_TERM,
+            PARSE_JSON,
+            JSON_GET_STRING,
+            IPV4_IN_RANGE,
+            IPV6_IN_RANGE,
+        ]
     }
 
     async fn health(&self) -> Result<()> {

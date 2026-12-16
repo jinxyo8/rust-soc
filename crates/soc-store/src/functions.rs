@@ -86,9 +86,36 @@ pub const JSON_GET_STRING: SqlFunction = SqlFunction {
     kind: FnKind::JsonGetString,
 };
 
+/// GreptimeDB's `ipv4_in_range(ip, 'net/len')`. Fails the query on text
+/// that is not an IPv4 address (an empty string too), so guard it.
+pub const IPV4_IN_RANGE: SqlFunction = SqlFunction {
+    name: "ipv4_in_range",
+    args: 2,
+    usage: "ipv4_in_range(src_endpoint_ip, '10.0.0.0/8') is true for addresses in the range; \
+            it fails on text that is not an IPv4 address, so in pipes prefer \
+            cidrmatch('10.0.0.0/8', src_endpoint_ip), which guards it",
+    kind: FnKind::Predicate,
+};
+
+/// GreptimeDB's `ipv6_in_range(ip, 'net/len')`; fails like
+/// [`IPV4_IN_RANGE`] on text that is not an IPv6 address.
+pub const IPV6_IN_RANGE: SqlFunction = SqlFunction {
+    name: "ipv6_in_range",
+    args: 2,
+    usage: "ipv6_in_range(src_endpoint_ip, '2001:db8::/32') is true for addresses in the range; \
+            it fails on text that is not an IPv6 address, so guard it",
+    kind: FnKind::Predicate,
+};
+
 /// Every backend-specific function the query layer knows about.
-pub static BACKEND_FUNCTIONS: &[SqlFunction] =
-    &[MATCHES_TERM, MATCHES, PARSE_JSON, JSON_GET_STRING];
+pub static BACKEND_FUNCTIONS: &[SqlFunction] = &[
+    MATCHES_TERM,
+    MATCHES,
+    PARSE_JSON,
+    JSON_GET_STRING,
+    IPV4_IN_RANGE,
+    IPV6_IN_RANGE,
+];
 
 /// Character classes that decide where a term may start and end. They follow
 /// GreptimeDB's `term_token::classify_char`.
@@ -428,6 +455,68 @@ pub fn json_udfs() -> [ScalarUDF; 2] {
             signature: Signature::string(2, Volatility::Immutable),
         }),
     ]
+}
+
+/// `ipv4_in_range` and `ipv6_in_range` for the local store. Text that is
+/// not an address of the function's family gives NULL (GreptimeDB fails
+/// instead; generated SQL guards the call).
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct InRangeUdf {
+    signature: Signature,
+    v6: bool,
+}
+
+impl ScalarUDFImpl for InRangeUdf {
+    fn name(&self) -> &str {
+        if self.v6 {
+            IPV6_IN_RANGE.name
+        } else {
+            IPV4_IN_RANGE.name
+        }
+    }
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+    fn return_type(&self, _: &[DataType]) -> DfResult<DataType> {
+        Ok(DataType::Boolean)
+    }
+    fn invoke_with_args(&self, args: ScalarFunctionArgs) -> DfResult<ColumnarValue> {
+        use soc_schema::cidr::Cidr;
+        let [ip, range] = args.args.as_slice() else {
+            return exec_err!("{} takes two arguments", self.name());
+        };
+        let n = args.number_rows;
+        let (ip, range) = (utf8_array(&ip.to_array(n)?)?, utf8_array(&range.to_array(n)?)?);
+        let v6 = self.v6;
+        let out: BooleanArray = ip
+            .iter()
+            .zip(range.iter())
+            .map(|(ip, range)| {
+                let (ip, range) = (ip?, range?);
+                let family_ok = if v6 {
+                    ip.parse::<std::net::Ipv6Addr>().is_ok()
+                } else {
+                    ip.parse::<std::net::Ipv4Addr>().is_ok()
+                };
+                match Cidr::parse(range).ok()? {
+                    c @ Cidr::V6(..) if v6 && family_ok => Some(c.contains(ip)),
+                    c @ Cidr::V4(..) if !v6 && family_ok => Some(c.contains(ip)),
+                    _ => None,
+                }
+            })
+            .collect();
+        Ok(ColumnarValue::Array(Arc::new(out)))
+    }
+}
+
+/// `ipv4_in_range` and `ipv6_in_range` for the local store.
+pub fn ip_udfs() -> [ScalarUDF; 2] {
+    [false, true].map(|v6| {
+        ScalarUDF::new_from_impl(InRangeUdf {
+            signature: Signature::string(2, Volatility::Immutable),
+            v6,
+        })
+    })
 }
 
 #[cfg(test)]

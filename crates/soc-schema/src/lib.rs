@@ -22,6 +22,7 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+pub mod cidr;
 pub mod ocsf;
 
 /// Version of the event schema. Bump on any rename or removal.

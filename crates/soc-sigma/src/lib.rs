@@ -22,9 +22,13 @@
 //!   `temporal_ordered`) over other rules: see [`correlation`] and
 //!   [`load_all`].
 //!
-//! Anything else (`cidr`, `base64`, `windash`, comparisons, aggregation
-//! pipes) is refused with an error naming it, rather than translated into
-//! something that silently does not match.
+//! - **Ranges and lists.** `cidr` matches IPv4 and IPv6 ranges the same way
+//!   on every store (see [`soc_schema::cidr`]); `expand` replaces `%name%`
+//!   placeholders with the values of a named list ([`Mappings::with_lists`]).
+//!
+//! Anything else (`base64`, `windash`, comparisons, aggregation pipes) is
+//! refused with an error naming it, rather than translated into something
+//! that silently does not match.
 
 pub mod correlation;
 pub mod exceptions;
@@ -179,6 +183,11 @@ impl SourceMap {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Mappings {
     pub sources: Vec<SourceMap>,
+    /// Named lists for the `expand` modifier: `%office_nets%` in a value
+    /// stands for each value of the list `office_nets`. Not part of the
+    /// mappings file; see [`Mappings::with_lists`].
+    #[serde(skip)]
+    pub lists: BTreeMap<String, Vec<String>>,
 }
 
 impl Mappings {
@@ -202,6 +211,12 @@ impl Mappings {
     pub fn bundled() -> Self {
         Self::from_yaml(include_str!("../../../content/sigma/mappings.yml"))
             .expect("bundled mappings are valid")
+    }
+
+    /// The same mappings with these lists for `expand`.
+    pub fn with_lists(mut self, lists: BTreeMap<String, Vec<String>>) -> Self {
+        self.lists = lists;
+        self
     }
 
     /// The most specific map for a log source.
@@ -237,7 +252,10 @@ fn lit(s: &str) -> String {
 /// Translates a rule's detection into a SQL condition.
 pub fn translate(rule: &SigmaRule, mappings: &Mappings) -> Result<Translated> {
     let map = mappings.find(&rule.logsource)?;
-    let cx = Ctx { map };
+    let cx = Ctx {
+        map,
+        lists: &mappings.lists,
+    };
     let mut selections = BTreeMap::new();
     for (name, body) in &rule.detection {
         if name == "condition" || name == "timeframe" {
@@ -293,7 +311,12 @@ pub fn translate(rule: &SigmaRule, mappings: &Mappings) -> Result<Translated> {
 
 struct Ctx<'a> {
     map: &'a SourceMap,
+    lists: &'a BTreeMap<String, Vec<String>>,
 }
+
+/// Values one `expand` placeholder may stand for, after expansion; a longer
+/// list belongs in a lookup, not in a rule's SQL.
+pub const MAX_EXPANDED_VALUES: usize = 1000;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
@@ -396,6 +419,7 @@ impl Ctx<'_> {
         let name = it.next().unwrap_or_default();
         let mut op = Op::Equals;
         let (mut all, mut re, mut exists) = (false, false, false);
+        let (mut cidr, mut expand) = (false, false);
         let mut re_flags = String::new();
         for m in it {
             match m {
@@ -406,6 +430,8 @@ impl Ctx<'_> {
                 "re" => re = true,
                 "i" | "m" | "s" if re => re_flags.push_str(m),
                 "exists" => exists = true,
+                "cidr" => cidr = true,
+                "expand" => expand = true,
                 "cased" => {
                     return Err(SigmaError::Unsupported(
                         "the cased modifier is not supported yet".into(),
@@ -426,22 +452,48 @@ impl Ctx<'_> {
                 _ => Err(SigmaError::Parse(format!("{key} needs true or false"))),
             };
         }
-        let values: Vec<&Yaml> = match v {
+        if cidr && (re || op != Op::Equals) {
+            return Err(SigmaError::Parse(format!(
+                "{key}: cidr cannot be combined with re, contains, startswith or endswith"
+            )));
+        }
+        let given: Vec<&Yaml> = match v {
             Yaml::Sequence(list) if list.is_empty() => {
                 return Err(SigmaError::Parse(format!("{key} has an empty list")));
             }
             Yaml::Sequence(list) => list.iter().collect(),
             one => vec![one],
         };
+        let mut values: Vec<Option<String>> = Vec::new();
+        for v in given {
+            if v.is_null() {
+                values.push(None);
+                continue;
+            }
+            let s = scalar(v).ok_or_else(|| {
+                SigmaError::Parse(format!("{key}: values must be strings, numbers or null"))
+            })?;
+            if expand {
+                values.extend(self.expand(key, &s)?.into_iter().map(Some));
+            } else {
+                values.push(Some(s));
+            }
+        }
+        if values.is_empty() {
+            // Only expanded lists can be empty: nothing to match.
+            return Ok("FALSE".into());
+        }
         let parts = values
             .iter()
             .map(|v| {
-                if v.is_null() {
+                let Some(s) = v else {
                     return Ok(format!("{field} IS NULL"));
+                };
+                let s = s.clone();
+                if cidr {
+                    return soc_schema::cidr::condition(&field, &s)
+                        .map_err(|e| SigmaError::Parse(format!("{key}: {e}")));
                 }
-                let s = scalar(v).ok_or_else(|| {
-                    SigmaError::Parse(format!("{key}: values must be strings, numbers or null"))
-                })?;
                 if re {
                     let flags = if re_flags.is_empty() {
                         String::new()
@@ -470,6 +522,51 @@ impl Ctx<'_> {
         } else {
             balanced(&parts, join)
         })
+    }
+}
+
+impl Ctx<'_> {
+    /// A value with `%name%` placeholders, once for each combination of
+    /// the named lists' values. List values are Sigma values: `*` and `?`
+    /// are wildcards there too.
+    fn expand(&self, key: &str, value: &str) -> Result<Vec<String>> {
+        if !value.contains('%') {
+            return Err(SigmaError::Parse(format!(
+                "{key}: expand needs a %placeholder% in the value"
+            )));
+        }
+        let mut out = vec![String::new()];
+        let mut rest = value;
+        while let Some(start) = rest.find('%') {
+            let Some(len) = rest[start + 1..].find('%') else {
+                break;
+            };
+            let name = &rest[start + 1..start + 1 + len];
+            let list = self.lists.get(name).ok_or_else(|| {
+                SigmaError::Invalid(format!(
+                    "{key}: the placeholder %{name}% names no list (add one in Settings, Lists)"
+                ))
+            })?;
+            let head = &rest[..start];
+            let mut next = Vec::with_capacity(out.len() * list.len());
+            for o in &out {
+                for v in list {
+                    next.push(format!("{o}{head}{v}"));
+                }
+            }
+            if next.len() > MAX_EXPANDED_VALUES {
+                return Err(SigmaError::Invalid(format!(
+                    "{key}: %{name}% expands to more than {MAX_EXPANDED_VALUES} values; \
+                     match a long list with a lookup instead"
+                )));
+            }
+            out = next;
+            rest = &rest[start + len + 2..];
+        }
+        for o in &mut out {
+            o.push_str(rest);
+        }
+        Ok(out)
     }
 }
 
