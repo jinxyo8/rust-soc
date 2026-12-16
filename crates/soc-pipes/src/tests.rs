@@ -223,8 +223,8 @@ fn cases() -> Vec<(&'static str, Value)> {
             json!([[2]]),
         ),
         (
-            "user=alice | lookup sites ip as src output site as user | table user",
-            json!([["hq"], ["branch"]]),
+            "user=alice | lookup sites ip as src output site as user | table user | sort user",
+            json!([["branch"], ["hq"]]),
         ),
         (
             "user=root | fields user | rename actor_user_name as who",
