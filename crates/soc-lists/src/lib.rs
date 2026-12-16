@@ -348,6 +348,9 @@ struct Inner {
     mtimes: BTreeMap<PathBuf, Option<SystemTime>>,
 }
 
+/// The inventory and the list version it was read at.
+type CachedInventory = Option<(u64, Arc<inventory::Inventory>)>;
+
 /// Every list, shared. Clones share the same lists.
 #[derive(Clone)]
 pub struct ListStore {
@@ -356,7 +359,7 @@ pub struct ListStore {
     inner: Arc<RwLock<Inner>>,
     version: Arc<tokio::sync::watch::Sender<u64>>,
     /// The inventory read from the lists, with the version it was read at.
-    inventory: Arc<std::sync::Mutex<Option<(u64, Arc<inventory::Inventory>)>>>,
+    inventory: Arc<std::sync::Mutex<CachedInventory>>,
 }
 
 fn mtime(p: &Path) -> Option<SystemTime> {

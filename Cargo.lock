@@ -4819,6 +4819,7 @@ dependencies = [
  "soc-pipeline",
  "soc-query",
  "soc-respond",
+ "soc-schema",
  "soc-script",
  "soc-secrets",
  "soc-sigma",

@@ -211,7 +211,7 @@ fn cases() -> Vec<(&'static str, Value)> {
             json!([[2]]),
         ),
         (
-            "* | eval inside = cidrmatch('192.0.2.0/25', src) | where inside | table src",
+            "* | eval inside = cidrmatch('192.0.2.0/25', src) | where inside | table src | sort src",
             json!([["192.0.2.1"], ["192.0.2.50"]]),
         ),
         (

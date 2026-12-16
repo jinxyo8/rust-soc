@@ -105,7 +105,9 @@ pub struct DetectOptions {
 
 /// Looks an entity (`host:web01`) up in the asset and identity inventory.
 #[derive(Clone)]
-pub struct EntityLookup(Arc<dyn Fn(&str) -> Option<soc_notify::EntityContext> + Send + Sync>);
+pub struct EntityLookup(Arc<LookupFn>);
+
+type LookupFn = dyn Fn(&str) -> Option<soc_notify::EntityContext> + Send + Sync;
 
 impl EntityLookup {
     pub fn new(

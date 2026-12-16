@@ -34,6 +34,17 @@ function caseMatchesFilters(c) {
   return true;
 }
 
+// Priority 1 (act first) to 4, from severity and the inventory importance of what the case is about (ADR 0033).
+// 優先級 1（最先處理）到 4，由嚴重級別與資產清冊中對象的重要性決定（ADR 0033）。
+function priorityTag(c) {
+  if (!c.priority) return "";
+  const cls = { 1: "err", 2: "warn", 3: "accent", 4: "neutral" }[c.priority] || "neutral";
+  const why = c.importance
+    ? I18N.join(" ", "From severity and a / 依嚴重級別與", c.importance, "asset or identity / 重要性的資產或身份")
+    : "From severity; not in the inventory / 依嚴重級別；不在資產清冊中";
+  return h("span", { class: "tag " + cls, title: why }, null, "P" + c.priority);
+}
+
 function renderCaseTable() {
   const t = $("caselist");
   const items = casesCache.filter(caseMatchesFilters);
@@ -42,7 +53,7 @@ function renderCaseTable() {
     const info = caseOriginInfo(c);
     const tr = makePickRow(body, currentCaseId === c.id, () => showCase(c.id), { "data-id": c.id });
     h("td", {}, tr).append(timeCell(c.updated));
-    h("td", {}, tr).append(sev(c.severity));
+    h("td", {}, tr).append(sev(c.severity), " ", priorityTag(c));
     const titleCell = h("td", { title: c.title }, tr);
     h("div", { style: "font-weight:500" }, titleCell, c.title);
     if (info.isGrouped || info.aiEscalated || info.autoRaised || info.entities.length) {
@@ -212,7 +223,7 @@ async function showCase(id) {
   box.replaceChildren();
 
   const top = h("div", { class: "row", style: "margin-top:0" }, box);
-  top.append(sev(c.severity), statusTag(c.status, c.status));
+  top.append(sev(c.severity), priorityTag(c), statusTag(c.status, c.status));
   if (c.disposition) top.append(statusTag(c.disposition));
   if (info.autoCreated) h("span", { class: "tag accent" }, top, "Auto-grouped / 自動歸組");
   else if (info.autoJoined) h("span", { class: "tag accent" }, top, "Auto-joined / 自動歸併");
