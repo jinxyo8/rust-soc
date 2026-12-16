@@ -58,6 +58,35 @@ fn short(h: &str) -> &str {
     h.split('.').next().unwrap_or(h)
 }
 
+/// A SQL condition that keeps the hosts a watched asset can match: its full
+/// and short names, and any name under its short name (`db01.%`). `_` in a
+/// LIKE pattern may let a few extra hosts through; the exact match below
+/// drops them.
+fn names_filter(watched: &[(String, Importance, Duration)]) -> String {
+    let quote = |s: &str| format!("'{}'", s.to_lowercase().replace('\'', "''"));
+    let mut names: Vec<String> = Vec::new();
+    let mut likes: Vec<String> = Vec::new();
+    for (host, _, _) in watched {
+        for n in [host.as_str(), short(host)] {
+            let n = quote(n);
+            if !names.contains(&n) {
+                names.push(n);
+            }
+        }
+        let like = quote(&format!("{}.%", short(host).replace('%', "")));
+        if !likes.contains(&like) {
+            likes.push(like);
+        }
+    }
+    let mut parts = vec![format!("lower(device_hostname) IN ({})", names.join(", "))];
+    parts.extend(
+        likes
+            .iter()
+            .map(|l| format!("lower(device_hostname) LIKE {l}")),
+    );
+    parts.join(" OR ")
+}
+
 /// The watched assets that are quiet now. `max_lookback` caps how far back
 /// the query reads (the query range limit). Hosts match by full name or by
 /// short name, either way, as the inventory does.
@@ -74,13 +103,19 @@ pub async fn check(
     let lookback = (longest * 2)
         .min(max_lookback)
         .max(Duration::from_secs(3600));
+    // Only the watched names are read, so a store with more hosts than the
+    // engine's row cap cannot push a watched one out of the answer.
     let sql = format!(
         "SELECT lower(device_hostname) AS host, max(\"time\") AS last FROM events \
-         WHERE \"time\" > now() - INTERVAL '{} seconds' AND device_hostname IS NOT NULL \
+         WHERE \"time\" > now() - INTERVAL '{} seconds' AND ({}) \
          GROUP BY lower(device_hostname)",
-        lookback.as_secs()
+        lookback.as_secs(),
+        names_filter(watched)
     );
     let out = engine.run(&sql).await.map_err(|e| e.to_string())?;
+    if out.result.truncated {
+        return Err("too many matching host names to check for silent assets".into());
+    }
     let mut last: HashMap<String, DateTime<Utc>> = HashMap::new();
     for row in &out.result.rows {
         let (Some(h), Some(t)) = (row[0].as_str(), row[1].as_str()) else {
@@ -127,19 +162,20 @@ mod tests {
         let store = Arc::new(soc_store::local::LocalStore::new(dir.path().join("store")));
         store.init().await.unwrap();
         let now = Utc::now();
-        let events: Vec<soc_schema::Event> =
-            [("DB01.corp.example", 30), ("web01", 90), ("app01", 10)]
-                .iter()
-                .map(|(h, mins)| {
-                    let mut e = soc_schema::Event::new(
-                        now - chrono::Duration::minutes(*mins),
-                        "t",
-                        "syslog",
-                    );
-                    e.device_hostname = Some(h.to_string());
-                    e
-                })
-                .collect();
+        let events: Vec<soc_schema::Event> = [
+            ("DB01.corp.example", 30),
+            ("web01", 90),
+            ("app01", 10),
+            ("other", 5),
+        ]
+        .iter()
+        .map(|(h, mins)| {
+            let mut e =
+                soc_schema::Event::new(now - chrono::Duration::minutes(*mins), "t", "syslog");
+            e.device_hostname = Some(h.to_string());
+            e
+        })
+        .collect();
         store
             .write(soc_schema::to_record_batch(&events).unwrap())
             .await
@@ -150,6 +186,7 @@ mod tests {
             ("db01".to_string(), Importance::Critical, hour),
             ("web01.corp.example".to_string(), Importance::High, hour),
             ("gone".to_string(), Importance::Medium, hour),
+            ("it's".to_string(), Importance::Low, hour),
             (
                 "app01".to_string(),
                 Importance::Low,
@@ -160,7 +197,7 @@ mod tests {
             .await
             .unwrap();
         let names: Vec<&str> = quiet.iter().map(|s| s.host.as_str()).collect();
-        assert_eq!(names, ["web01.corp.example", "gone", "app01"]);
+        assert_eq!(names, ["web01.corp.example", "gone", "it's", "app01"]);
         assert!(quiet[1].last_event.is_none());
         assert!(
             quiet[0]
