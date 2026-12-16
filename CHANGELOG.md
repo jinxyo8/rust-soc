@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-15
+
+The trustworthy pilot: alerts, events and correlations you can count on before real data arrives. Rule exceptions no longer hide events with a missing field, AWS WAF rules read WAF's own action, replays run on the real alert scheduler, correlation bursts keep their evidence and alert once per group, correlations read past the row limit, each event is stored once, alerts survive a stop mid-run, and reachable servers start only with safe authentication, redact credentials and report what stops work. Also the split web page, its fixes, one alert per burst, and program-start rules on ECS and Wazuh data. Read the upgrade notes first: a server other machines can reach may refuse to start. / 可信試點：在接入真實資料前，讓告警、事件與關聯結果都可信。規則例外不再隱藏缺少欄位的事件，AWS WAF 規則改讀 WAF 原生動作，重播改走真正的告警排程器，關聯爆發保留證據且每個群組只告警一次，關聯規則能讀超過列數上限，每個事件只存一次，執行中停機告警也不遺失，可連線的伺服器只在驗證設定安全時啟動、會遮蔽憑證並回報會停止工作的問題。另含網頁拆分與修正、一次爆發只告警一次，以及在 ECS 與 Wazuh 資料上的程式啟動規則。請先閱讀升級說明：其他機器可連線的伺服器可能拒絕啟動。
+
 ### Upgrade notes
 
 - **Rules alert once per host, user or IP, and channels get a digest.** A single-event rule with no threshold now raises one alert per entity in a run instead of one for all rows, so alert counts per rule go up (one per host) while messages go down: a run that raises several alerts sends each channel one digest listing them. Webhook receivers that expect one message per alert should set `[alerts] digest = false`; otherwise they get a digest alert (`digest_of`, columns `entity`, `rows`, `alert_id`). A volume rule (a threshold, no `group_by`) still raises one alert per run, but a spike that goes on within 15 minutes now adds to its first alert for up to an hour instead of alerting every run. `throttle_secs` now holds back new alerts per entity (and per correlation group), not for the whole rule. Going back to 0.6 shows partial evidence for alerts that gained rows. See ADR 0031. / **規則改為每個主機、使用者或 IP 各一則告警，通道收到彙整通知。** 沒有門檻的單一事件規則現在每次執行依實體各產生一則告警，而非所有列合成一則，因此每條規則的告警數會增加（每台主機一則），訊息則會減少：一次執行產生多則告警時，每個通道只收到一則列出它們的彙整通知。需要每則告警一封訊息的 webhook 接收端請設定 `[alerts] digest = false`，否則會收到彙整告警（`digest_of`，欄位 `entity`、`rows`、`alert_id`）。量規則（有門檻、未設 `group_by`）仍每次執行一則告警，但 15 分鐘內持續的高量會在一小時內加入第一則告警，不再每次執行都告警。`throttle_secs` 改為對每個實體（及每個關聯群組）抑制新告警，而非整條規則。退回 0.6 時，增加過資料列的告警只會顯示部分證據。詳見 ADR 0031。
@@ -306,6 +310,8 @@ The first release. / 首个版本。
 - HTTP 数据源需要令牌：数据源自己的令牌（`token_secret`）或 API 令牌。之前向没有令牌的数据源推送数据的发送方，现在必须发送 API 令牌，除非该数据源设置了 `allow_anonymous = true`。没有用户也没有 API 令牌的服务器保持开放。
 - 搜索：`status` 与数字比较时表示 HTTP 状态码（`status>=400`，`| where` 中也一样）；否则表示事件自身的 `status` 列（`status=Failure`、`stats by status`）。
 
+[0.6.0]: https://github.com/jinxyo8/rust-soc/releases/tag/v0.6.0
+[0.5.0]: https://github.com/jinxyo8/rust-soc/releases/tag/v0.5.0
 [0.4.1]: https://github.com/jinxyo8/rust-soc/releases/tag/v0.4.1
 [0.4.0]: https://github.com/jinxyo8/rust-soc/releases/tag/v0.4.0
 [0.3.1]: https://github.com/jinxyo8/rust-soc/releases/tag/v0.3.1
