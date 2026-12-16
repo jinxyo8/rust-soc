@@ -1524,6 +1524,48 @@ mod per_entity {
         assert_eq!((st.fires, st.entities.len()), (21, 21));
     }
 
+    /// Alerts carry what the inventory says about their entity.
+    #[tokio::test]
+    async fn alerts_carry_inventory_context() {
+        let s = rig(DetectOptions {
+            digest: false,
+            context: Some(EntityLookup::new(|e| {
+                (e == "host:host001").then(|| soc_notify::EntityContext {
+                    kind: "asset".into(),
+                    name: "host001".into(),
+                    importance: soc_notify::Importance::Critical,
+                    owner: Some("dba".into()),
+                    role: None,
+                })
+            })),
+            ..Default::default()
+        });
+        s.svc.create(input(WINDOWED)).await.unwrap();
+        give(&s, rows(2, 1, "a"));
+        s.svc.run_due(t("2026-11-27T03:00:00Z")).await;
+        let sent = s.rec.got.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        let ctx: Vec<_> = sent
+            .iter()
+            .map(|a| {
+                (
+                    a.entity.clone().unwrap(),
+                    a.context.as_ref().map(|c| c.importance),
+                )
+            })
+            .collect();
+        assert!(ctx.contains(&(
+            "host:host001".into(),
+            Some(soc_notify::Importance::Critical)
+        )));
+        assert!(ctx.contains(&("host:host000".into(), None)));
+        let text = soc_notify::render_text(sent.iter().find(|a| a.context.is_some()).unwrap());
+        assert!(
+            text.contains("Inventory: host001 (critical asset, owner dba)"),
+            "{text}"
+        );
+    }
+
     /// Without the digest each alert is its own message.
     #[tokio::test]
     async fn without_the_digest_each_alert_is_sent() {

@@ -18,7 +18,7 @@ use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use soc_detect::{AlertHistory, HistoryEntry};
-use soc_notify::Severity;
+use soc_notify::{Importance, Severity};
 
 pub mod escalation;
 pub mod grouping;
@@ -165,6 +165,9 @@ pub struct CaseAlert {
     pub severity: Severity,
     pub fired_at: DateTime<Utc>,
     pub row_count: usize,
+    /// The inventory's importance of the alert's entity (ADR 0033).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub importance: Option<Importance>,
 }
 
 /// One thing that happened to a case.
@@ -207,7 +210,7 @@ pub enum CaseEvent {
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Case {
     pub id: String,
     pub title: String,
@@ -228,6 +231,92 @@ pub struct Case {
     pub created_by: String,
     pub updated: DateTime<Utc>,
     pub timeline: Vec<TimelineEntry>,
+}
+
+impl Case {
+    /// The highest inventory importance among its alerts' entities.
+    pub fn importance(&self) -> Option<Importance> {
+        self.alerts.iter().filter_map(|a| a.importance).max()
+    }
+
+    /// 1 (act first) to 4, from the case's severity and the importance of
+    /// what it is about (ADR 0033). The severity itself is not changed.
+    pub fn priority(&self) -> u8 {
+        priority(self.severity, self.importance())
+    }
+}
+
+/// The priority matrix of ADR 0033: rows severity, columns importance
+/// (unknown counts as medium).
+///
+/// | severity \ importance | low | medium | high | critical |
+/// |---|---|---|---|---|
+/// | critical | 1 | 1 | 1 | 1 |
+/// | high | 3 | 2 | 2 | 1 |
+/// | medium | 4 | 3 | 3 | 2 |
+/// | low, info | 4 | 4 | 4 | 3 |
+pub fn priority(severity: Severity, importance: Option<Importance>) -> u8 {
+    use Importance as I;
+    use Severity as S;
+    let i = importance.unwrap_or(I::Medium);
+    match (severity, i) {
+        (S::Critical, _) | (S::High, I::Critical) => 1,
+        (S::High, I::Low) => 3,
+        (S::High, _) | (S::Medium, I::Critical) => 2,
+        (S::Medium, I::Low) => 4,
+        (S::Medium, _) | (S::Low | S::Info, I::Critical) => 3,
+        _ => 4,
+    }
+}
+
+/// A case as stored and served: its fields plus `importance` and
+/// `priority`, which are worked out from them.
+impl Serialize for Case {
+    fn serialize<Ser: serde::Serializer>(
+        &self,
+        ser: Ser,
+    ) -> std::result::Result<Ser::Ok, Ser::Error> {
+        #[derive(Serialize)]
+        struct Out<'a> {
+            id: &'a str,
+            title: &'a str,
+            description: &'a str,
+            severity: Severity,
+            priority: u8,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            importance: Option<Importance>,
+            status: &'a CaseStatus,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            disposition: &'a Option<Disposition>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            assignee: &'a Option<String>,
+            alerts: &'a [CaseAlert],
+            #[serde(skip_serializing_if = "<[String]>::is_empty")]
+            entities: &'a [String],
+            created: DateTime<Utc>,
+            created_by: &'a str,
+            updated: DateTime<Utc>,
+            timeline: &'a [TimelineEntry],
+        }
+        Out {
+            id: &self.id,
+            title: &self.title,
+            description: &self.description,
+            severity: self.severity,
+            priority: self.priority(),
+            importance: self.importance(),
+            status: &self.status,
+            disposition: &self.disposition,
+            assignee: &self.assignee,
+            alerts: &self.alerts,
+            entities: &self.entities,
+            created: self.created,
+            created_by: &self.created_by,
+            updated: self.updated,
+            timeline: &self.timeline,
+        }
+        .serialize(ser)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -797,6 +886,7 @@ fn attach_as(
             severity: a.severity,
             fired_at: a.fired_at,
             row_count: a.row_count,
+            importance: a.context.as_ref().map(|c| c.importance),
         });
         added.push(a.id.clone());
     }

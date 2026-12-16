@@ -54,6 +54,67 @@ impl Severity {
     }
 }
 
+/// How much an asset or identity matters, from the inventory (ADR 0033).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Importance {
+    Low,
+    #[default]
+    Medium,
+    High,
+    Critical,
+}
+
+impl Importance {
+    pub fn parse(s: &str) -> Option<Importance> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "low" => Some(Importance::Low),
+            "medium" | "" => Some(Importance::Medium),
+            "high" => Some(Importance::High),
+            "critical" => Some(Importance::Critical),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Importance::Low => "low",
+            Importance::Medium => "medium",
+            Importance::High => "high",
+            Importance::Critical => "critical",
+        }
+    }
+}
+
+/// What the inventory says about an alert's entity (ADR 0033).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntityContext {
+    /// `asset` or `identity`.
+    pub kind: String,
+    /// The inventory record that matched: a host name, an address or range,
+    /// or a user name.
+    pub name: String,
+    pub importance: Importance,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+}
+
+impl EntityContext {
+    /// `web01 (critical asset, owner ops, role database)`.
+    pub fn text(&self) -> String {
+        let mut parts = vec![format!("{} {}", self.importance.label(), self.kind)];
+        if let Some(o) = &self.owner {
+            parts.push(format!("owner {o}"));
+        }
+        if let Some(r) = &self.role {
+            parts.push(format!("role {r}"));
+        }
+        format!("{} ({})", self.name, parts.join(", "))
+    }
+}
+
 /// One fired alert, as delivered to every channel.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Alert {
@@ -94,6 +155,10 @@ pub struct Alert {
     /// are only sent, never kept in the alert history.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub digest_of: Vec<String>,
+    /// What the inventory says about `entity`: its importance, owner and
+    /// role (ADR 0033). Unset when the entity is not in the inventory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<EntityContext>,
 }
 
 impl Alert {
@@ -342,6 +407,9 @@ pub fn render_text(a: &Alert) -> String {
     ));
     if let Some(e) = &a.entity {
         s.push_str(&format!("About: {e}\n"));
+    }
+    if let Some(c) = &a.context {
+        s.push_str(&format!("Inventory: {}\n", c.text()));
     }
     s.push_str(&format!(
         "Results: {}, events from {} to {}\n",

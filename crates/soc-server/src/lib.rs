@@ -440,6 +440,9 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
              escalations will not reach it until the settings are fixed"
         );
     }
+    let lists =
+        soc_lists::ListStore::open(Some(&cfg.data_dir.join("lists.json")), cfg.lists.clone())
+            .context("opening lists")?;
     let alerts = soc_detect::AlertService::open(
         engine.clone(),
         channels,
@@ -451,6 +454,11 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
             max_correlation_events: cfg.alerts.max_correlation_events.max(1),
             max_entity_alerts: cfg.alerts.max_entity_alerts,
             digest: cfg.alerts.digest,
+            // Alerts name what the inventory says about their entity.
+            context: Some({
+                let lists = lists.clone();
+                soc_detect::EntityLookup::new(move |e| lists.inventory().context(e))
+            }),
             // Windows stop at what the pipeline has stored, so a slow store
             // delays detections instead of skipping events.
             stored_through: Some({
@@ -461,9 +469,6 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         },
     )
     .context("opening alert rules")?;
-    let lists =
-        soc_lists::ListStore::open(Some(&cfg.data_dir.join("lists.json")), cfg.lists.clone())
-            .context("opening lists")?;
     let detections = Arc::new(std::sync::Mutex::new(
         sync_detections(&cfg, &alerts, &lists).await,
     ));

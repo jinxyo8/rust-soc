@@ -16,6 +16,8 @@
 //! and kept in one JSON file. Every change bumps a version that the server
 //! watches to translate Sigma rules again.
 
+pub mod inventory;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
@@ -353,6 +355,8 @@ pub struct ListStore {
     config: Arc<Vec<ListConfig>>,
     inner: Arc<RwLock<Inner>>,
     version: Arc<tokio::sync::watch::Sender<u64>>,
+    /// The inventory read from the lists, with the version it was read at.
+    inventory: Arc<std::sync::Mutex<Option<(u64, Arc<inventory::Inventory>)>>>,
 }
 
 fn mtime(p: &Path) -> Option<SystemTime> {
@@ -388,6 +392,7 @@ impl ListStore {
                 mtimes: BTreeMap::new(),
             })),
             version: Arc::new(tokio::sync::watch::channel(0).0),
+            inventory: Arc::default(),
         };
         store.load_config(true);
         Ok(store)
@@ -434,6 +439,7 @@ impl ListStore {
                     _ => return invalid("give either file or values"),
                 };
                 check_table(&columns, &mut rows)?;
+                inventory::check(&c.name, &columns, &rows)?;
                 Ok(List {
                     name: c.name.clone(),
                     description: c.description.clone(),
@@ -525,6 +531,21 @@ impl ListStore {
             .collect()
     }
 
+    /// The asset and identity inventory (the `assets` and `identities`
+    /// lists), read again only after a change.
+    pub fn inventory(&self) -> Arc<inventory::Inventory> {
+        let v = *self.version.borrow();
+        let mut g = self.inventory.lock().expect("inventory lock");
+        if let Some((at, inv)) = g.as_ref()
+            && *at == v
+        {
+            return inv.clone();
+        }
+        let inv = Arc::new(inventory::Inventory::from_lists(&self.snapshot()));
+        *g = Some((v, inv.clone()));
+        inv
+    }
+
     /// Bumped on every change.
     pub fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
         self.version.subscribe()
@@ -547,6 +568,7 @@ impl ListStore {
             return invalid("a description has at most 500 characters");
         }
         check_table(&columns, &mut rows)?;
+        inventory::check(name, &columns, &rows)?;
         let list = Arc::new(List {
             name: name.into(),
             description: description.trim().into(),

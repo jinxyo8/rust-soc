@@ -98,6 +98,31 @@ pub struct DetectOptions {
     /// When a run raises several alerts, each channel gets one digest of
     /// them instead of one message per alert.
     pub digest: bool,
+    /// What the inventory says about an alert's entity (ADR 0033), added
+    /// to the alert as it fires. `None`: no inventory.
+    pub context: Option<EntityLookup>,
+}
+
+/// Looks an entity (`host:web01`) up in the asset and identity inventory.
+#[derive(Clone)]
+pub struct EntityLookup(Arc<dyn Fn(&str) -> Option<soc_notify::EntityContext> + Send + Sync>);
+
+impl EntityLookup {
+    pub fn new(
+        f: impl Fn(&str) -> Option<soc_notify::EntityContext> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(f))
+    }
+
+    pub fn get(&self, entity: &str) -> Option<soc_notify::EntityContext> {
+        (self.0)(entity)
+    }
+}
+
+impl std::fmt::Debug for EntityLookup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EntityLookup")
+    }
 }
 
 /// The default [`DetectOptions::max_correlation_events`].
@@ -114,6 +139,7 @@ impl Default for DetectOptions {
             max_correlation_events: MAX_CORRELATION_EVENTS,
             max_entity_alerts: MAX_ENTITY_ALERTS,
             digest: true,
+            context: None,
         }
     }
 }
@@ -900,6 +926,10 @@ impl AlertService {
                 columns: columns.clone(),
                 rows: r.rows.into_iter().take(MAX_SAMPLE_ROWS).collect(),
                 sql: rule.sql.clone(),
+                context: r
+                    .entity
+                    .as_deref()
+                    .and_then(|e| self.opts.context.as_ref().and_then(|c| c.get(e))),
                 entity: r.entity,
                 summary_of: r.summary_of,
                 digest_of: Vec::new(),
@@ -1487,6 +1517,7 @@ fn digest<'a>(alerts: impl Iterator<Item = &'a Alert>) -> Alert {
         entity: None,
         summary_of: None,
         digest_of: ids,
+        context: None,
     }
 }
 
