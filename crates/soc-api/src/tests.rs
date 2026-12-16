@@ -186,6 +186,23 @@ async fn fixture_with(
         cookie_secure: false,
         secrets,
         hunter,
+        lists: soc_lists::ListStore::open(
+            None,
+            vec![soc_lists::ListConfig {
+                name: "from_config".into(),
+                description: String::new(),
+                file: None,
+                values: Some(vec!["10.0.0.0/8".into()]),
+            }],
+        )
+        .unwrap(),
+        lists_in_use: Arc::new(|| {
+            [(
+                "office_nets".to_string(),
+                ["sigma:rules/office.yml".to_string()].into(),
+            )]
+            .into()
+        }),
     };
     Fixture {
         app: router(state),
@@ -3693,4 +3710,156 @@ if (bad.length) {{ console.error(JSON.stringify(bad, null, 1)); process.exit(1);
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[tokio::test]
+async fn admins_manage_lists_and_pipes_look_them_up() {
+    let f = fixture(Some("svc-token")).await;
+    let svc = Some("svc-token");
+    let now = chrono::Utc::now();
+    let mut events = Vec::new();
+    for (i, ip) in ["10.1.2.3", "192.168.7.7", "10.1.2.3"].iter().enumerate() {
+        let mut e = soc_schema::Event::new(
+            now - chrono::Duration::minutes(i as i64),
+            "t",
+            "nginx:access",
+        );
+        e.src_endpoint_ip = Some(ip.to_string());
+        events.push(e);
+    }
+    f.store
+        .write(soc_schema::to_record_batch(&events).unwrap())
+        .await
+        .unwrap();
+
+    let (s, v) = call(
+        &f.app,
+        Method::PUT,
+        "/api/v1/lists/sites",
+        Some(json!({"description": "address to site", "text": "ip,site\n10.1.2.3,hq\n192.168.7.7,lab\n"})),
+        svc,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["rows"], 2);
+    let (s, v) = call(&f.app, Method::GET, "/api/v1/lists", None, svc).await;
+    assert_eq!(s, StatusCode::OK);
+    let names: Vec<&str> = v["lists"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["from_config", "sites"]);
+    let (s, v) = call(
+        &f.app,
+        Method::GET,
+        "/api/v1/lists/sites?limit=1",
+        None,
+        svc,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["values"], json!([["10.1.2.3", "hq"]]));
+    assert_eq!(v["truncated"], true);
+
+    let (s, out) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/query/pipe",
+        Some(json!({"pipe": "* | lookup sites ip as src output site | stats count by site | sort site"})),
+        svc,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    assert_eq!(out["rows"], json!([["hq", 2], ["lab", 1]]));
+    let (s, out) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/query/pipe",
+        Some(json!({"pipe": "src=10.0.0.0/8 | stats count"})),
+        svc,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{out}");
+    assert_eq!(out["rows"], json!([[2]]));
+
+    // Bad input, read-only and in-use lists are refused.
+    for (method, uri, body, want) in [
+        (
+            Method::PUT,
+            "/api/v1/lists/Bad",
+            json!({"text": "a\n1"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Method::PUT,
+            "/api/v1/lists/x",
+            json!({"text": "a,b\n1"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Method::PUT,
+            "/api/v1/lists/x",
+            json!({"text": "a", "format": "xml"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Method::PUT,
+            "/api/v1/lists/from_config",
+            json!({"text": "a\n1"}),
+            StatusCode::CONFLICT,
+        ),
+        (
+            Method::DELETE,
+            "/api/v1/lists/from_config",
+            Value::Null,
+            StatusCode::CONFLICT,
+        ),
+        (
+            Method::PUT,
+            "/api/v1/lists/office_nets",
+            json!({"format": "lines", "text": "10.0.0.0/8"}),
+            StatusCode::OK,
+        ),
+        (
+            Method::DELETE,
+            "/api/v1/lists/office_nets",
+            Value::Null,
+            StatusCode::CONFLICT,
+        ),
+        (
+            Method::DELETE,
+            "/api/v1/lists/sites",
+            Value::Null,
+            StatusCode::NO_CONTENT,
+        ),
+        (
+            Method::DELETE,
+            "/api/v1/lists/sites",
+            Value::Null,
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let body = (!body.is_null()).then_some(body);
+        let (s, v) = call(&f.app, method.clone(), uri, body, svc).await;
+        assert_eq!(s, want, "{method} {uri}: {v}");
+    }
+
+    // Analysts read lists but cannot change them.
+    f.auth
+        .create_user("ann", None, soc_auth::Role::Analyst, PW)
+        .unwrap();
+    let t = signed_in(&f, "ann").await;
+    let (s, _) = call(&f.app, Method::GET, "/api/v1/lists", None, Some(&t)).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = call(
+        &f.app,
+        Method::PUT,
+        "/api/v1/lists/y",
+        Some(json!({"text": "a\n1"})),
+        Some(&t),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
 }

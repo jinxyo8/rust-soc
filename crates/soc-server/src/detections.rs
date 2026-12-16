@@ -5,7 +5,7 @@
 //! to [`soc_detect::AlertService::sync_managed`], which adds, updates and
 //! removes rules so they match the files.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use anyhow::Context;
 use soc_detect::ManagedRule;
@@ -70,7 +70,15 @@ pub type Skipped = (String, String);
 /// Loads and translates the configured rules. Returns the rules to sync and
 /// an error message per file that could not be used.
 pub fn load(cfg: &DetectionsConfig) -> anyhow::Result<(Vec<ManagedRule>, Vec<Skipped>)> {
-    let mappings = mappings(cfg)?;
+    load_with(cfg, &BTreeMap::new())
+}
+
+/// [`load`] with named lists for the `expand` modifier.
+pub fn load_with(
+    cfg: &DetectionsConfig,
+    lists: &BTreeMap<String, Vec<String>>,
+) -> anyhow::Result<(Vec<ManagedRule>, Vec<Skipped>)> {
+    let mappings = mappings(cfg)?.with_lists(lists.clone());
     let mut loaded = soc_sigma::load_all(rule_files(cfg)?, &mappings);
     let mut failed: Vec<Skipped> = loaded
         .failed
@@ -101,6 +109,40 @@ pub fn load(cfg: &DetectionsConfig) -> anyhow::Result<(Vec<ManagedRule>, Vec<Ski
         rules.push(m);
     }
     Ok((rules, failed))
+}
+
+/// The lists each rule file names in a `%placeholder%`, by list: a list
+/// in use cannot be deleted, as the rules naming it would stop loading.
+/// Rule files that do not use `expand` are skipped.
+pub fn lists_in_use(cfg: &DetectionsConfig) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let Ok(files) = rule_files(cfg) else {
+        return out;
+    };
+    let mut texts: Vec<(String, String)> = files;
+    for (i, e) in cfg.exceptions.iter().enumerate() {
+        texts.push((format!("exception {}", i + 1), format!("{:?}", e.when)));
+    }
+    for (origin, text) in texts {
+        if !text.contains("expand") {
+            continue;
+        }
+        let mut rest = text.as_str();
+        while let Some(start) = rest.find('%') {
+            let tail = &rest[start + 1..];
+            let Some(len) = tail.find('%') else { break };
+            let name = &tail[..len];
+            if soc_lists::check_name(name).is_ok() {
+                out.entry(name.to_string())
+                    .or_default()
+                    .insert(origin.clone());
+                rest = &tail[len + 1..];
+            } else {
+                rest = tail;
+            }
+        }
+    }
+    out
 }
 
 /// Applies `[[detections.exceptions]]` to loaded rules. Problems (an expired

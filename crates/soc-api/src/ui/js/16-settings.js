@@ -2,9 +2,10 @@
 function say(id, text, ok) { const e = $(id); e.className = ok ? "ok" : "err"; e.textContent = text || ""; }
 
 async function loadSettings() {
-  say("aimsg", ""); say("secretmsg", ""); say("usermsg", "");
+  say("aimsg", ""); say("secretmsg", ""); say("usermsg", ""); say("listmsg", "");
   try { fillAi(await api("GET", "/settings/ai")); } catch (e) { say("aimsg", e.message); }
   loadSecrets();
+  loadLists();
   loadUsers();
 }
 
@@ -121,6 +122,60 @@ $("secretform").onsubmit = async (e) => {
     loadSecrets();
     if (name === aiKeyEnv) fillAi(await api("GET", "/settings/ai"));
   } catch (err) { say("secretmsg", err.message); }
+};
+
+async function loadLists() {
+  $("listlist").replaceChildren(h("li", { class: "muted" }, null, "Loading… / 載入中…"));
+  try {
+    const r = await api("GET", "/lists");
+    const items = r.lists.map((x) => {
+      const li = document.createElement("li");
+      const fromConfig = x.origin && x.origin.kind === "config";
+      const info = [x.rows + " row(s) / " + x.rows + " 列", x.columns.join(", ")];
+      if (fromConfig) info.push("config file / 設定檔");
+      if (x.used_by && x.used_by.length) info.push(I18N.join(": ", "used by / 使用於", x.used_by.join(", ")));
+      const name = h("span", { class: "mono", style: "font-size:12px", title: (x.description ? x.description + " · " : "") + I18N.join(" ", "Updated / 更新於", when(x.updated)) }, null, x.name);
+      li.append(name, h("span", { class: "muted", style: "font-size:11px; margin-left:6px" }, null, I18N.join(" · ", ...info)));
+      if (!fromConfig) {
+        li.append(btn("Edit / 編輯", async () => {
+          try {
+            const full = await api("GET", "/lists/" + encodeURIComponent(x.name) + "?limit=100000");
+            $("listname").value = x.name;
+            $("listdesc").value = x.description || "";
+            if (full.columns.length === 1 && full.columns[0] === "value") {
+              $("listformat").value = "lines";
+              $("listtext").value = full.values.map((r) => r[0]).join("\n");
+            } else {
+              $("listformat").value = "json";
+              $("listtext").value = JSON.stringify(full.values.map((r) => Object.fromEntries(full.columns.map((c, i) => [c, r[i]]))), null, 1);
+            }
+          } catch (err) { say("listmsg", err.message); }
+        }, "secondary xs"));
+        li.append(btn("Delete / 刪除", () => {
+          confirmModal("Delete list / 刪除清單", `Delete the list ${x.name}? / 刪除清單 ${x.name}？`, async () => {
+            try { await api("DELETE", "/lists/" + encodeURIComponent(x.name)); say("listmsg", "Deleted " + x.name + ". / 已刪除。", true); loadLists(); }
+            catch (err) { say("listmsg", err.message); }
+          }, true);
+        }, "secondary xs"));
+      }
+      return li;
+    });
+    for (const p of r.problems) {
+      items.push(h("li", { class: "err" }, null, p.list + ": " + p.error));
+    }
+    $("listlist").replaceChildren(...(items.length ? items : [h("li", { class: "muted" }, null, "No lists. / 沒有清單。")]));
+  } catch (err) { say("listmsg", err.message); }
+}
+$("listform").onsubmit = async (e) => {
+  e.preventDefault();
+  const name = $("listname").value.trim();
+  try {
+    const r = await api("PUT", "/lists/" + encodeURIComponent(name), {
+      description: $("listdesc").value.trim(), format: $("listformat").value, text: $("listtext").value,
+    });
+    say("listmsg", `Saved ${name}: ${r.rows} rows. / 已儲存 ${name}：${r.rows} 列。`, true);
+    loadLists();
+  } catch (err) { say("listmsg", err.message); }
 };
 
 async function loadUsers() {

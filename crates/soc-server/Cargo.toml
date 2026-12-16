@@ -22,6 +22,7 @@ soc-mcp.workspace = true
 soc-harness.workspace = true
 soc-notify.workspace = true
 soc-sigma.workspace = true
+soc-lists.workspace = true
 soc-ingest.workspace = true
 soc-pipeline.workspace = true
 soc-query.workspace = true

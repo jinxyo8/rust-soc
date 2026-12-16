@@ -1,6 +1,6 @@
 # ADR 0007: Sigma rules as managed alert rules / Sigma 规则作为受管告警规则
 
-Status: accepted, 2026-11-27
+Status: accepted, 2026-11-27. `cidr` and lists: see ADR 0032 (2026-12-16).
 
 ## English
 

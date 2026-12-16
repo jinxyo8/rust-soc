@@ -13,9 +13,15 @@
 //! other query, so every guard on SQL holds for pipes too.
 //!
 //! Commands: `where`, `eval`, `stats`, `timechart`, `top`, `rare`, `sort`,
-//! `head`, `fields`, `table`, `rename`, `dedup`. See [`COMMANDS`].
+//! `head`, `fields`, `table`, `rename`, `dedup`, `lookup`. See [`COMMANDS`].
+//!
+//! Address fields (`src_ip=10.0.0.0/8`, `dest_ip!=192.168.0.0/16`) match a
+//! CIDR range when the value is one, and `cidrmatch('10.0.0.0/8', field)`
+//! does the same in `where` and `eval` (see [`soc_schema::cidr`]).
 
+use std::collections::BTreeMap;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use soc_query::{CheckedQuery, QueryEngine, QueryError, QueryFrontend};
@@ -66,7 +72,15 @@ pub const COMMANDS: &[(&str, &str)] = &[
         "dedup [N] <field>, ...",
         "keep the first N rows (default 1) for each value",
     ),
+    (
+        "lookup <list> <column> [as <field>] [output <column> [as <name>], ...]",
+        "add columns from a list (Settings, Lists) where its column equals the field",
+    ),
 ];
+
+/// Rows a list may have to be used by `lookup`: each becomes a branch of a
+/// `CASE` in the SQL.
+pub const MAX_LOOKUP_ROWS: usize = 5000;
 
 /// Short names for common fields, as in Splunk's common information model.
 const ALIASES: &[(&str, &str)] = &[
@@ -106,6 +120,8 @@ pub struct Options {
     pub default_earliest: String,
     /// `matches_term` is available for bare words.
     pub full_text: bool,
+    /// Lists for `lookup`, by name.
+    pub lists: Arc<BTreeMap<String, Arc<soc_lists::List>>>,
 }
 
 impl Default for Options {
@@ -113,6 +129,7 @@ impl Default for Options {
         Self {
             default_earliest: "-24h".into(),
             full_text: false,
+            lists: Arc::default(),
         }
     }
 }
@@ -288,6 +305,7 @@ pub fn compile(input: &str, opts: &Options) -> Result<String> {
             "table" => table(&mut st, rest)?,
             "rename" => rename(&mut st, rest)?,
             "dedup" => dedup(&mut st, rest)?,
+            "lookup" => lookup(&mut st, rest, &opts.lists)?,
             "search" => {
                 return err("`search` is only allowed at the start; use `where` to filter later");
             }
@@ -684,6 +702,13 @@ impl SearchParser<'_> {
                 Ok(Some(format!("{col} {sql_op} {t}")))
             }
             FieldKind::String => {
+                if let Some(c) = cidr_match(def.name, value, quoted)? {
+                    return Ok(Some(match op {
+                        "=" => c,
+                        "!=" => format!("NOT COALESCE({c}, FALSE)"),
+                        _ => return err(format!("compare `{field}` with a range using = or !=")),
+                    }));
+                }
                 if value.contains('*') && (op == "=" || op == "!=") {
                     let pattern = like_pattern(&value.to_lowercase());
                     let e = format!("lower({col}) LIKE {} ESCAPE '\\'", lit(&pattern));
@@ -868,8 +893,22 @@ fn exact(field: &str, value: &str) -> Result<String> {
                 "`{field}` is a time; set the time range instead of a filter"
             ));
         }
-        FieldKind::String => format!("lower({col}) = {}", lit(&value.to_lowercase())),
+        FieldKind::String => match cidr_match(def.name, value, false)? {
+            Some(c) => c,
+            None => format!("lower({col}) = {}", lit(&value.to_lowercase())),
+        },
     })
+}
+
+/// For an address field and a value with a `/` (`10.0.0.0/8`), the range
+/// match; `None` for anything else. Quoted values are compared as text.
+fn cidr_match(column: &str, value: &str, quoted: bool) -> Result<Option<String>> {
+    if quoted || !column.ends_with("_ip") || !value.contains('/') {
+        return Ok(None);
+    }
+    soc_schema::cidr::condition(&q(column), value)
+        .map(Some)
+        .map_err(PipeError)
 }
 
 fn base(search: &str, opts: &Options) -> Result<State> {
@@ -1017,7 +1056,58 @@ fn expr(st: &State, text: &str) -> Result<String> {
         }
         ControlFlow::<()>::Continue(())
     });
+    let mut bad = None;
+    let _ = visit_expressions_mut(&mut e, |x| {
+        if let Expr::Function(f) = x
+            && f.name.to_string().eq_ignore_ascii_case("cidrmatch")
+        {
+            match cidrmatch(f) {
+                Ok(c) => *x = c,
+                Err(e) => {
+                    bad = Some(e);
+                    return ControlFlow::Break(());
+                }
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    if let Some(e) = bad {
+        return Err(e);
+    }
     Ok(e.to_string())
+}
+
+/// `cidrmatch('10.0.0.0/8', field)` as the range match on the field.
+fn cidrmatch(f: &sqlparser::ast::Function) -> Result<Expr> {
+    use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments, Value};
+    let usage = "use cidrmatch('10.0.0.0/8', field)";
+    let FunctionArguments::List(list) = &f.args else {
+        return err(usage);
+    };
+    let args: Vec<&Expr> = list
+        .args
+        .iter()
+        .filter_map(|a| match a {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
+            _ => None,
+        })
+        .collect();
+    let [range, field] = args.as_slice() else {
+        return err(usage);
+    };
+    let range = match range {
+        Expr::Value(v) => match &v.value {
+            Value::SingleQuotedString(s) => s.clone(),
+            _ => return err(usage),
+        },
+        _ => return err(usage),
+    };
+    let sql = soc_schema::cidr::condition(&field.to_string(), &range).map_err(PipeError)?;
+    Parser::new(&GenericDialect {})
+        .try_with_sql(&sql)
+        .and_then(|mut p| p.parse_expr())
+        .map(|e| Expr::Nested(Box::new(e)))
+        .map_err(|e| PipeError(format!("cidrmatch: {e}")))
 }
 
 fn is_comparison(op: &sqlparser::ast::BinaryOperator) -> bool {
@@ -1552,5 +1642,128 @@ fn dedup(st: &mut State, rest: &str) -> Result<()> {
     let list = st.plain_list();
     let tail = format!(" WHERE \"_dedup\" <= {keep}{}", st.order_clause());
     st.wrap(&list, &tail);
+    Ok(())
+}
+
+/// `lookup <list> <column> [as <field>] [output <column> [as <name>], ...]`:
+/// for each row, the list's other columns (or the named ones) where the
+/// list's `column` equals the row's field, case-insensitively. A key that
+/// appears twice takes its first row; no match gives NULL.
+fn lookup(
+    st: &mut State,
+    rest: &str,
+    lists: &BTreeMap<String, Arc<soc_lists::List>>,
+) -> Result<()> {
+    let usage = "lookup needs <list> <column> [as <field>] [output <column> [as <name>], ...]";
+    let lower = rest.to_ascii_lowercase();
+    let (head, outputs) = match lower.find(" output ") {
+        Some(i) => (&rest[..i], Some(rest[i + 8..].trim())),
+        None => (rest, None),
+    };
+    let words: Vec<&str> = head.split_whitespace().collect();
+    let (name, column, field) = match words.as_slice() {
+        [n, c] => (*n, *c, *c),
+        [n, c, a, f] if a.eq_ignore_ascii_case("as") => (*n, *c, *f),
+        _ => return err(usage),
+    };
+    let Some(list) = lists.get(name) else {
+        let known: Vec<&str> = lists.keys().map(String::as_str).collect();
+        return err(format!(
+            "no list named `{name}`{}",
+            if known.is_empty() {
+                "; add lists in Settings, Lists".to_string()
+            } else {
+                format!("; lists: {}", known.join(", "))
+            }
+        ));
+    };
+    if list.rows.len() > MAX_LOOKUP_ROWS {
+        return err(format!(
+            "list `{name}` has {} rows; lookup takes at most {MAX_LOOKUP_ROWS}",
+            list.rows.len()
+        ));
+    }
+    let col_index = |c: &str| {
+        list.columns
+            .iter()
+            .position(|x| x.eq_ignore_ascii_case(c))
+            .ok_or_else(|| {
+                PipeError(format!(
+                    "list `{name}` has no column `{c}`; its columns: {}",
+                    list.columns.join(", ")
+                ))
+            })
+    };
+    let key = col_index(column)?;
+    let field = st.col(field)?.name.clone();
+    let mut outs: Vec<(usize, String)> = Vec::new();
+    match outputs {
+        Some(o) => {
+            for part in split_commas(o) {
+                let words: Vec<&str> = part.split_whitespace().collect();
+                let (c, n) = match words.as_slice() {
+                    [c] => (*c, *c),
+                    [c, a, n] if a.eq_ignore_ascii_case("as") => (*c, *n),
+                    _ => return err(usage),
+                };
+                valid_name(n)?;
+                outs.push((col_index(c)?, n.to_string()));
+            }
+        }
+        None => {
+            for (i, c) in list.columns.iter().enumerate() {
+                if i != key {
+                    outs.push((i, c.clone()));
+                }
+            }
+        }
+    }
+    if outs.is_empty() {
+        return err(format!(
+            "list `{name}` has only the column `{column}`; to keep rows in a list, \
+             use where with cidrmatch or IN, or a Sigma rule with expand"
+        ));
+    }
+    // First row per key wins.
+    let mut seen = std::collections::BTreeSet::new();
+    let rows: Vec<&Vec<String>> = list
+        .rows
+        .iter()
+        .filter(|r| !r[key].is_empty() && seen.insert(r[key].to_lowercase()))
+        .collect();
+    let subject = format!("lower(CAST({} AS VARCHAR))", q(&field));
+    let case = |i: usize| {
+        let whens: Vec<String> = rows
+            .iter()
+            .filter(|r| !r[i].is_empty())
+            .map(|r| format!("WHEN {} THEN {}", lit(&r[key].to_lowercase()), lit(&r[i])))
+            .collect();
+        if whens.is_empty() {
+            "CAST(NULL AS VARCHAR)".to_string()
+        } else {
+            format!("CASE {subject} {} END", whens.join(" "))
+        }
+    };
+    let mut list_sql = Vec::new();
+    for c in &st.cols {
+        match outs.iter().find(|(_, n)| resolve(n) == c.name) {
+            Some((i, n)) => list_sql.push(format!("{} AS {}", case(*i), q(&resolve(n)))),
+            None => list_sql.push(q(&c.name)),
+        }
+    }
+    for (i, n) in &outs {
+        let n = resolve(n);
+        if !st.has(&n) {
+            list_sql.push(format!("{} AS {}", case(*i), q(&n)));
+            st.cols.push(Col {
+                name: n.clone(),
+                kind: None,
+            });
+        } else if let Some(c) = st.cols.iter_mut().find(|c| c.name == n) {
+            c.kind = None;
+        }
+    }
+    let tail = st.order_clause();
+    st.wrap(&list_sql, &tail);
     Ok(())
 }

@@ -257,7 +257,10 @@ pub fn translate_correlation(
     for (i, (rule_ref, r)) in base.iter().enumerate() {
         let map = mappings.find(&r.rule.logsource)?;
         lag_secs = lag_secs.max(map.delay_secs()?);
-        let cx = Ctx { map };
+        let cx = Ctx {
+            map,
+            lists: &mappings.lists,
+        };
         let cond = &r.translated.condition;
         // A bit per base rule: one event can match several.
         when_rule.push(format!(

@@ -122,7 +122,7 @@ fn conditions() {
 #[test]
 fn unsupported_features_are_refused_clearly() {
     let cases = [
-        (format!("title: t\n{CT}detection:\n  sel: {{sourceIPAddress|cidr: 10.0.0.0/8}}\n  condition: sel\n"), "cidr"),
+        (format!("title: t\n{CT}detection:\n  sel: {{eventName|base64: A}}\n  condition: sel\n"), "base64"),
         (format!("title: t\n{CT}detection:\n  sel: {{eventName: A}}\n  condition: sel | count() > 5\n"), "aggregation"),
         (format!("title: t\n{CT}detection:\n  sel: {{eventName: A}}\n  condition: sel and missing\n"), "missing"),
         ("title: t\nlogsource: {product: windows}\ndetection:\n  sel: {EventID: 1}\n  condition: sel\n".into(), "no mapping"),
@@ -1228,6 +1228,271 @@ level: medium
             .await
             .unwrap();
         assert_expected_hits(&QueryEngine::new(store, QueryLimits::default())).await;
+        admin
+            .query(&format!("DROP DATABASE {db}"), 1)
+            .await
+            .unwrap();
+    }
+}
+
+fn with_lists(yaml: &str, lists: &[(&str, &[&str])]) -> std::result::Result<String, SigmaError> {
+    let m = Mappings::bundled().with_lists(
+        lists
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.iter().map(|s| s.to_string()).collect()))
+            .collect(),
+    );
+    translate(&rule(yaml), &m).map(|t| t.condition)
+}
+
+#[test]
+fn cidr_and_expand_translate() {
+    let c = sql(&format!(
+        "title: t\n{CT}detection:\n  sel: {{sourceIPAddress|cidr: [10.0.0.0/8, '2001:db8::/32']}}\n  condition: sel\n"
+    ));
+    assert!(c.contains("src_endpoint_ip LIKE '10.%'"), "{c}");
+    assert!(
+        c.contains("ipv6_in_range(src_endpoint_ip, '2001:db8::/32')"),
+        "{c}"
+    );
+
+    let y = format!(
+        "title: t\n{CT}detection:\n  sel: {{sourceIPAddress|expand|cidr: '%office%'}}\n  condition: not sel\n"
+    );
+    let c = with_lists(&y, &[("office", &["192.168.0.0/16", "203.0.113.7"])]).unwrap();
+    assert!(c.contains("src_endpoint_ip LIKE '192.168.%'"), "{c}");
+    assert!(c.contains("src_endpoint_ip = '203.0.113.7'"), "{c}");
+    // An empty list matches nothing.
+    assert!(
+        with_lists(&y, &[("office", &[])])
+            .unwrap()
+            .contains("FALSE")
+    );
+    // Placeholders inside a value, with wildcards from the list.
+    let y = format!(
+        "title: t\n{CT}detection:\n  sel: {{userIdentity.arn|expand: 'arn:aws:iam::%acct%:user/*'}}\n  condition: sel\n"
+    );
+    let c = with_lists(&y, &[("acct", &["111", "2*"])]).unwrap();
+    assert!(c.contains("LIKE 'arn:aws:iam::111:user/%'"), "{c}");
+    assert!(c.contains("LIKE 'arn:aws:iam::2%:user/%'"), "{c}");
+
+    for (y, lists, needle) in [
+        (
+            format!(
+                "title: t\n{CT}detection:\n  sel: {{sourceIPAddress|expand: '%nope%'}}\n  condition: sel\n"
+            ),
+            vec![],
+            "names no list",
+        ),
+        (
+            format!(
+                "title: t\n{CT}detection:\n  sel: {{sourceIPAddress|expand: plain}}\n  condition: sel\n"
+            ),
+            vec![],
+            "needs a %placeholder%",
+        ),
+        (
+            format!(
+                "title: t\n{CT}detection:\n  sel: {{sourceIPAddress|cidr: 10.0.0.0/40}}\n  condition: sel\n"
+            ),
+            vec![],
+            "at most 32",
+        ),
+        (
+            format!(
+                "title: t\n{CT}detection:\n  sel: {{sourceIPAddress|cidr|contains: 10.0.0.0/8}}\n  condition: sel\n"
+            ),
+            vec![],
+            "cannot be combined",
+        ),
+        (
+            format!(
+                "title: t\n{CT}detection:\n  sel: {{sourceIPAddress|expand: '%a%%a%'}}\n  condition: sel\n"
+            ),
+            vec![("a", (0..40).map(|i| i.to_string()).collect::<Vec<_>>())],
+            "more than 1000",
+        ),
+    ] {
+        let m = Mappings::bundled()
+            .with_lists(lists.into_iter().map(|(n, v)| (n.to_string(), v)).collect());
+        let e = translate(&rule(&y), &m).unwrap_err().to_string();
+        assert!(e.contains(needle), "{needle}: {e}");
+    }
+}
+
+/// `cidr` gives the same rows on the local store and GreptimeDB, and text
+/// that is not an address (empty, garbage, the other family) never fails
+/// the query.
+mod cidr_parity {
+    use super::*;
+    use soc_query::{QueryEngine, QueryLimits};
+    use soc_store::Store;
+    use soc_store::local::LocalStore;
+    use std::sync::Arc;
+
+    const IPS: &[&str] = &[
+        "10.1.2.3",
+        "10.255.0.1",
+        "11.0.0.1",
+        "192.168.5.9",
+        "192.168.8.1",
+        "172.16.0.4",
+        "203.0.113.7",
+        "203.0.113.8",
+        "2001:db8::1",
+        "2001:DB8:ffff::2",
+        "2001:db9::1",
+        "::ffff:10.1.2.3",
+        "",
+        "not an ip",
+        "010.1.2.3",
+        "10.1.2.3 ",
+        "fe80::1%eth0",
+    ];
+
+    fn events() -> Vec<soc_schema::Event> {
+        let now = chrono::Utc::now();
+        let mut out: Vec<soc_schema::Event> = IPS
+            .iter()
+            .enumerate()
+            .map(|(i, ip)| {
+                let mut e = soc_schema::Event::new(
+                    now - chrono::Duration::minutes(5) + chrono::Duration::seconds(i as i64),
+                    "cloudtrail",
+                    "aws:cloudtrail",
+                );
+                e.uid = format!("e{i:02}");
+                e.src_endpoint_ip = Some(ip.to_string());
+                e.raw_data = Some("{}".into());
+                e
+            })
+            .collect();
+        let mut none = soc_schema::Event::new(
+            now - chrono::Duration::minutes(6),
+            "cloudtrail",
+            "aws:cloudtrail",
+        );
+        none.uid = "none".into();
+        none.raw_data = Some("{}".into());
+        out.push(none);
+        out
+    }
+
+    async fn matching(engine: &QueryEngine, ranges: &str, negate: bool) -> Vec<String> {
+        let y = format!(
+            "title: t\n{CT}detection:\n  sel: {{sourceIPAddress|expand|cidr: '%nets%'}}\n  condition: {}sel\n",
+            if negate { "not " } else { "" }
+        );
+        let m = Mappings::bundled().with_lists(
+            [(
+                "nets".to_string(),
+                ranges.split(',').map(str::to_string).collect(),
+            )]
+            .into(),
+        );
+        let t = translate(&rule(&y), &m).unwrap();
+        let sql = format!(
+            "SELECT uid FROM events WHERE time > now() - INTERVAL '1 day' AND {} ORDER BY uid",
+            t.condition
+        );
+        let rows = engine
+            .run(&sql)
+            .await
+            .unwrap_or_else(|e| panic!("{e}\n{sql}"))
+            .result
+            .rows;
+        rows.into_iter()
+            .map(|r| r[0].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// What [`soc_schema::cidr::Cidr::contains`] says, as uids, less the
+    /// IPv6 forms with an embedded IPv4 address, which the SQL leaves out.
+    fn expected(ranges: &str) -> Vec<String> {
+        let nets: Vec<_> = ranges
+            .split(',')
+            .map(|r| soc_schema::cidr::Cidr::parse(r).unwrap())
+            .collect();
+        IPS.iter()
+            .enumerate()
+            .filter(|(_, ip)| {
+                nets.iter().any(|n| {
+                    n.contains(ip)
+                        && !(matches!(n, soc_schema::cidr::Cidr::V6(..)) && ip.contains('.'))
+                })
+            })
+            .map(|(i, _)| format!("e{i:02}"))
+            .collect()
+    }
+
+    async fn assert_parity(engine: &QueryEngine) {
+        for ranges in [
+            "10.0.0.0/8",
+            "10.0.0.0/9",
+            "192.168.4.0/22",
+            "203.0.113.6/31",
+            "203.0.113.7",
+            "0.0.0.0/0",
+            "2001:db8::/32",
+            "::/0",
+            "172.16.0.0/12,2001:db8::/32",
+        ] {
+            let want = expected(ranges);
+            assert_eq!(matching(engine, ranges, false).await, want, "{ranges}");
+            // NOT keeps every other event, the one without an address too
+            // (Sigma's `not` counts NULL as no match).
+            let mut all: Vec<String> = (0..IPS.len()).map(|i| format!("e{i:02}")).collect();
+            all.push("none".into());
+            all.retain(|u| !want.contains(u));
+            assert_eq!(matching(engine, ranges, true).await, all, "not {ranges}");
+        }
+        assert_eq!(expected("10.0.0.0/8"), ["e00", "e01"]);
+        assert_eq!(expected("2001:db8::/32"), ["e08", "e09"]);
+    }
+
+    #[tokio::test]
+    async fn local_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(LocalStore::new(dir.path().join("store")));
+        store.init().await.unwrap();
+        store
+            .write(soc_schema::to_record_batch(&events()).unwrap())
+            .await
+            .unwrap();
+        assert_parity(&QueryEngine::new(store, QueryLimits::default())).await;
+    }
+
+    #[tokio::test]
+    async fn greptime() {
+        use soc_store::greptime::{GreptimeConfig, GreptimeStore};
+        let Ok(url) = std::env::var("SOC_GREPTIME_URL") else {
+            eprintln!("SOC_GREPTIME_URL not set; skipping");
+            return;
+        };
+        let db = format!("soc_cidr_{}", std::process::id());
+        let admin = GreptimeStore::new(GreptimeConfig {
+            url: url.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        admin
+            .query(&format!("CREATE DATABASE IF NOT EXISTS {db}"), 1)
+            .await
+            .unwrap();
+        let store = Arc::new(
+            GreptimeStore::new(GreptimeConfig {
+                url,
+                database: db.clone(),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        store.init().await.unwrap();
+        store
+            .write(soc_schema::to_record_batch(&events()).unwrap())
+            .await
+            .unwrap();
+        assert_parity(&QueryEngine::new(store, QueryLimits::default())).await;
         admin
             .query(&format!("DROP DATABASE {db}"), 1)
             .await

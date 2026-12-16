@@ -94,7 +94,11 @@ fn excluded(e: &Exception, rule: &SigmaRule, mappings: &Mappings) -> Result<Stri
         return Err(SigmaError::Parse("an exception needs a reason".into()));
     }
     let map = mappings.find(&rule.logsource)?;
-    Ctx { map }.field_map(&e.when)
+    Ctx {
+        map,
+        lists: &mappings.lists,
+    }
+    .field_map(&e.when)
 }
 
 fn with_exclusions(t: &Translated, sql: &[String]) -> Translated {
