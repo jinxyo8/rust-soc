@@ -101,6 +101,51 @@ pub struct DetectOptions {
     /// What the inventory says about an alert's entity (ADR 0033), added
     /// to the alert as it fires. `None`: no inventory.
     pub context: Option<EntityLookup>,
+    /// Fills placeholders that depend on data outside the rule, such as
+    /// threat-intel matches (ADR 0034), before each run.
+    pub expander: Option<Expander>,
+}
+
+/// Fills placeholders in a rule's SQL that only a run can fill, such as
+/// the threat-intel indicators seen in the run's window (ADR 0034).
+#[async_trait::async_trait]
+pub trait SqlExpander: Send + Sync {
+    /// Whether `sql` has placeholders this expander fills.
+    fn handles(&self, sql: &str) -> bool;
+    /// `sql` with its placeholders replaced by constants that match
+    /// nothing, for checking a rule when it is saved.
+    fn placeholders(&self, sql: &str) -> String;
+    /// Fills the placeholders for one run whose window is `from` to `to`
+    /// (`$window_start` and `$window_end` are already filled). An error
+    /// fails the run, which keeps its window and tries again.
+    async fn expand(
+        &self,
+        engine: &QueryEngine,
+        rule_id: &str,
+        sql: &str,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> std::result::Result<Expanded, String>;
+    /// The run that used `token` saved its alerts and state.
+    fn committed(&self, _token: u64) {}
+}
+
+/// A rule's SQL with its placeholders filled.
+#[derive(Debug, Clone)]
+pub struct Expanded {
+    pub sql: String,
+    /// Passed back to [`SqlExpander::committed`] once the run is saved.
+    pub token: Option<u64>,
+}
+
+/// A shared [`SqlExpander`].
+#[derive(Clone)]
+pub struct Expander(pub Arc<dyn SqlExpander>);
+
+impl std::fmt::Debug for Expander {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Expander")
+    }
 }
 
 /// Looks an entity (`host:web01`) up in the asset and identity inventory.
@@ -142,6 +187,7 @@ impl Default for DetectOptions {
             max_entity_alerts: MAX_ENTITY_ALERTS,
             digest: true,
             context: None,
+            expander: None,
         }
     }
 }
@@ -343,11 +389,11 @@ impl AlertService {
         }
         // Check with a sample window so placeholders do not trip the parser.
         let now = Utc::now();
-        let sample = fill_window(
+        let sample = self.placeholders(fill_window(
             &i.sql,
             now - chrono::Duration::seconds(i.interval_secs as i64),
             now,
-        );
+        ));
         self.engine.check(&sample).await?;
         Ok(i.sql.trim().trim_end_matches(';').trim().to_string())
     }
@@ -465,11 +511,11 @@ impl AlertService {
         }
         let now = self.engine.now();
         let interval = m.interval_secs.clamp(MIN_INTERVAL_SECS, MAX_INTERVAL_SECS);
-        let sample = fill_window(
+        let sample = self.placeholders(fill_window(
             &m.sql,
             now - chrono::Duration::seconds(interval as i64),
             now,
-        );
+        ));
         self.engine
             .check(&sample)
             .await
@@ -650,7 +696,13 @@ impl AlertService {
                 end,
             )
         });
-        let sql = fill_window(&v.rule.sql, from, to);
+        let sql = match self
+            .expand(&v.rule, fill_window(&v.rule.sql, from, to), from, to)
+            .await
+        {
+            Ok((sql, _)) => sql,
+            Err(e) => return Err(DetectError::Incomplete(e)),
+        };
         let out = match &v.rule.correlation {
             // A test shows a cut input (truncated) instead of failing.
             Some(_) => {
@@ -706,11 +758,49 @@ impl AlertService {
         out
     }
 
-    async fn evaluate(
+    /// `sql` with any placeholders of the expander filled by constants.
+    fn placeholders(&self, sql: String) -> String {
+        match &self.opts.expander {
+            Some(x) if x.0.handles(&sql) => x.0.placeholders(&sql),
+            _ => sql,
+        }
+    }
+
+    /// `sql` with any placeholders of the expander filled for this run.
+    async fn expand(
+        &self,
+        rule: &AlertRule,
+        sql: String,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> std::result::Result<(String, Option<u64>), String> {
+        match &self.opts.expander {
+            Some(x) if x.0.handles(&sql) => {
+                x.0.expand(&self.engine, &rule.id, &sql, from, to)
+                    .await
+                    .map(|e| (e.sql, e.token))
+            }
+            _ => Ok((sql, None)),
+        }
+    }
+
+    async fn evaluate(&self, rule: &AlertRule, state: RuleState, now: DateTime<Utc>) -> Outcome {
+        let mut token = None;
+        let outcome = self.evaluate_run(rule, state, now, &mut token).await;
+        if let (Some(x), Some(t)) = (&self.opts.expander, token)
+            && !matches!(outcome, Outcome::Error(_) | Outcome::Waiting)
+        {
+            x.0.committed(t);
+        }
+        outcome
+    }
+
+    async fn evaluate_run(
         &self,
         rule: &AlertRule,
         mut state: RuleState,
         now: DateTime<Utc>,
+        token: &mut Option<u64>,
     ) -> Outcome {
         let uses_window = rule.sql.contains(WINDOW_START);
         let (from, to) = match self.window(rule, &state, now) {
@@ -727,7 +817,14 @@ impl AlertService {
         state.last_run = Some(now);
         state.runs += 1;
 
-        let output = match self.query(rule, &sql).await {
+        let output = match self.expand(rule, sql, from, to).await {
+            Ok((sql, t)) => {
+                *token = t;
+                self.query(rule, &sql).await
+            }
+            Err(e) => Err(DetectError::Incomplete(e)),
+        };
+        let output = match output {
             Ok(o) => o,
             Err(e) => {
                 // The window does not move, so the next run retries these events.

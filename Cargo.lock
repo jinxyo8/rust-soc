@@ -4467,6 +4467,7 @@ dependencies = [
  "soc-cases",
  "soc-detect",
  "soc-ingest",
+ "soc-intel",
  "soc-investigate",
  "soc-lists",
  "soc-notify",
@@ -4596,6 +4597,23 @@ dependencies = [
  "url",
  "uuid",
  "vrl",
+]
+
+[[package]]
+name = "soc-intel"
+version = "0.6.0"
+dependencies = [
+ "chrono",
+ "csv",
+ "regex",
+ "serde",
+ "serde_json",
+ "soc-notify",
+ "soc-schema",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -4812,6 +4830,7 @@ dependencies = [
  "soc-detect",
  "soc-harness",
  "soc-ingest",
+ "soc-intel",
  "soc-investigate",
  "soc-lists",
  "soc-mcp",

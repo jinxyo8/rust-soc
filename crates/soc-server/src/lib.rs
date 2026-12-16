@@ -8,6 +8,7 @@ pub mod decoys;
 pub mod detections;
 pub mod exposure;
 pub mod harness;
+pub mod intel;
 pub mod silent;
 pub mod volume;
 
@@ -444,6 +445,11 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
     let lists =
         soc_lists::ListStore::open(Some(&cfg.data_dir.join("lists.json")), cfg.lists.clone())
             .context("opening lists")?;
+    cfg.intel
+        .check()
+        .map_err(|e| anyhow::anyhow!("checking [intel]: {e}"))?;
+    let intel_store = soc_intel::IntelStore::open(Some(cfg.data_dir.join("intel")), &cfg.intel)
+        .context("opening threat-intel feeds")?;
     let alerts = soc_detect::AlertService::open(
         engine.clone(),
         channels,
@@ -460,6 +466,12 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
                 let lists = lists.clone();
                 soc_detect::EntityLookup::new(move |e| lists.inventory().context(e))
             }),
+            // Threat-intel rules get each run's matches filled in.
+            expander: Some(soc_detect::Expander(Arc::new(intel::IntelExpander::new(
+                intel_store.clone(),
+                &cfg.intel,
+                cfg.query.max_range_days,
+            )))),
             // Windows stop at what the pipeline has stored, so a slow store
             // delays detections instead of skipping events.
             stored_through: Some({
@@ -571,6 +583,15 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         });
     }
     let decoys = sync_decoys(&cfg, &alerts).await?;
+    intel::sync(&cfg, &alerts).await?;
+    if cfg.intel.enabled_feeds().next().is_some() {
+        let secrets = secrets.clone();
+        tasks.spawn(intel::refresh_task(
+            intel_store.clone(),
+            move |name| soc_secrets::Secrets::get(secrets.as_ref(), name),
+            shutdown.clone(),
+        ));
+    }
     if cfg.alerts.enabled {
         tasks.spawn(alerts.clone().run(shutdown.clone()));
     } else {
@@ -606,6 +627,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         let pm = pipeline_metrics.clone();
         let dl = dead_letter.clone();
         let lists = lists.clone();
+        let intel_store = intel_store.clone();
         Arc::new(move || {
             let w = wal.stats();
             let sources: serde_json::Map<String, serde_json::Value> = source_metrics
@@ -664,6 +686,8 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
                 Ok(quiet) => problems.extend(quiet.iter().map(|s| s.problem())),
                 Err(e) => problems.push(format!("could not check for silent assets: {e}")),
             }
+            let intel_now = intel_store.status(chrono::Utc::now());
+            problems.extend(intel_now.problems.iter().cloned());
             let list_problems = lists.problems();
             for (name, why) in &list_problems {
                 problems.push(format!("list {name} could not be read: {why}"));
@@ -699,6 +723,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
                 "alerts": alerts_health,
                 "detections": detections_now,
                 "decoys": decoys,
+                "intel": intel_now,
                 "silent_assets": match &silent_now {
                     Ok(quiet) => json!(quiet),
                     Err(e) => json!({ "error": e }),
@@ -848,6 +873,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         auth,
         cookie_secure: cfg.auth.cookie_secure,
         secrets: secrets.as_ref().clone(),
+        intel: intel_store,
         lists,
         lists_in_use: {
             let dcfg = cfg.detections.clone();

@@ -23,6 +23,8 @@ soc-harness.workspace = true
 soc-notify.workspace = true
 soc-sigma.workspace = true
 soc-lists.workspace = true
+soc-intel.workspace = true
+reqwest.workspace = true
 soc-ingest.workspace = true
 soc-pipeline.workspace = true
 soc-query.workspace = true
@@ -45,6 +47,5 @@ uuid.workspace = true
 # The forwarder, for the lost-acknowledgement test.
 soc-agent.workspace = true
 regex.workspace = true
-reqwest.workspace = true
 tempfile.workspace = true
 soc-schema.workspace = true
