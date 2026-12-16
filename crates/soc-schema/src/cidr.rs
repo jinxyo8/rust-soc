@@ -72,7 +72,11 @@ impl Cidr {
                 if len > 128 {
                     return Err(format!("{text:?}: an IPv6 prefix is at most 128"));
                 }
-                let mask = if len == 0 { 0 } else { u128::MAX << (128 - len) };
+                let mask = if len == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - len)
+                };
                 Ok(Cidr::V6(Ipv6Addr::from(u128::from(a) & mask), len))
             }
         }
@@ -87,7 +91,11 @@ impl Cidr {
                 u32::from(a) & mask == u32::from(*net)
             }
             (Cidr::V6(net, len), Ok(IpAddr::V6(a))) => {
-                let mask = if *len == 0 { 0 } else { u128::MAX << (128 - len) };
+                let mask = if *len == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - len)
+                };
                 u128::from(a) & mask == u128::from(*net)
             }
             _ => false,
@@ -134,7 +142,10 @@ pub fn condition(field: &str, range: &str) -> Result<String, String> {
             } else if len == 32 {
                 vec![format!("{field} = {}", lit(&net.to_string()))]
             } else if rest == 0 {
-                vec![format!("{field} LIKE {}", lit(&format!("{}.%", fixed.join("."))))]
+                vec![format!(
+                    "{field} LIKE {}",
+                    lit(&format!("{}.%", fixed.join(".")))
+                )]
             } else {
                 let first = o[whole] as u16;
                 let count = 1u16 << (8 - rest);
@@ -171,12 +182,23 @@ mod tests {
     #[test]
     fn ranges_parse_and_clear_host_bits() {
         assert_eq!(Cidr::parse("10.1.2.3/8").unwrap().to_string(), "10.0.0.0/8");
-        assert_eq!(Cidr::parse("192.168.1.7").unwrap().to_string(), "192.168.1.7/32");
+        assert_eq!(
+            Cidr::parse("192.168.1.7").unwrap().to_string(),
+            "192.168.1.7/32"
+        );
         assert_eq!(
             Cidr::parse("2001:db8:1::5/32").unwrap().to_string(),
             "2001:db8::/32"
         );
-        for bad in ["10.0.0.0/33", "10.0.0/8", "x", "", "::/129", "10.0.0.0/-1", "010.0.0.0/8"] {
+        for bad in [
+            "10.0.0.0/33",
+            "10.0.0/8",
+            "x",
+            "",
+            "::/129",
+            "10.0.0.0/-1",
+            "010.0.0.0/8",
+        ] {
             assert!(Cidr::parse(bad).is_err(), "{bad}");
         }
     }
@@ -189,7 +211,11 @@ mod tests {
         assert!(!c.contains("2001:db8::1"));
         assert!(!c.contains(""));
         assert!(Cidr::parse("0.0.0.0/0").unwrap().contains("1.2.3.4"));
-        assert!(Cidr::parse("2001:db8::/32").unwrap().contains("2001:DB8::1"));
+        assert!(
+            Cidr::parse("2001:db8::/32")
+                .unwrap()
+                .contains("2001:DB8::1")
+        );
     }
 
     #[test]
@@ -205,7 +231,11 @@ mod tests {
         for v in 8..12 {
             assert!(c.contains(&format!("ip = '10.0.0.{v}'")), "{c}");
         }
-        assert!(condition("ip", "1.2.3.4").unwrap().contains("ip = '1.2.3.4'"));
+        assert!(
+            condition("ip", "1.2.3.4")
+                .unwrap()
+                .contains("ip = '1.2.3.4'")
+        );
         assert!(!condition("ip", "0.0.0.0/0").unwrap().contains("LIKE"));
         assert!(condition("ip", "10.0.0.0/33").is_err());
     }
@@ -224,11 +254,35 @@ mod tests {
         let v4 = regex::Regex::new(IPV4_REGEX).unwrap();
         let v6 = regex::Regex::new(IPV6_REGEX).unwrap();
         let samples = [
-            "1.2.3.4", "255.255.255.255", "0.0.0.0", "01.2.3.4", "1.2.3", "1.2.3.4.5", "256.1.1.1",
-            " 1.2.3.4", "1.2.3.4 ", "::", "::1", "1::", "1:2:3:4:5:6:7:8", "1:2:3:4:5:6:7::",
-            "::2:3:4:5:6:7:8", "1::8", "fe80::1%eth0", "::ffff:1.2.3.4", "1:2:3:4:5:6:7:8:9",
-            "1::2::3", "12345::1", "2001:DB8::1", "abcd:ef01:2345:6789:abcd:ef01:2345:6789",
-            ":1", "1:", ":::", "g::1", "", "localhost",
+            "1.2.3.4",
+            "255.255.255.255",
+            "0.0.0.0",
+            "01.2.3.4",
+            "1.2.3",
+            "1.2.3.4.5",
+            "256.1.1.1",
+            " 1.2.3.4",
+            "1.2.3.4 ",
+            "::",
+            "::1",
+            "1::",
+            "1:2:3:4:5:6:7:8",
+            "1:2:3:4:5:6:7::",
+            "::2:3:4:5:6:7:8",
+            "1::8",
+            "fe80::1%eth0",
+            "::ffff:1.2.3.4",
+            "1:2:3:4:5:6:7:8:9",
+            "1::2::3",
+            "12345::1",
+            "2001:DB8::1",
+            "abcd:ef01:2345:6789:abcd:ef01:2345:6789",
+            ":1",
+            "1:",
+            ":::",
+            "g::1",
+            "",
+            "localhost",
         ];
         for s in samples {
             if v4.is_match(s) {
@@ -240,7 +294,15 @@ mod tests {
                 assert!(s.parse::<Ipv6Addr>().is_ok(), "v6 regex took {s:?}");
             }
         }
-        for s in ["::", "::1", "1::", "1::8", "2001:DB8::1", "1:2:3:4:5:6:7:8", "fe80::a:b"] {
+        for s in [
+            "::",
+            "::1",
+            "1::",
+            "1::8",
+            "2001:DB8::1",
+            "1:2:3:4:5:6:7:8",
+            "fe80::a:b",
+        ] {
             assert!(v6.is_match(s), "v6 regex missed {s:?}");
         }
         // Exhaustive over short forms: every accepted text parses.

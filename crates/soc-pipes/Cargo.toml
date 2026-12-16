@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 soc-query.workspace = true
 soc-schema.workspace = true
+soc-lists.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 sqlparser = { workspace = true, features = ["visitor"] }

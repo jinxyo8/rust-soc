@@ -461,7 +461,51 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         },
     )
     .context("opening alert rules")?;
-    let detections = Arc::new(std::sync::Mutex::new(sync_detections(&cfg, &alerts).await));
+    let lists =
+        soc_lists::ListStore::open(Some(&cfg.data_dir.join("lists.json")), cfg.lists.clone())
+            .context("opening lists")?;
+    let detections = Arc::new(std::sync::Mutex::new(
+        sync_detections(&cfg, &alerts, &lists).await,
+    ));
+    // A changed list (Settings, the API, or a config file read again)
+    // changes the rules that expand it: translate them again.
+    {
+        let cfg = cfg.clone();
+        let alerts = alerts.clone();
+        let status = detections.clone();
+        let stop = shutdown.clone();
+        let lists = lists.clone();
+        let mut changed = lists.subscribe();
+        changed.borrow_and_update();
+        tasks.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop.cancelled() => return,
+                    r = changed.changed() => {
+                        if r.is_err() {
+                            return;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(60)) => {
+                        // A changed file bumps the version: the next turn syncs.
+                        lists.refresh_files();
+                        continue;
+                    }
+                }
+                // Let a burst of changes settle into one sync.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                changed.borrow_and_update();
+                if !cfg.detections.enabled {
+                    continue;
+                }
+                tracing::info!("lists changed; loading Sigma detections again");
+                let s = sync_detections(&cfg, &alerts, &lists).await;
+                if let Ok(mut st) = status.lock() {
+                    *st = s;
+                }
+            }
+        });
+    }
     // Exceptions expire by date, so a server that runs for weeks checks
     // once an hour whether today's set differs from the one it loaded with,
     // and loads the rules again when it does.
@@ -470,6 +514,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         let alerts = alerts.clone();
         let status = detections.clone();
         let stop = shutdown.clone();
+        let lists = lists.clone();
         tasks.spawn(async move {
             let policy = detections::exception_policy(&cfg.detections);
             let live = |day| soc_sigma::exceptions::live(&cfg.detections.exceptions, day, &policy);
@@ -484,7 +529,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
                     tracing::info!(
                         "rule exceptions changed with the date; loading Sigma detections again"
                     );
-                    let s = sync_detections(&cfg, &alerts).await;
+                    let s = sync_detections(&cfg, &alerts, &lists).await;
                     if let Ok(mut st) = status.lock() {
                         *st = s;
                     }
@@ -528,6 +573,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         let store_name = store.name();
         let pm = pipeline_metrics.clone();
         let dl = dead_letter.clone();
+        let lists = lists.clone();
         Arc::new(move || {
             let w = wal.stats();
             let sources: serde_json::Map<String, serde_json::Value> = source_metrics
@@ -578,6 +624,10 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
                     "{skipped} Sigma rule(s) could not be loaded and do not run (see detections.failed)"
                 ));
             }
+            let list_problems = lists.problems();
+            for (name, why) in &list_problems {
+                problems.push(format!("list {name} could not be read: {why}"));
+            }
             let backlog_now = w.next_seq.saturating_sub(w.committed + 1);
             if backlog_now > backlog_limit {
                 problems.push(format!(
@@ -609,6 +659,13 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
                 "alerts": alerts_health,
                 "detections": detections_now,
                 "decoys": decoys,
+                "lists": {
+                    "count": lists.summaries().len(),
+                    "problems": list_problems
+                        .iter()
+                        .map(|(n, e)| json!({ "list": n, "error": e }))
+                        .collect::<Vec<_>>(),
+                },
             })
         })
     };
@@ -747,6 +804,17 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         auth,
         cookie_secure: cfg.auth.cookie_secure,
         secrets: secrets.as_ref().clone(),
+        lists,
+        lists_in_use: {
+            let dcfg = cfg.detections.clone();
+            Arc::new(move || {
+                if dcfg.enabled {
+                    detections::lists_in_use(&dcfg)
+                } else {
+                    Default::default()
+                }
+            })
+        },
     };
     let listener = tokio::net::TcpListener::bind(&cfg.api.listen)
         .await
@@ -823,7 +891,11 @@ async fn sync_decoys(
 
 /// Brings the Sigma detections in step with the rule files. Problems are
 /// logged and reported on the health page; they never stop the server.
-async fn sync_detections(cfg: &Config, alerts: &soc_detect::AlertService) -> serde_json::Value {
+async fn sync_detections(
+    cfg: &Config,
+    alerts: &soc_detect::AlertService,
+    lists: &soc_lists::ListStore,
+) -> serde_json::Value {
     if !cfg.detections.enabled {
         // Turned off: remove the rules earlier starts added.
         match alerts
@@ -838,7 +910,7 @@ async fn sync_detections(cfg: &Config, alerts: &soc_detect::AlertService) -> ser
         }
         return json!({ "enabled": false });
     }
-    let (rules, mut failed) = match detections::load(&cfg.detections) {
+    let (rules, mut failed) = match detections::load_with(&cfg.detections, &lists.values()) {
         Ok(r) => r,
         Err(e) => {
             tracing::error!(error = %format!("{e:#}"), "loading Sigma detections");

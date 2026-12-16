@@ -204,6 +204,24 @@ enable_new = true        # new rules start enabled / 新规则默认启用
 # expires = "2027-03-31"
 # when = { User = "jenkins", ComputerName = ["ci-01", "ci-02"] }
 
+# Lists and lookup tables (ADR 0032). The first column is the list's values:
+# Sigma rules use them with expand (`src_ip|expand|cidr: '%office_nets%'`),
+# searches add the other columns with `| lookup sites ip as src`. A file is
+# CSV with a header row (.csv), a JSON array (.json), or one value per line;
+# it is read again within a minute of a change, and the rules using it are
+# translated again. Lists made in Settings live in the data folder.
+# 清單與查找表（ADR 0032）。第一欄是清單的值：Sigma 規則以 expand 使用
+# （`src_ip|expand|cidr: '%office_nets%'`），搜尋以 `| lookup sites ip as src`
+# 加上其他欄位。檔案可為含標題列的 CSV（.csv）、JSON 陣列（.json）或每行一個值；
+# 檔案變更後一分鐘內重新讀取，並重新翻譯使用它的規則。在設定頁建立的清單存於資料目錄。
+# [[lists]]
+# name = "office_nets"
+# description = "Office and VPN egress ranges"
+# values = ["203.0.113.0/24", "198.51.100.16/28"]
+# [[lists]]
+# name = "sites"
+# file = "/etc/rust-soc/lists/sites.csv"   # ip,site,owner
+
 # Decoys (honeytokens): any event naming one alerts at once, from any source.
 # 誘餌：任何提及誘餌的事件都會立即告警，不論來源。
 # [decoys]

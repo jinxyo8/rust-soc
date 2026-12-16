@@ -62,6 +62,11 @@ pub struct Config {
     /// External programs playbook `run` steps may start (`[[actions]]`).
     #[serde(default)]
     pub actions: Vec<soc_respond::ExternalAction>,
+    /// Named lists and lookup tables (`[[lists]]`) from files or inline
+    /// values; read-only on the web. Lists made in Settings live in the
+    /// data folder.
+    #[serde(default)]
+    pub lists: Vec<soc_lists::ListConfig>,
 }
 
 /// A parser, registered under `name`. Give exactly one of:

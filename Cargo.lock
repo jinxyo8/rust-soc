@@ -4468,6 +4468,7 @@ dependencies = [
  "soc-detect",
  "soc-ingest",
  "soc-investigate",
+ "soc-lists",
  "soc-notify",
  "soc-pipes",
  "soc-query",
@@ -4620,6 +4621,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "soc-lists"
+version = "0.6.0"
+dependencies = [
+ "chrono",
+ "csv",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "soc-mcp"
 version = "0.6.0"
 dependencies = [
@@ -4684,6 +4699,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "soc-lists",
  "soc-query",
  "soc-schema",
  "soc-store",
@@ -4795,6 +4811,7 @@ dependencies = [
  "soc-harness",
  "soc-ingest",
  "soc-investigate",
+ "soc-lists",
  "soc-mcp",
  "soc-notify",
  "soc-pipeline",

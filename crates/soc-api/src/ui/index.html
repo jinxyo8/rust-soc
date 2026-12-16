@@ -439,6 +439,23 @@ LIMIT 100</textarea>
       <div class="row"><button>Save secret / 儲存金鑰</button></div>
     </form>
     <div id="secretmsg" role="status"></div>
+
+    <hr style="border:none; border-top:1px solid var(--line); margin:18px 0">
+    <h3>Lists / 清單</h3>
+    <div class="muted">Named lists and lookup tables. The first column is the list's values: Sigma rules use them with expand (src_ip|expand|cidr: '%office_nets%'), and searches add the other columns with | lookup office_nets ip as src. Saving reloads the rules that use the list. Lists from [[lists]] in the config are read-only here. / 具名清單與查找表。第一欄是清單的值：Sigma 規則以 expand 使用（src_ip|expand|cidr: '%office_nets%'），搜尋以 | lookup office_nets ip as src 加上其他欄位。儲存後會重新載入使用該清單的規則。設定檔 [[lists]] 中的清單在此唯讀。</div>
+    <ul id="listlist" class="slist" style="margin-top:8px"></ul>
+    <form id="listform" autocomplete="off">
+      <label class="f">Name / 名稱<input id="listname" placeholder="office_nets" pattern="[a-z][a-z0-9_]*" maxlength="64" required></label>
+      <label class="f">Description / 說明<input id="listdesc" maxlength="500"></label>
+      <label class="f">Format / 格式<select id="listformat">
+        <option value="lines">One value per line / 每行一個值</option>
+        <option value="csv">CSV with a header row / 含標題列的 CSV</option>
+        <option value="json">JSON array / JSON 陣列</option>
+      </select></label>
+      <label class="f">Contents / 內容<textarea id="listtext" rows="6" class="mono" placeholder="10.0.0.0/8&#10;192.168.0.0/16" required></textarea></label>
+      <div class="row"><button>Save list / 儲存清單</button></div>
+    </form>
+    <div id="listmsg" role="status"></div>
   </aside>
 </main>
 

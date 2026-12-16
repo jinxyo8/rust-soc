@@ -1251,7 +1251,10 @@ fn cidr_and_expand_translate() {
         "title: t\n{CT}detection:\n  sel: {{sourceIPAddress|cidr: [10.0.0.0/8, '2001:db8::/32']}}\n  condition: sel\n"
     ));
     assert!(c.contains("src_endpoint_ip LIKE '10.%'"), "{c}");
-    assert!(c.contains("ipv6_in_range(src_endpoint_ip, '2001:db8::/32')"), "{c}");
+    assert!(
+        c.contains("ipv6_in_range(src_endpoint_ip, '2001:db8::/32')"),
+        "{c}"
+    );
 
     let y = format!(
         "title: t\n{CT}detection:\n  sel: {{sourceIPAddress|expand|cidr: '%office%'}}\n  condition: not sel\n"
@@ -1260,7 +1263,11 @@ fn cidr_and_expand_translate() {
     assert!(c.contains("src_endpoint_ip LIKE '192.168.%'"), "{c}");
     assert!(c.contains("src_endpoint_ip = '203.0.113.7'"), "{c}");
     // An empty list matches nothing.
-    assert!(with_lists(&y, &[("office", &[])]).unwrap().contains("FALSE"));
+    assert!(
+        with_lists(&y, &[("office", &[])])
+            .unwrap()
+            .contains("FALSE")
+    );
     // Placeholders inside a value, with wildcards from the list.
     let y = format!(
         "title: t\n{CT}detection:\n  sel: {{userIdentity.arn|expand: 'arn:aws:iam::%acct%:user/*'}}\n  condition: sel\n"
@@ -1271,32 +1278,43 @@ fn cidr_and_expand_translate() {
 
     for (y, lists, needle) in [
         (
-            format!("title: t\n{CT}detection:\n  sel: {{sourceIPAddress|expand: '%nope%'}}\n  condition: sel\n"),
+            format!(
+                "title: t\n{CT}detection:\n  sel: {{sourceIPAddress|expand: '%nope%'}}\n  condition: sel\n"
+            ),
             vec![],
             "names no list",
         ),
         (
-            format!("title: t\n{CT}detection:\n  sel: {{sourceIPAddress|expand: plain}}\n  condition: sel\n"),
+            format!(
+                "title: t\n{CT}detection:\n  sel: {{sourceIPAddress|expand: plain}}\n  condition: sel\n"
+            ),
             vec![],
             "needs a %placeholder%",
         ),
         (
-            format!("title: t\n{CT}detection:\n  sel: {{sourceIPAddress|cidr: 10.0.0.0/40}}\n  condition: sel\n"),
+            format!(
+                "title: t\n{CT}detection:\n  sel: {{sourceIPAddress|cidr: 10.0.0.0/40}}\n  condition: sel\n"
+            ),
             vec![],
             "at most 32",
         ),
         (
-            format!("title: t\n{CT}detection:\n  sel: {{sourceIPAddress|cidr|contains: 10.0.0.0/8}}\n  condition: sel\n"),
+            format!(
+                "title: t\n{CT}detection:\n  sel: {{sourceIPAddress|cidr|contains: 10.0.0.0/8}}\n  condition: sel\n"
+            ),
             vec![],
             "cannot be combined",
         ),
         (
-            format!("title: t\n{CT}detection:\n  sel: {{sourceIPAddress|expand: '%a%%a%'}}\n  condition: sel\n"),
+            format!(
+                "title: t\n{CT}detection:\n  sel: {{sourceIPAddress|expand: '%a%%a%'}}\n  condition: sel\n"
+            ),
             vec![("a", (0..40).map(|i| i.to_string()).collect::<Vec<_>>())],
             "more than 1000",
         ),
     ] {
-        let m = Mappings::bundled().with_lists(lists.into_iter().map(|(n, v)| (n.to_string(), v)).collect());
+        let m = Mappings::bundled()
+            .with_lists(lists.into_iter().map(|(n, v)| (n.to_string(), v)).collect());
         let e = translate(&rule(&y), &m).unwrap_err().to_string();
         assert!(e.contains(needle), "{needle}: {e}");
     }
@@ -1349,7 +1367,11 @@ mod cidr_parity {
                 e
             })
             .collect();
-        let mut none = soc_schema::Event::new(now - chrono::Duration::minutes(6), "cloudtrail", "aws:cloudtrail");
+        let mut none = soc_schema::Event::new(
+            now - chrono::Duration::minutes(6),
+            "cloudtrail",
+            "aws:cloudtrail",
+        );
         none.uid = "none".into();
         none.raw_data = Some("{}".into());
         out.push(none);
@@ -1362,7 +1384,11 @@ mod cidr_parity {
             if negate { "not " } else { "" }
         );
         let m = Mappings::bundled().with_lists(
-            [("nets".to_string(), ranges.split(',').map(str::to_string).collect())].into(),
+            [(
+                "nets".to_string(),
+                ranges.split(',').map(str::to_string).collect(),
+            )]
+            .into(),
         );
         let t = translate(&rule(&y), &m).unwrap();
         let sql = format!(
@@ -1391,7 +1417,8 @@ mod cidr_parity {
             .enumerate()
             .filter(|(_, ip)| {
                 nets.iter().any(|n| {
-                    n.contains(ip) && !(matches!(n, soc_schema::cidr::Cidr::V6(..)) && ip.contains('.'))
+                    n.contains(ip)
+                        && !(matches!(n, soc_schema::cidr::Cidr::V6(..)) && ip.contains('.'))
                 })
             })
             .map(|(i, _)| format!("e{i:02}"))

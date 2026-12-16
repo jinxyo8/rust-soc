@@ -486,7 +486,10 @@ impl ScalarUDFImpl for InRangeUdf {
             return exec_err!("{} takes two arguments", self.name());
         };
         let n = args.number_rows;
-        let (ip, range) = (utf8_array(&ip.to_array(n)?)?, utf8_array(&range.to_array(n)?)?);
+        let (ip, range) = (
+            utf8_array(&ip.to_array(n)?)?,
+            utf8_array(&range.to_array(n)?)?,
+        );
         let v6 = self.v6;
         let out: BooleanArray = ip
             .iter()

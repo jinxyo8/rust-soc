@@ -39,6 +39,7 @@ pub mod cases;
 pub mod dashboards;
 pub mod discover;
 pub mod hunting;
+pub mod lists;
 pub mod responses;
 pub mod saved;
 pub mod secrets;
@@ -94,7 +95,18 @@ pub struct AppState {
     pub secrets: soc_secrets::SecretStore,
     /// AI threat hunts and their last runs.
     pub hunter: hunting::Hunter,
+    /// Named lists and lookup tables.
+    pub lists: soc_lists::ListStore,
+    /// The rules (and exceptions) naming each list in a `%placeholder%`.
+    pub lists_in_use: ListsInUseFn,
 }
+
+/// Which rules use each list, by list name.
+pub type ListsInUseFn = Arc<
+    dyn Fn() -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>>
+        + Send
+        + Sync,
+>;
 
 /// API errors as `{ "error": "..." }` with a fitting status.
 pub struct ApiError(StatusCode, String);
@@ -137,6 +149,7 @@ pub fn router(state: AppState) -> Router {
         .merge(dashboards::read_routes())
         .merge(discover::routes())
         .merge(hunting::read_routes())
+        .merge(lists::read_routes())
         .merge(responses::read_routes())
         .route_layer(role(Role::Viewer));
     let analyst = Router::new()
@@ -152,6 +165,7 @@ pub fn router(state: AppState) -> Router {
     let admin = auth::admin_routes()
         .merge(secrets::routes())
         .merge(settings::routes())
+        .merge(lists::write_routes())
         .route_layer(role(Role::Admin));
     // Role layers run inside authentication, which sets the principal.
     let protected = auth::self_routes()
@@ -327,9 +341,12 @@ struct PipeBody {
     pipe: String,
 }
 
-fn pipe_frontend() -> soc_pipes::PipeFrontend {
+fn pipe_frontend(s: &AppState) -> soc_pipes::PipeFrontend {
     soc_pipes::PipeFrontend {
-        options: Default::default(),
+        options: soc_pipes::Options {
+            lists: Arc::new(s.lists.snapshot()),
+            ..Default::default()
+        },
     }
 }
 
@@ -340,7 +357,7 @@ async fn run_pipe(
     Extension(p): Extension<Principal>,
     Json(b): Json<PipeBody>,
 ) -> ApiResult<Value> {
-    let out = s.engine.run_frontend(&pipe_frontend(), &b.pipe).await;
+    let out = s.engine.run_frontend(&pipe_frontend(&s), &b.pipe).await;
     s.audit.record(
         "query",
         Some(&p.username),
@@ -351,7 +368,7 @@ async fn run_pipe(
 
 async fn check_pipe(State(s): State<AppState>, Json(b): Json<PipeBody>) -> ApiResult<Value> {
     use soc_query::QueryFrontend;
-    let q = pipe_frontend().to_sql(&b.pipe, &s.engine).await?;
+    let q = pipe_frontend(&s).to_sql(&b.pipe, &s.engine).await?;
     Ok(Json(serde_json::to_value(q).expect("query serializes")))
 }
 

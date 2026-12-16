@@ -182,10 +182,50 @@ fn events() -> Vec<Event> {
     out
 }
 
+fn test_lists() -> Arc<BTreeMap<String, Arc<soc_lists::List>>> {
+    let sites = soc_lists::List {
+        name: "sites".into(),
+        description: String::new(),
+        columns: vec!["ip".into(), "site".into(), "owner".into()],
+        rows: vec![
+            vec!["203.0.113.9".into(), "hq".into(), "ops".into()],
+            vec!["198.51.100.4".into(), "branch".into(), "".into()],
+            vec!["203.0.113.9".into(), "ignored".into(), "repeat".into()],
+            vec!["it's".into(), "quote".into(), "x".into()],
+        ],
+        origin: soc_lists::Origin::Api,
+        updated: Utc::now(),
+        updated_by: None,
+    };
+    Arc::new([("sites".to_string(), Arc::new(sites))].into())
+}
+
 /// Each pipe with its expected rows (as JSON).
 fn cases() -> Vec<(&'static str, Value)> {
     use serde_json::json;
     vec![
+        ("src=198.51.100.0/24 | stats count", json!([[3]])),
+        ("src!=198.51.100.0/24 | stats count", json!([[4]])),
+        (
+            "* | where cidrmatch('203.0.113.0/24', src_ip) | stats count",
+            json!([[2]]),
+        ),
+        (
+            "* | eval inside = cidrmatch('192.0.2.0/25', src) | where inside | table src",
+            json!([["192.0.2.1"], ["192.0.2.50"]]),
+        ),
+        (
+            "sourcetype=aws:cloudtrail | lookup sites ip as src output site | stats count by site | sort site",
+            json!([["branch", 1], ["hq", 2]]),
+        ),
+        (
+            "* | lookup sites ip as src_ip | where owner = 'ops' | stats count",
+            json!([[2]]),
+        ),
+        (
+            "user=alice | lookup sites ip as src output site as user | table user",
+            json!([["hq"], ["branch"]]),
+        ),
         (
             "user=root | fields user | rename actor_user_name as who",
             json!([["root"]]),
@@ -239,7 +279,10 @@ fn cases() -> Vec<(&'static str, Value)> {
 async fn assert_cases(engine: &QueryEngine) {
     let full_text = engine.catalog().has_function("matches_term");
     let front = PipeFrontend {
-        options: Options::default(),
+        options: Options {
+            lists: test_lists(),
+            ..Default::default()
+        },
     };
     let mut wrong = Vec::new();
     for (pipe, want) in cases() {
@@ -259,6 +302,7 @@ async fn assert_cases(engine: &QueryEngine) {
                     pipe,
                     &Options {
                         full_text,
+                        lists: test_lists(),
                         ..Default::default()
                     }
                 )
@@ -557,4 +601,73 @@ fn deep_and_long_searches_are_refused_or_balanced_never_overflow() {
     let k = kql(&format!("user:({})", values.join(" or "))).unwrap();
     assert_eq!(k.matches(" OR ").count(), 999);
     assert!(depth(&k) < 20);
+}
+
+#[test]
+fn ranges_and_lookups_compile_and_explain_mistakes() {
+    let s = sql("src_ip=10.0.0.0/8 dest=\"10.0.0.0/8\"");
+    assert!(s.contains("\"src_endpoint_ip\" LIKE '10.%'"), "{s}");
+    // Quoted: text, not a range.
+    assert!(
+        s.contains("lower(\"dst_endpoint_ip\") = '10.0.0.0/8'"),
+        "{s}"
+    );
+    // Not an address field: text.
+    assert!(sql("uri=/a/b").contains("lower(\"http_request_url\") = '/a/b'"));
+    let k = kql("src_endpoint_ip:192.168.0.0/16").unwrap();
+    assert!(k.contains("LIKE '192.168.%'"), "{k}");
+    let f = filter_condition(
+        "",
+        &[Filter {
+            field: "src_endpoint_ip".into(),
+            value: "2001:db8::/32".into(),
+            negate: true,
+            disabled: false,
+        }],
+        &Options::default(),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(f.starts_with("NOT COALESCE((CASE WHEN regexp_like"), "{f}");
+
+    let opts = Options {
+        lists: test_lists(),
+        ..Default::default()
+    };
+    let l = compile(
+        "* | lookup sites ip as src output site, owner as team",
+        &opts,
+    )
+    .unwrap();
+    assert!(
+        l.contains("CASE lower(CAST(\"src_endpoint_ip\" AS VARCHAR)) WHEN '203.0.113.9' THEN 'hq' WHEN '198.51.100.4' THEN 'branch' WHEN 'it''s' THEN 'quote' END AS \"site\""),
+        "{l}"
+    );
+    assert!(!l.contains("ignored"), "first row per key wins: {l}");
+    assert!(
+        l.contains("WHEN '203.0.113.9' THEN 'ops' WHEN 'it''s' THEN 'x' END AS \"team\""),
+        "{l}"
+    );
+
+    for (p, needle) in [
+        ("src=10.0.0.0/40", "at most 32"),
+        ("src>10.0.0.0/8", "using = or !="),
+        (
+            "* | where cidrmatch(src, '10.0.0.0/8')",
+            "cidrmatch('10.0.0.0/8', field)",
+        ),
+        ("* | where cidrmatch('nope/8', src)", "not an IP range"),
+        ("* | lookup nope ip", "no list named `nope`; lists: sites"),
+        ("* | lookup sites", "lookup needs"),
+        ("* | lookup sites nope as src", "has no column `nope`"),
+        ("* | lookup sites ip as nofield", "unknown field `nofield`"),
+        (
+            "* | lookup sites ip as src output site as bad-name",
+            "not a valid name",
+        ),
+    ] {
+        let e = compile(p, &opts).expect_err(p).0;
+        assert!(e.contains(needle), "{p}: {e}");
+    }
+    assert!(fails("* | lookup sites ip").contains("add lists in Settings"));
 }

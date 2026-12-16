@@ -2,7 +2,7 @@ use anyhow::Context;
 use soc_server::{Config, printable, start};
 use tracing_subscriber::EnvFilter;
 
-const USAGE: &str = "usage:\n  soc-server [--config <path>]\n  soc-server create-admin <username> [--config <path>]\n  soc-server secret set <name> | list | delete <name> [--config <path>]\n  soc-server parser test <name> [file] [--config <path>]\n  soc-server sigma test <file>... [--config <path>]\n  soc-server mcp tools <server> [--config <path>]\n  soc-server mcp call <server> <tool> [<arguments as JSON>] [--config <path>]\n  soc-server alerts volume [--days <n>] [--tz <name>] [--json] [--config <path>]\n  soc-server harness caldera <event-logs.json> [--alerts <file>] [--skew <seconds>] [--tail <minutes>] [--min-severity <level>] [--json <file>] [--config <path>]\n\n\
+const USAGE: &str = "usage:\n  soc-server [--config <path>]\n  soc-server create-admin <username> [--config <path>]\n  soc-server secret set <name> | list | delete <name> [--config <path>]\n  soc-server parser test <name> [file] [--config <path>]\n  soc-server sigma test <file>... [--config <path>]\n  soc-server lists [check <file>] [--config <path>]\n  soc-server mcp tools <server> [--config <path>]\n  soc-server mcp call <server> <tool> [<arguments as JSON>] [--config <path>]\n  soc-server alerts volume [--days <n>] [--tz <name>] [--json] [--config <path>]\n  soc-server harness caldera <event-logs.json> [--alerts <file>] [--skew <seconds>] [--tail <minutes>] [--min-severity <level>] [--json <file>] [--config <path>]\n\n\
 Starts rust-soc. Without --config, ./soc.toml is used if it exists, \
 otherwise built-in defaults (local store, API on 127.0.0.1:8080, no sources).\n\n\
 create-admin adds an admin account and exits. The password is read from \
@@ -13,6 +13,10 @@ parser test runs a parser (built-in or from [[parsers]]) on each line of \
 the file, or of standard input, and prints the events as JSON.\n\n\
 sigma test translates Sigma rule files with the configured mappings and \
 prints the alert SQL each would run, or why it cannot be used.\n\n\
+lists prints the named lists ([[lists]] and those made in Settings) with \
+their columns and size, and lists that could not be read. lists check \
+reads a list file (CSV with a header, JSON, or one value per line) the way \
+the server would and prints its columns and first rows.\n\n\
 mcp tools connects to an MCP server from [[mcp.servers]] and prints its \
 tools, their arguments and whether rust-soc would call them. mcp call \
 calls one of the server's listed `tools` and prints the result, to see \
@@ -36,6 +40,7 @@ enum Command {
     SecretDelete(String),
     ParserTest(String, Option<String>),
     SigmaTest(Vec<String>),
+    Lists(Option<String>),
     McpTools(String),
     McpCall(String, String, Option<String>),
     AlertsVolume(soc_server::volume::Args),
@@ -112,6 +117,20 @@ async fn main() -> anyhow::Result<()> {
                 }
                 anyhow::ensure!(!files.is_empty(), "sigma test needs at least one rule file");
                 command = Some(Command::SigmaTest(files));
+            }
+            "lists" => {
+                let mut file = None;
+                while let Some(a) = args.next() {
+                    match a.as_str() {
+                        "--config" | "-c" => {
+                            path = Some(args.next().context("--config needs a path")?)
+                        }
+                        "check" => file = Some(args.next().context("lists check needs a file")?),
+                        other => anyhow::bail!("unknown argument {other}\n\n{USAGE}"),
+                    }
+                }
+                command = Some(Command::Lists(file));
+                break;
             }
             "mcp" => {
                 let usage =
@@ -231,6 +250,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Some(Command::ParserTest(name, file)) => return parser_test(&cfg, &name, file.as_deref()),
         Some(Command::SigmaTest(files)) => return sigma_test(&cfg, &files),
+        Some(Command::Lists(file)) => return lists(&cfg, file.as_deref()),
         Some(Command::McpTools(name)) => return mcp_tools(&cfg, &name).await,
         Some(Command::McpCall(server, tool, json)) => {
             return mcp_call(&cfg, &server, &tool, json.as_deref()).await;
@@ -329,10 +349,53 @@ fn create_admin_user(cfg: &Config, name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Prints the lists, or checks one list file.
+fn lists(cfg: &Config, file: Option<&str>) -> anyhow::Result<()> {
+    if let Some(f) = file {
+        let (columns, mut rows) = soc_lists::read_file(std::path::Path::new(f))?;
+        soc_lists::check_table(&columns, &mut rows)?;
+        println!("{} rows; columns: {}", rows.len(), columns.join(", "));
+        for r in rows.iter().take(5) {
+            println!("  {}", printable(&r.join(" | ")));
+        }
+        return Ok(());
+    }
+    let store =
+        soc_lists::ListStore::open(Some(&cfg.data_dir.join("lists.json")), cfg.lists.clone())?;
+    for l in store.summaries() {
+        let from = match &l.origin {
+            soc_lists::Origin::Api => {
+                format!("Settings ({})", l.updated_by.as_deref().unwrap_or("-"))
+            }
+            soc_lists::Origin::Config { file: Some(f) } => f.display().to_string(),
+            soc_lists::Origin::Config { file: None } => "config".into(),
+        };
+        println!(
+            "{}\t{} rows\t{}\t{}",
+            l.name,
+            l.rows,
+            l.columns.join(","),
+            printable(&from)
+        );
+    }
+    let problems = store.problems();
+    for (n, e) in &problems {
+        eprintln!("{n}: {}", printable(e));
+    }
+    anyhow::ensure!(
+        problems.is_empty(),
+        "{} list(s) could not be read",
+        problems.len()
+    );
+    Ok(())
+}
+
 /// Prints the events a parser makes from each input line, or why it failed.
 /// Translates rule files and prints their SQL. Fails if any file cannot be used.
 fn sigma_test(cfg: &Config, files: &[String]) -> anyhow::Result<()> {
-    let mappings = soc_server::detections::mappings(&cfg.detections)?;
+    let lists =
+        soc_lists::ListStore::open(Some(&cfg.data_dir.join("lists.json")), cfg.lists.clone())?;
+    let mappings = soc_server::detections::mappings(&cfg.detections)?.with_lists(lists.values());
     let mut texts = Vec::new();
     for f in files {
         texts.push((
