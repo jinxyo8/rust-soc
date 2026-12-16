@@ -456,6 +456,16 @@ LIMIT 100</textarea>
       <div class="row"><button>Save list / 儲存清單</button></div>
     </form>
     <div id="listmsg" role="status"></div>
+
+    <hr style="border:none; border-top:1px solid var(--line); margin:18px 0">
+    <h3>Threat intel / 威脅情資</h3>
+    <div class="muted">Feeds of bad addresses, domains, URLs and file hashes, set in [[intel.feeds]] in the config (plain, CSV, STIX 2.1 or MISP; a URL with a key, or a file). Events naming one raise a "Threat intel match" alert per host; new indicators are also looked for in the days before they arrived. A feed that stops refreshing is no longer matched after expire_after_days. / 由設定檔 [[intel.feeds]] 設定的惡意位址、網域、URL 與檔案雜湊來源（純文字、CSV、STIX 2.1 或 MISP；含金鑰的 URL 或檔案）。事件提及其中之一時，每台主機產生一則「Threat intel match」告警；新指標也會回溯比對它加入前幾天的事件。來源停止更新超過 expire_after_days 後即不再比對。</div>
+    <ul id="intellist" class="slist" style="margin-top:8px"></ul>
+    <form id="intelform" autocomplete="off">
+      <label class="f">Check a value / 查詢值<input id="intelvalue" placeholder="198.51.100.7, evil.example, a hash / 雜湊" maxlength="2048" required></label>
+      <div class="row"><button>Check / 查詢</button></div>
+    </form>
+    <div id="intelmsg" role="status"></div>
   </aside>
 </main>
 

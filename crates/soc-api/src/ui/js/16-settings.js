@@ -2,10 +2,11 @@
 function say(id, text, ok) { const e = $(id); e.className = ok ? "ok" : "err"; e.textContent = text || ""; }
 
 async function loadSettings() {
-  say("aimsg", ""); say("secretmsg", ""); say("usermsg", ""); say("listmsg", "");
+  say("aimsg", ""); say("secretmsg", ""); say("usermsg", ""); say("listmsg", ""); say("intelmsg", "");
   try { fillAi(await api("GET", "/settings/ai")); } catch (e) { say("aimsg", e.message); }
   loadSecrets();
   loadLists();
+  loadIntel();
   loadUsers();
 }
 
@@ -176,6 +177,47 @@ $("listform").onsubmit = async (e) => {
     say("listmsg", `Saved ${name}: ${r.rows} rows. / 已儲存 ${name}：${r.rows} 列。`, true);
     loadLists();
   } catch (err) { say("listmsg", err.message); }
+};
+
+async function loadIntel() {
+  $("intellist").replaceChildren(h("li", { class: "muted" }, null, "Loading… / 載入中…"));
+  try {
+    const r = await api("GET", "/intel");
+    const items = r.feeds.map((x) => {
+      const li = document.createElement("li");
+      const info = [x.indicators + " indicator(s) / " + x.indicators + " 個指標", x.format];
+      if (!x.enabled) info.push("off / 停用");
+      else if (!x.active) info.push("not matched / 未比對");
+      if (x.last_ok) info.push(I18N.join(" ", "Refreshed / 更新於", when(x.last_ok)));
+      li.append(
+        h("span", { class: "mono", style: "font-size:12px", title: x.source }, null, x.name),
+        h("span", { class: "muted", style: "font-size:11px; margin-left:6px" }, null, I18N.join(" · ", ...info)),
+      );
+      if (x.last_error) li.append(h("div", { class: "err", style: "font-size:11px" }, null, x.last_error));
+      if (x.enabled) {
+        li.append(btn("Refresh now / 立即更新", async () => {
+          try {
+            await api("POST", "/intel/feeds/" + encodeURIComponent(x.name) + "/refresh");
+            say("intelmsg", "Asked to refresh " + x.name + ". / 已要求更新。", true);
+          } catch (err) { say("intelmsg", err.message); }
+        }, "secondary xs"));
+      }
+      return li;
+    });
+    if (r.pending_indicators) {
+      items.push(h("li", { class: "muted" }, null, r.pending_indicators + " new indicator(s) waiting for the look-back / " + r.pending_indicators + " 個新指標等待回溯比對"));
+    }
+    $("intellist").replaceChildren(...(items.length ? items : [h("li", { class: "muted" }, null, "No feeds. Add [[intel.feeds]] to the config. / 沒有來源，請在設定檔加入 [[intel.feeds]]。")]));
+  } catch (err) { say("intelmsg", err.message); }
+}
+$("intelform").onsubmit = async (e) => {
+  e.preventDefault();
+  const value = $("intelvalue").value.trim();
+  try {
+    const r = await api("GET", "/intel/check?value=" + encodeURIComponent(value));
+    if (!r.hits.length) { say("intelmsg", "No feed lists " + value + ". / 沒有來源列出此值。", true); return; }
+    say("intelmsg", r.hits.map((x) => x.indicator + " (" + x.kind + ", " + x.feed + (x.note ? ": " + x.note : "") + ")").join("; "), false);
+  } catch (err) { say("intelmsg", err.message); }
 };
 
 async function loadUsers() {

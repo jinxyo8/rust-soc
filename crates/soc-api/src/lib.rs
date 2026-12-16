@@ -39,6 +39,7 @@ pub mod cases;
 pub mod dashboards;
 pub mod discover;
 pub mod hunting;
+pub mod intel;
 pub mod lists;
 pub mod responses;
 pub mod saved;
@@ -97,6 +98,8 @@ pub struct AppState {
     pub hunter: hunting::Hunter,
     /// Named lists and lookup tables.
     pub lists: soc_lists::ListStore,
+    /// Threat-intel feeds (ADR 0034).
+    pub intel: soc_intel::IntelStore,
     /// The rules (and exceptions) naming each list in a `%placeholder%`.
     pub lists_in_use: ListsInUseFn,
 }
@@ -149,6 +152,7 @@ pub fn router(state: AppState) -> Router {
         .merge(dashboards::read_routes())
         .merge(discover::routes())
         .merge(hunting::read_routes())
+        .merge(intel::read_routes())
         .merge(lists::read_routes())
         .merge(responses::read_routes())
         .route_layer(role(Role::Viewer));
@@ -166,6 +170,7 @@ pub fn router(state: AppState) -> Router {
         .merge(secrets::routes())
         .merge(settings::routes())
         .merge(lists::write_routes())
+        .merge(intel::write_routes())
         .route_layer(role(Role::Admin));
     // Role layers run inside authentication, which sets the principal.
     let protected = auth::self_routes()

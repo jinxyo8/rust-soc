@@ -235,6 +235,50 @@ enable_new = true        # new rules start enabled / 新规则默认启用
 # name = "identities"    # user,importance,owner,role
 # file = "/etc/rust-soc/lists/identities.csv"   # root,critical,ops,admin
 
+# Threat-intel feeds (ADR 0034): lists of bad addresses, domains, URLs and
+# file hashes that someone else keeps. Each new window of events is matched
+# (addresses, URLs and their hosts, DNS names and file hashes in the raw
+# event), and a host that met an indicator gets a "Threat intel match"
+# alert. New indicators are also looked for in the lookback_days before they
+# arrived. A feed that fails keeps its last good copy until it is
+# expire_after_days old. Ship no feed data with your config: each feed has
+# its own licence. Some providers need a free key (abuse.ch since 2025).
+# 威脅情資來源（ADR 0034）：他人維護的惡意位址、網域、URL 與檔案雜湊清單。每個新的
+# 事件時間窗都會比對（位址、URL 與其主機、原始事件中的 DNS 名稱與檔案雜湊），
+# 碰到指標的主機會得到一則「Threat intel match」告警。新指標也會回溯比對它加入前
+# lookback_days 天的事件。來源更新失敗時保留上次成功的副本，直到超過
+# expire_after_days。請勿隨設定附帶來源資料：每個來源有自己的授權條款。
+# 部分提供者需要免費金鑰（abuse.ch 自 2025 年起）。
+# [intel]
+# severity = "high"
+# interval_secs = 300
+# lookback_days = 7                # 0 turns the look-back off / 0 關閉回溯
+# channels = []                    # default: [detections] channels / 預設為 [detections] 的通道
+# [[intel.feeds]]
+# name = "c2-ips"
+# url = "https://intel.example.org/c2-ipblocklist.txt"
+# format = "plain"                 # plain | csv | stix | misp
+# kind = "ip"                      # guessed per value when not set / 未設定時逐值推測
+# key_env = "SOC_INTEL_KEY"        # a stored secret or environment variable / 已儲存的金鑰或環境變數
+# key_header = "Auth-Key"          # default Authorization / 預設 Authorization
+# refresh_secs = 3600
+# description = "Botnet C2 servers"
+# [[intel.feeds]]
+# name = "urls"
+# url = "https://intel.example.org/recent-urls.csv"
+# format = "csv"
+# column = "url"                   # a header name, or a number from 1 / 標題名稱或從 1 起的欄號
+# [[intel.feeds]]
+# name = "misp"
+# url = "https://misp.example.org/attributes/restSearch"
+# format = "misp"
+# key_env = "SOC_MISP_KEY"
+# body = '{"returnFormat": "json", "to_ids": 1, "last": "30d"}'
+# [[intel.feeds]]
+# name = "local-stix"
+# path = "/etc/rust-soc/intel/indicators.json"   # STIX 2.1 bundle, read again when it changes
+# format = "stix"
+
 # Decoys (honeytokens): any event naming one alerts at once, from any source.
 # 誘餌：任何提及誘餌的事件都會立即告警，不論來源。
 # [decoys]

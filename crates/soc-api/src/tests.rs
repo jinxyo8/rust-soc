@@ -74,6 +74,7 @@ struct Fixture {
     auth: soc_auth::AuthService,
     history: soc_detect::AlertHistory,
     store: Arc<LocalStore>,
+    intel: soc_intel::IntelStore,
 }
 
 async fn fixture(token: Option<&str>) -> Fixture {
@@ -169,6 +170,26 @@ async fn fixture_with(
         AuditLog::disabled(),
         None,
     );
+    let intel = soc_intel::IntelStore::in_memory(&soc_intel::IntelConfig {
+        feeds: vec![soc_intel::FeedConfig {
+            name: "test-feed".into(),
+            url: None,
+            path: Some("/nonexistent/feed.txt".into()),
+            format: soc_intel::Format::Plain,
+            kind: None,
+            column: None,
+            key_env: None,
+            key_header: "Authorization".into(),
+            body: None,
+            refresh_secs: 3600,
+            expire_after_days: 7,
+            description: Some("test".into()),
+            max_indicators: 100,
+            enabled: true,
+            to_ids_only: true,
+        }],
+        ..Default::default()
+    });
     let state = AppState {
         engine,
         ai,
@@ -196,6 +217,7 @@ async fn fixture_with(
             }],
         )
         .unwrap(),
+        intel: intel.clone(),
         lists_in_use: Arc::new(|| {
             [(
                 "office_nets".to_string(),
@@ -211,6 +233,7 @@ async fn fixture_with(
         auth,
         history,
         store,
+        intel,
     }
 }
 
@@ -3862,4 +3885,66 @@ async fn admins_manage_lists_and_pipes_look_them_up() {
     )
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
+}
+
+/// Viewers see the feeds and check values; admins ask for a refresh,
+/// which is audited.
+#[tokio::test]
+async fn intel_feeds_are_shown_checked_and_refreshed() {
+    let f = fixture(Some("svc-token")).await;
+    let svc = Some("svc-token");
+    let parsed = soc_intel::parse::plain("198.51.100.7\nevil.example\n", None);
+    f.intel
+        .update("test-feed", Ok(parsed), chrono::Utc::now(), None)
+        .unwrap();
+    let (s, v) = call(&f.app, Method::GET, "/api/v1/intel", None, svc).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["feeds"][0]["name"], "test-feed");
+    assert_eq!(v["feeds"][0]["indicators"], 2);
+    assert_eq!(v["feeds"][0]["active"], true);
+    assert_eq!(v["pending_indicators"], 2);
+    let (s, v) = call(
+        &f.app,
+        Method::GET,
+        "/api/v1/intel/check?value=a.evil%5B.%5Dexample",
+        None,
+        svc,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["hits"][0]["indicator"], "evil.example");
+    assert_eq!(v["hits"][0]["feed"], "test-feed");
+    let (s, v) = call(
+        &f.app,
+        Method::GET,
+        "/api/v1/intel/check?value=8.8.8.8",
+        None,
+        svc,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["hits"], json!([]));
+    let (s, _) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/intel/feeds/test-feed/refresh",
+        None,
+        svc,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/intel/feeds/nope/refresh",
+        None,
+        svc,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(
+        f.intel.due(chrono::Utc::now(), |_| None).len(),
+        1,
+        "the refresh was asked for"
+    );
 }

@@ -35,6 +35,10 @@ pub struct Config {
     /// Decoys (honeytokens): any event naming one alerts.
     #[serde(default)]
     pub decoys: crate::decoys::DecoysConfig,
+    /// Threat-intel feeds (`[intel]`, `[[intel.feeds]]`); events naming
+    /// their indicators alert (ADR 0034).
+    #[serde(default)]
+    pub intel: soc_intel::IntelConfig,
     /// AI threat hunts (`[[hunting.hunts]]`); leads go to the alert queue.
     #[serde(default)]
     pub hunting: soc_api::hunting::HuntingConfig,
