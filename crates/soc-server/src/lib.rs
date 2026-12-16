@@ -8,6 +8,7 @@ pub mod decoys;
 pub mod detections;
 pub mod exposure;
 pub mod harness;
+pub mod silent;
 pub mod volume;
 
 use std::collections::{BTreeMap, HashMap};
@@ -440,6 +441,9 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
              escalations will not reach it until the settings are fixed"
         );
     }
+    let lists =
+        soc_lists::ListStore::open(Some(&cfg.data_dir.join("lists.json")), cfg.lists.clone())
+            .context("opening lists")?;
     let alerts = soc_detect::AlertService::open(
         engine.clone(),
         channels,
@@ -451,6 +455,11 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
             max_correlation_events: cfg.alerts.max_correlation_events.max(1),
             max_entity_alerts: cfg.alerts.max_entity_alerts,
             digest: cfg.alerts.digest,
+            // Alerts name what the inventory says about their entity.
+            context: Some({
+                let lists = lists.clone();
+                soc_detect::EntityLookup::new(move |e| lists.inventory().context(e))
+            }),
             // Windows stop at what the pipeline has stored, so a slow store
             // delays detections instead of skipping events.
             stored_through: Some({
@@ -461,9 +470,6 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         },
     )
     .context("opening alert rules")?;
-    let lists =
-        soc_lists::ListStore::open(Some(&cfg.data_dir.join("lists.json")), cfg.lists.clone())
-            .context("opening lists")?;
     let detections = Arc::new(std::sync::Mutex::new(
         sync_detections(&cfg, &alerts, &lists).await,
     ));
@@ -534,6 +540,32 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
                         *st = s;
                     }
                     loaded_with = now;
+                }
+            }
+        });
+    }
+    // Watched assets that went quiet (ADR 0033), checked every five minutes.
+    let silent: Arc<std::sync::Mutex<Result<Vec<silent::Silent>, String>>> =
+        Arc::new(std::sync::Mutex::new(Ok(Vec::new())));
+    {
+        let lists = lists.clone();
+        let engine = engine.clone();
+        let out = silent.clone();
+        let stop = shutdown.clone();
+        let max = Duration::from_secs(cfg.query.max_range_days.max(1) * 86_400);
+        tasks.spawn(async move {
+            loop {
+                let watched = lists.inventory().watched();
+                let r = silent::check(&engine, &watched, max, chrono::Utc::now()).await;
+                if let Err(e) = &r {
+                    tracing::warn!(error = %e, "checking for silent assets");
+                }
+                if let Ok(mut o) = out.lock() {
+                    *o = r;
+                }
+                tokio::select! {
+                    _ = stop.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(300)) => {}
                 }
             }
         });
@@ -624,6 +656,14 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
                     "{skipped} Sigma rule(s) could not be loaded and do not run (see detections.failed)"
                 ));
             }
+            let silent_now = silent
+                .lock()
+                .map(|s| s.clone())
+                .unwrap_or_else(|_| Ok(Vec::new()));
+            match &silent_now {
+                Ok(quiet) => problems.extend(quiet.iter().map(|s| s.problem())),
+                Err(e) => problems.push(format!("could not check for silent assets: {e}")),
+            }
             let list_problems = lists.problems();
             for (name, why) in &list_problems {
                 problems.push(format!("list {name} could not be read: {why}"));
@@ -659,6 +699,10 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
                 "alerts": alerts_health,
                 "detections": detections_now,
                 "decoys": decoys,
+                "silent_assets": match &silent_now {
+                    Ok(quiet) => json!(quiet),
+                    Err(e) => json!({ "error": e }),
+                },
                 "lists": {
                     "count": lists.summaries().len(),
                     "problems": list_problems

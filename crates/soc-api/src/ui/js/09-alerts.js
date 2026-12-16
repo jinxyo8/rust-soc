@@ -216,6 +216,10 @@ function renderQueueTable() {
     if (isDecoyAlert(i)) h("span", { class: "tag decoy" }, metaRow, "Decoy / 誘餌");
     if (isHuntAlert(i)) h("span", { class: "tag hunt" }, metaRow, "Hunt lead / 獵捕線索");
     if (i.alert.entity) h("span", { class: "tag accent", title: "What this alert is about / 告警對象" }, metaRow, i.alert.entity);
+    if (i.alert.context && (i.alert.context.importance === "critical" || i.alert.context.importance === "high")) {
+      h("span", { class: "tag " + (i.alert.context.importance === "critical" ? "err" : "warn"), title: i.alert.context.name + (i.alert.context.owner ? " · " + i.alert.context.owner : "") }, metaRow,
+        i.alert.context.importance === "critical" ? "Critical asset / 關鍵資產" : "Important asset / 重要資產");
+    }
     if (i.alert.summary_of) h("span", { class: "tag warn", title: "Over the per-run limit / 超過單次上限" }, metaRow, `Summary of ${i.alert.summary_of} / 彙整 ${i.alert.summary_of} 個`);
     for (const st of sources.slice(0, 2)) h("span", { class: "tag neutral" }, metaRow, sourceShort(st));
     if (sources.length > 2) h("span", { class: "muted" }, metaRow, `+${sources.length - 2}`);
@@ -405,6 +409,13 @@ async function showAlert(id) {
 
   const pairs = [];
   if (a.entity) pairs.push(["About / 對象", a.entity]);
+  if (a.context) {
+    const c = a.context;
+    const bits = [c.name, c.importance + " " + c.kind];
+    if (c.owner) bits.push("owner " + c.owner);
+    if (c.role) bits.push("role " + c.role);
+    pairs.push(["Inventory / 資產清冊", bits.join(" · ")]);
+  }
   if (a.summary_of) pairs.push(["Summary / 彙整", `${a.summary_of} hosts, users or IPs / 個主機、使用者或 IP`]);
   pairs.push(
     ["Fired / 觸發", when(a.fired_at) + " (" + relTime(a.fired_at) + ")"],

@@ -350,6 +350,70 @@ mod grouping_tests {
         assert_eq!(subject(&e.alert), None);
     }
 
+    /// A case's priority follows its severity and the inventory importance
+    /// of what it is about (ADR 0033); the severity stays as it was.
+    #[test]
+    fn cases_about_important_assets_get_a_higher_priority() {
+        use soc_notify::{EntityContext, Importance};
+        let h = AlertHistory::in_memory();
+        let s = CaseService::in_memory(h.clone());
+        let mut g = Grouper::new(s.clone(), h.clone(), GroupOptions::default());
+        for (n, (host, imp)) in [
+            ("db01", Some(Importance::Critical)),
+            ("lab1", Some(Importance::Low)),
+            ("web9", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for rule in ["r1", "r2"] {
+                let mut e = on(
+                    &format!("{rule}-{n}"),
+                    rule,
+                    Severity::Medium,
+                    &["device_hostname"],
+                    &[host],
+                );
+                e.alert.entity = Some(format!("host:{host}"));
+                e.alert.context = imp.map(|importance| EntityContext {
+                    kind: "asset".into(),
+                    name: host.into(),
+                    importance,
+                    owner: None,
+                    role: None,
+                });
+                h.append(&e).unwrap();
+            }
+        }
+        g.tick().unwrap();
+        let prio = |id: &str| {
+            let c = s
+                .case(&s.alert(id).unwrap().triage.case_id.unwrap())
+                .unwrap();
+            let v = serde_json::to_value(&c).unwrap();
+            assert_eq!(v["priority"], c.priority());
+            (c.severity, c.importance(), c.priority())
+        };
+        assert_eq!(
+            prio("r1-0"),
+            (Severity::Medium, Some(Importance::Critical), 2)
+        );
+        assert_eq!(prio("r1-1"), (Severity::Medium, Some(Importance::Low), 4));
+        assert_eq!(prio("r1-2"), (Severity::Medium, None, 3));
+        // Stored and read back, the derived fields are worked out again.
+        let c = s
+            .case(&s.alert("r1-0").unwrap().triage.case_id.unwrap())
+            .unwrap();
+        let back: crate::Case = serde_json::from_value(serde_json::to_value(&c).unwrap()).unwrap();
+        assert_eq!(back, c);
+        use crate::priority as p;
+        assert_eq!(p(Severity::Critical, Some(Importance::Low)), 1);
+        assert_eq!(p(Severity::High, Some(Importance::Critical)), 1);
+        assert_eq!(p(Severity::High, Some(Importance::Low)), 3);
+        assert_eq!(p(Severity::Low, Some(Importance::Critical)), 3);
+        assert_eq!(p(Severity::Info, None), 4);
+    }
+
     /// Two rules alert per host on 21 hosts (ADR 0031): 21 host cases, and
     /// a summary alert joins none. Evidence an alert gains later shows in
     /// its case: the row count, and one timeline line updated in place.

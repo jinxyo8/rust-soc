@@ -221,6 +221,19 @@ enable_new = true        # new rules start enabled / 新规则默认启用
 # [[lists]]
 # name = "sites"
 # file = "/etc/rust-soc/lists/sites.csv"   # ip,site,owner
+# The asset and identity inventory are two lists with reserved names (ADR 0033).
+# Alerts about them name their importance and owner, cases get a priority
+# (P1-P4) from severity and importance, and an asset with silent_after shows
+# on the health page when it sends no events for that long.
+# 資產與身份清冊是兩個保留名稱的清單（ADR 0033）。相關告警會標明重要性與負責人，
+# 案件依嚴重級別與重要性得到優先級（P1-P4）；設定 silent_after 的資產超過該時間
+# 沒有事件時會顯示在健康頁面。
+# [[lists]]
+# name = "assets"        # host,ip,importance,owner,role,silent_after
+# file = "/etc/rust-soc/lists/assets.csv"   # db01,10.0.5.10,critical,dba,database,1h
+# [[lists]]
+# name = "identities"    # user,importance,owner,role
+# file = "/etc/rust-soc/lists/identities.csv"   # root,critical,ops,admin
 
 # Decoys (honeytokens): any event naming one alerts at once, from any source.
 # 誘餌：任何提及誘餌的事件都會立即告警，不論來源。
