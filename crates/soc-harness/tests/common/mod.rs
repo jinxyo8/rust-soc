@@ -70,6 +70,7 @@ pub fn alert(
         columns,
         rows,
         sql: String::new(),
+        ..Default::default()
     }
 }
 

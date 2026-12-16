@@ -29,6 +29,7 @@
 //! `time > now() - INTERVAL '15 minutes'`; use `throttle_secs` to avoid
 //! repeated alerts for the same events.
 
+pub mod entity;
 pub mod history;
 pub mod rules;
 
@@ -42,8 +43,10 @@ use soc_query::{QueryEngine, QueryError, QueryOutput};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-pub use history::{AlertHead, AlertHistory, HistoryEntry, HistoryPos, KeptAlerts};
-pub use rules::{AlertRule, RuleInput, RuleState};
+pub use history::{
+    AlertHead, AlertHistory, EvidenceNote, HistoryEntry, HistoryPos, KeptAlerts, merge_rows,
+};
+pub use rules::{AlertRule, EntitySeen, RuleInput, RuleState};
 use rules::{MAX_INTERVAL_SECS, MAX_THROTTLE_SECS, MIN_INTERVAL_SECS, Rules, States};
 
 pub const WINDOW_START: &str = "$window_start";
@@ -88,6 +91,13 @@ pub struct DetectOptions {
     /// not move, and the rule shows the error. A partial input could miss
     /// groups without anyone knowing.
     pub max_correlation_events: usize,
+    /// The most alerts one run of a single-event rule raises, one per
+    /// entity; past it the other entities share one summary alert
+    /// (ADR 0031). 0 means no limit.
+    pub max_entity_alerts: usize,
+    /// When a run raises several alerts, each channel gets one digest of
+    /// them instead of one message per alert.
+    pub digest: bool,
 }
 
 /// The default [`DetectOptions::max_correlation_events`].
@@ -102,6 +112,8 @@ impl Default for DetectOptions {
             retry: RetryPolicy::default(),
             stored_through: None,
             max_correlation_events: MAX_CORRELATION_EVENTS,
+            max_entity_alerts: MAX_ENTITY_ALERTS,
+            digest: true,
         }
     }
 }
@@ -154,6 +166,8 @@ pub struct ManagedRule {
     pub enabled_when_new: bool,
     /// Set for Sigma correlation rules.
     pub correlation: Option<soc_sigma::correlation::Plan>,
+    /// See [`AlertRule::group_by`]; a Sigma rule's `group-by` key.
+    pub group_by: Option<Vec<String>>,
 }
 
 /// What `sync_managed` did.
@@ -278,6 +292,9 @@ impl AlertService {
                 "interval_secs must be between {MIN_INTERVAL_SECS} and {MAX_INTERVAL_SECS}"
             )));
         }
+        if let Some(g) = &i.group_by {
+            entity::check_group_by(g).map_err(DetectError::Invalid)?;
+        }
         if i.throttle_secs > MAX_THROTTLE_SECS {
             return Err(DetectError::Invalid(format!(
                 "throttle_secs may be at most {MAX_THROTTLE_SECS}"
@@ -325,6 +342,7 @@ impl AlertService {
             updated: now,
             origin: None,
             correlation: None,
+            group_by: i.group_by,
         };
         let r = rule.clone();
         self.rules.update(|v| v.push(r))?;
@@ -347,6 +365,7 @@ impl AlertService {
                 r.channels = i.channels;
                 r.throttle_secs = i.throttle_secs;
                 r.enabled = i.enabled;
+                r.group_by = i.group_by;
                 r.updated = Utc::now();
                 Some(r.clone())
             })?
@@ -413,6 +432,9 @@ impl AlertService {
         if let Some(c) = m.channels.iter().find(|c| !self.channels.contains(c)) {
             return Err(format!("no notification channel named `{c}`"));
         }
+        if let Some(g) = &m.group_by {
+            entity::check_group_by(g)?;
+        }
         let now = self.engine.now();
         let interval = m.interval_secs.clamp(MIN_INTERVAL_SECS, MAX_INTERVAL_SECS);
         let sample = fill_window(
@@ -468,8 +490,12 @@ impl AlertService {
                             || r.channels != m.channels
                             || r.throttle_secs != m.throttle_secs
                             || r.origin.as_deref() != Some(&m.origin)
-                            || r.correlation != m.correlation;
-                        if r.sql != m.sql || r.correlation != m.correlation {
+                            || r.correlation != m.correlation
+                            || r.group_by != m.group_by;
+                        if r.sql != m.sql
+                            || r.correlation != m.correlation
+                            || r.group_by != m.group_by
+                        {
                             logic_changed.push(r.id.clone());
                         }
                         if changed {
@@ -482,6 +508,7 @@ impl AlertService {
                             r.throttle_secs = m.throttle_secs;
                             r.origin = Some(m.origin.clone());
                             r.correlation = m.correlation.clone();
+                            r.group_by = m.group_by.clone();
                             r.updated = now;
                             report.updated += 1;
                         }
@@ -502,6 +529,7 @@ impl AlertService {
                             updated: now,
                             origin: Some(m.origin.clone()),
                             correlation: m.correlation.clone(),
+                            group_by: m.group_by.clone(),
                         });
                         report.added += 1;
                     }
@@ -517,6 +545,7 @@ impl AlertService {
                 for id in &logic_changed {
                     if let Some(st) = s.get_mut(id) {
                         st.bursts.clear();
+                        st.entities.clear();
                     }
                 }
             })?;
@@ -703,15 +732,10 @@ impl AlertService {
         } else {
             (output.query.from, output.query.to)
         };
-        let throttled = |state: &RuleState| {
-            rule.throttle_secs > 0
-                && state
-                    .last_fired
-                    .is_some_and(|t| now < t + chrono::Duration::seconds(rule.throttle_secs as i64))
-        };
-        // The alerts to raise, each with its id and rows: one for a
-        // single-event rule's run, one per new burst for a correlation.
-        let mut raise: Vec<(String, Vec<Vec<serde_json::Value>>, usize)> = Vec::new();
+        let throttle = chrono::Duration::seconds(rule.throttle_secs as i64);
+        // The alerts to raise: one per entity (or group) for a single-event
+        // rule, one per new burst for a correlation.
+        let mut raise: Vec<Raise>;
         let rows;
         if let Some(plan) = &rule.correlation {
             use soc_sigma::correlation::{
@@ -730,20 +754,17 @@ impl AlertService {
             let matches = correlate(plan, &output.result.rows, uses_window.then_some(from));
             rows = matches.len();
             columns = match_columns(plan);
+            state.last_row_count = Some(rows);
             if rows <= rule.threshold {
-                state.last_row_count = Some(rows);
                 self.save_state(&rule.id, state);
                 return Outcome::NoMatch { rows };
             }
-            if throttled(&state) {
-                state.suppressed += rows as u64;
-                state.last_row_count = Some(rows);
-                self.save_state(&rule.id, state);
-                return Outcome::Suppressed { rows };
-            }
-            let (fresh, continued) = track_bursts(plan, matches, &mut state, now, |key| {
-                alert_id(&rule.id, window_from, window_to, key)
-            });
+            // A throttled group still tracks its burst and adds evidence;
+            // other groups are not held back (ADR 0031).
+            let (fresh, continued) =
+                track_bursts(plan, matches, &mut state, now, throttle, |key| {
+                    alert_id(&rule.id, window_from, window_to, key)
+                });
             // A burst that goes on adds its new events to its alert, and
             // notifies no one again.
             for (id, m) in &continued {
@@ -756,9 +777,14 @@ impl AlertService {
             }
             raise = fresh
                 .iter()
-                .map(|(id, m)| (id.clone(), vec![match_row(plan, m)], 1))
+                .map(|(id, m)| Raise {
+                    id: id.clone(),
+                    rows: vec![match_row(plan, m)],
+                    row_count: 1,
+                    entity: entity::of_group(&plan.group_by, &m.group),
+                    summary_of: None,
+                })
                 .collect();
-            state.last_row_count = Some(rows);
             if raise.is_empty() {
                 self.save_state(&rule.id, state);
                 return if rows == 0 {
@@ -770,38 +796,113 @@ impl AlertService {
         } else {
             rows = output.result.rows.len();
             state.last_row_count = Some(rows);
-            if rows <= rule.threshold {
+            let groups = split(rule, &columns, std::mem::take(&mut output.result.rows));
+            // A rule that names its groups counts its threshold per group;
+            // otherwise the threshold counts the run's rows.
+            let per_group = rule.group_by.as_ref().is_some_and(|g| !g.is_empty());
+            let groups: Vec<(String, Vec<Row>)> = if per_group {
+                groups
+                    .into_iter()
+                    .filter(|(_, r)| r.len() > rule.threshold)
+                    .collect()
+            } else if rows > rule.threshold {
+                groups
+            } else {
+                Vec::new()
+            };
+            if groups.is_empty() {
                 self.save_state(&rule.id, state);
                 return Outcome::NoMatch { rows };
             }
-            if throttled(&state) {
-                state.suppressed += 1;
+            let quiet =
+                chrono::Duration::seconds((rule.interval_secs * 2) as i64).max(ENTITY_QUIET);
+            let planned = plan_entities(
+                groups,
+                &mut state,
+                now,
+                quiet,
+                throttle,
+                self.opts.max_entity_alerts,
+                |key| alert_id(&rule.id, window_from, window_to, key),
+            );
+            // An entity that goes on adds its rows to its open alert, and
+            // notifies no one again. A windowed rule sees each event once, so
+            // the rows are added; a lookback rule sees the same events again,
+            // so its latest look replaces them.
+            // Entities that share an alert (a summary) write one line for
+            // the run: a line repeated for one window counts once.
+            let mut by_alert: Vec<(String, Vec<Row>)> = Vec::new();
+            for (id, rows) in planned.continued {
+                match by_alert.iter_mut().find(|(a, _)| *a == id) {
+                    Some((_, r)) => r.extend(rows),
+                    None => by_alert.push((id, rows)),
+                }
+            }
+            for (id, rows) in by_alert {
+                let n = rows.len();
+                let w = if uses_window {
+                    self.history.add_evidence(&id, rows, n, window_to)
+                } else {
+                    let mut sample = rows;
+                    sample.truncate(MAX_SAMPLE_ROWS);
+                    self.history.update_evidence(&id, sample, n, window_to)
+                };
+                if let Err(e) = w {
+                    tracing::error!(error = %e, "writing alert evidence");
+                }
+            }
+            raise = planned
+                .fresh
+                .into_iter()
+                .map(|(key, id, rows)| Raise {
+                    id,
+                    row_count: rows.len(),
+                    rows,
+                    entity: (!key.is_empty()).then_some(key),
+                    summary_of: None,
+                })
+                .collect();
+            if let Some((id, over)) = planned.summary {
+                raise.push(Raise {
+                    id,
+                    row_count: over.iter().map(|(_, r)| r.len()).sum(),
+                    rows: over
+                        .iter()
+                        .filter_map(|(_, r)| r.first().cloned())
+                        .collect(),
+                    entity: None,
+                    summary_of: Some(over.len()),
+                });
+            }
+            if raise.is_empty() {
                 self.save_state(&rule.id, state);
                 return Outcome::Suppressed { rows };
             }
-            raise.push((
-                alert_id(&rule.id, window_from, window_to, ""),
-                std::mem::take(&mut output.result.rows),
-                rows,
-            ));
         }
 
+        let cap = self.opts.max_entity_alerts;
         let alerts: Vec<Alert> = raise
             .into_iter()
-            .map(|(id, rows, row_count)| Alert {
-                id,
+            .map(|r| Alert {
+                id: r.id,
                 rule_id: rule.id.clone(),
                 rule_name: rule.name.clone(),
                 severity: rule.severity,
-                description: rule.description.clone(),
+                description: match r.summary_of {
+                    Some(n) => Some(summary_text(n, cap, rule.description.as_deref())),
+                    None => rule.description.clone(),
+                },
                 fired_at: now,
                 window_from,
                 window_to,
-                row_count,
+                row_count: r.row_count,
                 truncated: output.result.truncated,
                 columns: columns.clone(),
-                rows: rows.into_iter().take(MAX_SAMPLE_ROWS).collect(),
+                rows: r.rows.into_iter().take(MAX_SAMPLE_ROWS).collect(),
                 sql: rule.sql.clone(),
+                entity: r.entity,
+                summary_of: r.summary_of,
+                digest_of: Vec::new(),
             })
             .collect();
         // Into the history first, then the state, then out to the channels.
@@ -812,7 +913,7 @@ impl AlertService {
         // was saved first, and a stop or a failed write in between lost the
         // alerts with their window.
         // 先寫入告警歷史，再存狀態，最後送出通知。
-        let mut new_alerts = Vec::with_capacity(alerts.len());
+        let mut new_ids = std::collections::HashSet::new();
         for alert in &alerts {
             match self.history.contains(&alert.id) {
                 Ok(true) => continue,
@@ -837,37 +938,49 @@ impl AlertService {
             }) {
                 return self.history_failed(rule, before, now, from, uses_window, e);
             }
-            new_alerts.push(alert);
+            new_ids.insert(alert.id.clone());
         }
         state.last_fired = Some(now);
         state.fires += alerts.len() as u64;
         self.save_state(&rule.id, state);
 
-        let mut fired: Vec<(String, Vec<Delivery>)> = Vec::new();
-        for alert in &alerts {
-            if !new_alerts.iter().any(|a| a.id == alert.id) {
-                // Written by a run that stopped, or failed, before saving
-                // its state: send it to the channels still waiting.
-                let deliveries = match self.history.find(&alert.id) {
-                    Ok(Some(e)) => self.finish_delivery(e).await.unwrap_or_default(),
-                    Ok(None) => Vec::new(),
-                    Err(e) => {
-                        tracing::error!(error = %e, alert = %alert.id, "reading a written alert");
-                        Vec::new()
-                    }
-                };
-                fired.push((alert.id.clone(), deliveries));
+        // Every alert of the run goes out together, so a channel gets one
+        // digest instead of one message per entity. An alert written by a
+        // run that stopped, or failed, before saving its state goes to the
+        // channels still waiting.
+        let mut batch: Vec<Pending> = Vec::with_capacity(alerts.len());
+        // Already sent everywhere, or gone: nothing to deliver.
+        let mut quiet: Vec<String> = Vec::new();
+        for alert in alerts {
+            if new_ids.contains(&alert.id) {
+                batch.push(Pending {
+                    waiting: rule.channels.clone(),
+                    done: Vec::new(),
+                    alert,
+                });
                 continue;
             }
-            let deliveries = self.deliver_all(alert, &rule.channels).await;
-            if !rule.channels.is_empty()
-                && let Err(e) = self.history.update_deliveries(&alert.id, &deliveries)
-            {
-                tracing::error!(error = %e, "writing alert delivery results");
+            match self.history.find(&alert.id) {
+                Ok(Some(e)) => {
+                    let p = Pending::of(e);
+                    if p.waiting.is_empty() {
+                        quiet.push(p.alert.id);
+                    } else {
+                        batch.push(p);
+                    }
+                }
+                Ok(None) => quiet.push(alert.id),
+                Err(e) => {
+                    tracing::error!(error = %e, alert = %alert.id, "reading a written alert");
+                    quiet.push(alert.id);
+                }
             }
-            tracing::info!(rule = %rule.name, rows = alert.row_count, alert = %alert.id, "alert fired");
-            fired.push((alert.id.clone(), deliveries));
         }
+        let mut fired = self.deliver_batch(batch).await;
+        for (id, d) in &fired {
+            tracing::info!(rule = %rule.name, alert = %id, channels = d.len(), "alert fired");
+        }
+        fired.extend(quiet.into_iter().map(|id| (id, Vec::new())));
         let mut fired = fired.into_iter();
         let (alert_id, deliveries) = fired.next().expect("at least one alert");
         Outcome::Fired {
@@ -903,8 +1016,9 @@ impl AlertService {
 
     /// Delivers the alerts that a stop left "delivering" (written to the
     /// history, not yet sent), for alerts fired within `max_age`, to the
-    /// channels still waiting. The scheduler calls it when it starts.
-    /// Returns how many alerts it delivered.
+    /// channels still waiting. The scheduler calls it when it starts. The
+    /// alerts of one run go out together, as a digest where there are
+    /// several. Returns how many alerts it delivered.
     pub async fn resume_deliveries(&self, max_age: chrono::Duration) -> usize {
         let since = self.engine.now() - max_age;
         let entries = match self.history.recent(usize::MAX, None) {
@@ -914,69 +1028,87 @@ impl AlertService {
                 return 0;
             }
         };
-        let mut done = 0;
+        // By run: rule and window.
+        let mut runs: std::collections::BTreeMap<_, Vec<Pending>> = Default::default();
         for e in entries.into_iter().rev() {
             if e.alert.fired_at < since {
                 continue;
             }
-            if self.finish_delivery(e).await.is_some() {
-                done += 1;
+            let p = Pending::of(e);
+            if p.waiting.is_empty() {
+                continue;
             }
+            let key = (
+                p.alert.rule_id.clone(),
+                p.alert.window_from,
+                p.alert.window_to,
+            );
+            runs.entry(key).or_default().push(p);
+        }
+        let mut done = 0;
+        for (_, batch) in runs {
+            let ids: Vec<String> = batch.iter().map(|p| p.alert.id.clone()).collect();
+            done += self.deliver_batch(batch).await.len();
+            tracing::info!(alerts = ?ids, "delivered alerts a stop had cut short");
         }
         done
     }
 
-    /// Sends a written alert to the channels still marked "delivering" and
-    /// records the results. Returns all its deliveries, or `None` when no
-    /// channel was waiting.
-    async fn finish_delivery(&self, e: HistoryEntry) -> Option<Vec<Delivery>> {
-        let waiting: Vec<String> = e
-            .deliveries
-            .iter()
-            .filter(|d| !d.ok && d.error.as_deref() == Some(DELIVERING))
-            .map(|d| d.channel.clone())
-            .collect();
-        if waiting.is_empty() {
-            return None;
-        }
-        let mut sent = self.deliver_all(&e.alert, &waiting).await;
-        let mut all: Vec<Delivery> = e
-            .deliveries
-            .into_iter()
-            .filter(|d| !waiting.contains(&d.channel))
-            .collect();
-        all.append(&mut sent);
-        all.sort_by(|a, b| a.channel.cmp(&b.channel));
-        if let Err(err) = self.history.update_deliveries(&e.alert.id, &all) {
-            tracing::error!(error = %err, "writing alert delivery results");
-        }
-        tracing::info!(alert = %e.alert.id, channels = ?waiting, "delivered an alert a stop had cut short");
-        Some(all)
-    }
-
-    /// Delivers to all channels at once; one slow channel does not delay the others.
-    async fn deliver_all(&self, alert: &Alert, channels: &[String]) -> Vec<Delivery> {
+    /// Sends a run's alerts to the channels each is waiting for, and
+    /// records the results. A channel waited for by several alerts gets one
+    /// digest of them (`[alerts] digest`), so a run that raised an alert per
+    /// host sends one message per channel; channels go out at once, so one
+    /// slow channel does not delay the others. Returns each alert's id with
+    /// all its deliveries, in the order given.
+    async fn deliver_batch(&self, batch: Vec<Pending>) -> Vec<(String, Vec<Delivery>)> {
+        let mut channels: Vec<String> = batch.iter().flat_map(|p| p.waiting.clone()).collect();
+        channels.sort();
+        channels.dedup();
+        let mut sent: Vec<Vec<Delivery>> = vec![Vec::new(); batch.len()];
         let mut set = JoinSet::new();
         for name in channels {
-            match self.channels.get(name) {
-                Some(n) => {
-                    let (n, a, p) = (n.clone(), alert.clone(), self.opts.retry.clone());
-                    set.spawn(async move { deliver(n.as_ref(), &a, &p).await });
-                }
-                None => {
-                    // The channel was removed from config after the rule was saved.
-                    let d = Delivery {
+            let members: Vec<usize> = (0..batch.len())
+                .filter(|i| batch[*i].waiting.contains(&name))
+                .collect();
+            let Some(n) = self.channels.get(&name).cloned() else {
+                // The channel was removed from config after the rule was saved.
+                for i in members {
+                    sent[i].push(Delivery {
                         channel: name.clone(),
                         ok: false,
                         attempts: 0,
                         error: Some("channel is not configured".into()),
-                    };
-                    set.spawn(async move { d });
+                    });
+                }
+                continue;
+            };
+            let p = self.opts.retry.clone();
+            if self.opts.digest && members.len() > 1 {
+                let d = digest(members.iter().map(|i| &batch[*i].alert));
+                set.spawn(async move { (members, deliver(n.as_ref(), &d, &p).await) });
+            } else {
+                for i in members {
+                    let (n, a, p) = (n.clone(), batch[i].alert.clone(), p.clone());
+                    set.spawn(async move { (vec![i], deliver(n.as_ref(), &a, &p).await) });
                 }
             }
         }
-        let mut out: Vec<Delivery> = set.join_all().await;
-        out.sort_by(|a, b| a.channel.cmp(&b.channel));
+        for (members, d) in set.join_all().await {
+            for i in members {
+                sent[i].push(d.clone());
+            }
+        }
+        let mut out = Vec::with_capacity(batch.len());
+        for (p, mut sent) in batch.into_iter().zip(sent) {
+            let waited = !p.waiting.is_empty();
+            let mut all = p.done;
+            all.append(&mut sent);
+            all.sort_by(|a, b| a.channel.cmp(&b.channel));
+            if waited && let Err(e) = self.history.update_deliveries(&p.alert.id, &all) {
+                tracing::error!(error = %e, "writing alert delivery results");
+            }
+            out.push((p.alert.id, all));
+        }
         out
     }
 
@@ -1030,7 +1162,10 @@ pub const BURST_REALERT: chrono::Duration = chrono::Duration::hours(1);
 /// but its new events are added to the burst's alert (returned in the
 /// second list, with the alert's id and the whole burst so far). A group
 /// alerts again when it was quiet for a timespan, or when a burst has gone
-/// on for [`BURST_REALERT`]. Other groups are never held back.
+/// on for [`BURST_REALERT`]. Other groups are never held back. While the
+/// rule's `throttle` holds after a group's alert, the group's matches add
+/// to that alert too (ADR 0031: the throttle is per group, and a throttled
+/// run still tracks its bursts).
 ///
 /// Returns the matches to raise, each with the id its alert gets, and the
 /// bursts that went on, each with its alert's id.
@@ -1040,6 +1175,7 @@ fn track_bursts(
     matches: Vec<soc_sigma::correlation::Match>,
     state: &mut RuleState,
     now: DateTime<Utc>,
+    throttle: chrono::Duration,
     id_for: impl Fn(&str) -> String,
 ) -> (Tracked, Tracked) {
     use soc_sigma::correlation::sample_uids;
@@ -1054,7 +1190,10 @@ fn track_bursts(
             .collect::<Vec<_>>()
             .join("\u{1f}");
         match state.bursts.get_mut(&key) {
-            Some(b) if m.first <= b.last + span && now < b.alerted + BURST_REALERT => {
+            Some(b)
+                if (m.first <= b.last + span && now < b.alerted + BURST_REALERT)
+                    || now < b.alerted + throttle =>
+            {
                 state.suppressed += 1;
                 b.last = b.last.max(m.last);
                 let Some(id) = b.alert_id.clone() else {
@@ -1107,10 +1246,248 @@ fn track_bursts(
     }
     // Forget bursts that have ended: kept for the re-alert period after its
     // alert or its newest event, whichever is later.
-    state
-        .bursts
-        .retain(|_, b| now < b.last.max(b.alerted) + BURST_REALERT.max(span * 2));
+    state.bursts.retain(|_, b| {
+        now < (b.last.max(b.alerted) + BURST_REALERT.max(span * 2)).max(b.alerted + throttle)
+    });
     (fresh, continued)
+}
+
+/// One row of a query result.
+type Row = Vec<serde_json::Value>;
+
+/// An alert a run raises, before it becomes an [`Alert`].
+struct Raise {
+    id: String,
+    rows: Vec<Row>,
+    row_count: usize,
+    entity: Option<String>,
+    summary_of: Option<usize>,
+}
+
+/// An alert on its way to the channels it is waiting for.
+struct Pending {
+    alert: Alert,
+    /// Deliveries already done, kept as they are.
+    done: Vec<Delivery>,
+    /// Channels still to send to.
+    waiting: Vec<String>,
+}
+
+impl Pending {
+    /// A written alert: the channels still marked "delivering" wait.
+    fn of(e: HistoryEntry) -> Self {
+        let (waiting, done): (Vec<Delivery>, Vec<Delivery>) = e
+            .deliveries
+            .into_iter()
+            .partition(|d| !d.ok && d.error.as_deref() == Some(DELIVERING));
+        Self {
+            alert: e.alert,
+            done,
+            waiting: waiting.into_iter().map(|d| d.channel).collect(),
+        }
+    }
+}
+
+/// An entity that stops matching for this long (or twice the rule's
+/// interval, if longer) is quiet: its next match raises a new alert.
+pub const ENTITY_QUIET: chrono::Duration = chrono::Duration::minutes(15);
+
+/// Entities a single-event rule remembers at most; the least recently seen
+/// are forgotten first.
+pub const MAX_TRACKED_ENTITIES: usize = 10_000;
+
+/// The default [`DetectOptions::max_entity_alerts`].
+pub const MAX_ENTITY_ALERTS: usize = 50;
+
+/// Splits a single-event rule's rows by entity (ADR 0031), keeping the
+/// order in which each group first appears. The empty key collects rows
+/// about no entity, and every row of a rule that alerts once per run.
+fn split(rule: &AlertRule, columns: &[String], rows: Vec<Row>) -> Vec<(String, Vec<Row>)> {
+    let auto = match &rule.group_by {
+        Some(g) if g.is_empty() => return vec![(String::new(), rows)],
+        Some(_) => false,
+        // A volume rule counts the run's rows: one alert.
+        None if rule.threshold > 0 => return vec![(String::new(), rows)],
+        None => true,
+    };
+    let cols = entity::lower(columns);
+    let mut index: std::collections::HashMap<String, usize> = Default::default();
+    let mut out: Vec<(String, Vec<Row>)> = Vec::new();
+    for row in rows {
+        let key = if auto {
+            entity::of_row(&cols, &row)
+        } else {
+            entity::of_row_by(&cols, &row, rule.group_by.as_deref().unwrap_or_default())
+        }
+        .unwrap_or_default();
+        match index.get(&key) {
+            Some(i) => out[*i].1.push(row),
+            None => {
+                index.insert(key.clone(), out.len());
+                out.push((key, vec![row]));
+            }
+        }
+    }
+    out
+}
+
+/// Rows by group: the group's key and its rows.
+type Groups = Vec<(String, Vec<Row>)>;
+
+/// What a single-event run does with its groups.
+#[derive(Default)]
+struct EntityPlan {
+    /// New alerts: group, alert id, rows.
+    fresh: Vec<(String, String, Vec<Row>)>,
+    /// Activity that goes on: the alert it adds to, and its rows.
+    continued: Vec<(String, Vec<Row>)>,
+    /// Over the cap: the summary alert's id and the groups it stands for.
+    summary: Option<(String, Groups)>,
+}
+
+/// Decides, per entity, whether a run raises a new alert or adds to the
+/// open one, and keeps the cap (ADR 0031). An entity's activity goes on,
+/// adding evidence and notifying no one, while it was seen within `quiet`
+/// and its alert is younger than [`BURST_REALERT`], or while its alert is
+/// within the rule's throttle. Past the cap, the remaining entities share
+/// one summary alert, and their later activity adds to it.
+fn plan_entities(
+    groups: Vec<(String, Vec<Row>)>,
+    state: &mut RuleState,
+    now: DateTime<Utc>,
+    quiet: chrono::Duration,
+    throttle: chrono::Duration,
+    cap: usize,
+    id_for: impl Fn(&str) -> String,
+) -> EntityPlan {
+    let goes_on = |e: &rules::EntitySeen| {
+        now < e.alerted + throttle || (now <= e.seen + quiet && now < e.alerted + BURST_REALERT)
+    };
+    let mut plan = EntityPlan::default();
+    let mut new = Vec::new();
+    for (key, rows) in groups {
+        match state.entities.get_mut(&key) {
+            Some(e) if goes_on(e) => {
+                e.seen = now;
+                state.suppressed += 1;
+                plan.continued.push((e.alert_id.clone(), rows));
+            }
+            _ => new.push((key, rows)),
+        }
+    }
+    // By name, so a run repeated after a stop picks the same ones.
+    new.sort_by(|a, b| a.0.cmp(&b.0));
+    let over = if cap > 0 && new.len() > cap {
+        new.split_off(cap)
+    } else {
+        Vec::new()
+    };
+    let seen = |id: &str| rules::EntitySeen {
+        alert_id: id.to_string(),
+        alerted: now,
+        seen: now,
+    };
+    for (key, rows) in new {
+        let id = id_for(&key);
+        state.entities.insert(key.clone(), seen(&id));
+        plan.fresh.push((key, id, rows));
+    }
+    if !over.is_empty() {
+        let id = id_for("\u{1f}summary");
+        for (key, _) in &over {
+            state.entities.insert(key.clone(), seen(&id));
+        }
+        plan.summary = Some((id, over));
+    }
+    // Forget entities whose alert can no longer be added to.
+    state.entities.retain(|_, e| {
+        now < (e.alerted + throttle).max((e.seen + quiet).min(e.alerted + BURST_REALERT))
+    });
+    if state.entities.len() > MAX_TRACKED_ENTITIES {
+        let mut by_seen: Vec<(DateTime<Utc>, String)> = state
+            .entities
+            .iter()
+            .map(|(k, e)| (e.seen, k.clone()))
+            .collect();
+        by_seen.sort();
+        let drop = by_seen.len() - MAX_TRACKED_ENTITIES;
+        for (_, k) in by_seen.into_iter().take(drop) {
+            state.entities.remove(&k);
+        }
+    }
+    plan
+}
+
+/// The description of a summary alert.
+fn summary_text(n: usize, cap: usize, description: Option<&str>) -> String {
+    let mut s = format!(
+        "Summary: {n} more hosts, users or IPs matched in this run, over the limit of {cap} \
+         alerts per run; the first row of each is shown. Narrow the rule or add exceptions.\n\
+         摘要：本次執行另有 {n} 個主機、使用者或 IP 符合，超過每次執行 {cap} 則告警的上限；\
+         每個只列出第一筆。請縮小規則範圍或加入例外。"
+    );
+    if let Some(d) = description.filter(|d| !d.trim().is_empty()) {
+        s.push_str("\n\n");
+        s.push_str(d);
+    }
+    s
+}
+
+/// Namespace of digest ids.
+const DIGEST_ID_NS: uuid::Uuid = uuid::Uuid::from_u128(0x7c41_d0a2_93be_4f15_8e6a_02d7_b5c3_19e4);
+
+/// One notification for several alerts of one run: a row per alert with
+/// its entity, row count and id (ADR 0031). Never kept in the history.
+fn digest<'a>(alerts: impl Iterator<Item = &'a Alert>) -> Alert {
+    let alerts: Vec<&Alert> = alerts.collect();
+    let first = alerts[0];
+    let ids: Vec<String> = alerts.iter().map(|a| a.id.clone()).collect();
+    let n = alerts.len();
+    let rows: Vec<Row> = alerts
+        .iter()
+        .take(MAX_SAMPLE_ROWS)
+        .map(|a| {
+            let what = match (&a.entity, a.summary_of) {
+                (_, Some(k)) => format!("{k} more (summary)"),
+                (Some(e), None) => e.clone(),
+                (None, None) => "-".into(),
+            };
+            vec![
+                serde_json::Value::from(what),
+                serde_json::Value::from(a.row_count),
+                serde_json::Value::from(a.id.clone()),
+            ]
+        })
+        .collect();
+    Alert {
+        id: uuid::Uuid::new_v5(&DIGEST_ID_NS, ids.join("\u{1f}").as_bytes()).to_string(),
+        rule_id: first.rule_id.clone(),
+        rule_name: first.rule_name.clone(),
+        severity: alerts.iter().map(|a| a.severity).max().unwrap_or_default(),
+        description: Some(format!(
+            "{n} alerts from one run of this rule, one per host, user or IP. Each is in rust-soc with its events.\n\
+             本次執行產生 {n} 則告警（每個主機、使用者或 IP 一則），各自的事件請在 rust-soc 查看。"
+        )),
+        fired_at: first.fired_at,
+        window_from: alerts
+            .iter()
+            .map(|a| a.window_from)
+            .min()
+            .unwrap_or(first.window_from),
+        window_to: alerts
+            .iter()
+            .map(|a| a.window_to)
+            .max()
+            .unwrap_or(first.window_to),
+        row_count: n,
+        truncated: alerts.iter().any(|a| a.truncated),
+        columns: vec!["entity".into(), "rows".into(), "alert_id".into()],
+        rows,
+        sql: first.sql.clone(),
+        entity: None,
+        summary_of: None,
+        digest_of: ids,
+    }
 }
 
 /// Namespace of [`alert_id`]s.

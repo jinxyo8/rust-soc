@@ -30,6 +30,11 @@
 //!   channels are told. Rust decides this from the checked result, not the
 //!   model. It only ever raises: the alert keeps its status, and its first
 //!   notification never waited for the model.
+//! - **Second look.** An alert keeps gaining evidence while its host, user
+//!   or address keeps matching (ADR 0031). Once an alert that already has
+//!   an automatic report has at least twice the rows it had then, and is
+//!   still new and within the hour, it waits for one more look; never a
+//!   third.
 //! - **Notification.** Built by Rust from the stored events behind the
 //!   escalation (time, source, operation, user, address, host), never from
 //!   model text, and recorded with the escalation in the same save. It is
@@ -163,6 +168,18 @@ struct State {
     waiting: Vec<Waiting>,
     /// Automatic runs in the last hour: when, and the rule.
     runs: VecDeque<(DateTime<Utc>, String)>,
+    /// Alerts reported on that may get a second look: their rows when the
+    /// report was written, and now.
+    reported: std::collections::HashMap<String, Reported>,
+}
+
+#[derive(Debug, Clone)]
+struct Reported {
+    rule_id: String,
+    severity: Severity,
+    fired_at: DateTime<Utc>,
+    at_report: usize,
+    now: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -171,6 +188,8 @@ struct Waiting {
     rule_id: String,
     severity: Severity,
     fired_at: DateTime<Utc>,
+    /// A second look: the alert's rows at the first report, and now.
+    relook: Option<(usize, usize)>,
 }
 
 impl AutoTriage {
@@ -269,12 +288,15 @@ impl AutoTriage {
             };
             // Only its own report counts: a note that merely looks like one
             // does not keep an alert from automatic triage.
-            let reported = item
+            let reports = item
                 .triage
                 .notes
                 .iter()
-                .any(|n| n.by == ACTOR && soc_investigate::is_report(&n.text));
-            if item.triage.status != AlertStatus::New || reported {
+                .filter(|n| n.by == ACTOR && soc_investigate::is_report(&n.text))
+                .count();
+            // A second look follows exactly one report.
+            let wanted = if w.relook.is_some() { 1 } else { 0 };
+            if item.triage.status != AlertStatus::New || reports != wanted {
                 continue;
             }
             let _slot = match agent.admit_background(ACTOR, auto.per_hour) {
@@ -316,7 +338,13 @@ impl AutoTriage {
                 ),
                 None => None,
             };
-            let mut header = team.header();
+            let mut header = match w.relook {
+                Some((was, now)) => format!(
+                    "Second look: the alert grew from {was} to {now} rows / 第二次研判：告警由 {was} 筆增加到 {now} 筆\n"
+                ),
+                None => String::new(),
+            };
+            header.push_str(&team.header());
             if let Some(line) = outcome(&team, auto.escalate, escalation.as_ref()) {
                 header.push_str(&line);
                 header.push('\n');
@@ -352,9 +380,24 @@ impl AutoTriage {
                             "injection_in_results": inv.injection_in_results.len() }),
                 );
             }
+            // Its first report: a second look once its evidence doubles.
+            if w.relook.is_none() {
+                let a = &item.entry.alert;
+                self.state.lock().expect("triage lock").reported.insert(
+                    w.id.clone(),
+                    Reported {
+                        rule_id: w.rule_id.clone(),
+                        severity: w.severity,
+                        fired_at: a.fired_at,
+                        at_report: a.row_count,
+                        now: a.row_count,
+                    },
+                );
+            }
             tracing::info!(
                 alert = %w.id,
                 rule = %rule_name,
+                second_look = w.relook.is_some(),
                 verdict = ?team.verdict,
                 identity = team.identity.is_some(),
                 escalate = ?team.escalate,
@@ -548,13 +591,37 @@ impl AutoTriage {
     /// turning it on later does not reach back.
     fn collect(&self, settings: Option<AutoSettings>) -> std::io::Result<()> {
         let mut st = self.state.lock().expect("triage lock");
-        let (entries, next) = self.history.read_since(st.pos)?;
+        let (entries, notes, next) = self.history.read_since_with_evidence(st.pos)?;
         st.pos = Some(next);
         let Some(auto) = settings else {
             st.waiting.clear();
+            st.reported.clear();
             return Ok(());
         };
         let now = Utc::now();
+        st.reported.retain(|_, r| now - r.fired_at <= MAX_AGE);
+        for n in notes {
+            let Some(r) = st.reported.get_mut(&n.alert_id) else {
+                continue;
+            };
+            r.now = if n.added {
+                r.now + n.row_count
+            } else {
+                n.row_count
+            };
+            if r.now >= r.at_report.max(1) * 2 {
+                let r = st.reported.remove(&n.alert_id).expect("present");
+                if !st.waiting.iter().any(|w| w.id == n.alert_id) {
+                    st.waiting.push(Waiting {
+                        id: n.alert_id.clone(),
+                        rule_id: r.rule_id,
+                        severity: r.severity,
+                        fired_at: r.fired_at,
+                        relook: Some((r.at_report, r.now)),
+                    });
+                }
+            }
+        }
         for e in entries {
             let a = e.alert;
             if a.severity < auto.min_severity
@@ -568,6 +635,7 @@ impl AutoTriage {
                 rule_id: a.rule_id,
                 severity: a.severity,
                 fired_at: a.fired_at,
+                relook: None,
             });
         }
         let before = st.waiting.len();
@@ -774,5 +842,7 @@ fn escalation_alert(
         .collect(),
         rows,
         sql: alert.sql.clone(),
+        entity: alert.entity.clone(),
+        ..Default::default()
     }
 }

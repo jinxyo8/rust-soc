@@ -1115,6 +1115,7 @@ mod tests {
             columns: vec![],
             rows: vec![],
             sql: String::new(),
+            ..Default::default()
         };
         let corr = Alert {
             columns: [

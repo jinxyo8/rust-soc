@@ -122,10 +122,29 @@ impl Email {
     }
 }
 
-/// `[rust-soc][HIGH] Failed console logins: 7 results`
+/// `[rust-soc][HIGH] Failed console logins: 7 results`, with the entity
+/// when there is one (`… on host:web01: 7 results`) and `3 alerts` for a
+/// digest.
 pub fn subject(prefix: &str, a: &Alert) -> String {
+    let on = a
+        .entity
+        .as_deref()
+        // From logs: no line breaks or other control characters in a header.
+        .map(|e| {
+            let e: String = e.chars().filter(|c| !c.is_control()).take(120).collect();
+            format!(" on {e}")
+        })
+        .unwrap_or_default();
+    if !a.digest_of.is_empty() {
+        return format!(
+            "{prefix}[{}] {}: {}",
+            a.severity.label(),
+            a.rule_name,
+            a.count_text()
+        );
+    }
     format!(
-        "{prefix}[{}] {}: {}{} result{}",
+        "{prefix}[{}] {}{on}: {}{} result{}",
         a.severity.label(),
         a.rule_name,
         a.row_count,

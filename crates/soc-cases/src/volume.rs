@@ -314,6 +314,7 @@ mod tests {
                 columns: vec![],
                 rows: vec![],
                 sql: "SELECT 1".into(),
+                ..Default::default()
             },
             deliveries: vec![],
         }

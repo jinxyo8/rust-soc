@@ -233,6 +233,15 @@ pub struct AlertsConfig {
     /// rather than evaluate a cut input.
     #[serde(default = "default_correlation_events")]
     pub max_correlation_events: usize,
+    /// The most alerts one run of a single-event rule raises (one per host,
+    /// session, user or source address); past it the rest share one summary
+    /// alert. 0 means no limit. See ADR 0031.
+    #[serde(default = "default_entity_alerts")]
+    pub max_entity_alerts: usize,
+    /// One digest per channel when a run raises several alerts, instead of
+    /// one message per alert.
+    #[serde(default = "yes")]
+    pub digest: bool,
 }
 
 impl Default for AlertsConfig {
@@ -243,6 +252,8 @@ impl Default for AlertsConfig {
             settle_secs: default_settle(),
             max_catch_up_hours: default_catch_up(),
             max_correlation_events: default_correlation_events(),
+            max_entity_alerts: default_entity_alerts(),
+            digest: true,
         }
     }
 }
@@ -354,6 +365,10 @@ fn default_catch_up() -> u64 {
 }
 fn default_correlation_events() -> usize {
     soc_detect::MAX_CORRELATION_EVENTS
+}
+
+fn default_entity_alerts() -> usize {
+    soc_detect::MAX_ENTITY_ALERTS
 }
 
 fn default_data_dir() -> PathBuf {

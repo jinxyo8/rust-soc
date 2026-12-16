@@ -6,11 +6,18 @@
 //! analyst should read as one story. The grouper watches the alert history
 //! and puts alerts about the same subject into one case:
 //!
-//! - **Subject.** The first of these found in the alert's rows: the host
+//! - **Subject.** The entity the alert is about: since ADR 0031 a
+//!   single-event rule raises one alert per entity, and the alert names it.
+//!   Otherwise the first of these found in the alert's rows: the host
 //!   (`device_hostname`, `ComputerName`, `hostname`, `host`), the session
 //!   (`session_id`), the user (`actor_user_name`, `user`, `User`), the
 //!   source address (`src_endpoint_ip`, `src_ip`, `c-ip`). Host comes first
-//!   because users such as `root` or `www-data` exist everywhere.
+//!   because users such as `root` or `www-data` exist everywhere. A summary
+//!   alert (a run over the cap) is about no one entity and is left alone.
+//! - **Activity that goes on.** When an alert gains evidence (its entity or
+//!   burst kept matching), the cases holding it show the new row count, and
+//!   an open automatic case counts as updated, so later alerts about the
+//!   subject still join it.
 //! - **When.** A case opens when a second alert about the same subject
 //!   fires within the window (default one hour); the first alert joins it.
 //!   Later alerts about that subject join while the case is open and was
@@ -25,7 +32,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use soc_detect::{AlertHistory, HistoryEntry, HistoryPos};
+use soc_detect::{AlertHistory, EvidenceNote, HistoryEntry, HistoryPos};
 use soc_notify::{Alert, Severity};
 use tokio_util::sync::CancellationToken;
 
@@ -33,29 +40,6 @@ use crate::{Case, CaseEvent, CaseService, CaseStatus, Result, TimelineEntry, att
 
 /// Who automatic cases are by. Not a valid username (it has a space).
 pub const ACTOR: &str = "auto grouping";
-
-/// Columns that name each kind of subject, most specific first.
-const SUBJECTS: &[(&str, &[&str])] = &[
-    (
-        "host",
-        &["device_hostname", "computername", "hostname", "host"],
-    ),
-    ("session", &["session_id", "sessionid"]),
-    (
-        "user",
-        &[
-            "actor_user_name",
-            "user",
-            "username",
-            "user_name",
-            "targetusername",
-        ],
-    ),
-    (
-        "ip",
-        &["src_endpoint_ip", "src_ip", "c-ip", "clientip", "source_ip"],
-    ),
-];
 
 #[derive(Debug, Clone)]
 pub struct GroupOptions {
@@ -74,27 +58,11 @@ impl Default for GroupOptions {
     }
 }
 
-/// The subject of an alert as `kind:value`, from its first row that names one.
+/// The subject of an alert as `kind:value`: the entity it is about (ADR
+/// 0031), or its first row that names one. A summary of many entities is
+/// about none. See [`soc_detect::entity`].
 pub fn subject(a: &Alert) -> Option<String> {
-    let cols: Vec<String> = a.columns.iter().map(|c| c.to_ascii_lowercase()).collect();
-    for (kind, names) in SUBJECTS {
-        for name in *names {
-            let Some(i) = cols.iter().position(|c| c == name) else {
-                continue;
-            };
-            for row in &a.rows {
-                let v = match row.get(i) {
-                    Some(serde_json::Value::String(s)) => s.trim().to_string(),
-                    Some(serde_json::Value::Number(n)) => n.to_string(),
-                    _ => continue,
-                };
-                if !v.is_empty() && v != "-" && v != "?" {
-                    return Some(format!("{kind}:{v}"));
-                }
-            }
-        }
-    }
-    None
+    soc_detect::entity::subject(a)
 }
 
 fn raise(s: Severity) -> Severity {
@@ -247,6 +215,62 @@ impl CaseService {
     }
 }
 
+impl CaseService {
+    /// Records evidence that alerts gained after they fired (ADR 0031): the
+    /// cases holding them show the new row count; an open automatic case
+    /// counts as updated, so later alerts about its subject still join it,
+    /// and its timeline gets one line per alert, updated in place while the
+    /// alert keeps growing.
+    pub fn note_evidence(&self, notes: &[EvidenceNote], now: DateTime<Utc>) -> Result<()> {
+        self.with_both(|triage, cases| {
+            let escalated: std::collections::BTreeSet<String> = triage
+                .values()
+                .filter_map(|t| t.escalation.as_ref().map(|r| r.case_id.clone()))
+                .collect();
+            for n in notes {
+                for case in cases.iter_mut() {
+                    let Some(a) = case.alerts.iter_mut().find(|a| a.id == n.alert_id) else {
+                        continue;
+                    };
+                    a.row_count = if n.added {
+                        a.row_count + n.row_count
+                    } else {
+                        n.row_count
+                    };
+                    let rows = a.row_count;
+                    if case.status == CaseStatus::Closed
+                        || !(case.created_by == ACTOR || escalated.contains(&case.id))
+                    {
+                        continue;
+                    }
+                    case.updated = now;
+                    let same = |e: &TimelineEntry| {
+                        matches!(&e.event, CaseEvent::EvidenceAdded { id, .. } if *id == n.alert_id)
+                    };
+                    match case.timeline.last_mut() {
+                        Some(last) if same(last) => {
+                            last.at = now;
+                            last.event = CaseEvent::EvidenceAdded {
+                                id: n.alert_id.clone(),
+                                rows,
+                            };
+                        }
+                        _ => case.timeline.push(TimelineEntry {
+                            at: now,
+                            by: ACTOR.into(),
+                            event: CaseEvent::EvidenceAdded {
+                                id: n.alert_id.clone(),
+                                rows,
+                            },
+                        }),
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
 fn title_kind(kind: &str) -> &'static str {
     match kind {
         "host" => "Host",
@@ -263,7 +287,14 @@ pub struct Grouper {
     history: AlertHistory,
     opts: GroupOptions,
     pos: Option<HistoryPos>,
+    /// Added evidence already counted, by alert and window end: a run
+    /// repeated after a failed write writes its lines again, and the
+    /// history counts such a line once, so cases do too.
+    counted: std::collections::VecDeque<(String, DateTime<Utc>)>,
 }
+
+/// Added-evidence lines remembered for [`Grouper::counted`].
+const COUNTED: usize = 10_000;
 
 impl Grouper {
     pub fn new(cases: CaseService, history: AlertHistory, opts: GroupOptions) -> Self {
@@ -272,18 +303,39 @@ impl Grouper {
             history,
             opts,
             pos: None,
+            counted: Default::default(),
         }
     }
 
     /// Groups the alerts fired since the last call. Alerts older than the
     /// window (from before a restart) are left alone.
     pub fn tick(&mut self) -> Result<Vec<Grouped>> {
-        let (entries, next) = self.history.read_since(self.pos)?;
+        let (entries, notes, next) = self.history.read_since_with_evidence(self.pos)?;
         self.pos = Some(next);
+        let now = Utc::now();
+        let notes: Vec<EvidenceNote> = notes
+            .into_iter()
+            .filter(|n| {
+                if !n.added {
+                    return true;
+                }
+                let key = (n.alert_id.clone(), n.window_to);
+                if self.counted.contains(&key) {
+                    return false;
+                }
+                if self.counted.len() >= COUNTED {
+                    self.counted.pop_front();
+                }
+                self.counted.push_back(key);
+                true
+            })
+            .collect();
+        if !notes.is_empty() {
+            self.cases.note_evidence(&notes, now)?;
+        }
         if entries.is_empty() {
             return Ok(Vec::new());
         }
-        let now = Utc::now();
         let recent: Vec<HistoryEntry> = self
             .history
             .recent(usize::MAX, None)?

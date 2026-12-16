@@ -40,6 +40,7 @@ fn alert(id: &str, rule: &str, severity: Severity, ago_secs: i64) -> HistoryEntr
             columns: vec![],
             rows: vec![],
             sql: "SELECT 1".into(),
+            ..Default::default()
         },
         deliveries: vec![],
     }
