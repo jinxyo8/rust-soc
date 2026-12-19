@@ -81,9 +81,12 @@ fn playbooks_are_checked() {
         name: "x".into(),
         description: None,
         when: None,
-        steps: vec![Step::Notify {
-            channel: "nope".into(),
-        }],
+        steps: vec![
+            Step::Notify {
+                channel: "nope".into(),
+            }
+            .into(),
+        ],
     }];
     let e = Responder::new(
         bad_channel,
@@ -192,10 +195,11 @@ async fn failures_stop_the_run_and_rejections_are_kept() {
         description: None,
         when: None,
         steps: vec![
-            Step::CaseComment { text: "x".into() },
+            Step::CaseComment { text: "x".into() }.into(),
             Step::Notify {
                 channel: "soc-webhook".into(),
-            },
+            }
+            .into(),
         ],
     };
     let mut channels = Channels::default();
@@ -827,4 +831,99 @@ async fn a_leftover_process_holding_stdin_does_not_stall_the_step() {
         "{:?}",
         started.elapsed()
     );
+}
+
+#[tokio::test]
+async fn enrichment_runs_before_approval_and_conditions_branch() {
+    let history = AlertHistory::in_memory();
+    let cases = CaseService::in_memory(history.clone());
+    let rec = Arc::new(Recorder::default());
+    let mut channels = Channels::default();
+    channels.insert(rec.clone());
+    let p: Vec<Playbook> = serde_json::from_value(serde_json::json!([
+        { "name": "enrich-then-page", "steps": [
+            { "action": "open_case" },
+            { "action": "enrich", "providers": ["lists"] },
+            { "action": "notify", "channel": "soc-webhook", "if": "enrich.lists.found >= 1" },
+            { "action": "case_comment", "text": "critical!", "if": "severity >= critical" } ] }
+    ]))
+    .unwrap();
+    // The condition survives a round trip through the config format.
+    let back: Vec<Playbook> = serde_json::from_value(serde_json::to_value(&p).unwrap()).unwrap();
+    assert_eq!(back, p);
+    let enricher = Enricher::new(
+        EnrichConfig::default(),
+        Arc::new(|_| None),
+        Arc::new(|kind, value| {
+            if kind == "user" && value == "alice" {
+                vec!["identity:critical".into()]
+            } else {
+                vec![]
+            }
+        }),
+    )
+    .unwrap();
+    let r = Responder::new(p, channels, cases.clone(), history.clone(), None)
+        .unwrap()
+        .with_enricher(Arc::new(enricher))
+        .with_retry(RetryPolicy {
+            attempts: 1,
+            first_backoff: Duration::from_millis(1),
+        });
+    let mut e = alert("a1", "Odd login", Severity::High, 0);
+    e.alert.columns = vec!["src_endpoint_ip".into(), "actor_user_name".into()];
+    e.alert.rows = vec![vec!["198.51.100.7".into(), "alice".into()]];
+    history.append(&e).unwrap();
+
+    let run = r.propose("a1", "enrich-then-page", "ann").unwrap();
+    assert!(
+        run.plan[2].starts_with("if enrich.lists.found >= 1: notify"),
+        "{:?}",
+        run.plan
+    );
+    let run = r.enrich_run(&run.id).await.unwrap();
+    assert!(run.enriched_at.is_some());
+    assert!(
+        run.enrichment.iter().any(|f| f.found && f.value == "alice"),
+        "{:?}",
+        run.enrichment
+    );
+    assert!(
+        rec.sent.lock().unwrap().is_empty(),
+        "nothing acted before approval"
+    );
+
+    let done = r.approve(&run.id, "ann").await.unwrap();
+    assert_eq!(done.status, RunStatus::Done, "{:?}", done.results);
+    assert_eq!(rec.sent.lock().unwrap().len(), 1, "the condition held");
+    assert!(
+        done.results[3].detail.starts_with("skipped"),
+        "{:?}",
+        done.results
+    );
+    let case_id = cases.alert("a1").unwrap().triage.case_id.unwrap();
+    let c = cases.case(&case_id).unwrap();
+    let alice = c.observables.iter().find(|o| o.value == "alice").unwrap();
+    assert_eq!(alice.tags, vec!["identity:critical"]);
+    assert!(c.timeline.iter().any(|t| matches!(&t.event, soc_cases::CaseEvent::Comment { text } if text.contains("Enrichment"))));
+}
+
+#[test]
+fn bad_conditions_and_providers_are_refused() {
+    let bad_if: std::result::Result<Vec<Playbook>, _> = serde_json::from_value(serde_json::json!([
+        { "name": "x", "steps": [ { "action": "open_case", "if": "enrich.shodan.score > 1" } ] }
+    ]));
+    assert!(bad_if.unwrap_err().to_string().contains("shodan"));
+    let p: Vec<Playbook> = serde_json::from_value(serde_json::json!([
+        { "name": "x", "steps": [ { "action": "enrich", "providers": ["shodan"] } ] }
+    ]))
+    .unwrap();
+    let e = Responder::new(
+        p,
+        Channels::default(),
+        CaseService::in_memory(AlertHistory::in_memory()),
+        AlertHistory::in_memory(),
+        None,
+    );
+    assert!(e.err().unwrap().to_string().contains("shodan"));
 }

@@ -111,7 +111,8 @@ async function caseObservablesCard(box, c) {
     h("td", { style: "word-break:break-all" }, tr).append(o.kind === "host" || o.kind === "user" || o.kind === "ip" ? renderEntityChip(o.kind + ":" + o.value) : o.value);
     const ti = h("td", {}, tr);
     for (const hit of o.intel) h("span", { class: "tag err", title: hit.note || "" }, ti, hit.feed);
-    if (!o.intel.length) ti.textContent = "—";
+    for (const t of o.tags || []) h("span", { class: "tag" }, ti, t);
+    if (!o.intel.length && !(o.tags || []).length) ti.textContent = "—";
     const oc = h("td", {}, tr);
     for (const id of o.other_cases.slice(0, 3)) {
       const a = h("a", { style: "margin-right:6px" }, oc, id.slice(0, 8));

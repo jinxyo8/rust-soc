@@ -78,6 +78,11 @@ pub struct Config {
     /// when its alerts come from the named rules or ATT&CK tactics.
     #[serde(default)]
     pub case_templates: Vec<soc_cases::CaseTemplate>,
+    /// Enrichment for response plans (`[enrich]`, ADR 0044): AbuseIPDB,
+    /// VirusTotal and RDAP lookups before a run is approved. Leave out to
+    /// use only the internal lists.
+    #[serde(default)]
+    pub enrich: soc_respond::EnrichConfig,
 }
 
 /// A parser, registered under `name`. Give exactly one of:

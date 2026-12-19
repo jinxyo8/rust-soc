@@ -302,6 +302,7 @@ async fn observables(
                 "kind": o.kind,
                 "value": o.value,
                 "alerts": o.alerts,
+                "tags": o.tags,
                 "intel": intel,
                 "other_cases": other_cases,
             })

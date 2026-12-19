@@ -41,6 +41,7 @@ async function drawResponses(box, alertId) {
     meta.append(h("strong", {}, null, r.playbook), statusTag(RUN_STATUS[r.status] || r.status, r.status));
     h("div", { class: "muted" }, li, (r.proposed_by === "auto" ? "proposed automatically / 自動提議" : `proposed by ${r.proposed_by} / 提議人 ${r.proposed_by}`) + (r.decided_by ? " · " + r.decided_by : ""));
     const lines = r.results.length ? r.results.map((x) => (x.ok ? "✓ " : "✗ ") + x.step + ": " + x.detail) : r.plan.map((p) => "• " + p);
+    for (const f of r.enrichment || []) lines.push("ⓘ " + f.provider + " " + f.value + ": " + f.summary);
     if (r.reason) lines.push(I18N.join(": ", "Reason / 原因", r.reason));
     h("div", { style: "white-space:pre-wrap; margin-top:4px" }, li, lines.join("\n"));
     if (r.status === "pending" && canWrite()) {

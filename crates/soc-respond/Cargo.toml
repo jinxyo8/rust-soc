@@ -13,6 +13,7 @@ soc-cases.workspace = true
 soc-detect.workspace = true
 soc-notify.workspace = true
 chrono.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -26,4 +27,5 @@ libc = "0.2"
 
 [dev-dependencies]
 async-trait.workspace = true
+axum.workspace = true
 tempfile.workspace = true

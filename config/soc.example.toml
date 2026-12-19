@@ -407,6 +407,23 @@ url = "http://127.0.0.1:9000/alerts"   # or url_env = "SOC_WEBHOOK_URL" when the
 # thread_id = 5                        # optional: topic in a group / 選填：群組中的主題
 # silent = false                       # true: no notification sound / true：不發出通知聲
 
+# Ticketing and paging (ADR 0044). Tokens and routing keys are secrets too.
+# 工單與呼叫（ADR 0044）。令牌與 routing key 同樣是密鑰。
+# [[notify]]
+# name = "jira"
+# type = "jira"
+# url = "https://example.atlassian.net"
+# project = "SEC"
+# issue_type = "Task"
+# user_env = "SOC_JIRA_USER"            # Jira Cloud: account email; leave out for a Data Center PAT / Data Center 個人令牌請省略
+# token_env = "SOC_JIRA_TOKEN"
+# labels = ["rust-soc"]
+#
+# [[notify]]
+# name = "pagerduty"
+# type = "pagerduty"
+# routing_key_env = "SOC_PAGERDUTY_KEY" # Events API v2 integration key / Events API v2 整合金鑰
+
 # Local accounts. Create the first admin with `soc-server create-admin <name>`.
 # 本地账号。用 `soc-server create-admin <用户名>` 创建第一个管理员。
 [auth]
@@ -485,3 +502,31 @@ create_key_file = true       # create the key file on first start / 首次启动
 # name = "block-scanner"
 # when = { rule_name_contains = "scanner", min_severity = "high" }
 # steps = [{ action = "run", name = "block_ip", params = { column = "src_endpoint_ip" } }]
+
+# Enrichment before approval (ADR 0044). An `enrich` step only reads, so it
+# runs when the run is proposed; later steps may branch on it with `if`.
+# Private addresses are never sent out. Keys come from the secret store.
+# 核准前的資訊補充（ADR 0044）。`enrich` 步驟只讀取，因此在提議時就執行；之後的步驟
+# 可用 `if` 依結果分支。私有位址永不送出。金鑰來自密鑰庫。
+# [enrich]
+# cache_hours = 24
+# abuseipdb = { key_secret = "ABUSEIPDB_KEY", per_minute = 30 }
+# virustotal = { key_secret = "VT_KEY", per_minute = 4 }
+# rdap = { url = "https://rdap.org", per_minute = 30 }
+#
+# [[actions]]
+# name = "aws_disable_key"
+# command = ["python3", "content/actions/aws_disable_access_key.py"]
+# timeout_secs = 60
+# secrets = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"]
+#
+# [[playbooks]]
+# name = "cloud-key-leak"
+# when = { rule_name_contains = "access key", min_severity = "high" }
+# steps = [
+#   { action = "enrich", providers = ["abuseipdb", "lists"] },
+#   { action = "open_case", title = "Access key misuse: {rule_name}" },
+#   { action = "run", name = "aws_disable_key", params = { dry_run = "false" },
+#     if = "enrich.abuseipdb.score >= 50 and severity >= high" },
+#   { action = "notify", channel = "pagerduty", if = "severity >= high" },
+# ]
