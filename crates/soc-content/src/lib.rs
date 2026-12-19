@@ -19,7 +19,7 @@ use std::path::{Component, Path, PathBuf};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use chrono::{DateTime, Utc};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -315,7 +315,7 @@ pub fn verify(pack_bytes: &[u8], sig_text: &str, trusted: &[String]) -> Result<S
         .map_err(|_| ContentError::Signature("the signature is not base64".into()))?;
     let sig = Signature::from_slice(&sig_bytes)
         .map_err(|_| ContentError::Signature("the signature is malformed".into()))?;
-    vk.verify(pack_bytes, &sig)
+    vk.verify_strict(pack_bytes, &sig)
         .map_err(|_| ContentError::Signature("does not match the pack: it was changed".into()))?;
     Ok(key.clone())
 }
@@ -386,8 +386,57 @@ pub fn read_installed(
     Ok(Some((meta, files)))
 }
 
-/// Every installed pack's `pack.json`.
+/// Puts back a pack whose install stopped between its two renames: a
+/// `.<name>.old` folder with no `<name>` beside it is the last whole
+/// version, so it is renamed back.
+pub fn recover(packs: &Path) -> Result<()> {
+    let entries = match std::fs::read_dir(packs) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    for e in entries {
+        let e = e?;
+        let file = e.file_name().to_string_lossy().to_string();
+        let Some(name) = file.strip_prefix('.').and_then(|f| f.strip_suffix(".old")) else {
+            continue;
+        };
+        if check_name("name", name).is_err() || !e.file_type()?.is_dir() {
+            continue;
+        }
+        let dest = packs.join(name);
+        if !dest.exists() {
+            std::fs::rename(e.path(), &dest)?;
+        }
+    }
+    Ok(())
+}
+
+/// Orders two pack versions: dot- or dash-separated parts, numbers
+/// compared as numbers (`1.10` > `1.9`), other parts as text.
+pub fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let parts = |v: &str| -> Vec<String> {
+        v.trim_start_matches(['v', 'V'])
+            .split(['.', '-', '+'])
+            .map(str::to_string)
+            .collect()
+    };
+    let (a, b) = (parts(a), parts(b));
+    for (x, y) in a.iter().zip(&b) {
+        let o = match (x.parse::<u64>(), y.parse::<u64>()) {
+            (Ok(x), Ok(y)) => x.cmp(&y),
+            _ => x.cmp(y),
+        };
+        if o.is_ne() {
+            return o;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+/// Every installed pack's `pack.json` (after [`recover`]).
 pub fn list_installed(packs: &Path) -> Result<Vec<Installed>> {
+    recover(packs)?;
     let mut out = Vec::new();
     let entries = match std::fs::read_dir(packs) {
         Ok(e) => e,
@@ -437,10 +486,13 @@ pub fn diff(old: &BTreeMap<String, String>, new: &Pack) -> Vec<Change> {
 }
 
 /// Installs a verified pack: writes it to a new folder beside the old one
-/// and swaps them, so a crash leaves either the old or the new pack whole.
+/// and swaps them. A crash between the two renames leaves only
+/// `.<name>.old`, which [`recover`] puts back, so the old or the new pack
+/// is always whole.
 pub fn install(packs: &Path, pack: &Pack, pack_bytes: &[u8], key: &str) -> Result<Installed> {
     pack.check()?;
     std::fs::create_dir_all(packs)?;
+    recover(packs)?;
     let dest = packs.join(&pack.name);
     let tmp = packs.join(format!(".{}.new", pack.name));
     let old = packs.join(format!(".{}.old", pack.name));

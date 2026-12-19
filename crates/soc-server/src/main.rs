@@ -2,7 +2,7 @@ use anyhow::Context;
 use soc_server::{Config, printable, start};
 use tracing_subscriber::EnvFilter;
 
-const USAGE: &str = "usage:\n  soc-server [--config <path>]\n  soc-server create-admin <username> [--config <path>]\n  soc-server secret set <name> | list | delete <name> [--config <path>]\n  soc-server parser test <name> [file] [--config <path>]\n  soc-server sigma test <file>... [--config <path>]\n  soc-server sigma import <dir> [--filter <key=value>]... [--out <dir>] [--json] [--config <path>]\n  soc-server content keygen [--out <secret-key-file>]\n  soc-server content pack <dir> --name <n> --version <v> --key <secret-key-file> [--description <text>] [--out <dir>]\n  soc-server content update <file|https-url> [--apply] [--config <path>]\n  soc-server content list [--config <path>]\n  soc-server lists [check <file>] [--config <path>]\n  soc-server mcp tools <server> [--config <path>]\n  soc-server mcp call <server> <tool> [<arguments as JSON>] [--config <path>]\n  soc-server alerts volume [--days <n>] [--tz <name>] [--json] [--config <path>]\n  soc-server rules export [--url <server>] [--config <path>]\n  soc-server rules import <file|-> [--apply] [--url <server>] [--config <path>]\n  soc-server harness caldera <event-logs.json> [--alerts <file>] [--skew <seconds>] [--tail <minutes>] [--min-severity <level>] [--json <file>] [--config <path>]\n\n\
+const USAGE: &str = "usage:\n  soc-server [--config <path>]\n  soc-server create-admin <username> [--config <path>]\n  soc-server secret set <name> | list | delete <name> [--config <path>]\n  soc-server parser test <name> [file] [--config <path>]\n  soc-server sigma test <file>... [--config <path>]\n  soc-server sigma import <dir> [--filter <key=value>]... [--out <dir>] [--json] [--config <path>]\n  soc-server content keygen [--out <secret-key-file>]\n  soc-server content pack <dir> --name <n> --version <v> --key <secret-key-file> [--description <text>] [--out <dir>]\n  soc-server content update <file|https-url> [--apply] [--allow-downgrade] [--config <path>]\n  soc-server content list [--config <path>]\n  soc-server lists [check <file>] [--config <path>]\n  soc-server mcp tools <server> [--config <path>]\n  soc-server mcp call <server> <tool> [<arguments as JSON>] [--config <path>]\n  soc-server alerts volume [--days <n>] [--tz <name>] [--json] [--config <path>]\n  soc-server rules export [--url <server>] [--config <path>]\n  soc-server rules import <file|-> [--apply] [--url <server>] [--config <path>]\n  soc-server harness caldera <event-logs.json> [--alerts <file>] [--skew <seconds>] [--tail <minutes>] [--min-severity <level>] [--json <file>] [--config <path>]\n\n\
 Starts rust-soc. Without --config, ./soc.toml is used if it exists, \
 otherwise built-in defaults (local store, API on 127.0.0.1:8080, no sources).\n\n\
 create-admin adds an admin account and exits. The password is read from \
@@ -248,17 +248,19 @@ async fn main() -> anyhow::Result<()> {
             }
             "content" => {
                 use soc_server::content_cli::ContentCmd;
-                let usage = "usage: content keygen | pack <dir> --name <n> --version <v> --key <file> | update <file|url> [--apply] | list";
+                let usage = "usage: content keygen | pack <dir> --name <n> --version <v> --key <file> | update <file|url> [--apply] [--allow-downgrade] | list";
                 let sub = args.next().context(usage)?;
                 let mut positional = None;
                 let mut opts: std::collections::BTreeMap<String, String> = Default::default();
                 let mut apply = false;
+                let mut allow_downgrade = false;
                 while let Some(x) = args.next() {
                     match x.as_str() {
                         "--config" | "-c" => {
                             path = Some(args.next().context("--config needs a path")?)
                         }
                         "--apply" => apply = true,
+                        "--allow-downgrade" => allow_downgrade = true,
                         "--name" | "--version" | "--key" | "--out" | "--description" => {
                             let v = args.next().with_context(|| format!("{x} needs a value"))?;
                             opts.insert(x.trim_start_matches('-').to_string(), v);
@@ -293,6 +295,7 @@ async fn main() -> anyhow::Result<()> {
                     "update" => ContentCmd::Update {
                         source: positional.context("content update needs a pack file or URL")?,
                         apply,
+                        allow_downgrade,
                     },
                     "list" => ContentCmd::List,
                     _ => anyhow::bail!("{usage}"),

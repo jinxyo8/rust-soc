@@ -163,3 +163,37 @@ fn hostile_packs_are_refused() {
     std::fs::write(d.path().join("mappings.yml"), "x").unwrap();
     assert!(Pack::from_dir(d.path(), "p", "1", "").is_err());
 }
+
+#[test]
+fn an_install_cut_between_its_renames_is_put_back() {
+    let d = sample_dir();
+    let pack = Pack::from_dir(d.path(), "core", "1.0.0", "test").unwrap();
+    let bytes = pack.encode().unwrap();
+    let packs = tempfile::tempdir().unwrap();
+    install(packs.path(), &pack, &bytes, "k").unwrap();
+    // A crash after `core` was renamed away, before the new one arrived.
+    std::fs::rename(packs.path().join("core"), packs.path().join(".core.old")).unwrap();
+    let listed = list_installed(packs.path()).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].version, "1.0.0");
+    assert!(!packs.path().join(".core.old").exists());
+    // The same gap seen by the next install keeps the old pack until the
+    // new one is in place.
+    std::fs::rename(packs.path().join("core"), packs.path().join(".core.old")).unwrap();
+    let newer = Pack::from_dir(d.path(), "core", "1.1.0", "test").unwrap();
+    install(packs.path(), &newer, &newer.encode().unwrap(), "k").unwrap();
+    assert_eq!(list_installed(packs.path()).unwrap()[0].version, "1.1.0");
+    // A stray `.x.old` beside a whole `x` is left for install to clear.
+    recover(Path::new("/nonexistent/packs")).unwrap();
+}
+
+#[test]
+fn versions_order_by_number() {
+    use std::cmp::Ordering::*;
+    assert_eq!(version_cmp("1.10.0", "1.9.0"), Greater);
+    assert_eq!(version_cmp("v2", "1.99"), Greater);
+    assert_eq!(version_cmp("1.0.0", "1.0.0"), Equal);
+    assert_eq!(version_cmp("0.9.0", "1.0.0"), Less);
+    assert_eq!(version_cmp("2026.12.19", "2026.12.2"), Greater);
+    assert_eq!(version_cmp("1.0", "1.0.1"), Less);
+}
