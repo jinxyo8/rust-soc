@@ -4870,3 +4870,286 @@ async fn our_own_mcp_client_can_use_the_server() {
     let r = s.call("list_alerts", serde_json::Map::new()).await.unwrap();
     assert!(!r.is_error && r.text.contains("\"a1\""), "{}", r.text);
 }
+
+// ---- OpenAPI and rules as code (ADR 0041) ----
+
+#[test]
+fn the_openapi_document_matches_the_committed_copy() {
+    let doc = openapi().to_pretty_json().unwrap() + "\n";
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/api/openapi.json");
+    if std::env::var_os("UPDATE_OPENAPI").is_some() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &doc).unwrap();
+    }
+    let committed = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(
+        committed == doc,
+        "docs/api/openapi.json is out of date: run `UPDATE_OPENAPI=1 cargo test -p soc-api openapi` and commit it"
+    );
+}
+
+#[test]
+fn the_openapi_document_is_whole() {
+    let doc: Value = serde_json::to_value(openapi()).unwrap();
+    assert!(doc["openapi"].as_str().unwrap().starts_with("3."));
+    // Every route is added with `routes!`, which documents it; no module
+    // adds a plain `.route(` that the document would miss.
+    for (name, src) in [
+        ("alerts", include_str!("alerts.rs")),
+        ("auth", include_str!("auth.rs")),
+        ("cases", include_str!("cases.rs")),
+        ("coverage", include_str!("coverage.rs")),
+        ("dashboards", include_str!("dashboards.rs")),
+        ("discover", include_str!("discover.rs")),
+        ("entities", include_str!("entities.rs")),
+        ("hunting", include_str!("hunting.rs")),
+        ("intel", include_str!("intel.rs")),
+        ("lists", include_str!("lists.rs")),
+        ("responses", include_str!("responses.rs")),
+        ("secrets", include_str!("secrets.rs")),
+        ("settings", include_str!("settings.rs")),
+    ] {
+        assert!(
+            !src.contains(".route("),
+            "{name}.rs adds a route outside the document"
+        );
+    }
+    let lib = include_str!("lib.rs");
+    let plain: Vec<&str> = lib
+        .match_indices(".route(")
+        .map(|(i, _)| lib[i..].split('"').nth(1).unwrap_or(""))
+        .collect();
+    assert_eq!(
+        plain,
+        ["/mcp", "/", "/api/v1/openapi.json"],
+        "routes outside the document"
+    );
+    // Operation ids are unique (generated clients name methods by them), and
+    // every reference resolves.
+    let mut ids = std::collections::BTreeSet::new();
+    let mut ops = 0;
+    for (path, item) in doc["paths"].as_object().unwrap() {
+        assert!(path.starts_with("/api/v1/"), "{path}");
+        for (method, op) in item.as_object().unwrap() {
+            if !["get", "post", "put", "patch", "delete"].contains(&method.as_str()) {
+                continue;
+            }
+            ops += 1;
+            let id = op["operationId"].as_str().unwrap().to_string();
+            assert!(ids.insert(id.clone()), "operationId {id} twice");
+        }
+    }
+    assert!(ops >= 87, "{ops} operations");
+    let text = doc.to_string();
+    for r in text.split("\"$ref\":\"#/components/schemas/").skip(1) {
+        let name = r.split('"').next().unwrap();
+        assert!(doc["components"]["schemas"].get(name).is_some(), "{name}");
+    }
+    for (path, method) in [
+        ("/api/v1/alerts/rules", "post"),
+        ("/api/v1/alerts/fired", "get"),
+        ("/api/v1/alerts/rules/import", "post"),
+        ("/api/v1/auth/keys", "post"),
+        ("/api/v1/openapi.json", "get"),
+    ] {
+        assert!(doc["paths"][path][method].is_object(), "{method} {path}");
+    }
+    assert_eq!(
+        doc["paths"]["/api/v1/alerts/rules"]["post"]["requestBody"]["content"]["application/json"]
+            ["schema"]["$ref"],
+        "#/components/schemas/RuleInput"
+    );
+}
+
+#[tokio::test]
+async fn the_openapi_document_is_served() {
+    let f = fixture(Some("t0k")).await;
+    let (s, v) = call(&f.app, Method::GET, "/api/v1/openapi.json", None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v, serde_json::to_value(openapi()).unwrap());
+}
+
+async fn ndjson(app: &Router, uri: &str, body: &str, token: &str) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/x-ndjson")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn rules_export_then_import_changes_nothing() {
+    let f = fixture(Some("t0k")).await;
+    let sql = "SELECT actor_user_name FROM events WHERE time > now() - INTERVAL '1 day' AND received_time >= $window_start AND received_time < $window_end";
+    for name in ["Root logins", "Key created"] {
+        let (s, v) = call(
+            &f.app,
+            Method::POST,
+            "/api/v1/alerts/rules",
+            Some(json!({"name": name, "sql": sql, "severity": "high", "channels": ["ops"], "attack": ["t1078", "persistence"], "tags": ["team-a"]})),
+            Some("t0k"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+    }
+    // A managed rule is not exported, and its id cannot be imported.
+    f.state
+        .alerts
+        .sync_managed(
+            "sigma:",
+            vec![soc_detect::ManagedRule {
+                id: "sigma-1".into(),
+                origin: "sigma:rules/x.yml".into(),
+                name: "From Sigma".into(),
+                description: None,
+                sql: sql.into(),
+                severity: soc_notify::Severity::Low,
+                interval_secs: 300,
+                channels: vec![],
+                throttle_secs: 0,
+                enabled_when_new: true,
+                correlation: None,
+                group_by: None,
+                attack: vec![],
+                tags: vec![],
+                source_types: vec![],
+                mode: Default::default(),
+                new_terms: None,
+            }],
+        )
+        .await
+        .unwrap();
+    let req = Request::builder()
+        .uri("/api/v1/alerts/rules/export")
+        .header("authorization", "Bearer t0k")
+        .body(Body::empty())
+        .unwrap();
+    let resp = f.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["content-type"], "application/x-ndjson");
+    let export =
+        String::from_utf8(to_bytes(resp.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
+    assert_eq!(export.lines().count(), 2, "{export}");
+    assert!(!export.contains("From Sigma"));
+
+    // Export, then import: nothing to do, dry run or not.
+    let (s, v) = ndjson(&f.app, "/api/v1/alerts/rules/import", &export, "t0k").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        (v["unchanged"].as_u64(), v["applied"].as_bool()),
+        (Some(2), Some(false))
+    );
+    let (_, v) = ndjson(
+        &f.app,
+        "/api/v1/alerts/rules/import?apply=true",
+        &export,
+        "t0k",
+    )
+    .await;
+    assert_eq!(v["applied"], true);
+    assert_eq!(
+        (v["create"].as_u64(), v["update"].as_u64()),
+        (Some(0), Some(0))
+    );
+    let (_, rules) = call(
+        &f.app,
+        Method::GET,
+        "/api/v1/alerts/rules",
+        None,
+        Some("t0k"),
+    )
+    .await;
+    assert_eq!(rules.as_array().unwrap().len(), 3);
+
+    // A changed rule updates; a new line without an id creates; a dry run
+    // changes nothing.
+    let changed = export.replacen("\"severity\":\"high\"", "\"severity\":\"critical\"", 1);
+    let new = format!("{changed}\n{}\n", json!({"name": "New one", "sql": sql}));
+    let (_, v) = ndjson(&f.app, "/api/v1/alerts/rules/import", &new, "t0k").await;
+    assert_eq!(
+        (
+            v["update"].as_u64(),
+            v["create"].as_u64(),
+            v["unchanged"].as_u64()
+        ),
+        (Some(1), Some(1), Some(1)),
+        "{v}"
+    );
+    let (_, rules) = call(
+        &f.app,
+        Method::GET,
+        "/api/v1/alerts/rules",
+        None,
+        Some("t0k"),
+    )
+    .await;
+    assert_eq!(rules.as_array().unwrap().len(), 3, "a dry run");
+    let (_, v) = ndjson(
+        &f.app,
+        "/api/v1/alerts/rules/import?apply=true",
+        &new,
+        "t0k",
+    )
+    .await;
+    assert_eq!(v["applied"], true, "{v}");
+    let (_, rules) = call(
+        &f.app,
+        Method::GET,
+        "/api/v1/alerts/rules",
+        None,
+        Some("t0k"),
+    )
+    .await;
+    assert_eq!(rules.as_array().unwrap().len(), 4);
+    assert_eq!(
+        rules
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["severity"] == "critical")
+            .count(),
+        1
+    );
+
+    // Errors: a managed rule's id, an unknown channel, bad SQL. Nothing is applied.
+    let bad = format!(
+        "{}\n\n{}\n{}\n",
+        json!({"id": "sigma-1", "name": "Mine now", "sql": sql}),
+        json!({"name": "Bad channel", "sql": sql, "channels": ["nope"]}),
+        json!({"name": "Bad SQL", "sql": "DROP TABLE events"}),
+    );
+    let (_, v) = ndjson(
+        &f.app,
+        "/api/v1/alerts/rules/import?apply=true",
+        &bad,
+        "t0k",
+    )
+    .await;
+    assert_eq!(
+        (v["errors"].as_u64(), v["applied"].as_bool()),
+        (Some(3), Some(false)),
+        "{v}"
+    );
+    assert_eq!(
+        v["rules"][1]["line"], 3,
+        "file line numbers, blank lines counted"
+    );
+    assert!(
+        v["rules"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("file-driven")
+    );
+    let (s, v) = ndjson(&f.app, "/api/v1/alerts/rules/import", "{not json", "t0k").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v["error"].as_str().unwrap().starts_with("line 1:"));
+}

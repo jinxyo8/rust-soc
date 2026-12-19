@@ -9,6 +9,7 @@ pub mod detections;
 pub mod exposure;
 pub mod harness;
 pub mod intel;
+pub mod rules_cli;
 pub mod silent;
 
 /// File in the data folder where replays record what they detected per

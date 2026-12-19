@@ -11,21 +11,21 @@
 
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::routing::post;
-use axum::{Extension, Json, Router};
+use axum::{Extension, Json};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use soc_auth::Principal;
 use soc_pipes::{Filter, Options, filter_condition};
 use soc_schema::{FIELDS, FieldKind};
+use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{ApiError, ApiResult, AppState};
 
-pub(crate) fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/discover/search", post(search))
-        .route("/discover/values", post(values))
+pub(crate) fn routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(search))
+        .routes(routes!(values))
 }
 
 #[derive(Deserialize)]
@@ -79,6 +79,14 @@ fn columns() -> String {
         .join(", ")
 }
 
+#[utoipa::path(
+    post,
+    path = "/discover/search",
+    tag = "discover",
+    operation_id = "discover_search",
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn search(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -124,6 +132,14 @@ async fn search(
     })))
 }
 
+#[utoipa::path(
+    post,
+    path = "/discover/values",
+    tag = "discover",
+    operation_id = "discover_values",
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn values(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,

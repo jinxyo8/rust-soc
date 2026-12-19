@@ -13,11 +13,11 @@
 //! people) so they stop re-deriving them with queries.
 
 use std::collections::HashSet;
+use utoipa_axum::{router::OpenApiRouter, routes};
 
+use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::get;
-use axum::{Json, Router};
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -461,10 +461,18 @@ pub async fn activity(engine: &QueryEngine, kind: &str, value: &str) -> Result<V
     }))
 }
 
-pub(crate) fn read_routes() -> Router<AppState> {
-    Router::new().route("/entities/{kind}/{value}", get(show))
+pub(crate) fn read_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new().routes(routes!(show))
 }
 
+#[utoipa::path(
+    get,
+    path = "/entities/{kind}/{value}",
+    tag = "entities",
+    operation_id = "entities_show",
+    params(("kind" = String, Path), ("value" = String, Path)),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn show(
     State(s): State<AppState>,
     Path((kind, value)): Path<(String, String)>,

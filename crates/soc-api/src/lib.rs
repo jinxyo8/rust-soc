@@ -45,6 +45,7 @@ pub mod hunting;
 pub mod intel;
 pub mod lists;
 pub mod mcp_server;
+pub mod openapi;
 pub mod responses;
 pub mod saved;
 pub mod secrets;
@@ -56,7 +57,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware;
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -64,6 +65,8 @@ use soc_ai::AiError;
 use soc_auth::{AuthService, Principal, Role};
 use soc_ingest::sources::http::HttpReceivers;
 use soc_query::{QueryEngine, QueryError};
+use utoipa::OpenApi;
+use utoipa_axum::{router::OpenApiRouter, routes};
 
 pub use audit::AuditLog;
 pub use saved::{SavedSearch, SavedSearches};
@@ -146,20 +149,23 @@ impl From<QueryError> for ApiError {
 
 type ApiResult<T> = Result<Json<T>, ApiError>;
 
-/// Builds the router.
-pub fn router(state: AppState) -> Router {
+/// The REST API under `/api/v1`, before sign-in is added: the routes that
+/// need a principal, the open ones, and the OpenAPI document of both. Each
+/// route is added with `routes!`, which takes its method and path from the
+/// handler's `#[utoipa::path]`, so the document cannot miss a route.
+fn api_parts() -> (Router<AppState>, Router<AppState>, utoipa::openapi::OpenApi) {
     let role = |min: Role| {
         middleware::from_fn(move |p: Extension<Principal>, req, next| {
             auth::require(min, p, req, next)
         })
     };
-    let viewer = Router::new()
-        .route("/catalog", get(catalog))
-        .route("/query", post(run_query))
-        .route("/query/check", post(check_query))
-        .route("/query/pipe", post(run_pipe))
-        .route("/query/pipe/check", post(check_pipe))
-        .route("/saved-searches", get(list_saved))
+    let viewer = OpenApiRouter::new()
+        .routes(routes!(catalog))
+        .routes(routes!(run_query))
+        .routes(routes!(check_query))
+        .routes(routes!(run_pipe))
+        .routes(routes!(check_pipe))
+        .routes(routes!(list_saved))
         .merge(alerts::read_routes())
         .merge(cases::read_routes())
         .merge(coverage::read_routes())
@@ -171,10 +177,10 @@ pub fn router(state: AppState) -> Router {
         .merge(lists::read_routes())
         .merge(responses::read_routes())
         .route_layer(role(Role::Viewer));
-    let analyst = Router::new()
-        .route("/ask", post(ask))
-        .route("/saved-searches", post(create_saved))
-        .route("/saved-searches/{id}", delete(delete_saved))
+    let analyst = OpenApiRouter::new()
+        .routes(routes!(ask))
+        .routes(routes!(create_saved))
+        .routes(routes!(delete_saved))
         .merge(alerts::write_routes())
         .merge(cases::write_routes())
         .merge(dashboards::write_routes())
@@ -187,15 +193,42 @@ pub fn router(state: AppState) -> Router {
         .merge(lists::write_routes())
         .merge(intel::write_routes())
         .route_layer(role(Role::Admin));
+    let (protected, mut doc) = OpenApiRouter::with_openapi(openapi::ApiDoc::openapi())
+        .nest(
+            "/api/v1",
+            auth::self_routes()
+                .merge(viewer)
+                .merge(analyst)
+                .merge(admin),
+        )
+        .split_for_parts();
+    let (open, open_doc) = OpenApiRouter::new()
+        .nest(
+            "/api/v1",
+            OpenApiRouter::new()
+                .routes(routes!(health))
+                .routes(routes!(ingest))
+                .merge(auth::public_routes()),
+        )
+        .split_for_parts();
+    doc.merge(open_doc);
+    (protected, open, doc)
+}
+
+/// The OpenAPI document of the REST API (ADR 0041), as served at
+/// `/api/v1/openapi.json` and committed in `docs/api/openapi.json`.
+pub fn openapi() -> utoipa::openapi::OpenApi {
+    api_parts().2
+}
+
+/// Builds the router.
+pub fn router(state: AppState) -> Router {
+    let (protected, open, doc) = api_parts();
     // Role layers run inside authentication, which sets the principal.
-    let protected = auth::self_routes()
-        .merge(viewer)
-        .merge(analyst)
-        .merge(admin)
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            auth::authenticate,
-        ));
+    let protected = protected.route_layer(middleware::from_fn_with_state(
+        state.clone(),
+        auth::authenticate,
+    ));
     // The MCP server signs in like the API; it then checks for a personal key.
     let mcp = Router::new()
         .route(
@@ -208,14 +241,24 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             auth::authenticate,
         ));
-    let open = Router::new()
-        .route("/health", get(health))
-        .route("/ingest/{source}", post(ingest))
-        .merge(auth::public_routes());
+    let doc = Arc::new(doc.to_json().expect("the OpenAPI document serializes"));
     Router::new()
         .route("/", get(index))
+        .route(
+            "/api/v1/openapi.json",
+            get(move || {
+                let doc = doc.clone();
+                async move {
+                    (
+                        [(header::CONTENT_TYPE, "application/json")],
+                        doc.as_str().to_owned(),
+                    )
+                }
+            }),
+        )
         .merge(mcp)
-        .nest("/api/v1", protected.merge(open))
+        .merge(protected)
+        .merge(open)
         .with_state(state)
 }
 
@@ -333,10 +376,25 @@ async fn index() -> impl IntoResponse {
     (headers, Html(render_index()))
 }
 
+#[utoipa::path(
+    get,
+    path = "/health",
+    tag = "search",
+    operation_id = "search_health",
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody)),
+    security(())
+)]
 async fn health(State(s): State<AppState>) -> Json<Value> {
     Json((s.health)())
 }
 
+#[utoipa::path(
+    get,
+    path = "/catalog",
+    tag = "search",
+    operation_id = "search_catalog",
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn catalog(State(s): State<AppState>) -> Json<Value> {
     Json(json!({
         "schema_version": soc_schema::SCHEMA_VERSION,
@@ -353,6 +411,14 @@ struct SqlBody {
     sql: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/query",
+    tag = "search",
+    operation_id = "search_run_query",
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn run_query(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -367,6 +433,14 @@ async fn run_query(
     Ok(Json(serde_json::to_value(out?).expect("output serializes")))
 }
 
+#[utoipa::path(
+    post,
+    path = "/query/check",
+    tag = "search",
+    operation_id = "search_check_query",
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn check_query(State(s): State<AppState>, Json(b): Json<SqlBody>) -> ApiResult<Value> {
     let q = s.engine.check(&b.sql).await?;
     Ok(Json(serde_json::to_value(q).expect("query serializes")))
@@ -388,6 +462,14 @@ fn pipe_frontend(s: &AppState) -> soc_pipes::PipeFrontend {
 
 /// The output carries the compiled SQL in `query.sql`, so it can be saved or
 /// edited as SQL.
+#[utoipa::path(
+    post,
+    path = "/query/pipe",
+    tag = "search",
+    operation_id = "search_run_pipe",
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn run_pipe(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -402,6 +484,14 @@ async fn run_pipe(
     Ok(Json(serde_json::to_value(out?).expect("output serializes")))
 }
 
+#[utoipa::path(
+    post,
+    path = "/query/pipe/check",
+    tag = "search",
+    operation_id = "search_check_pipe",
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn check_pipe(State(s): State<AppState>, Json(b): Json<PipeBody>) -> ApiResult<Value> {
     use soc_query::QueryFrontend;
     let q = pipe_frontend(&s).to_sql(&b.pipe, &s.engine).await?;
@@ -413,6 +503,14 @@ struct AskBody {
     question: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/ask",
+    tag = "search",
+    operation_id = "search_ask",
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn ask(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -434,6 +532,13 @@ async fn ask(
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/saved-searches",
+    tag = "search",
+    operation_id = "search_list_saved",
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn list_saved(State(s): State<AppState>) -> Json<Vec<SavedSearch>> {
     Json(s.saved.list())
 }
@@ -446,6 +551,14 @@ struct SaveBody {
     description: Option<String>,
 }
 
+#[utoipa::path(
+    post,
+    path = "/saved-searches",
+    tag = "search",
+    operation_id = "search_create_saved",
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn create_saved(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -468,6 +581,14 @@ async fn create_saved(
     Ok((StatusCode::CREATED, Json(saved)))
 }
 
+#[utoipa::path(
+    delete,
+    path = "/saved-searches/{id}",
+    tag = "search",
+    operation_id = "search_delete_saved",
+    params(("id" = String, Path)),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn delete_saved(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -490,6 +611,15 @@ async fn delete_saved(
     }
 }
 
+#[utoipa::path(
+    post,
+    path = "/ingest/{source}",
+    tag = "search",
+    operation_id = "search_ingest",
+    params(("source" = String, Path)),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody)),
+    security(())
+)]
 async fn ingest(
     State(s): State<AppState>,
     Path(source): Path<String>,
