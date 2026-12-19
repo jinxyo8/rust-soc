@@ -816,9 +816,12 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
             cfg.api.token_env
         );
     }
+    soc_cases::workflow::check_templates(&cfg.case_templates)
+        .map_err(|e| anyhow::anyhow!("[[case_templates]]: {e}"))?;
     let cases = soc_cases::CaseService::open(&cfg.data_dir, alerts.history().clone())
         .context("opening cases")?
-        .with_users(soc_api::cases::assignees(auth.clone()));
+        .with_users(soc_api::cases::assignees(auth.clone()))
+        .with_templates(cfg.case_templates.clone());
     // Response playbooks: proposed on matching alerts, run after approval.
     let responder = soc_respond::Responder::new(
         cfg.playbooks.clone(),

@@ -1004,3 +1004,267 @@ fn cursor_pages_hold_still_while_alerts_fire() {
         .is_err()
     );
 }
+
+mod workflow_tests {
+    use super::*;
+    use crate::workflow::{self, CaseTemplate, TaskStatus};
+
+    fn plan() -> CaseTemplate {
+        CaseTemplate {
+            name: "Cloud key leaked".into(),
+            description: String::new(),
+            rules: vec!["rule-a1".into()],
+            attack: vec![],
+            tasks: vec![
+                "Disable the key".into(),
+                "Search CloudTrail for its use".into(),
+                "Rotate secrets".into(),
+            ],
+        }
+    }
+
+    fn rich_alert(id: &str) -> HistoryEntry {
+        let mut e = alert(id, Severity::High);
+        e.alert.rule_id = "sigma:creds".into();
+        e.alert.attack = vec!["T1552.005".into(), "credential-access".into()];
+        e.alert.entity = Some("host:web01".into());
+        e.alert.columns = vec![
+            "src_endpoint_ip".into(),
+            "actor_user_name".into(),
+            "file_hash_sha256".into(),
+            "http_url".into(),
+            "message".into(),
+        ];
+        e.alert.rows = vec![vec![
+            serde_json::json!("203.0.113.7"),
+            serde_json::json!("alice"),
+            serde_json::json!("E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855"),
+            serde_json::json!("https://evil.example.com:8443/x?y"),
+            serde_json::json!("from 198.51.100.2"),
+        ]];
+        e
+    }
+
+    #[test]
+    fn templates_are_checked() {
+        assert!(workflow::check_templates(&[plan()]).is_ok());
+        let mut no_match = plan();
+        no_match.rules.clear();
+        assert!(
+            workflow::check_templates(&[no_match])
+                .unwrap_err()
+                .contains("no rules")
+        );
+        assert!(
+            workflow::check_templates(&[plan(), plan()])
+                .unwrap_err()
+                .contains("twice")
+        );
+        let mut empty = plan();
+        empty.tasks = vec![" ".into()];
+        assert!(workflow::check_templates(&[empty]).is_err());
+    }
+
+    #[test]
+    fn a_matching_case_gets_the_plan_and_tasks_are_worked() {
+        let s = service().with_templates(vec![plan()]);
+        let c = s
+            .create_case(
+                serde_json::from_value(serde_json::json!({"title": "keys", "alert_ids": ["a1"]}))
+                    .unwrap(),
+                "ana",
+            )
+            .unwrap();
+        assert_eq!(c.template.as_deref(), Some("Cloud key leaked"));
+        assert_eq!(c.tasks.len(), 3);
+        assert_eq!(c.tasks[0].id, 1);
+        assert!(
+            c.timeline
+                .iter()
+                .any(|t| matches!(&t.event, CaseEvent::TemplateApplied { tasks: 3, .. }))
+        );
+        // A case with other alerts gets nothing.
+        let other = s
+            .create_case(
+                serde_json::from_value(serde_json::json!({"title": "other", "alert_ids": ["a2"]}))
+                    .unwrap(),
+                "ana",
+            )
+            .unwrap();
+        assert!(other.tasks.is_empty());
+        // Working a task.
+        let c = s
+            .update_task(
+                &c.id,
+                1,
+                serde_json::from_value(serde_json::json!({"status": "done", "owner": "bo"}))
+                    .unwrap(),
+                "bo",
+            )
+            .unwrap();
+        assert_eq!(c.tasks[0].status, TaskStatus::Done);
+        assert_eq!(c.tasks[0].done_by.as_deref(), Some("bo"));
+        assert!(c.tasks[0].done_at.is_some());
+        assert!(matches!(
+            s.update_task(
+                &c.id,
+                1,
+                serde_json::from_value(serde_json::json!({"status": "done"})).unwrap(),
+                "bo"
+            ),
+            Err(CaseError::Invalid(_))
+        ));
+        assert!(matches!(
+            s.update_task(&c.id, 9, Default::default(), "bo"),
+            Err(CaseError::NotFound(_))
+        ));
+        let c = s.add_task(&c.id, "Write the report", "bo").unwrap();
+        assert_eq!(c.tasks.last().unwrap().id, 4);
+        assert!(c.tasks.last().unwrap().template.is_none());
+        // Applying the same plan twice is refused; the plan's own name works.
+        assert!(matches!(
+            s.apply_template_by_name(&c.id, "cloud key leaked", "bo"),
+            Err(CaseError::Conflict(_))
+        ));
+        let c2 = s
+            .apply_template_by_name(&other.id, "Cloud key leaked", "bo")
+            .unwrap();
+        assert_eq!(c2.tasks.len(), 3);
+    }
+
+    #[test]
+    fn attack_tactics_and_techniques_match() {
+        let mut t = plan();
+        t.rules.clear();
+        t.attack = vec!["T1552".into()];
+        let h = AlertHistory::in_memory();
+        h.append(&rich_alert("r1")).unwrap();
+        let s = CaseService::in_memory(h).with_templates(vec![t.clone()]);
+        let c = s
+            .create_case(
+                serde_json::from_value(serde_json::json!({"title": "x", "alert_ids": ["r1"]}))
+                    .unwrap(),
+                "ana",
+            )
+            .unwrap();
+        assert_eq!(c.template.as_deref(), Some("Cloud key leaked"));
+        t.attack = vec!["Credential Access".into()];
+        assert!(t.matches(&c));
+        t.attack = vec!["T155".into()];
+        assert!(!t.matches(&c), "a prefix that is not a parent technique");
+        t.attack.clear();
+        t.rules = vec!["rule R*".into()];
+        assert!(t.matches(&c), "rule names ignore case");
+    }
+
+    #[test]
+    fn observables_come_from_rows_and_entities() {
+        let h = AlertHistory::in_memory();
+        h.append(&rich_alert("r1")).unwrap();
+        let s = CaseService::in_memory(h);
+        let c = s
+            .create_case(
+                serde_json::from_value(serde_json::json!({"title": "x", "alert_ids": ["r1"]}))
+                    .unwrap(),
+                "ana",
+            )
+            .unwrap();
+        let got: Vec<(String, String)> = c
+            .observables
+            .iter()
+            .map(|o| (o.kind.clone(), o.value.clone()))
+            .collect();
+        for want in [
+            ("ip", "203.0.113.7"),
+            ("user", "alice"),
+            ("host", "web01"),
+            (
+                "hash",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            ),
+            ("domain", "evil.example.com"),
+        ] {
+            assert!(
+                got.contains(&(want.0.into(), want.1.into())),
+                "{want:?} in {got:?}"
+            );
+        }
+        assert!(
+            !got.iter().any(|(_, v)| v.contains("198.51.100.2")),
+            "free text is not parsed"
+        );
+        assert_eq!(s.observables(&c.id).unwrap(), c.observables);
+        let other = s
+            .create_case(
+                serde_json::from_value(serde_json::json!({"title": "y"})).unwrap(),
+                "ana",
+            )
+            .unwrap();
+        assert_eq!(
+            s.seen_elsewhere(&other.id)["user:alice"],
+            vec![c.id.clone()]
+        );
+    }
+
+    #[test]
+    fn metrics_and_report() {
+        let s = service().with_users(|| Some(vec!["ana".into()]));
+        let c = s
+            .create_case(
+                serde_json::from_value(serde_json::json!({"title": "keys", "alert_ids": ["a1"]}))
+                    .unwrap(),
+                "ana",
+            )
+            .unwrap();
+        let open = s
+            .create_case(
+                serde_json::from_value(serde_json::json!({"title": "quiet", "alert_ids": ["a2"]}))
+                    .unwrap(),
+                "ana",
+            )
+            .unwrap();
+        let c = s
+            .update_case(
+                &c.id,
+                serde_json::from_value(serde_json::json!({"tlp": "amber+strict", "pap": "red"}))
+                    .unwrap(),
+                "ana",
+            )
+            .unwrap();
+        assert_eq!((c.tlp, c.pap), (Tlp::AmberStrict, Pap::Red));
+        let c = s
+            .update_case(
+                &c.id,
+                serde_json::from_value(
+                    serde_json::json!({"status": "closed", "disposition": "true_positive"}),
+                )
+                .unwrap(),
+                "ana",
+            )
+            .unwrap();
+        let m = s.metrics(30, Utc::now());
+        assert_eq!(
+            (m.total.opened, m.total.closed, m.total.still_open),
+            (2, 1, 1)
+        );
+        assert_eq!(m.by_severity["high"].closed, 1);
+        assert_eq!(m.total.time_to_close.count, 1);
+        // The edit acknowledged the first case; the second was never touched.
+        assert_eq!(m.total.time_to_acknowledge.count, 1);
+        assert!(workflow::acknowledged_at(&s.case(&open.id).unwrap()).is_none());
+        let md = workflow::report(&c);
+        assert!(md.starts_with("# keys\n"), "{md}");
+        assert!(md.contains("**TLP:AMBER+STRICT** · **PAP:RED**"));
+        assert!(md.contains("| Closed |"));
+        assert!(md.contains("Rule a1"));
+        let json = serde_json::to_value(&c).unwrap();
+        assert_eq!(json["tlp"], "amber+strict");
+        // Cases saved before this release read with the defaults.
+        let mut old = json.clone();
+        for k in ["tlp", "pap", "tasks", "observables", "template"] {
+            old.as_object_mut().unwrap().remove(k);
+        }
+        let back: Case = serde_json::from_value(old).unwrap();
+        assert_eq!((back.tlp, back.pap), (Tlp::Amber, Pap::Amber));
+    }
+}
