@@ -18,6 +18,7 @@ soc-pipeline = { path = "crates/soc-pipeline" }
 soc-ingest = { path = "crates/soc-ingest" }
 soc-store = { path = "crates/soc-store" }
 soc-archive = { path = "crates/soc-archive" }
+soc-content = { path = "crates/soc-content" }
 soc-query = { path = "crates/soc-query" }
 soc-ai = { path = "crates/soc-ai" }
 soc-api = { path = "crates/soc-api" }
@@ -83,6 +84,8 @@ sha1 = "0.11"
 getrandom = "0.4"
 chacha20poly1305 = "0.11"
 base64 = "0.23"
+# Content pack signatures (ADR 0046).
+ed25519-dalek = { version = "3", default-features = false, features = ["fast"] }
 
 # DataFusion makes every test binary large; full debug info filled the CI
 # runner's disk. Keep line tables for our crates and none for dependencies.

@@ -52,15 +52,28 @@ pub const NEW_TERMS_DAYS: u32 = 30;
 
 /// The mappings named in the config, or the bundled ones.
 pub fn mappings(cfg: &DetectionsConfig) -> anyhow::Result<Mappings> {
-    match &cfg.mappings {
+    let mut m = match &cfg.mappings {
         Some(p) => {
             let text =
                 std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
-            Mappings::from_yaml(&text).with_context(|| format!("parsing {}", p.display()))
+            Mappings::from_yaml(&text).with_context(|| format!("parsing {}", p.display()))?
         }
-        None => Ok(Mappings::bundled()),
+        None => Mappings::bundled(),
+    };
+    // Installed packs add their sources after these; on a tie in
+    // specificity the later one wins (ADR 0046).
+    if let Some(dir) = &cfg.packs_dir {
+        for (pack, text) in soc_content::installed_mappings(dir)? {
+            let extra = Mappings::from_yaml(&text)
+                .with_context(|| format!("content pack {pack}: mappings.yml"))?;
+            m.sources.extend(extra.sources);
+        }
     }
+    Ok(m)
 }
+
+/// Origin prefix of rules from installed content packs.
+pub const PACK_ORIGIN: &str = "sigma:pack/";
 
 /// Rule files to load: the bundled pack, then each configured folder.
 pub fn rule_files(cfg: &DetectionsConfig) -> anyhow::Result<Vec<(String, String)>> {
@@ -77,6 +90,13 @@ pub fn rule_files(cfg: &DetectionsConfig) -> anyhow::Result<Vec<(String, String)
             soc_sigma::read_dir(dir).with_context(|| format!("reading {}", dir.display()))?;
         files.extend(
             found
+                .into_iter()
+                .map(|(p, t)| (format!("{ORIGIN_PREFIX}{p}"), t)),
+        );
+    }
+    if let Some(dir) = &cfg.packs_dir {
+        files.extend(
+            soc_content::installed_rules(dir)?
                 .into_iter()
                 .map(|(p, t)| (format!("{ORIGIN_PREFIX}{p}"), t)),
         );
@@ -370,7 +390,13 @@ pub fn managed_rule(l: &LoadedRule, cfg: &DetectionsConfig) -> ManagedRule {
         attack: attack_ids(&l.rule.tags),
         tags: l.rule.tags.clone(),
         source_types: l.translated.source_types.clone(),
-        mode: mode(l.rule.status.as_deref(), cfg),
+        // Rules from content packs start in test mode; an analyst's switch
+        // to live survives later syncs (ADR 0037, 0046).
+        mode: if l.origin.starts_with(PACK_ORIGIN) {
+            soc_detect::RuleMode::Test
+        } else {
+            mode(l.rule.status.as_deref(), cfg)
+        },
         new_terms,
     }
 }

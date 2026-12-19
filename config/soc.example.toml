@@ -69,6 +69,15 @@ backend = "local"
 # max_range_days = 366
 # options = { aws_region = "ap-northeast-1" }
 
+# Signed content packs (ADR 0046): `soc-server content update <file|url>`
+# installs a pack only when one of these ed25519 public keys signed it.
+# Pack rules load at start in test mode. Make a key with `content keygen`.
+# 簽章內容包（ADR 0046）：`soc-server content update <檔案|網址>` 只安裝由下列
+# ed25519 公鑰之一簽署的內容包。內容包規則在啟動時以測試模式載入。用 `content keygen` 產生金鑰。
+# [content]
+# trusted_keys = ["base64-public-key"]
+# load_packs = true
+
 [query]
 max_rows = 10000
 max_range_days = 31

@@ -86,6 +86,22 @@ pub struct Config {
     /// use only the internal lists.
     #[serde(default)]
     pub enrich: soc_respond::EnrichConfig,
+    /// Signed content packs (`[content]`, ADR 0046).
+    #[serde(default)]
+    pub content: ContentConfig,
+}
+
+/// `[content]`: who may sign the content packs this server installs.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContentConfig {
+    /// ed25519 public keys (base64) whose signatures `content update`
+    /// accepts. Without one, no pack can be installed.
+    #[serde(default)]
+    pub trusted_keys: Vec<String>,
+    /// Load the rules and mappings of installed packs (default true).
+    #[serde(default = "yes")]
+    pub load_packs: bool,
 }
 
 /// A parser, registered under `name`. Give exactly one of:
@@ -372,6 +388,10 @@ pub struct DetectionsConfig {
     /// rule's mode in the Rules page.
     #[serde(default)]
     pub experimental: soc_detect::RuleMode,
+    /// Installed content packs (`<data_dir>/content/packs`), set from the
+    /// data folder when the config is read; `None` loads none.
+    #[serde(skip)]
+    pub packs_dir: Option<PathBuf>,
 }
 
 impl Default for DetectionsConfig {
@@ -389,6 +409,7 @@ impl Default for DetectionsConfig {
             exception_max_days: None,
             exception_require_owner: false,
             experimental: soc_detect::RuleMode::Live,
+            packs_dir: None,
         }
     }
 }
@@ -582,7 +603,11 @@ pub use soc_api::settings::AiSettings as AiConfig;
 
 impl Config {
     pub fn from_toml(text: &str) -> anyhow::Result<Self> {
-        Ok(toml::from_str(text)?)
+        let mut c: Config = toml::from_str(text)?;
+        if c.content.load_packs {
+            c.detections.packs_dir = Some(soc_content::packs_dir(&c.data_dir));
+        }
+        Ok(c)
     }
 }
 

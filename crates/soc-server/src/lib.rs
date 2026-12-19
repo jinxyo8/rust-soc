@@ -4,6 +4,7 @@
 pub mod backlog;
 pub mod cloud;
 pub mod config;
+pub mod content_cli;
 pub mod decoys;
 pub mod detections;
 pub mod exposure;
