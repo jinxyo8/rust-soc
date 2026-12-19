@@ -43,6 +43,9 @@ async-trait = "0.1"
 # OpenID Connect sign-in (ADR 0039); our own reqwest client, so no default features.
 openidconnect = { version = "4.1", default-features = false }
 http = "1"
+# OpenAPI document of the REST API (ADR 0041).
+utoipa = { version = "6", features = ["chrono", "preserve_order"] }
+utoipa-axum = "0.3"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"

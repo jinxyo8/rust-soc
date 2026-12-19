@@ -14,12 +14,12 @@
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::get;
-use axum::{Extension, Json, Router};
+use axum::{Extension, Json};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use soc_auth::Principal;
 use soc_lists::ListError;
+use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{ApiError, ApiResult, AppState};
 
@@ -34,19 +34,26 @@ impl From<ListError> for ApiError {
     }
 }
 
-pub(crate) fn read_routes() -> Router<AppState> {
-    Router::new()
-        .route("/lists", get(list))
-        .route("/lists/{name}", get(show))
+pub(crate) fn read_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(list))
+        .routes(routes!(show))
 }
 
-pub(crate) fn write_routes() -> Router<AppState> {
-    Router::new()
-        .route("/lists/{name}", axum::routing::put(put).delete(remove))
+pub(crate) fn write_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(put, remove))
         // A list can be far larger than the usual request.
         .layer(axum::extract::DefaultBodyLimit::max(MAX_TEXT + 1024 * 1024))
 }
 
+#[utoipa::path(
+    get,
+    path = "/lists",
+    tag = "lists",
+    operation_id = "lists_list",
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn list(State(s): State<AppState>) -> Json<Value> {
     let used = (s.lists_in_use)();
     let lists: Vec<Value> = s
@@ -73,6 +80,14 @@ struct ShowQuery {
     limit: Option<usize>,
 }
 
+#[utoipa::path(
+    get,
+    path = "/lists/{name}",
+    tag = "lists",
+    operation_id = "lists_show",
+    params(("name" = String, Path)),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn show(
     State(s): State<AppState>,
     Path(name): Path<String>,
@@ -114,6 +129,15 @@ struct PutBody {
 /// Text a PUT may carry: a little over the largest list.
 const MAX_TEXT: usize = 32 * 1024 * 1024;
 
+#[utoipa::path(
+    put,
+    path = "/lists/{name}",
+    tag = "lists",
+    operation_id = "lists_put",
+    params(("name" = String, Path)),
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn put(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -156,6 +180,14 @@ async fn put(
     ))
 }
 
+#[utoipa::path(
+    delete,
+    path = "/lists/{name}",
+    tag = "lists",
+    operation_id = "lists_remove",
+    params(("name" = String, Path)),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn remove(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,

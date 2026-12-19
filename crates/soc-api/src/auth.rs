@@ -35,12 +35,12 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Extension, Json, Router};
+use axum::{Extension, Json};
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use soc_auth::{AuthError, LoginOutcome, NewSession, Principal, Role, User};
+use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{ApiError, ApiResult, AppState, bearer, ct_eq};
 
@@ -204,36 +204,33 @@ pub(crate) async fn require(
 }
 
 /// Routes without authentication.
-pub(crate) fn public_routes() -> Router<AppState> {
-    Router::new()
-        .route("/auth/login", post(login))
-        .route("/auth/mfa", post(verify_mfa))
-        .route("/auth/oidc", get(oidc_status))
-        .route("/auth/oidc/login", get(oidc_login))
-        .route("/auth/oidc/callback", get(oidc_callback))
+pub(crate) fn public_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(login))
+        .routes(routes!(verify_mfa))
+        .routes(routes!(oidc_status))
+        .routes(routes!(oidc_login))
+        .routes(routes!(oidc_callback))
 }
 
 /// Routes for any signed-in caller, including sessions still setting up MFA.
-pub(crate) fn self_routes() -> Router<AppState> {
-    Router::new()
-        .route("/auth/me", get(me))
-        .route("/auth/logout", post(logout))
-        .route("/auth/mfa/setup", post(mfa_setup))
-        .route("/auth/mfa/confirm", post(mfa_confirm))
-        .route("/auth/password", post(change_password))
-        .route("/auth/keys", get(list_keys).post(create_key))
-        .route("/auth/keys/{id}", axum::routing::delete(revoke_key))
+pub(crate) fn self_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(me))
+        .routes(routes!(logout))
+        .routes(routes!(mfa_setup))
+        .routes(routes!(mfa_confirm))
+        .routes(routes!(change_password))
+        .routes(routes!(list_keys, create_key))
+        .routes(routes!(revoke_key))
 }
 
-pub(crate) fn admin_routes() -> Router<AppState> {
-    Router::new()
-        .route("/users", get(list_users).post(create_user))
-        .route(
-            "/users/{id}",
-            get(get_user).patch(update_user).delete(delete_user),
-        )
-        .route("/users/{id}/password", post(set_password))
-        .route("/users/{id}/reset-mfa", post(reset_mfa))
+pub(crate) fn admin_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(list_users, create_user))
+        .routes(routes!(get_user, update_user, delete_user))
+        .routes(routes!(set_password))
+        .routes(routes!(reset_mfa))
 }
 
 fn session_cookie(s: &AppState, n: &NewSession) -> HeaderValue {
@@ -266,6 +263,15 @@ struct LoginBody {
     password: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/auth/login",
+    tag = "auth",
+    operation_id = "auth_login",
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody)),
+    security(())
+)]
 async fn login(State(s): State<AppState>, Json(b): Json<LoginBody>) -> Result<Response, ApiError> {
     let name = b.username.trim().to_lowercase();
     match s.auth.login(&b.username, &b.password, Utc::now()) {
@@ -305,6 +311,15 @@ struct MfaBody {
     code: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/auth/mfa",
+    tag = "auth",
+    operation_id = "auth_verify_mfa",
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody)),
+    security(())
+)]
 async fn verify_mfa(
     State(s): State<AppState>,
     Json(b): Json<MfaBody>,
@@ -329,6 +344,13 @@ async fn verify_mfa(
     }
 }
 
+#[utoipa::path(
+    get,
+    path = "/auth/me",
+    tag = "auth",
+    operation_id = "auth_me",
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn me(State(s): State<AppState>, Extension(p): Extension<Principal>) -> ApiResult<Value> {
     let user = s.auth.get_user(&p.user_id).ok();
     Ok(Json(
@@ -336,6 +358,13 @@ async fn me(State(s): State<AppState>, Extension(p): Extension<Principal>) -> Ap
     ))
 }
 
+#[utoipa::path(
+    post,
+    path = "/auth/logout",
+    tag = "auth",
+    operation_id = "auth_logout",
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn logout(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -366,6 +395,13 @@ fn own_token(headers: &HeaderMap, p: &Principal) -> Result<String, ApiError> {
         .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "no session".into()))
 }
 
+#[utoipa::path(
+    post,
+    path = "/auth/mfa/setup",
+    tag = "auth",
+    operation_id = "auth_mfa_setup",
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn mfa_setup(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -382,6 +418,14 @@ struct CodeBody {
     code: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/auth/mfa/confirm",
+    tag = "auth",
+    operation_id = "auth_mfa_confirm",
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn mfa_confirm(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -402,6 +446,14 @@ struct PasswordChange {
     new: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/auth/password",
+    tag = "auth",
+    operation_id = "auth_change_password",
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn change_password(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -415,10 +467,25 @@ async fn change_password(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    get,
+    path = "/users",
+    tag = "auth",
+    operation_id = "auth_list_users",
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn list_users(State(s): State<AppState>) -> Json<Vec<User>> {
     Json(s.auth.list_users())
 }
 
+#[utoipa::path(
+    get,
+    path = "/users/{id}",
+    tag = "auth",
+    operation_id = "auth_get_user",
+    params(("id" = String, Path)),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn get_user(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<User> {
     Ok(Json(s.auth.get_user(&id)?))
 }
@@ -433,6 +500,14 @@ struct NewUser {
     password: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/users",
+    tag = "auth",
+    operation_id = "auth_create_user",
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn create_user(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -467,6 +542,15 @@ fn some_or_null<'de, D: serde::Deserializer<'de>>(
     Option::<String>::deserialize(d).map(Some)
 }
 
+#[utoipa::path(
+    patch,
+    path = "/users/{id}",
+    tag = "auth",
+    operation_id = "auth_update_user",
+    params(("id" = String, Path)),
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn update_user(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -484,6 +568,14 @@ async fn update_user(
     Ok(Json(u))
 }
 
+#[utoipa::path(
+    delete,
+    path = "/users/{id}",
+    tag = "auth",
+    operation_id = "auth_delete_user",
+    params(("id" = String, Path)),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn delete_user(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -500,6 +592,15 @@ struct NewPassword {
     password: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/users/{id}/password",
+    tag = "auth",
+    operation_id = "auth_set_password",
+    params(("id" = String, Path)),
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn set_password(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -512,6 +613,14 @@ async fn set_password(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    post,
+    path = "/users/{id}/reset-mfa",
+    tag = "auth",
+    operation_id = "auth_reset_mfa",
+    params(("id" = String, Path)),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn reset_mfa(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -525,6 +634,14 @@ async fn reset_mfa(
 
 // ---- single sign-on (ADR 0039) ----
 
+#[utoipa::path(
+    get,
+    path = "/auth/oidc",
+    tag = "auth",
+    operation_id = "auth_oidc_status",
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody)),
+    security(())
+)]
 async fn oidc_status(State(s): State<AppState>) -> Json<Value> {
     Json(json!({
         "enabled": s.oidc.is_some(),
@@ -551,6 +668,14 @@ fn provider_error(e: soc_auth::oidc::OidcError) -> ApiError {
 }
 
 /// A browser navigation, so failures answer with a page, not JSON.
+#[utoipa::path(
+    get,
+    path = "/auth/oidc/login",
+    tag = "auth",
+    operation_id = "auth_oidc_login",
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody)),
+    security(())
+)]
 async fn oidc_login(State(s): State<AppState>) -> Response {
     let Ok(o) = oidc_of(&s) else {
         return callback_page(StatusCode::NOT_FOUND, Some("single sign-on is not set up"));
@@ -619,6 +744,14 @@ fn callback_page(status: StatusCode, message: Option<&str>) -> Response {
     r
 }
 
+#[utoipa::path(
+    get,
+    path = "/auth/oidc/callback",
+    tag = "auth",
+    operation_id = "auth_oidc_callback",
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody)),
+    security(())
+)]
 async fn oidc_callback(
     State(s): State<AppState>,
     headers: HeaderMap,
@@ -730,6 +863,13 @@ struct KeysQuery {
     all: bool,
 }
 
+#[utoipa::path(
+    get,
+    path = "/auth/keys",
+    tag = "auth",
+    operation_id = "auth_list_keys",
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn list_keys(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -749,6 +889,14 @@ struct NewKey {
     days: Option<i64>,
 }
 
+#[utoipa::path(
+    post,
+    path = "/auth/keys",
+    tag = "auth",
+    operation_id = "auth_create_key",
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn create_key(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -770,6 +918,14 @@ async fn create_key(
     Ok((StatusCode::CREATED, Json(k)))
 }
 
+#[utoipa::path(
+    delete,
+    path = "/auth/keys/{id}",
+    tag = "auth",
+    operation_id = "auth_revoke_key",
+    params(("id" = String, Path)),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn revoke_key(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,

@@ -18,8 +18,7 @@
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post};
-use axum::{Extension, Json, Router};
+use axum::{Extension, Json};
 use serde::Deserialize;
 use serde_json::json;
 use soc_auth::Principal;
@@ -27,6 +26,7 @@ use soc_cases::volume::{DEFAULT_DAYS, RuleInfo, Volume, VolumeQuery};
 use soc_cases::{
     Case, CaseError, CaseFilter, CaseUpdate, NewCase, QueueFilter, QueueItem, Summary, TriageUpdate,
 };
+use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{ApiError, ApiResult, AppState};
 
@@ -58,25 +58,25 @@ pub fn assignees(
     }
 }
 
-pub(crate) fn read_routes() -> Router<AppState> {
-    Router::new()
-        .route("/alerts/fired", get(queue))
-        .route("/alerts/fired/{id}", get(alert))
-        .route("/alerts/summary", get(summary))
-        .route("/alerts/volume", get(volume))
-        .route("/cases", get(list_cases))
-        .route("/cases/{id}", get(read_case))
+pub(crate) fn read_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(queue))
+        .routes(routes!(alert))
+        .routes(routes!(summary))
+        .routes(routes!(volume))
+        .routes(routes!(list_cases))
+        .routes(routes!(read_case))
 }
 
-pub(crate) fn write_routes() -> Router<AppState> {
-    Router::new()
-        .route("/alerts/fired/{id}/triage", post(triage))
-        .route("/cases", post(create_case))
-        .route("/cases/{id}", axum::routing::patch(update_case))
-        .route("/cases/{id}/comments", post(comment))
-        .route("/cases/{id}/alerts", post(change_alerts))
-        .route("/alerts/fired/{id}/investigate", post(investigate_alert))
-        .route("/cases/{id}/investigate", post(investigate_case))
+pub(crate) fn write_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(triage))
+        .routes(routes!(create_case))
+        .routes(routes!(update_case))
+        .routes(routes!(comment))
+        .routes(routes!(change_alerts))
+        .routes(routes!(investigate_alert))
+        .routes(routes!(investigate_case))
 }
 
 /// Header carrying how many rows matched before `limit` cut the list.
@@ -87,6 +87,14 @@ fn total_header(total: usize) -> [(&'static str, String); 1] {
     [(TOTAL_HEADER, total.to_string())]
 }
 
+#[utoipa::path(
+    get,
+    path = "/alerts/fired",
+    tag = "cases",
+    operation_id = "cases_queue",
+    params(("status" = Option<String>, Query, description = "new, acknowledged or closed"), ("severity" = Option<soc_notify::Severity>, Query), ("assignee" = Option<String>, Query, description = "A username, or none for unassigned alerts"), ("rule_id" = Option<String>, Query), ("case_id" = Option<String>, Query), ("limit" = Option<usize>, Query, description = "Default 100"), ("after" = Option<String>, Query, description = "The next page: the x-next-cursor of the page before")),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn queue(
     State(s): State<AppState>,
     Query(f): Query<QueueFilter>,
@@ -104,10 +112,25 @@ async fn queue(
 /// The cursor for the next page of `/alerts/fired`: pass it as `after`.
 const NEXT_HEADER: &str = "x-next-cursor";
 
+#[utoipa::path(
+    get,
+    path = "/alerts/fired/{id}",
+    tag = "cases",
+    operation_id = "cases_alert",
+    params(("id" = String, Path)),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn alert(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<QueueItem> {
     Ok(Json(s.cases.alert(&id)?))
 }
 
+#[utoipa::path(
+    get,
+    path = "/alerts/summary",
+    tag = "cases",
+    operation_id = "cases_summary",
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn summary(State(s): State<AppState>) -> ApiResult<Summary> {
     Ok(Json(s.cases.summary()?))
 }
@@ -118,6 +141,14 @@ struct VolumeParams {
     tz: Option<String>,
 }
 
+#[utoipa::path(
+    get,
+    path = "/alerts/volume",
+    tag = "cases",
+    operation_id = "cases_volume",
+    params(("days" = Option<u32>, Query, description = "1 to 90, default 14"), ("tz" = Option<String>, Query, description = "IANA time zone, default UTC")),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn volume(State(s): State<AppState>, Query(p): Query<VolumeParams>) -> ApiResult<Volume> {
     let q = VolumeQuery::new(
         p.days.unwrap_or(DEFAULT_DAYS),
@@ -138,6 +169,15 @@ async fn volume(State(s): State<AppState>, Query(p): Query<VolumeParams>) -> Api
     Ok(Json(s.cases.volume(&q, &rules, chrono::Utc::now())?))
 }
 
+#[utoipa::path(
+    post,
+    path = "/alerts/fired/{id}/triage",
+    tag = "cases",
+    operation_id = "cases_triage",
+    params(("id" = String, Path)),
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn triage(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -154,6 +194,14 @@ async fn triage(
     Ok(Json(item))
 }
 
+#[utoipa::path(
+    get,
+    path = "/cases",
+    tag = "cases",
+    operation_id = "cases_list_cases",
+    params(("status" = Option<String>, Query, description = "open, in_progress or closed"), ("open" = Option<bool>, Query, description = "Leave out closed cases"), ("assignee" = Option<String>, Query), ("limit" = Option<usize>, Query, description = "Default 100")),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn list_cases(
     State(s): State<AppState>,
     Query(f): Query<CaseFilter>,
@@ -162,10 +210,26 @@ async fn list_cases(
     (total_header(total), Json(cases))
 }
 
+#[utoipa::path(
+    get,
+    path = "/cases/{id}",
+    tag = "cases",
+    operation_id = "cases_read_case",
+    params(("id" = String, Path)),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn read_case(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Case> {
     Ok(Json(s.cases.case(&id)?))
 }
 
+#[utoipa::path(
+    post,
+    path = "/cases",
+    tag = "cases",
+    operation_id = "cases_create_case",
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn create_case(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -180,6 +244,15 @@ async fn create_case(
     Ok((StatusCode::CREATED, Json(c)))
 }
 
+#[utoipa::path(
+    patch,
+    path = "/cases/{id}",
+    tag = "cases",
+    operation_id = "cases_update_case",
+    params(("id" = String, Path)),
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn update_case(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -201,6 +274,15 @@ struct CommentBody {
     text: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/cases/{id}/comments",
+    tag = "cases",
+    operation_id = "cases_comment",
+    params(("id" = String, Path)),
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn comment(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -222,6 +304,15 @@ struct AlertsBody {
     remove: Vec<String>,
 }
 
+#[utoipa::path(
+    post,
+    path = "/cases/{id}/alerts",
+    tag = "cases",
+    operation_id = "cases_change_alerts",
+    params(("id" = String, Path)),
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn change_alerts(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -248,6 +339,14 @@ fn investigator(s: &AppState) -> Result<std::sync::Arc<soc_investigate::Investig
 
 /// Runs the agent on one alert and adds its report as a note. The alert's
 /// status, assignee and verdict do not change.
+#[utoipa::path(
+    post,
+    path = "/alerts/fired/{id}/investigate",
+    tag = "cases",
+    operation_id = "cases_investigate_alert",
+    params(("id" = String, Path)),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn investigate_alert(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -289,6 +388,14 @@ async fn investigate_alert(
 }
 
 /// Runs the agent on a case and adds its report as a comment.
+#[utoipa::path(
+    post,
+    path = "/cases/{id}/investigate",
+    tag = "cases",
+    operation_id = "cases_investigate_case",
+    params(("id" = String, Path)),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn investigate_case(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,

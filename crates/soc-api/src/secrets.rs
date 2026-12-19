@@ -15,12 +15,12 @@
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::{get, put};
-use axum::{Extension, Json, Router};
+use axum::{Extension, Json};
 use serde::Deserialize;
 use serde_json::json;
 use soc_auth::Principal;
 use soc_secrets::{SecretError, SecretInfo};
+use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{ApiError, AppState};
 
@@ -34,12 +34,19 @@ impl From<SecretError> for ApiError {
     }
 }
 
-pub(crate) fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/secrets", get(list))
-        .route("/secrets/{name}", put(set).delete(remove))
+pub(crate) fn routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(list))
+        .routes(routes!(set, remove))
 }
 
+#[utoipa::path(
+    get,
+    path = "/secrets",
+    tag = "secrets",
+    operation_id = "secrets_list",
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn list(State(s): State<AppState>) -> Json<Vec<SecretInfo>> {
     Json(s.secrets.list())
 }
@@ -50,6 +57,15 @@ struct SetBody {
     value: String,
 }
 
+#[utoipa::path(
+    put,
+    path = "/secrets/{name}",
+    tag = "secrets",
+    operation_id = "secrets_set",
+    params(("name" = String, Path)),
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn set(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -63,6 +79,14 @@ async fn set(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[utoipa::path(
+    delete,
+    path = "/secrets/{name}",
+    tag = "secrets",
+    operation_id = "secrets_remove",
+    params(("name" = String, Path)),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn remove(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
