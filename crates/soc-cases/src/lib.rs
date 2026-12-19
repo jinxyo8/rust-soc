@@ -25,6 +25,11 @@ pub mod grouping;
 #[cfg(test)]
 mod tests;
 pub mod volume;
+pub mod workflow;
+
+pub use workflow::{
+    CaseMetrics, CaseTask, CaseTemplate, Observable, Pap, TaskStatus, TaskUpdate, Tlp,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CaseError {
@@ -216,6 +221,19 @@ pub enum CaseEvent {
         id: String,
         rows: usize,
     },
+    /// A response plan's tasks were added (ADR 0043).
+    TemplateApplied {
+        name: String,
+        tasks: usize,
+    },
+    /// A task was added or changed; its state after the change.
+    Task {
+        task: u32,
+        title: String,
+        status: TaskStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -239,6 +257,20 @@ pub struct Case {
     pub created_by: String,
     pub updated: DateTime<Utc>,
     pub timeline: Vec<TimelineEntry>,
+    /// Who the case's details may be shared with (ADR 0043).
+    #[serde(default)]
+    pub tlp: Tlp,
+    /// What may be done with its indicators.
+    #[serde(default)]
+    pub pap: Pap,
+    /// The response plan applied to it.
+    #[serde(default)]
+    pub template: Option<String>,
+    #[serde(default)]
+    pub tasks: Vec<CaseTask>,
+    /// IPs, users, hosts, hashes and domains from its alerts.
+    #[serde(default)]
+    pub observables: Vec<Observable>,
 }
 
 impl Case {
@@ -319,6 +351,14 @@ impl Serialize for Case {
             created_by: &'a str,
             updated: DateTime<Utc>,
             timeline: &'a [TimelineEntry],
+            tlp: Tlp,
+            pap: Pap,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            template: &'a Option<String>,
+            #[serde(skip_serializing_if = "<[CaseTask]>::is_empty")]
+            tasks: &'a [CaseTask],
+            #[serde(skip_serializing_if = "<[Observable]>::is_empty")]
+            observables: &'a [Observable],
         }
         Out {
             id: &self.id,
@@ -337,6 +377,11 @@ impl Serialize for Case {
             created_by: &self.created_by,
             updated: self.updated,
             timeline: &self.timeline,
+            tlp: self.tlp,
+            pap: self.pap,
+            template: &self.template,
+            tasks: &self.tasks,
+            observables: &self.observables,
         }
         .serialize(ser)
     }
@@ -367,6 +412,8 @@ pub struct CaseUpdate {
     pub disposition: Option<Disposition>,
     #[serde(default, deserialize_with = "double_option")]
     pub assignee: Option<Option<String>>,
+    pub tlp: Option<Tlp>,
+    pub pap: Option<Pap>,
 }
 
 /// Filter for the case list.
@@ -412,6 +459,8 @@ pub struct CaseService {
     db: JsonFile<Db>,
     /// Usernames that may be assigned; `None` accepts any name.
     users: Arc<dyn Fn() -> Option<Vec<String>> + Send + Sync>,
+    /// Response plans (ADR 0043).
+    templates: Arc<Vec<CaseTemplate>>,
 }
 
 impl CaseService {
@@ -421,6 +470,7 @@ impl CaseService {
             history,
             db: JsonFile::open(dir.as_ref().join("cases.json"))?,
             users: Arc::new(|| None),
+            templates: Arc::default(),
         })
     }
 
@@ -429,7 +479,15 @@ impl CaseService {
             history,
             db: JsonFile::in_memory(),
             users: Arc::new(|| None),
+            templates: Arc::default(),
         }
+    }
+
+    /// Response plans applied to matching cases (ADR 0043); check them
+    /// with [`workflow::check_templates`] first.
+    pub fn with_templates(mut self, templates: Vec<CaseTemplate>) -> Self {
+        self.templates = Arc::new(templates);
+        self
     }
 
     /// Limits assignees to these usernames (read at each change).
@@ -704,6 +762,11 @@ impl CaseService {
                 by: by.to_string(),
                 event: CaseEvent::Created,
             }],
+            tlp: Tlp::default(),
+            pap: Pap::default(),
+            template: None,
+            tasks: Vec::new(),
+            observables: Vec::new(),
         };
         if n.assignee.is_some() {
             case.timeline.push(TimelineEntry {
@@ -712,11 +775,12 @@ impl CaseService {
                 event: CaseEvent::Assigned { to: n.assignee },
             });
         }
-        self.with_both(|triage, cases| {
+        let id = self.with_both(|triage, cases| {
             attach(&mut case, alerts, triage, now, by)?;
             cases.push(case.clone());
-            Ok(case)
-        })
+            Ok(case.id.clone())
+        })?;
+        self.case(&id)
     }
 
     /// Edits a case. Closing needs a disposition, which its open alerts get too.
@@ -748,6 +812,14 @@ impl CaseService {
             if let Some(s) = u.severity.filter(|s| *s != next.severity) {
                 next.severity = s;
                 edited.push("severity".to_string());
+            }
+            if let Some(t) = u.tlp.filter(|t| *t != next.tlp) {
+                next.tlp = t;
+                edited.push("tlp".to_string());
+            }
+            if let Some(p) = u.pap.filter(|p| *p != next.pap) {
+                next.pap = p;
+                edited.push("pap".to_string());
             }
             let push = |c: &mut Case, event| c.timeline.push(TimelineEntry { at: now, by: by.to_string(), event });
             if !edited.is_empty() {
@@ -860,8 +932,9 @@ impl CaseService {
             attach(&mut next, adding, triage, now, by)?;
             next.updated = now;
             *case = next.clone();
-            Ok(next)
-        })
+            Ok(())
+        })?;
+        self.case(id)
     }
 
     fn lookup_alerts(&self, ids: &[String]) -> Result<Vec<HistoryEntry>> {
@@ -888,7 +961,12 @@ impl CaseService {
         &self,
         f: impl FnOnce(&mut BTreeMap<String, Triage>, &mut Vec<Case>) -> Result<R>,
     ) -> Result<R> {
-        self.db.update(|db| f(&mut db.triage, &mut db.cases))?
+        let templates = Arc::clone(&self.templates);
+        self.db.update(|db| {
+            let r = f(&mut db.triage, &mut db.cases)?;
+            workflow::apply_templates(&mut db.cases, &templates, Utc::now());
+            Ok(r)
+        })?
     }
 }
 
@@ -914,6 +992,7 @@ fn attach_as(
     acknowledge: bool,
 ) -> Result<()> {
     let mut added = Vec::new();
+    let mut entries = Vec::new();
     for e in alerts {
         let a = &e.alert;
         if case.alerts.iter().any(|x| x.id == a.id) {
@@ -943,7 +1022,9 @@ fn attach_as(
             attack: a.attack.clone(),
         });
         added.push(a.id.clone());
+        entries.push(e);
     }
+    workflow::merge_observables(&mut case.observables, workflow::extract(&entries));
     if !added.is_empty() {
         case.timeline.push(TimelineEntry {
             at: now,

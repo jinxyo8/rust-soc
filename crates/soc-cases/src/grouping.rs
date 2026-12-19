@@ -205,6 +205,11 @@ impl CaseService {
                     by: ACTOR.into(),
                     event: CaseEvent::Created,
                 }],
+                tlp: Default::default(),
+                pap: Default::default(),
+                template: None,
+                tasks: Vec::new(),
+                observables: Vec::new(),
             };
             attach_as(&mut case, members, triage, now, ACTOR, false)?;
             case.severity = case_severity(&case, opts);

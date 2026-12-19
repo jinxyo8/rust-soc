@@ -11,6 +11,13 @@
 //! | GET/PATCH | `/cases/{id}` | Read or change a case |
 //! | POST | `/cases/{id}/comments` | Comment `{ "text": ... }` |
 //! | POST | `/cases/{id}/alerts` | `{ "add": [...], "remove": [...] }` alert ids |
+//! | GET | `/cases/metrics?days=30` | Cases opened in the last days (1 to 365) by severity: opened, closed, time to acknowledge and to close, tasks |
+//! | GET | `/case-templates` | The response plans from `[[case_templates]]` |
+//! | GET | `/cases/{id}/observables` | IPs, users, hosts, hashes and domains from its alerts, with threat-intel matches and other cases that hold them |
+//! | GET | `/cases/{id}/report` | The case as a Markdown report (a download) |
+//! | POST | `/cases/{id}/tasks` | Add a task `{ "title": ... }` |
+//! | PATCH | `/cases/{id}/tasks/{task}` | Change a task's `status` (`todo`, `in_progress`, `done`, `skipped`) or `owner` |
+//! | POST | `/cases/{id}/template` | Apply a response plan by hand `{ "name": ... }` |
 //! | POST | `/alerts/fired/{id}/investigate` | Run the AI investigation agent; its report becomes a note |
 //! | POST | `/cases/{id}/investigate` | The same for a case; the report becomes a comment |
 //!
@@ -65,7 +72,11 @@ pub(crate) fn read_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(summary))
         .routes(routes!(volume))
         .routes(routes!(list_cases))
+        .routes(routes!(metrics))
+        .routes(routes!(templates))
         .routes(routes!(read_case))
+        .routes(routes!(observables))
+        .routes(routes!(report))
 }
 
 pub(crate) fn write_routes() -> OpenApiRouter<AppState> {
@@ -75,6 +86,9 @@ pub(crate) fn write_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(update_case))
         .routes(routes!(comment))
         .routes(routes!(change_alerts))
+        .routes(routes!(add_task))
+        .routes(routes!(update_task))
+        .routes(routes!(apply_template))
         .routes(routes!(investigate_alert))
         .routes(routes!(investigate_case))
 }
@@ -324,6 +338,199 @@ async fn change_alerts(
         "case.alerts",
         Some(&p.username),
         json!({ "id": id, "add": b.add, "remove": b.remove }),
+    );
+    Ok(Json(c))
+}
+
+#[derive(Deserialize)]
+struct MetricsParams {
+    #[serde(default = "default_metric_days")]
+    days: u32,
+}
+
+fn default_metric_days() -> u32 {
+    30
+}
+
+#[utoipa::path(
+    get,
+    path = "/cases/metrics",
+    tag = "cases",
+    operation_id = "cases_metrics",
+    params(("days" = Option<u32>, Query, description = "1 to 365, default 30")),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
+async fn metrics(
+    State(s): State<AppState>,
+    Query(p): Query<MetricsParams>,
+) -> ApiResult<soc_cases::CaseMetrics> {
+    if !(1..=365).contains(&p.days) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "days is 1 to 365".into()));
+    }
+    Ok(Json(s.cases.metrics(p.days, chrono::Utc::now())))
+}
+
+#[utoipa::path(
+    get,
+    path = "/case-templates",
+    tag = "cases",
+    operation_id = "cases_templates",
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
+async fn templates(State(s): State<AppState>) -> Json<Vec<soc_cases::CaseTemplate>> {
+    Json(s.cases.templates())
+}
+
+#[utoipa::path(
+    get,
+    path = "/cases/{id}/observables",
+    tag = "cases",
+    operation_id = "cases_observables",
+    params(("id" = String, Path)),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
+async fn observables(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<serde_json::Value> {
+    let found = s.cases.observables(&id)?;
+    let elsewhere = s.cases.seen_elsewhere(&id);
+    let now = chrono::Utc::now();
+    let out: Vec<serde_json::Value> = found
+        .into_iter()
+        .map(|o| {
+            let intel: Vec<serde_json::Value> = s
+                .intel
+                .check(&o.value, now)
+                .into_iter()
+                .map(|h| json!({ "feed": h.feed, "indicator": h.indicator, "note": h.note }))
+                .collect();
+            let other_cases = elsewhere
+                .get(&format!("{}:{}", o.kind, o.value))
+                .cloned()
+                .unwrap_or_default();
+            json!({
+                "kind": o.kind,
+                "value": o.value,
+                "alerts": o.alerts,
+                "intel": intel,
+                "other_cases": other_cases,
+            })
+        })
+        .collect();
+    Ok(Json(json!(out)))
+}
+
+#[utoipa::path(
+    get,
+    path = "/cases/{id}/report",
+    tag = "cases",
+    operation_id = "cases_report",
+    params(("id" = String, Path)),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
+async fn report(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
+    s.cases.observables(&id)?;
+    let case = s.cases.case(&id)?;
+    let md = soc_cases::workflow::report(&case);
+    Ok((
+        [
+            ("content-type", "text/markdown; charset=utf-8".to_string()),
+            (
+                "content-disposition",
+                format!("attachment; filename=\"case-{}.md\"", case.id),
+            ),
+        ],
+        md,
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TaskBody {
+    title: String,
+}
+
+#[utoipa::path(
+    post,
+    path = "/cases/{id}/tasks",
+    tag = "cases",
+    operation_id = "cases_add_task",
+    params(("id" = String, Path)),
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
+async fn add_task(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+    Json(b): Json<TaskBody>,
+) -> ApiResult<Case> {
+    let c = s.cases.add_task(&id, &b.title, &p.username)?;
+    s.audit.record(
+        "case.task",
+        Some(&p.username),
+        json!({ "id": id, "added": b.title }),
+    );
+    Ok(Json(c))
+}
+
+#[utoipa::path(
+    patch,
+    path = "/cases/{id}/tasks/{task}",
+    tag = "cases",
+    operation_id = "cases_update_task",
+    params(("id" = String, Path), ("task" = u32, Path)),
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
+async fn update_task(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path((id, task)): Path<(String, u32)>,
+    Json(u): Json<soc_cases::TaskUpdate>,
+) -> ApiResult<Case> {
+    let c = s.cases.update_task(&id, task, u, &p.username)?;
+    let t = c.tasks.iter().find(|t| t.id == task);
+    s.audit.record(
+        "case.task",
+        Some(&p.username),
+        json!({ "id": id, "task": task, "status": t.map(|t| t.status), "owner": t.and_then(|t| t.owner.clone()) }),
+    );
+    Ok(Json(c))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TemplateBody {
+    name: String,
+}
+
+#[utoipa::path(
+    post,
+    path = "/cases/{id}/template",
+    tag = "cases",
+    operation_id = "cases_apply_template",
+    params(("id" = String, Path)),
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
+async fn apply_template(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+    Json(b): Json<TemplateBody>,
+) -> ApiResult<Case> {
+    let c = s.cases.apply_template_by_name(&id, &b.name, &p.username)?;
+    s.audit.record(
+        "case.template",
+        Some(&p.username),
+        json!({ "id": id, "template": b.name }),
     );
     Ok(Json(c))
 }

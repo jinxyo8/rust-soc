@@ -105,6 +105,7 @@ async function loadCases() {
     renderCaseTable();
   } catch (e) { $("cerror").textContent = e.message; }
   loadSummary();
+  loadCaseMetrics();
 }
 $("cstatus").onchange = () => { caseLimit = PAGE_STEP; loadCases(); };
 $("cassignee").onchange = () => { caseLimit = PAGE_STEP; loadCases(); };
@@ -130,6 +131,8 @@ function eventText(e) {
     case "alerts_added": return I18N.join(": ", "added alerts / 新增告警", e.ids.length);
     case "alerts_removed": return I18N.join(": ", "removed alerts / 移除告警", e.ids.length);
     case "evidence_added": return I18N.join(": ", "alert kept matching, rows now / 告警持續命中，目前筆數", e.rows);
+    case "template_applied": return I18N.join(": ", "response plan / 回應計畫", `${e.name} (${e.tasks})`);
+    case "task": return I18N.join(": ", "task / 任務", `${e.task}. ${e.title} → ${(TASK_STATUS.find((x) => x[0] === e.status) || [e.status, e.status])[1]}${e.owner ? " (" + e.owner + ")" : ""}`);
     default: return e.event;
   }
 }
@@ -146,6 +149,14 @@ function editCaseModal(c) {
     const sSel = h("select", {}, l3);
     for (const s of ["critical", "high", "medium", "low", "info"]) h("option", { value: s }, sSel, SEV_LABELS[s] || s);
     sSel.value = c.severity;
+    const l4 = h("label", { class: "f" }, form, "TLP (sharing) / TLP（分享）");
+    const tlpSel = h("select", {}, l4);
+    for (const v of TLP_LEVELS) h("option", { value: v }, tlpSel, "TLP:" + v.toUpperCase());
+    tlpSel.value = c.tlp || "amber";
+    const l5 = h("label", { class: "f" }, form, "PAP (actions) / PAP（行動）");
+    const papSel = h("select", {}, l5);
+    for (const v of PAP_LEVELS) h("option", { value: v }, papSel, "PAP:" + v.toUpperCase());
+    papSel.value = c.pap || "amber";
     const msg = h("div", { class: "err", style: "margin-top:6px" }, form);
     const brow = h("div", { class: "row" }, form);
     const sub = h("button", {}, brow, "Save / 儲存");
@@ -156,6 +167,8 @@ function editCaseModal(c) {
       if (tIn.value.trim() !== c.title) patch.title = tIn.value.trim();
       if (dIn.value !== (c.description || "")) patch.description = dIn.value;
       if (sSel.value !== c.severity) patch.severity = sSel.value;
+      if (tlpSel.value !== (c.tlp || "amber")) patch.tlp = tlpSel.value;
+      if (papSel.value !== (c.pap || "amber")) patch.pap = papSel.value;
       if (!Object.keys(patch).length) { close(); return; }
       sub.disabled = true;
       try {
@@ -223,7 +236,7 @@ async function showCase(id) {
   box.replaceChildren();
 
   const top = h("div", { class: "row", style: "margin-top:0" }, box);
-  top.append(sev(c.severity), priorityTag(c), statusTag(c.status, c.status));
+  top.append(sev(c.severity), priorityTag(c), statusTag(c.status, c.status), tlpTag("TLP", c.tlp), tlpTag("PAP", c.pap));
   if (c.disposition) top.append(statusTag(c.disposition));
   if (info.autoCreated) h("span", { class: "tag accent" }, top, "Auto-grouped / 自動歸組");
   else if (info.autoJoined) h("span", { class: "tag accent" }, top, "Auto-joined / 自動歸併");
@@ -284,12 +297,14 @@ async function showCase(id) {
     for (const r of collectAlertAiRuns(item)) caseAiRuns.push(r);
   }
   renderAiInvestigationCard(box, caseAiRuns, { escalation: latestEsc, title: "AI Investigation & Escalation / AI 調查與升級結果" });
+  caseWorkflow(box, c);
 
   if (canWrite()) {
     const r = h("div", { class: "row" }, box);
     if (c.assignee !== principal.username) r.append(btn("Assign to me / 指派給我", () => changeCase(id, "", "PATCH", { assignee: principal.username }), "secondary sm"));
     r.append(btn("Assign… / 指派", () => promptAssigneeModal(c.assignee, (who) => { if (who !== (c.assignee || null)) return changeCase(id, "", "PATCH", { assignee: who }); }), "secondary sm"));
     r.append(btn("Edit / 編輯", () => editCaseModal(c), "secondary sm"));
+    r.append(btn("Report / 報告", () => downloadCaseReport(c), "secondary sm"));
     if (c.status === "open") r.append(btn("Start / 開始處理", () => changeCase(id, "", "PATCH", { status: "in_progress" }), "secondary sm"));
     if (canInvestigate) r.append(investigateButton("/cases/" + encodeURIComponent(id) + "/investigate", () => showCase(id), $("cerror"), "case:" + id));
     if (c.status === "closed") r.append(btn("Reopen / 重新開啟", () => changeCase(id, "", "PATCH", { status: "in_progress" }), "secondary sm"));

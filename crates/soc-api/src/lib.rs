@@ -306,6 +306,7 @@ const UI_JS: &str = concat!(
     include_str!("ui/js/19-entity.js"),
     include_str!("ui/js/20-coverage.js"),
     include_str!("ui/js/21-rule-lifecycle.js"),
+    include_str!("ui/js/22-case-workflow.js"),
 );
 
 /// The search page, with a link to this server's source code: the AGPL asks

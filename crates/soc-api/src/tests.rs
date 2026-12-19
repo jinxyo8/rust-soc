@@ -1158,6 +1158,111 @@ fn fired(id: &str, severity: soc_notify::Severity) -> soc_detect::HistoryEntry {
 }
 
 #[tokio::test]
+async fn case_tasks_observables_metrics_and_report() {
+    let f = fixture(None).await;
+    f.history
+        .append(&fired("a1", soc_notify::Severity::High))
+        .unwrap();
+    let (s, c) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/cases",
+        Some(json!({"title": "Root use", "alert_ids": ["a1"]})),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{c}");
+    let id = c["id"].as_str().unwrap().to_string();
+    assert_eq!(c["tlp"], "amber");
+    let (s, v) = call(&f.app, Method::GET, "/api/v1/case-templates", None, None).await;
+    assert_eq!((s, v), (StatusCode::OK, json!([])));
+    let (s, v) = call(
+        &f.app,
+        Method::POST,
+        &format!("/api/v1/cases/{id}/tasks"),
+        Some(json!({"title": "Check sudoers"})),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["tasks"][0]["id"], 1);
+    let (s, v) = call(
+        &f.app,
+        Method::PATCH,
+        &format!("/api/v1/cases/{id}/tasks/1"),
+        Some(json!({"status": "done"})),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["tasks"][0]["status"], "done");
+    let (s, v) = call(
+        &f.app,
+        Method::POST,
+        &format!("/api/v1/cases/{id}/template"),
+        Some(json!({"name": "nope"})),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{v}");
+    let (s, v) = call(
+        &f.app,
+        Method::GET,
+        &format!("/api/v1/cases/{id}/observables"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v[0]["kind"], "user");
+    assert_eq!(v[0]["value"], "root");
+    assert_eq!(v[0]["intel"], json!([]));
+    let (s, v) = call(
+        &f.app,
+        Method::GET,
+        "/api/v1/cases/metrics?days=30",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["total"]["opened"], 1);
+    assert_eq!(v["tasks_done"], 1);
+    let (s, _) = call(
+        &f.app,
+        Method::GET,
+        "/api/v1/cases/metrics?days=0",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let resp = f
+        .app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/v1/cases/{id}/report"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/markdown")
+    );
+    let md =
+        String::from_utf8(to_bytes(resp.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap();
+    assert!(
+        md.contains("# Root use") && md.contains("- [x] Check sudoers") && md.contains("`root`"),
+        "{md}"
+    );
+}
+
+#[tokio::test]
 async fn triage_alerts_and_work_a_case() {
     let f = fixture(None).await;
     f.history
