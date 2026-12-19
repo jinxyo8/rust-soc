@@ -71,6 +71,9 @@ pub struct Config {
     /// data folder.
     #[serde(default)]
     pub lists: Vec<soc_lists::ListConfig>,
+    /// Old events as Parquet in object storage, searchable in place
+    /// (`[archive]`, ADR 0042). Leave out to keep no archive.
+    pub archive: Option<soc_archive::ArchiveConfig>,
 }
 
 /// A parser, registered under `name`. Give exactly one of:

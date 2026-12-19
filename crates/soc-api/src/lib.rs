@@ -33,6 +33,7 @@
 //! - **admin**: also manage users, secrets and settings.
 
 pub mod alerts;
+pub mod archive;
 pub mod audit;
 pub mod auth;
 pub mod autotriage;
@@ -110,6 +111,8 @@ pub struct AppState {
     pub coverage_replays: Option<std::path::PathBuf>,
     /// Rules run over past time ranges (ADR 0037).
     pub retrohunts: soc_detect::Retrohunts,
+    /// Searches over archived days (ADR 0042); `None` without `[archive]`.
+    pub archive: Option<Arc<soc_archive::ArchiveSearch>>,
 }
 
 /// Which rules use each list, by list name.
@@ -156,6 +159,7 @@ pub fn router(state: AppState) -> Router {
         .route("/query/pipe/check", post(check_pipe))
         .route("/saved-searches", get(list_saved))
         .merge(alerts::read_routes())
+        .merge(archive::read_routes())
         .merge(cases::read_routes())
         .merge(coverage::read_routes())
         .merge(dashboards::read_routes())
@@ -181,6 +185,7 @@ pub fn router(state: AppState) -> Router {
         .merge(settings::routes())
         .merge(lists::write_routes())
         .merge(intel::write_routes())
+        .merge(archive::write_routes())
         .route_layer(role(Role::Admin));
     // Role layers run inside authentication, which sets the principal.
     let protected = auth::self_routes()
@@ -333,6 +338,9 @@ async fn catalog(State(s): State<AppState>) -> Json<Value> {
 #[derive(Deserialize)]
 struct SqlBody {
     sql: String,
+    /// Search the archive too (ADR 0042).
+    #[serde(default)]
+    archive: bool,
 }
 
 async fn run_query(
@@ -340,6 +348,16 @@ async fn run_query(
     Extension(p): Extension<Principal>,
     Json(b): Json<SqlBody>,
 ) -> ApiResult<Value> {
+    if b.archive {
+        let a = archive::configured(&s)?;
+        let out = a.run(&soc_query::SqlFrontend, &b.sql).await;
+        s.audit.record(
+            "query",
+            Some(&p.username),
+            json!({ "sql": b.sql, "archive": true, "ok": out.is_ok() }),
+        );
+        return Ok(Json(with_coverage(out?)));
+    }
     let out = s.engine.run(&b.sql).await;
     s.audit.record(
         "query",
@@ -347,6 +365,13 @@ async fn run_query(
         json!({ "sql": b.sql, "ok": out.is_ok() }),
     );
     Ok(Json(serde_json::to_value(out?).expect("output serializes")))
+}
+
+/// An archive search's output with what it read under `archive`.
+fn with_coverage((out, coverage): (soc_query::QueryOutput, soc_archive::Coverage)) -> Value {
+    let mut v = serde_json::to_value(out).expect("output serializes");
+    v["archive"] = serde_json::to_value(coverage).expect("coverage serializes");
+    v
 }
 
 async fn check_query(State(s): State<AppState>, Json(b): Json<SqlBody>) -> ApiResult<Value> {
@@ -357,6 +382,8 @@ async fn check_query(State(s): State<AppState>, Json(b): Json<SqlBody>) -> ApiRe
 #[derive(Deserialize)]
 struct PipeBody {
     pipe: String,
+    #[serde(default)]
+    archive: bool,
 }
 
 fn pipe_frontend(s: &AppState) -> soc_pipes::PipeFrontend {
@@ -375,6 +402,16 @@ async fn run_pipe(
     Extension(p): Extension<Principal>,
     Json(b): Json<PipeBody>,
 ) -> ApiResult<Value> {
+    if b.archive {
+        let a = archive::configured(&s)?;
+        let out = a.run(&pipe_frontend(&s), &b.pipe).await;
+        s.audit.record(
+            "query",
+            Some(&p.username),
+            json!({ "pipe": b.pipe, "sql": out.as_ref().ok().map(|o| o.0.query.sql.clone()), "archive": true, "ok": out.is_ok() }),
+        );
+        return Ok(Json(with_coverage(out?)));
+    }
     let out = s.engine.run_frontend(&pipe_frontend(&s), &b.pipe).await;
     s.audit.record(
         "query",

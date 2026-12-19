@@ -4463,6 +4463,7 @@ dependencies = [
  "serde",
  "serde_json",
  "soc-ai",
+ "soc-archive",
  "soc-auth",
  "soc-cases",
  "soc-coverage",
@@ -4485,6 +4486,31 @@ dependencies = [
  "tokio-util",
  "tower",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "soc-archive"
+version = "0.6.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "chrono",
+ "datafusion",
+ "futures",
+ "hex",
+ "object_store",
+ "serde",
+ "serde_json",
+ "sha2",
+ "soc-query",
+ "soc-schema",
+ "soc-store",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "url",
  "uuid",
 ]
 
@@ -4838,6 +4864,7 @@ dependencies = [
  "soc-agent",
  "soc-ai",
  "soc-api",
+ "soc-archive",
  "soc-auth",
  "soc-cases",
  "soc-coverage",
