@@ -259,7 +259,13 @@ async fn investigate_alert(
         .admit(&p.username)
         .map_err(|b| ApiError(StatusCode::TOO_MANY_REQUESTS, b.to_string()))?;
     let notes: Vec<String> = item.triage.notes.iter().map(|n| n.text.clone()).collect();
-    let brief = soc_investigate::alert_brief(&item.entry.alert, &notes);
+    let mut brief = soc_investigate::alert_brief(&item.entry.alert, &notes);
+    crate::entities::Entities::from_state(&s).add_to_brief(
+        &mut brief,
+        item.entry.alert.entity.as_deref(),
+        std::slice::from_ref(&item.entry.alert.id),
+        chrono::Utc::now(),
+    );
     let inv = agent
         .investigate(
             &item.entry.alert.rule_name,
@@ -325,7 +331,14 @@ async fn investigate_case(
             _ => None,
         })
         .collect();
-    let brief = soc_investigate::case_brief(&case.title, &case.description, &alerts, &comments);
+    let mut brief = soc_investigate::case_brief(&case.title, &case.description, &alerts, &comments);
+    let own: Vec<String> = case.alerts.iter().map(|a| a.id.clone()).collect();
+    crate::entities::Entities::from_state(&s).add_to_brief(
+        &mut brief,
+        case.entities.first().map(String::as_str),
+        &own,
+        chrono::Utc::now(),
+    );
     let inv = agent
         .investigate(&case.title, &brief, &s.engine, Some(&p.username))
         .await;

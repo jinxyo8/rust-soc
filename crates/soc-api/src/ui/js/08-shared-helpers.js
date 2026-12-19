@@ -142,9 +142,16 @@ function renderEntityChip(entityStr, extraNote) {
   const kRaw = ENTITY_KIND_LABELS[kind] || kind, kLabel = I18N.split(kRaw) || { en: kRaw, zh: kRaw };
   const b = btn(
     entityStr + (extraNote ? " · " + extraNote : ""),
-    (e) => { if (e && e.stopPropagation) e.stopPropagation(); openEntityInDiscover(entityStr); },
+    (e) => {
+      if (e && e.stopPropagation) e.stopPropagation();
+      // Sessions have no entity page; they open in Discover. / 工作階段沒有實體頁面，改在日誌瀏覽中開啟。
+      if (kind === "session" || kind === "subject") openEntityInDiscover(entityStr);
+      else navigate("entityview", entityStr);
+    },
     "chip",
-    `Search ${kLabel.en}: ${val} in Discover / 在日誌瀏覽中搜尋 ${kLabel.zh}: ${val}`
+    kind === "session" || kind === "subject"
+      ? `Search ${kLabel.en}: ${val} in Discover / 在日誌瀏覽中搜尋 ${kLabel.zh}: ${val}`
+      : `What rust-soc knows about ${kLabel.en}: ${val} / 系統對 ${kLabel.zh}: ${val} 所知的一切`
   );
   return b;
 }
