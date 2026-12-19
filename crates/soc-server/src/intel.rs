@@ -76,6 +76,7 @@ pub fn rules(
         tags: vec!["intel".into()],
         source_types: Vec::new(),
         mode: soc_detect::RuleMode::Live,
+        new_terms: None,
     };
     let mut out = vec![rule(
         LIVE_ORIGIN,

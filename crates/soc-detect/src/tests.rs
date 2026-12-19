@@ -114,6 +114,7 @@ fn input(sql: &str) -> RuleInput {
         tags: Vec::new(),
         source_types: Vec::new(),
         mode: None,
+        new_terms: None,
     }
 }
 
@@ -358,6 +359,7 @@ fn managed(id: &str, sql: &str) -> ManagedRule {
         tags: Vec::new(),
         source_types: Vec::new(),
         mode: RuleMode::Live,
+        new_terms: None,
     }
 }
 
@@ -2081,5 +2083,151 @@ mod lifecycle {
                 .start(&live, &r.id, base, end + chrono::Duration::days(1), "a")
                 .is_err()
         );
+    }
+}
+
+/// First-seen (new terms) rules (ADR 0038).
+mod first_seen {
+    use super::*;
+    use soc_schema::Event;
+    use soc_store::local::LocalStore;
+
+    const SQL: &str = "SELECT actor_user_name, api_operation FROM events \
+         WHERE source_type = 'test:ct' AND time > now() - INTERVAL '31 days' \
+         AND received_time >= $window_start AND received_time < $window_end";
+
+    fn event(t: DateTime<Utc>, user: &str) -> Event {
+        let mut e = Event::new(t, "call", "test:ct");
+        e.received_time = t;
+        e.actor_user_name = Some(user.into());
+        e.api_operation = Some("CreateUser".into());
+        e
+    }
+
+    fn nt_input() -> RuleInput {
+        let mut i = input(SQL);
+        i.new_terms = Some(NewTerms {
+            fields: vec!["actor_user_name".into()],
+            history_days: 30,
+        });
+        i
+    }
+
+    #[tokio::test]
+    async fn thirty_days_of_history_then_one_new_key_gives_exactly_one_alert() {
+        let t0 = DateTime::from_timestamp(Utc::now().timestamp() / 300 * 300, 0).unwrap()
+            - chrono::Duration::days(2);
+        // 30 days of alice and bob, every six hours.
+        let mut events: Vec<Event> = (1..120)
+            .map(|k| {
+                event(
+                    t0 - chrono::Duration::hours(6 * k),
+                    if k % 2 == 0 { "alice" } else { "bob" },
+                )
+            })
+            .collect();
+        // After the rule starts: alice again, then mallory, then mallory a day later.
+        events.push(event(t0 + chrono::Duration::seconds(350), "alice"));
+        events.push(event(t0 + chrono::Duration::seconds(400), "mallory"));
+        events.push(event(
+            t0 + chrono::Duration::days(1) + chrono::Duration::seconds(100),
+            "mallory",
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(LocalStore::new(dir.path().join("store")));
+        store.init().await.unwrap();
+        store
+            .write(soc_schema::to_record_batch(&events).unwrap())
+            .await
+            .unwrap();
+        let clock = Arc::new(Mutex::new(t0));
+        let engine = {
+            let clock = clock.clone();
+            QueryEngine::new(store, QueryLimits::default())
+                .with_clock(Arc::new(move || *clock.lock().unwrap()))
+        };
+        let rec = Arc::new(Recorder::default());
+        let mut ch = Channels::default();
+        ch.insert(rec.clone());
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let open = || {
+            AlertService::open(
+                engine.clone(),
+                ch.clone(),
+                &data,
+                DetectOptions {
+                    settle: Duration::ZERO,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let svc = open();
+        let r = svc.create(nt_input()).await.unwrap();
+        let run = |svc: AlertService, at: DateTime<Utc>| {
+            let clock = clock.clone();
+            async move {
+                *clock.lock().unwrap() = at;
+                svc.run_due(at).await
+            }
+        };
+
+        // First run: the warm-up learns alice and bob; nothing new.
+        let o = run(svc.clone(), t0).await;
+        assert!(matches!(o[0].1, Outcome::NoMatch { .. }), "{o:?}");
+        assert_eq!(svc.terms.count(&r.id), 2);
+        assert!(svc.get(&r.id).unwrap().state.terms_from.is_some());
+
+        // Alice is known; mallory is new: exactly one alert, about mallory.
+        let o = run(svc.clone(), t0 + chrono::Duration::seconds(600)).await;
+        assert!(matches!(o[0].1, Outcome::Fired { .. }), "{o:?}");
+        let got = rec.got.lock().unwrap().clone();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].row_count, 1);
+        assert_eq!(got[0].rows[0][0], serde_json::json!("mallory"));
+
+        // Mallory a day later, after a restart: known, no alert.
+        let again = open();
+        assert_eq!(again.terms.count(&r.id), 3, "the store survives a restart");
+        let o = run(
+            again.clone(),
+            t0 + chrono::Duration::days(1) + chrono::Duration::seconds(300),
+        )
+        .await;
+        assert!(matches!(o[0].1, Outcome::NoMatch { rows: 0 }), "{o:?}");
+        assert_eq!(rec.got.lock().unwrap().len(), 1);
+
+        // Changing the key starts the memory again.
+        let mut i = nt_input();
+        i.new_terms.as_mut().unwrap().fields = vec!["api_operation".into()];
+        again.replace(&r.id, i).await.unwrap();
+        assert_eq!(again.terms.count(&r.id), 0);
+        assert!(again.get(&r.id).unwrap().state.terms_from.is_none());
+    }
+
+    #[tokio::test]
+    async fn new_terms_are_checked_when_a_rule_is_saved() {
+        let s = setup();
+        let mut i = nt_input();
+        i.new_terms.as_mut().unwrap().fields = vec![];
+        assert!(s.svc.create(i).await.is_err());
+        let mut i = nt_input();
+        i.new_terms.as_mut().unwrap().history_days = 400;
+        assert!(s.svc.create(i).await.is_err());
+        let mut i = nt_input();
+        i.new_terms.as_mut().unwrap().fields = vec!["a b".into()];
+        assert!(s.svc.create(i).await.is_err());
+        let mut i =
+            input("SELECT actor_user_name FROM events WHERE time > now() - INTERVAL '1 day'");
+        i.new_terms = nt_input().new_terms;
+        assert!(s.svc.create(i).await.is_err(), "needs a window");
+        assert!(s.svc.create(nt_input()).await.is_ok());
+    }
+
+    #[test]
+    fn raise_severity_goes_up_one_level() {
+        assert_eq!(raise_severity(Severity::Medium), Severity::High);
+        assert_eq!(raise_severity(Severity::Critical), Severity::Critical);
     }
 }

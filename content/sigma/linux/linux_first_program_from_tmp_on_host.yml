@@ -1,0 +1,27 @@
+title: First Run of a Program from /tmp or /dev/shm on a Host
+id: f957d2da-2a97-4cb9-8736-f87670b83673
+status: experimental
+description: A program in /tmp, /var/tmp or /dev/shm ran on a host for the first time in 30 days. Installed software runs from system folders; droppers, miners and exploit tools are written to these world-writable folders and run from there. Build hosts that run test binaries from /tmp learn them during the warm-up. A first-seen rule (x-rust-soc new_terms).
+author: rust-soc
+date: 2026-12-19
+tags:
+  - attack.execution
+  - attack.defense_evasion
+  - attack.t1036
+logsource:
+  product: linux
+  category: process_creation
+detection:
+  selection:
+    Image|startswith:
+      - /tmp/
+      - /var/tmp/
+      - /dev/shm/
+  condition: selection
+x-rust-soc:
+  new_terms:
+    fields: [ComputerName, Image]
+    history_days: 30
+falsepositives:
+  - Installers and build jobs that unpack a new version of a program into /tmp
+level: medium

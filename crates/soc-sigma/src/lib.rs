@@ -92,6 +92,30 @@ pub struct SigmaRule {
     /// for one alert per run. See ADR 0031.
     #[serde(default, rename = "group-by")]
     pub group_by: Option<Vec<String>>,
+    /// rust-soc's extensions, kept out of the Sigma namespace (ADR 0038).
+    #[serde(default, rename = "x-rust-soc")]
+    pub x_rust_soc: Option<Extensions>,
+}
+
+/// `x-rust-soc:` keys of a Sigma rule.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Extensions {
+    /// A first-seen rule: of the events the detection matches, only those
+    /// whose value (or values) of these fields is new for `history_days`.
+    #[serde(default)]
+    pub new_terms: Option<NewTermsSpec>,
+}
+
+/// `x-rust-soc: new_terms:` in a Sigma rule.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewTermsSpec {
+    /// Sigma field names, as in the detection (`userIdentity.arn`,
+    /// `eventName`, `ComputerName`).
+    pub fields: Vec<String>,
+    #[serde(default)]
+    pub history_days: Option<u32>,
 }
 
 pub fn parse_rule(yaml: &str) -> Result<SigmaRule> {
@@ -242,6 +266,23 @@ pub struct Translated {
     /// A boolean SQL expression over `events`, including the log source filter.
     pub condition: String,
     pub source_types: Vec<String>,
+    /// For a first-seen rule: each key field as (result column, SQL
+    /// expression), to select beside the usual columns (ADR 0038).
+    pub new_terms: Vec<(String, String)>,
+}
+
+/// The result column for a first-seen key field: `userIdentity.arn`
+/// becomes `term_useridentity_arn`.
+pub fn term_column(field: &str) -> String {
+    let mut s = String::from("term_");
+    for c in field.chars() {
+        s.push(if c.is_ascii_alphanumeric() {
+            c.to_ascii_lowercase()
+        } else {
+            '_'
+        });
+    }
+    s
 }
 
 /// SQL string literal.
@@ -303,9 +344,27 @@ pub fn translate(rule: &SigmaRule, mappings: &Mappings) -> Result<Translated> {
             lit(value)
         ));
     }
+    let mut new_terms = Vec::new();
+    if let Some(nt) = rule.x_rust_soc.as_ref().and_then(|x| x.new_terms.as_ref()) {
+        if nt.fields.is_empty() {
+            return Err(SigmaError::Parse(
+                "x-rust-soc: new_terms: fields is empty".into(),
+            ));
+        }
+        for f in &nt.fields {
+            let col = term_column(f);
+            if new_terms.iter().any(|(c, _)| *c == col) {
+                return Err(SigmaError::Parse(format!(
+                    "x-rust-soc: new_terms names {f} twice"
+                )));
+            }
+            new_terms.push((col, cx.field(f)?));
+        }
+    }
     Ok(Translated {
         condition: format!("{source} AND ({expr})"),
         source_types: map.source_types.clone(),
+        new_terms,
     })
 }
 
@@ -814,6 +873,30 @@ fn glob(pattern: &str, name: &str) -> bool {
 
 /// Rules shipped with the platform: (file name, YAML).
 pub static BUNDLED_RULES: &[(&str, &str)] = &[
+    (
+        "aws_first_iam_write_by_principal.yml",
+        include_str!("../../../content/sigma/cloud/aws_first_iam_write_by_principal.yml"),
+    ),
+    (
+        "aws_first_access_key_in_account.yml",
+        include_str!("../../../content/sigma/cloud/aws_first_access_key_in_account.yml"),
+    ),
+    (
+        "gcp_first_service_account_key_in_project.yml",
+        include_str!("../../../content/sigma/cloud/gcp_first_service_account_key_in_project.yml"),
+    ),
+    (
+        "linux_first_sudo_by_user_on_host.yml",
+        include_str!("../../../content/sigma/linux/linux_first_sudo_by_user_on_host.yml"),
+    ),
+    (
+        "linux_first_program_from_tmp_on_host.yml",
+        include_str!("../../../content/sigma/linux/linux_first_program_from_tmp_on_host.yml"),
+    ),
+    (
+        "linux_first_ssh_source_for_user.yml",
+        include_str!("../../../content/sigma/linux/linux_first_ssh_source_for_user.yml"),
+    ),
     (
         "linux_ssh_root_login.yml",
         include_str!("../../../content/sigma/linux/linux_ssh_root_login.yml"),

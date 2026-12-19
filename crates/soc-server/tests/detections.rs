@@ -84,6 +84,19 @@ async fn bundled_sigma_rules_run_as_managed_alert_rules() {
         .expect("root rule listed");
     let id = root["id"].as_str().unwrap().to_string();
     assert_eq!(root["severity"], "high");
+    // The six first-seen starter rules (ADR 0038) load, with their keys.
+    let first = rules
+        .iter()
+        .find(|r| r["origin"] == "sigma:bundled/aws_first_iam_write_by_principal.yml")
+        .expect("first-seen rule listed");
+    assert_eq!(
+        first["new_terms"],
+        json!({"fields": ["term_useridentity_arn"], "history_days": 30})
+    );
+    assert_eq!(
+        rules.iter().filter(|r| r["new_terms"].is_object()).count(),
+        6
+    );
     assert_eq!(root["enabled"], true);
 
     // The event is ingested, then the rule finds it.
