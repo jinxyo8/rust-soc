@@ -34,6 +34,7 @@ use crate::functions::{
 use crate::{QueryResult, Result, Store, StoreError, batches_to_result};
 
 /// Parquet-on-disk store.
+#[derive(Clone)]
 pub struct LocalStore {
     root: PathBuf,
 }
@@ -51,26 +52,55 @@ impl LocalStore {
 
     /// Deletes day folders older than `days`. Returns how many were removed.
     pub fn apply_retention(&self, days: u32, now: DateTime<Utc>) -> Result<usize> {
+        self.apply_retention_except(days, now, |_| false)
+    }
+
+    /// Like [`Self::apply_retention`], but keeps the old days `hold` names,
+    /// such as days the archive has not copied yet.
+    pub fn apply_retention_except(
+        &self,
+        days: u32,
+        now: DateTime<Utc>,
+        hold: impl Fn(NaiveDate) -> bool,
+    ) -> Result<usize> {
         let cutoff = now.date_naive() - chrono::Duration::days(days as i64);
         let mut removed = 0;
-        let dir = self.events_dir();
-        if !dir.exists() {
-            return Ok(0);
-        }
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if let Some(day) = name
-                .to_str()
-                .and_then(|s| s.strip_prefix("dt="))
-                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
-                && day < cutoff
-            {
-                std::fs::remove_dir_all(entry.path())?;
+        for day in self.days()? {
+            if day < cutoff && !hold(day) {
+                let dir = self
+                    .events_dir()
+                    .join(format!("dt={}", day.format("%Y-%m-%d")));
+                std::fs::remove_dir_all(dir)?;
                 removed += 1;
             }
         }
         Ok(removed)
+    }
+
+    /// The days that have a folder, oldest first.
+    pub fn days(&self) -> Result<Vec<NaiveDate>> {
+        let dir = self.events_dir();
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
+            if let Some(day) = entry?
+                .file_name()
+                .to_str()
+                .and_then(|s| s.strip_prefix("dt="))
+                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
+            {
+                out.push(day);
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// The folder holding the day folders.
+    pub fn events_path(&self) -> PathBuf {
+        self.events_dir()
     }
 
     fn write_file(path: &Path, batch: &RecordBatch) -> Result<()> {

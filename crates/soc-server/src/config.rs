@@ -71,6 +71,13 @@ pub struct Config {
     /// data folder.
     #[serde(default)]
     pub lists: Vec<soc_lists::ListConfig>,
+    /// Old events as Parquet in object storage, searchable in place
+    /// (`[archive]`, ADR 0042). Leave out to keep no archive.
+    pub archive: Option<soc_archive::ArchiveConfig>,
+    /// Response plans (`[[case_templates]]`, ADR 0043): tasks a case gets
+    /// when its alerts come from the named rules or ATT&CK tactics.
+    #[serde(default)]
+    pub case_templates: Vec<soc_cases::CaseTemplate>,
 }
 
 /// A parser, registered under `name`. Give exactly one of:

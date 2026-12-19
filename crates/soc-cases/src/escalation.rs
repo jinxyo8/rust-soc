@@ -190,6 +190,11 @@ impl CaseService {
                             by: by.to_string(),
                             event: CaseEvent::Created,
                         }],
+                        tlp: Default::default(),
+                        pap: Default::default(),
+                        template: None,
+                        tasks: Vec::new(),
+                        observables: Vec::new(),
                     };
                     attach_as(&mut case, alerts.clone(), triage, now, by, false)?;
                     cases.push(case);

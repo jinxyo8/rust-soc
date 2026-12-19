@@ -39,6 +39,36 @@ backend = "local"
 # 事件保留天數。本地預設 30 天；GreptimeDB 為啟動時設定的 events 表 TTL，不設定則全部保留。
 # retention_days = 30
 
+# Archive old events as Parquet in object storage, searchable from the search
+# page ("Include archive"). A day is archived before retention removes it.
+# Credentials come from the environment (AWS_* or GOOGLE_* variables).
+# 將舊事件以 Parquet 封存至物件儲存，可在搜尋頁勾選「包含封存」搜尋。
+# 保留期限刪除某日之前會先封存；憑證來自環境變數（AWS_* 或 GOOGLE_*）。
+# Response plans: tasks a case gets when its alerts come from these rules
+# (by id or name; a trailing * matches a prefix) or ATT&CK tactics/techniques.
+# 回應計畫：案件告警來自這些規則（依 ID 或名稱；結尾 * 比對前綴）或 ATT&CK 戰術／技術時，自動加入的任務。
+# [[case_templates]]
+# name = "Cloud key leaked"
+# rules = ["AWS access key created", "First access key*"]
+# attack = ["T1098.001", "T1552"]
+# tasks = [
+#   "Disable the key / 停用金鑰",
+#   "Search CloudTrail for its use / 在 CloudTrail 搜尋其使用紀錄",
+#   "Rotate secrets the key could reach / 輪換該金鑰可存取的機密",
+#   "Write the report / 撰寫報告",
+# ]
+#
+# [[case_templates]]
+# name = "Linux host compromise"
+# attack = ["persistence", "privilege-escalation", "T1059"]
+# tasks = ["Isolate the host / 隔離主機", "Collect process and login history / 收集程序與登入紀錄", "Remove persistence / 移除持久化", "Reset credentials used on the host / 重設主機上使用的憑證"]
+
+# [archive]
+# url = "s3://my-soc-archive/events"   # or gs://bucket/prefix, file:///var/lib/soc-archive
+# keep_days = 365
+# max_range_days = 366
+# options = { aws_region = "ap-northeast-1" }
+
 [query]
 max_rows = 10000
 max_range_days = 31
