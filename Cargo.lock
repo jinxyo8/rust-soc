@@ -5248,7 +5248,7 @@ dependencies = [
  "hex",
  "serde",
  "serde_json",
- "sha2",
+ "sha2 0.11.2",
  "soc-coverage",
  "soc-notify",
  "soc-query",
