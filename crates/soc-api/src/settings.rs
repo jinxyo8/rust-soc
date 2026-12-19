@@ -21,11 +21,11 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
+use utoipa_axum::{router::OpenApiRouter, routes};
 
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::routing::{get, post};
-use axum::{Extension, Json, Router};
+use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use soc_ai::{AiAudit, AskMode, AskOptions, LlmProvider, OpenAiCompatible, OpenAiConfig};
@@ -585,12 +585,19 @@ fn leave_out_defaults(body: &mut Value) {
     }
 }
 
-pub(crate) fn routes() -> Router<AppState> {
-    Router::new()
-        .route("/settings/ai", get(get_ai).put(put_ai).delete(reset_ai))
-        .route("/settings/ai/test", post(test_ai))
+pub(crate) fn routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(get_ai, put_ai, reset_ai))
+        .routes(routes!(test_ai))
 }
 
+#[utoipa::path(
+    get,
+    path = "/settings/ai",
+    tag = "settings",
+    operation_id = "settings_get_ai",
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn get_ai(State(s): State<AppState>) -> Json<Value> {
     Json(s.ai.status())
 }
@@ -667,6 +674,14 @@ fn check(a: &AiSettings, key_env: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+#[utoipa::path(
+    put,
+    path = "/settings/ai",
+    tag = "settings",
+    operation_id = "settings_put_ai",
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn put_ai(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -746,6 +761,13 @@ async fn put_ai(
     Ok(Json(rt.status()))
 }
 
+#[utoipa::path(
+    delete,
+    path = "/settings/ai",
+    tag = "settings",
+    operation_id = "settings_reset_ai",
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn reset_ai(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -768,6 +790,13 @@ async fn reset_ai(
 }
 
 /// Sends one short message with no event data and reports the reply.
+#[utoipa::path(
+    post,
+    path = "/settings/ai/test",
+    tag = "settings",
+    operation_id = "settings_test_ai",
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn test_ai(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
