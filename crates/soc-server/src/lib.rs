@@ -869,6 +869,25 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
                 .run(Duration::from_secs(60), shutdown.clone()),
         );
     }
+    let oidc = match &cfg.auth.oidc {
+        Some(o) => {
+            let secret = match &o.client_secret_env {
+                Some(name) => Some(
+                    secrets
+                        .get(name)
+                        .filter(|s| !s.is_empty())
+                        .with_context(|| format!("[auth.oidc] secret {name} is not set"))?,
+                ),
+                None => None,
+            };
+            Some(Arc::new(
+                soc_auth::oidc::Oidc::new(o.clone(), secret)
+                    .map_err(anyhow::Error::msg)
+                    .context("[auth.oidc]")?,
+            ))
+        }
+        None => None,
+    };
     let state = AppState {
         hunter,
         engine,
@@ -888,6 +907,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         ingest_takes_api_token: !(exposed && cfg.api.profile == config::Profile::Production),
         auth,
         cookie_secure: cfg.auth.cookie_secure,
+        oidc,
         secrets: secrets.as_ref().clone(),
         intel: intel_store,
         lists,
