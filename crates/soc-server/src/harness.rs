@@ -96,7 +96,7 @@ pub fn caldera(cfg: &Config, args: &Args) -> anyhow::Result<String> {
         std::fs::write(p, serde_json::to_string_pretty(&card)?)
             .with_context(|| format!("writing {}", p.display()))?;
     }
-    // What each technique's steps found, for the coverage view (ADR 0035).
+    // What each technique's steps found, for the coverage view (ADR 0036).
     let source = format!(
         "caldera:{}",
         card.operations
@@ -112,7 +112,7 @@ pub fn caldera(cfg: &Config, args: &Args) -> anyhow::Result<String> {
 }
 
 /// Records a scorecard's per-technique result in the data folder, where the
-/// coverage view reads it ("tested by replay", ADR 0035).
+/// coverage view reads it ("tested by replay", ADR 0036).
 pub fn record_replay(
     cfg: &Config,
     source: &str,

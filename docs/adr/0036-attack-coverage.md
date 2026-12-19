@@ -1,4 +1,4 @@
-# ADR 0035: ATT&CK coverage / ATT&CK 覆蓋
+# ADR 0036: ATT&CK coverage / ATT&CK 覆蓋
 
 Status: accepted, 2026-12-19 (build spec 1, "ATT&CK coverage and rule metadata")
 

@@ -620,7 +620,7 @@
   .toast.ok { border-left-color: var(--ok); }
   .toast.err { border-left-color: var(--err); }
 
-  /* ATT&CK coverage (ADR 0035): tactics as columns, techniques as cells coloured by level. */
+  /* ATT&CK coverage (ADR 0036): tactics as columns, techniques as cells coloured by level. */
   .cov-matrix {
     display: grid;
     grid-template-columns: repeat(var(--cov-cols, 15), minmax(118px, 1fr));

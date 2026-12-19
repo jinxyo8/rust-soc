@@ -1,4 +1,4 @@
-// ---- ATT&CK coverage / ATT&CK 覆蓋 (ADR 0035) ----
+// ---- ATT&CK coverage / ATT&CK 覆蓋 (ADR 0036) ----
 // Tactics are columns and techniques cells, coloured by level: covered (an enabled rule whose log source sent events
 // in the last 7 days), blind (a rule exists but is off or its log source is silent), none (no rule). A cell folds its
 // sub-techniques in unless they are shown. / 以戰術為欄、技術為格並依覆蓋等級上色；未展開子技術時，格子會合併子技術的等級。

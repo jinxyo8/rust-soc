@@ -168,7 +168,7 @@ pub struct CaseAlert {
     /// The inventory's importance of the alert's entity (ADR 0033).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub importance: Option<Importance>,
-    /// The alert's ATT&CK techniques and tactics (ADR 0035).
+    /// The alert's ATT&CK techniques and tactics (ADR 0036).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attack: Vec<String>,
 }
@@ -238,7 +238,7 @@ pub struct Case {
 
 impl Case {
     /// Its alerts' ATT&CK techniques and tactics, in the order first seen
-    /// (ADR 0035).
+    /// (ADR 0036).
     pub fn attack(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for a in self.alerts.iter().flat_map(|a| &a.attack) {
@@ -506,7 +506,7 @@ impl CaseService {
     }
 
     /// Ids of the alerts closed as true positives: on their own, or as part
-    /// of a case closed so (ADR 0035, for coverage).
+    /// of a case closed so (ADR 0036, for coverage).
     pub fn true_positive_alerts(&self) -> std::collections::HashSet<String> {
         let db = self.db.get();
         let mut out: std::collections::HashSet<String> = db

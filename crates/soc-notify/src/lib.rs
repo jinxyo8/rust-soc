@@ -161,7 +161,7 @@ pub struct Alert {
     pub context: Option<EntityContext>,
     /// The MITRE ATT&CK techniques (`T1098.004`) and tactics
     /// (`persistence`) of the rule that raised it, as they were when it
-    /// fired (ADR 0035).
+    /// fired (ADR 0036).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attack: Vec<String>,
 }
@@ -692,7 +692,7 @@ mod tests {
         assert_eq!(sent.rows[1][1], json!(null));
     }
 
-    /// ADR 0035: messages name the alert's ATT&CK techniques and tactics.
+    /// ADR 0036: messages name the alert's ATT&CK techniques and tactics.
     #[test]
     fn messages_name_attack_ids() {
         let mut a = sample_alert();

@@ -1,5 +1,5 @@
 //! MITRE ATT&CK coverage: which techniques the rules look for, and which of
-//! those they can actually see (ADR 0035).
+//! those they can actually see (ADR 0036).
 //!
 //! - **The matrix.** [`Matrix::bundled`] is the Enterprise matrix pinned in
 //!   `content/attack/enterprise-v<N>.json` (tactics, techniques,

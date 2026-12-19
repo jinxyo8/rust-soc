@@ -366,7 +366,7 @@ impl Scorecard {
 
     /// Per ATT&CK technique: the steps that ran and how many of them were
     /// detected, by technique id. Steps that name no technique are left
-    /// out. What the coverage view records as "tested by replay" (ADR 0035).
+    /// out. What the coverage view records as "tested by replay" (ADR 0036).
     pub fn techniques(&self) -> Vec<(String, usize, usize)> {
         let mut by: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
         for s in self.steps().filter(|s| s.step.ran()) {

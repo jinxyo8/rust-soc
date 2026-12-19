@@ -3950,7 +3950,7 @@ async fn intel_feeds_are_shown_checked_and_refreshed() {
     );
 }
 
-/// ADR 0035: the coverage view tells a technique whose rule's log source
+/// ADR 0036: the coverage view tells a technique whose rule's log source
 /// sends events (covered) from one whose log source is silent or whose
 /// rule is off (blind), counts alerts and true positives, marks what a
 /// replay detected, and its Navigator layer passes the format checks.
@@ -4113,4 +4113,78 @@ async fn coverage_shows_covered_blind_and_none() {
     let (s, m) = call(&f.app, Method::GET, "/api/v1/coverage/matrix", None, vic).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(m["domain"], "enterprise-attack");
+}
+
+#[tokio::test]
+async fn entity_pages_show_alerts_intel_and_activity() {
+    let f = fixture(None).await;
+    let now = chrono::Utc::now();
+    let mut events = Vec::new();
+    for (i, (host, user, ip)) in [
+        ("web01", "alice", "198.51.100.7"),
+        ("WEB01", "alice", "10.0.0.5"),
+        ("web01", "bob", "10.0.0.5"),
+        ("db01", "carol", "10.0.0.9"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut e =
+            soc_schema::Event::new(now - chrono::Duration::minutes(i as i64), "t", "linux:auth");
+        e.device_hostname = Some(host.to_string());
+        e.actor_user_name = Some(user.to_string());
+        e.src_endpoint_ip = Some(ip.to_string());
+        events.push(e);
+    }
+    f.store
+        .write(soc_schema::to_record_batch(&events).unwrap())
+        .await
+        .unwrap();
+    let mut a = fired("about-web01", soc_notify::Severity::High);
+    a.alert.entity = Some("host:web01".into());
+    f.history.append(&a).unwrap();
+    f.history
+        .append(&fired("about-nothing", soc_notify::Severity::Low))
+        .unwrap();
+    let parsed = soc_intel::parse::plain("198.51.100.7\n", None);
+    f.intel.update("test-feed", Ok(parsed), now, None).unwrap();
+
+    let (s, v) = call(
+        &f.app,
+        Method::GET,
+        "/api/v1/entities/host/Web01",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["entity"], "host:Web01");
+    assert_eq!(v["alerts_7d"], 1);
+    assert_eq!(v["alerts"][0]["id"], "about-web01");
+    assert_eq!(v["activity"]["events_7d"], 3, "{v}");
+    let users = &v["activity"]["related"][0];
+    assert_eq!(users["kind"], "user");
+    assert_eq!(users["values"][0], json!({"value": "alice", "count": 2}));
+
+    let (s, v) = call(
+        &f.app,
+        Method::GET,
+        "/api/v1/entities/ip/198.51.100.7",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["intel"][0]["feed"], "test-feed", "{v}");
+    assert_eq!(v["activity"]["events_7d"], 1);
+
+    let (s, _) = call(
+        &f.app,
+        Method::GET,
+        "/api/v1/entities/planet/earth",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
 }

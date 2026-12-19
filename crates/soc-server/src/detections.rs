@@ -197,7 +197,7 @@ pub fn note_exceptions(m: &mut ManagedRule, reasons: &[String]) {
     m.description = Some(d);
 }
 
-/// The ATT&CK ids in Sigma tags (ADR 0035).
+/// The ATT&CK ids in Sigma tags (ADR 0036).
 pub fn attack_ids(tags: &[String]) -> Vec<String> {
     soc_coverage::attack_from_tags(tags, soc_coverage::Matrix::bundled())
 }
@@ -428,7 +428,7 @@ when = { User = "scanner" }
         assert!(failed[0].0.ends_with("b.yml") && failed[0].1.contains("already has id"));
     }
 
-    /// ADR 0035: Sigma ATT&CK tags reach the rule, with its log sources,
+    /// ADR 0036: Sigma ATT&CK tags reach the rule, with its log sources,
     /// and a correlation takes the union of its base rules'.
     #[test]
     fn attack_tags_and_log_sources_reach_the_rules() {

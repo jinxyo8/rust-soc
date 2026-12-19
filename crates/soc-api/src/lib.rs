@@ -40,6 +40,7 @@ pub mod cases;
 pub mod coverage;
 pub mod dashboards;
 pub mod discover;
+pub mod entities;
 pub mod hunting;
 pub mod intel;
 pub mod lists;
@@ -105,7 +106,7 @@ pub struct AppState {
     /// The rules (and exceptions) naming each list in a `%placeholder%`.
     pub lists_in_use: ListsInUseFn,
     /// Where replays of emulated attacks record what they detected, per
-    /// ATT&CK technique (ADR 0035); `None` shows no replay results.
+    /// ATT&CK technique (ADR 0036); `None` shows no replay results.
     pub coverage_replays: Option<std::path::PathBuf>,
 }
 
@@ -157,6 +158,7 @@ pub fn router(state: AppState) -> Router {
         .merge(coverage::read_routes())
         .merge(dashboards::read_routes())
         .merge(discover::routes())
+        .merge(entities::read_routes())
         .merge(hunting::read_routes())
         .merge(intel::read_routes())
         .merge(lists::read_routes())
@@ -233,7 +235,8 @@ const UI_JS: &str = concat!(
     include_str!("ui/js/16-settings.js"),
     include_str!("ui/js/17-health.js"),
     include_str!("ui/js/18-motion.js"),
-    include_str!("ui/js/19-coverage.js"),
+    include_str!("ui/js/19-entity.js"),
+    include_str!("ui/js/20-coverage.js"),
 );
 
 /// The search page, with a link to this server's source code: the AGPL asks

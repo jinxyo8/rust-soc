@@ -12,7 +12,7 @@ pub mod intel;
 pub mod silent;
 
 /// File in the data folder where replays record what they detected per
-/// ATT&CK technique (ADR 0035).
+/// ATT&CK technique (ADR 0036).
 pub const COVERAGE_REPLAYS: &str = "coverage_replays.json";
 pub mod volume;
 
@@ -828,7 +828,13 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
             engine.clone(),
             audit.clone(),
             alerts.channels().clone(),
-        );
+        )
+        .with_entities(soc_api::entities::Entities::new(
+            lists.clone(),
+            intel_store.clone(),
+            alerts.history().clone(),
+            cases.clone(),
+        ));
         tasks.spawn(triage.run(
             Duration::from_secs(cfg.alerts.tick_secs.max(1)),
             shutdown.clone(),

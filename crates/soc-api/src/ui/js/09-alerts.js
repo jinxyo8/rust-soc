@@ -408,7 +408,7 @@ async function showAlert(id) {
   })() : "—";
 
   const pairs = [];
-  if (a.entity) pairs.push(["About / 對象", a.entity]);
+  if (a.entity) pairs.push(["About / 對象", renderEntityChip(a.entity)]);
   if (a.context) {
     const c = a.context;
     const bits = [c.name, c.importance + " " + c.kind];

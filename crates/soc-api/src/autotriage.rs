@@ -159,6 +159,8 @@ pub struct AutoTriage {
     state: Arc<Mutex<State>>,
     /// Held while notifications go out, so two passes never send one twice.
     delivering: Arc<tokio::sync::Mutex<()>>,
+    /// Adds entity facts (ADR 0035) to each brief.
+    entities: Option<crate::entities::Entities>,
 }
 
 #[derive(Default)]
@@ -210,7 +212,15 @@ impl AutoTriage {
             channels,
             state: Default::default(),
             delivering: Default::default(),
+            entities: None,
         }
+    }
+
+    /// Briefs also carry what the inventory, threat intel, the alert
+    /// history and cases say about the alert's entities (ADR 0035).
+    pub fn with_entities(mut self, e: crate::entities::Entities) -> Self {
+        self.entities = Some(e);
+        self
     }
 
     /// Checks for new alerts until `shutdown`, waiting `every` after each
@@ -314,7 +324,15 @@ impl AutoTriage {
                 }
             };
             let notes: Vec<String> = item.triage.notes.iter().map(|n| n.text.clone()).collect();
-            let brief = soc_investigate::alert_brief(&item.entry.alert, &notes);
+            let mut brief = soc_investigate::alert_brief(&item.entry.alert, &notes);
+            if let Some(e) = &self.entities {
+                e.add_to_brief(
+                    &mut brief,
+                    item.entry.alert.entity.as_deref(),
+                    std::slice::from_ref(&item.entry.alert.id),
+                    Utc::now(),
+                );
+            }
             let rule_name = item.entry.alert.rule_name.clone();
             let opts = TeamOptions {
                 identity: auto.identity,

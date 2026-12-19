@@ -1,4 +1,4 @@
-//! MITRE ATT&CK coverage under `/api/v1/coverage` (ADR 0035).
+//! MITRE ATT&CK coverage under `/api/v1/coverage` (ADR 0036).
 //!
 //! | Method | Path | Role | Purpose |
 //! |---|---|---|---|

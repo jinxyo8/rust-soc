@@ -453,6 +453,32 @@ async fn read(
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
+/// The HTTP client for feeds. A feed with a key follows no redirect: a
+/// custom key header (such as `Auth-Key`) would go along to another host,
+/// or over plain http. Others follow up to five, never from https to http.
+fn client(with_key: bool) -> reqwest::Result<reqwest::Client> {
+    let policy = if with_key {
+        reqwest::redirect::Policy::none()
+    } else {
+        reqwest::redirect::Policy::custom(|attempt| {
+            let downgrade = attempt.url().scheme() != "https"
+                && attempt.previous().iter().any(|u| u.scheme() == "https");
+            if downgrade {
+                attempt.error("refused a redirect from https to http")
+            } else if attempt.previous().len() > 5 {
+                attempt.error("more than 5 redirects")
+            } else {
+                attempt.follow()
+            }
+        })
+    };
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .user_agent(concat!("rust-soc/", env!("CARGO_PKG_VERSION")))
+        .redirect(policy)
+        .build()
+}
+
 /// Reads the feeds that are due, every 30 seconds or when asked, until
 /// `stop`.
 pub async fn refresh_task(
@@ -460,13 +486,9 @@ pub async fn refresh_task(
     key: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
     stop: tokio_util::sync::CancellationToken,
 ) {
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(120))
-        .user_agent(concat!("rust-soc/", env!("CARGO_PKG_VERSION")))
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
+    let (client, keyed) = match (client(false), client(true)) {
+        (Ok(c), Ok(k)) => (c, k),
+        (Err(e), _) | (_, Err(e)) => {
             tracing::error!(error = %e, "threat-intel feeds not read: no HTTP client");
             return;
         }
@@ -475,7 +497,8 @@ pub async fn refresh_task(
         let now = Utc::now();
         for f in store.due(now, file_mtime) {
             let mtime = file_mtime(&f);
-            let text = read(&client, &f, &key).await;
+            let c = if f.key_env.is_some() { &keyed } else { &client };
+            let text = read(c, &f, &key).await;
             let (store, name) = (store.clone(), f.name.clone());
             let done = tokio::task::spawn_blocking(move || {
                 let parsed = text.and_then(|t| soc_intel::parse::parse(&f, &t));
@@ -693,6 +716,56 @@ mod tests {
         w.intel.check().unwrap();
         assert_eq!(w.intel.feeds.len(), 4);
         assert_eq!(rules(&w.intel, &[], 31).len(), 2);
+    }
+
+    /// A feed with a key does not follow a redirect, so its key never
+    /// reaches another server.
+    #[tokio::test]
+    async fn a_feed_with_a_key_follows_no_redirect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other_addr = other.local_addr().unwrap();
+        let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let reached = reached.clone();
+            tokio::spawn(async move {
+                if let Ok((mut s, _)) = other.accept().await {
+                    reached.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 8\r\n\r\n1.2.3.4\n")
+                        .await;
+                }
+            });
+        }
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first_addr = first.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = first.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let reply = format!(
+                    "HTTP/1.1 302 Found\r\nlocation: http://{other_addr}/list\r\ncontent-length: 0\r\n\r\n"
+                );
+                let _ = s.write_all(reply.as_bytes()).await;
+            }
+        });
+        let mut f = feed();
+        f.path = None;
+        f.url = Some(format!("http://{first_addr}/list"));
+        f.key_env = Some("K".into());
+        f.key_header = "Auth-Key".into();
+        let err = read(&client(true).unwrap(), &f, |_| Some("secret".into()))
+            .await
+            .unwrap_err();
+        assert!(err.contains("HTTP 302"), "{err}");
+        assert!(!reached.load(std::sync::atomic::Ordering::SeqCst));
+        // Without a key the redirect is followed.
+        f.key_env = None;
+        let text = read(&client(false).unwrap(), &f, |_| None).await.unwrap();
+        assert_eq!(text, "1.2.3.4\n");
     }
 
     #[test]

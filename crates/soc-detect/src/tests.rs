@@ -1771,7 +1771,7 @@ mod per_entity {
     }
 }
 
-/// ADR 0035: a rule's ATT&CK ids are cleaned when saved, kept through a
+/// ADR 0036: a rule's ATT&CK ids are cleaned when saved, kept through a
 /// managed sync, and copied onto every alert it raises (and its digest).
 #[tokio::test]
 async fn attack_ids_go_from_rule_to_alert() {

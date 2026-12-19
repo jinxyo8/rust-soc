@@ -52,7 +52,7 @@ pub struct AlertRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_by: Option<Vec<String>>,
     /// MITRE ATT&CK technique ids (`T1059.004`) and tactic short names
-    /// (`persistence`) the rule looks for (ADR 0035). A Sigma rule's come
+    /// (`persistence`) the rule looks for (ADR 0036). A Sigma rule's come
     /// from its `attack.*` tags; a correlation has its base rules' too.
     /// Copied onto each alert the rule raises.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
