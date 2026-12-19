@@ -33,6 +33,7 @@ pub mod entity;
 pub mod history;
 pub mod retrohunt;
 pub mod rules;
+pub mod terms;
 pub mod versions;
 
 use std::sync::Arc;
@@ -50,10 +51,11 @@ pub use history::{
 };
 pub use retrohunt::{HuntRun, HuntState, Retrohunts};
 pub use rules::{
-    AlertRule, EntitySeen, ExportedRule, ImportAction, ImportItem, ImportReport, RuleInput,
-    RuleMode, RuleState,
+    AlertRule, EntitySeen, ExportedRule, ImportAction, ImportItem, ImportReport, NewTerms,
+    RuleInput, RuleMode, RuleState,
 };
 use rules::{MAX_INTERVAL_SECS, MAX_THROTTLE_SECS, MIN_INTERVAL_SECS, Rules, States};
+pub use terms::TermStore;
 pub use versions::{Change, Definition, RuleVersion, Versions};
 
 pub const WINDOW_START: &str = "$window_start";
@@ -229,6 +231,9 @@ pub struct RuleView {
     /// Where the rule's windows stand, its last run and its errors.
     #[schema(value_type = Object)]
     pub state: RuleState,
+    /// For a first-seen rule: how many keys it remembers (ADR 0038).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_seen_keys: Option<usize>,
 }
 
 /// A rule defined outside the API (for example by a Sigma file).
@@ -261,6 +266,8 @@ pub struct ManagedRule {
     /// `[detections] experimental`); an analyst's choice
     /// ([`AlertRule::mode_override`]) wins.
     pub mode: RuleMode,
+    /// See [`AlertRule::new_terms`]; a Sigma rule's `x-rust-soc: new_terms`.
+    pub new_terms: Option<NewTerms>,
 }
 
 /// What `sync_managed` did.
@@ -317,6 +324,7 @@ pub struct AlertService {
     states: States,
     history: AlertHistory,
     versions: Versions,
+    terms: TermStore,
     opts: DetectOptions,
     /// When this service was made, by the engine's clock: a rule is not
     /// called behind before it had three intervals to catch up.
@@ -337,6 +345,7 @@ impl AlertService {
             states: States::open(dir.join("alert_state.json"))?,
             history: AlertHistory::open(dir.join("alert_history.jsonl")),
             versions: Versions::open(dir.join("rule_versions.jsonl"))?,
+            terms: TermStore::open(dir.join("first_seen.jsonl"))?,
             opts,
             started: engine.now(),
             engine,
@@ -372,6 +381,7 @@ impl AlertService {
             states: States::in_memory(),
             history: AlertHistory::in_memory(),
             versions: Versions::in_memory(),
+            terms: TermStore::in_memory(),
             opts,
             started: engine.now(),
             engine,
@@ -393,6 +403,7 @@ impl AlertService {
             .into_iter()
             .map(|r| RuleView {
                 state: states.get(&r.id).cloned().unwrap_or_default(),
+                first_seen_keys: r.new_terms.as_ref().map(|_| self.terms.count(&r.id)),
                 rule: r,
             })
             .collect()
@@ -436,6 +447,10 @@ impl AlertService {
                 "use both {WINDOW_START} and {WINDOW_END}, or neither"
             )));
         }
+        if let Some(nt) = &i.new_terms {
+            self.check_new_terms(nt, &i.sql, false)
+                .map_err(DetectError::Invalid)?;
+        }
         // Check with a sample window so placeholders do not trip the parser.
         let now = Utc::now();
         let sample = self.placeholders(fill_window(
@@ -445,6 +460,50 @@ impl AlertService {
         ));
         self.engine.check(&sample).await?;
         Ok(i.sql.trim().trim_end_matches(';').trim().to_string())
+    }
+
+    /// Checks a first-seen rule's key and window (ADR 0038).
+    fn check_new_terms(
+        &self,
+        nt: &NewTerms,
+        sql: &str,
+        correlation: bool,
+    ) -> std::result::Result<(), String> {
+        if correlation {
+            return Err("a correlation cannot be a first-seen (new_terms) rule".into());
+        }
+        if nt.fields.is_empty() || nt.fields.len() > rules::MAX_TERM_FIELDS {
+            return Err(format!(
+                "new_terms needs 1 to {} fields",
+                rules::MAX_TERM_FIELDS
+            ));
+        }
+        for (n, f) in nt.fields.iter().enumerate() {
+            let ok = !f.is_empty()
+                && f.len() <= 64
+                && f.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if !ok {
+                return Err(format!(
+                    "new_terms field `{f}` must be a result column name (letters, digits, _)"
+                ));
+            }
+            if nt.fields[..n].contains(f) {
+                return Err(format!("new_terms names field `{f}` twice"));
+            }
+        }
+        let max =
+            ((self.engine.limits().max_range.as_secs() / 86_400).saturating_sub(1) as u32).max(1);
+        if nt.history_days == 0 || nt.history_days > max {
+            return Err(format!(
+                "new_terms history_days must be 1 to {max} ([query] max_range_days minus one)"
+            ));
+        }
+        if !sql.contains(WINDOW_START) {
+            return Err(format!(
+                "a first-seen rule reads each window once: its SQL needs {WINDOW_START} and {WINDOW_END}"
+            ));
+        }
+        Ok(())
     }
 
     pub async fn create(&self, i: RuleInput) -> Result<AlertRule> {
@@ -484,6 +543,7 @@ impl AlertService {
             mode: i.mode.unwrap_or_default(),
             mode_override: None,
             version: 1,
+            new_terms: i.new_terms,
         };
         let r = rule.clone();
         self.rules.update(|v| v.push(r))?;
@@ -521,7 +581,9 @@ impl AlertService {
         let sql = self.validate(&i).await?;
         let attack = soc_coverage::normalize_attack(&i.attack, soc_coverage::Matrix::bundled())
             .map_err(DetectError::Invalid)?;
-        self.rules
+        let mut terms_changed = false;
+        let out = self
+            .rules
             .update(|v| {
                 let r = v.iter_mut().find(|r| r.id == id)?;
                 let old = versions::Definition::of(r);
@@ -539,6 +601,10 @@ impl AlertService {
                 r.tags = clean_tags(i.tags);
                 r.source_types = clean_tags(i.source_types);
                 r.mode = i.mode.unwrap_or(r.mode);
+                if r.new_terms != i.new_terms {
+                    terms_changed = true;
+                    r.new_terms = i.new_terms;
+                }
                 let before = r.version;
                 if versions::Definition::of(r) != old {
                     r.version = before.max(1) + 1;
@@ -552,7 +618,27 @@ impl AlertService {
                     self.save_versions(vec![versions::record(&r, by, change, restored_from)]);
                 }
                 r
-            })
+            })?;
+        if terms_changed {
+            self.reset_terms(std::slice::from_ref(&out.id))?;
+        }
+        Ok(out)
+    }
+
+    /// A first-seen rule whose key changed starts its memory again, with a
+    /// fresh warm-up (ADR 0038).
+    fn reset_terms(&self, ids: &[String]) -> Result<()> {
+        for id in ids {
+            self.terms.forget(id)?;
+        }
+        self.states.update(|s| {
+            for id in ids {
+                if let Some(st) = s.get_mut(id) {
+                    st.terms_from = None;
+                }
+            }
+        })?;
+        Ok(())
     }
 
     /// Brings back an earlier version of a custom rule, as a new version.
@@ -580,6 +666,7 @@ impl AlertService {
             tags: d.tags,
             source_types: d.source_types,
             mode: Some(d.mode),
+            new_terms: d.new_terms,
         };
         self.replace_with(id, i, by, Change::Restored, Some(version))
             .await
@@ -753,6 +840,7 @@ impl AlertService {
             return Err(DetectError::NotFound(id.into()));
         }
         self.states.update(|s| s.remove(id))?;
+        self.terms.forget(id)?;
         Ok(())
     }
 
@@ -779,6 +867,9 @@ impl AlertService {
         }
         if let Some(g) = &m.group_by {
             entity::check_group_by(g)?;
+        }
+        if let Some(nt) = &m.new_terms {
+            self.check_new_terms(nt, &m.sql, m.correlation.is_some())?;
         }
         let now = self.engine.now();
         let interval = m.interval_secs.clamp(MIN_INTERVAL_SECS, MAX_INTERVAL_SECS);
@@ -814,6 +905,7 @@ impl AlertService {
         let keep: std::collections::HashSet<String> = good.iter().map(|m| m.id.clone()).collect();
         let mut logic_changed: Vec<String> = Vec::new();
         let mut records: Vec<RuleVersion> = Vec::new();
+        let mut terms_changed: Vec<String> = Vec::new();
         let removed_ids = self.rules.update(|v| {
             let mut removed = Vec::new();
             v.retain(|r| {
@@ -842,7 +934,11 @@ impl AlertService {
                             || r.attack != m.attack
                             || r.tags != m.tags
                             || r.source_types != m.source_types
-                            || r.mode != r.mode_override.unwrap_or(m.mode);
+                            || r.mode != r.mode_override.unwrap_or(m.mode)
+                            || r.new_terms != m.new_terms;
+                        if r.new_terms != m.new_terms {
+                            terms_changed.push(r.id.clone());
+                        }
                         if r.sql != m.sql
                             || r.correlation != m.correlation
                             || r.group_by != m.group_by
@@ -864,6 +960,7 @@ impl AlertService {
                             r.tags = m.tags.clone();
                             r.source_types = m.source_types.clone();
                             r.mode = r.mode_override.unwrap_or(m.mode);
+                            r.new_terms = m.new_terms.clone();
                             r.updated = now;
                             if versions::Definition::of(r) != old {
                                 r.version = r.version.max(1) + 1;
@@ -895,6 +992,7 @@ impl AlertService {
                             mode: m.mode,
                             mode_override: None,
                             version: 1,
+                            new_terms: m.new_terms.clone(),
                         };
                         records.push(versions::record(&r, &m.origin, Change::Created, None));
                         v.push(r);
@@ -924,6 +1022,10 @@ impl AlertService {
                     s.remove(id);
                 }
             })?;
+        }
+        self.reset_terms(&terms_changed)?;
+        for id in &removed_ids {
+            self.terms.forget(id)?;
         }
         Ok(report)
     }
@@ -1080,13 +1182,81 @@ impl AlertService {
 
     async fn evaluate(&self, rule: &AlertRule, state: RuleState, now: DateTime<Utc>) -> Outcome {
         let mut token = None;
-        let outcome = self.evaluate_run(rule, state, now, &mut token).await;
+        let mut seen = Vec::new();
+        let outcome = self
+            .evaluate_run(rule, state, now, &mut token, &mut seen)
+            .await;
+        let saved = !matches!(outcome, Outcome::Error(_) | Outcome::Waiting);
         if let (Some(x), Some(t)) = (&self.opts.expander, token)
-            && !matches!(outcome, Outcome::Error(_) | Outcome::Waiting)
+            && saved
         {
             x.0.committed(t);
         }
+        // A first-seen rule remembers this run's keys only once the run is
+        // saved: a run repeated after a failure finds them new again.
+        if let Some(nt) = &rule.new_terms
+            && saved
+            && let Err(e) = self.terms.record(&rule.id, nt, &seen)
+        {
+            tracing::error!(rule = %rule.name, error = %e, "saving first-seen keys");
+        }
         outcome
+    }
+
+    /// Fills a first-seen rule's memory from the `history_days` before
+    /// `from`, a day at a time, so its first run does not alert on every
+    /// key that already existed (ADR 0038).
+    async fn warm_terms(&self, rule: &AlertRule, nt: &NewTerms, from: DateTime<Utc>) -> Result<()> {
+        // A day at a time; a day with more rows than one query returns is
+        // read again an hour at a time, and an hour that is still too big
+        // in five-minute pieces.
+        let steps = [
+            chrono::Duration::days(1),
+            chrono::Duration::hours(1),
+            chrono::Duration::minutes(5),
+        ];
+        let mut todo = vec![(
+            from - chrono::Duration::days(i64::from(nt.history_days)),
+            from,
+            0usize,
+        )];
+        let mut seen: Vec<(u64, DateTime<Utc>)> = Vec::new();
+        let mut cut = 0usize;
+        while let Some((start, end, level)) = todo.pop() {
+            let mut a = start;
+            while a < end {
+                let b = (a + steps[level]).min(end);
+                let out = self.engine.run(&fill_window(&rule.sql, a, b)).await?;
+                if out.result.truncated && level + 1 < steps.len() {
+                    todo.push((a, b, level + 1));
+                    a = b;
+                    continue;
+                }
+                if out.result.truncated {
+                    cut += 1;
+                }
+                // An empty result may name no columns.
+                if out.result.rows.is_empty() {
+                    a = b;
+                    continue;
+                }
+                let cols: Vec<String> = out.result.columns.iter().map(|c| c.name.clone()).collect();
+                let idx = term_columns(nt, &cols).map_err(DetectError::Incomplete)?;
+                for row in &out.result.rows {
+                    if let Some(k) = term_key(nt, &idx, row) {
+                        seen.push((k, b));
+                    }
+                }
+                a = b;
+            }
+        }
+        if cut > 0 {
+            tracing::warn!(rule = %rule.name, pieces = cut, "first-seen warm-up read only part of some five-minute pieces; some old keys may alert once");
+        }
+        let n = seen.len();
+        self.terms.record(&rule.id, nt, &seen)?;
+        tracing::info!(rule = %rule.name, rows = n, keys = self.terms.count(&rule.id), days = nt.history_days, "first-seen warm-up done");
+        Ok(())
     }
 
     async fn evaluate_run(
@@ -1095,6 +1265,7 @@ impl AlertService {
         mut state: RuleState,
         now: DateTime<Utc>,
         token: &mut Option<u64>,
+        seen: &mut Vec<(u64, DateTime<Utc>)>,
     ) -> Outcome {
         let uses_window = rule.sql.contains(WINDOW_START);
         let (from, to) = match self.window(rule, &state, now) {
@@ -1111,12 +1282,22 @@ impl AlertService {
         state.last_run = Some(now);
         state.runs += 1;
 
-        let output = match self.expand(rule, sql, from, to).await {
-            Ok((sql, t)) => {
-                *token = t;
-                self.query(rule, &sql).await
-            }
-            Err(e) => Err(DetectError::Incomplete(e)),
+        // A first-seen rule learns the keys of its history first.
+        let warm = match (&rule.new_terms, state.terms_from) {
+            (Some(nt), None) if uses_window => self.warm_terms(rule, nt, from).await.map(|_| {
+                state.terms_from = Some(from);
+            }),
+            _ => Ok(()),
+        };
+        let output = match warm {
+            Err(e) => Err(e),
+            Ok(()) => match self.expand(rule, sql, from, to).await {
+                Ok((sql, t)) => {
+                    *token = t;
+                    self.query(rule, &sql).await
+                }
+                Err(e) => Err(DetectError::Incomplete(e)),
+            },
         };
         let output = match output {
             Ok(o) => o,
@@ -1213,6 +1394,39 @@ impl AlertService {
                 };
             }
         } else {
+            // A first-seen rule keeps only rows whose key is new.
+            if let Some(nt) = &rule.new_terms
+                && !output.result.rows.is_empty()
+            {
+                let idx = match term_columns(nt, &columns) {
+                    Ok(i) => i,
+                    Err(e) => {
+                        state.last_error = Some(e.clone());
+                        state.consecutive_errors += 1;
+                        if let Some(prev) = before.last_window_end {
+                            state.last_window_end = Some(prev);
+                        } else {
+                            state.last_window_end = Some(from);
+                        }
+                        self.save_state(&rule.id, state);
+                        return Outcome::Error(e);
+                    }
+                };
+                let all = std::mem::take(&mut output.result.rows);
+                let mut fresh_keys = std::collections::HashSet::new();
+                for row in all {
+                    let Some(k) = term_key(nt, &idx, &row) else {
+                        continue;
+                    };
+                    seen.push((k, window_to));
+                    let new = fresh_keys.contains(&k)
+                        || self.terms.last_seen(&rule.id, nt, k, window_to).is_none();
+                    if new {
+                        fresh_keys.insert(k);
+                        output.result.rows.push(row);
+                    }
+                }
+            }
             rows = output.result.rows.len();
             state.last_row_count = Some(rows);
             let groups = split(rule, &columns, std::mem::take(&mut output.result.rows));
@@ -1302,11 +1516,30 @@ impl AlertService {
         let cap = self.opts.max_entity_alerts;
         let alerts: Vec<Alert> = raise
             .into_iter()
-            .map(|r| Alert {
+            .map(|r| {
+                let context = r
+                    .entity
+                    .as_deref()
+                    .and_then(|e| self.opts.context.as_ref().and_then(|c| c.get(e)));
+                (r, context)
+            })
+            .map(|(r, context)| Alert {
                 id: r.id,
                 rule_id: rule.id.clone(),
                 rule_name: rule.name.clone(),
-                severity: rule.severity,
+                // Something new on an important host or user matters more
+                // (ADR 0038).
+                severity: match (&rule.new_terms, &context) {
+                    (Some(_), Some(c))
+                        if matches!(
+                            c.importance,
+                            soc_notify::Importance::High | soc_notify::Importance::Critical
+                        ) =>
+                    {
+                        raise_severity(rule.severity)
+                    }
+                    _ => rule.severity,
+                },
                 description: match r.summary_of {
                     Some(n) => Some(summary_text(n, cap, rule.description.as_deref())),
                     None => rule.description.clone(),
@@ -1319,10 +1552,7 @@ impl AlertService {
                 columns: columns.clone(),
                 rows: r.rows.into_iter().take(MAX_SAMPLE_ROWS).collect(),
                 sql: rule.sql.clone(),
-                context: r
-                    .entity
-                    .as_deref()
-                    .and_then(|e| self.opts.context.as_ref().and_then(|c| c.get(e))),
+                context,
                 entity: r.entity,
                 summary_of: r.summary_of,
                 digest_of: Vec::new(),
@@ -1611,6 +1841,49 @@ impl AlertService {
                 _ = shutdown.cancelled() => return,
             }
         }
+    }
+}
+
+/// The positions of a first-seen rule's key fields among `columns`.
+fn term_columns(nt: &NewTerms, columns: &[String]) -> std::result::Result<Vec<usize>, String> {
+    nt.fields
+        .iter()
+        .map(|f| {
+            columns
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(f))
+                .ok_or_else(|| {
+                    format!(
+                        "new_terms field `{f}` is not a column of the rule's result ({})",
+                        columns.join(", ")
+                    )
+                })
+        })
+        .collect()
+}
+
+/// A row's key, or `None` when every key field is empty.
+fn term_key(nt: &NewTerms, idx: &[usize], row: &[serde_json::Value]) -> Option<u64> {
+    let null = serde_json::Value::Null;
+    let values: Vec<&serde_json::Value> =
+        idx.iter().map(|i| row.get(*i).unwrap_or(&null)).collect();
+    if values
+        .iter()
+        .all(|v| v.is_null() || v.as_str().is_some_and(|s| s.is_empty()))
+    {
+        return None;
+    }
+    Some(terms::key_hash(nt, &values))
+}
+
+/// One severity level up.
+fn raise_severity(s: soc_notify::Severity) -> soc_notify::Severity {
+    use soc_notify::Severity::*;
+    match s {
+        Info => Low,
+        Low => Medium,
+        Medium => High,
+        High | Critical => Critical,
     }
 }
 

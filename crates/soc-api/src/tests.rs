@@ -5023,6 +5023,7 @@ async fn rules_export_then_import_changes_nothing() {
                 tags: vec![],
                 source_types: vec![],
                 mode: Default::default(),
+                new_terms: None,
             }],
         )
         .await

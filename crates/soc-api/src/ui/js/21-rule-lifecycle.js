@@ -165,3 +165,15 @@ async function drawRetrohunts(card, r) {
     }
   }
 }
+
+// A first-seen rule's key, history and memory (ADR 0038). / 首次出現規則的鍵、歷史與記憶。
+function firstSeenText(r) {
+  const nt = r.new_terms;
+  const keys = r.first_seen_keys ?? 0;
+  const days = nt.history_days;
+  const box = h("span");
+  box.append(nt.fields.join(" + "), " ");
+  box.append(`(${days} days, ${keys} keys) / （${days} 天，${keys} 個鍵）`);
+  if (!r.state.terms_from) box.append(" ", h("span", { class: "tag warn" }, null, "Warming up / 學習中"));
+  return box;
+}

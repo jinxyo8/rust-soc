@@ -79,7 +79,29 @@ pub struct AlertRule {
     /// the version it came from. 0 only in files written before versions.
     #[serde(default)]
     pub version: u64,
+    /// Set for a first-seen rule (ADR 0038): of the rows the query returns,
+    /// only those whose key is new for the history window count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_terms: Option<NewTerms>,
 }
+
+/// A first-seen rule's key and memory (ADR 0038).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct NewTerms {
+    /// Result columns that together make the key, such as
+    /// `["actor_user_name", "api_operation"]`.
+    pub fields: Vec<String>,
+    /// A key not seen for this many days is new again.
+    #[serde(default = "default_history_days")]
+    pub history_days: u32,
+}
+
+fn default_history_days() -> u32 {
+    30
+}
+
+/// The most fields a new-terms key has.
+pub const MAX_TERM_FIELDS: usize = 5;
 
 /// Whether a rule's alerts are real.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -127,6 +149,9 @@ pub struct RuleInput {
     /// a replaced one.
     #[serde(default)]
     pub mode: Option<RuleMode>,
+    /// See [`AlertRule::new_terms`].
+    #[serde(default)]
+    pub new_terms: Option<NewTerms>,
 }
 
 fn default_interval() -> u64 {
@@ -169,6 +194,9 @@ pub struct ExportedRule {
     /// Live or test (ADR 0037); live when left out.
     #[serde(default)]
     pub mode: RuleMode,
+    /// First-seen key (ADR 0038).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_terms: Option<NewTerms>,
 }
 
 impl From<&AlertRule> for ExportedRule {
@@ -189,6 +217,7 @@ impl From<&AlertRule> for ExportedRule {
             tags: r.tags.clone(),
             source_types: r.source_types.clone(),
             mode: r.mode,
+            new_terms: r.new_terms.clone(),
         }
     }
 }
@@ -210,6 +239,7 @@ impl ExportedRule {
             tags: self.tags.clone(),
             source_types: self.source_types.clone(),
             mode: Some(self.mode),
+            new_terms: self.new_terms.clone(),
         }
     }
 
@@ -299,6 +329,10 @@ pub struct RuleState {
     /// raising a new one (ADR 0031). Keyed by the group (`host:web01`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub entities: std::collections::BTreeMap<String, EntitySeen>,
+    /// For a first-seen rule: where its warm-up from history ended, so its
+    /// key memory covers everything before (ADR 0038). Unset until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terms_from: Option<DateTime<Utc>>,
 }
 
 /// An entity a single-event rule alerted on.
@@ -412,5 +446,18 @@ mod tests {
         assert_eq!(i.severity, Severity::Medium);
         assert!(i.enabled);
         assert!(serde_json::from_str::<RuleInput>(r#"{"name":"n","sql":"x","bogus":1}"#).is_err());
+    }
+
+    #[test]
+    fn exported_rules_keep_their_first_seen_key() {
+        let e: ExportedRule = serde_json::from_str(
+            r#"{"name":"n","sql":"SELECT 1","new_terms":{"fields":["actor_user_name"]}}"#,
+        )
+        .unwrap();
+        let nt = e.input().new_terms.unwrap();
+        assert_eq!(nt.fields, vec!["actor_user_name".to_string()]);
+        assert_eq!(nt.history_days, 30);
+        let back = serde_json::to_value(&e).unwrap();
+        assert_eq!(back["new_terms"]["history_days"], 30);
     }
 }

@@ -225,10 +225,26 @@ impl Parser for SyslogParser {
             e.actor_user_name = Some(user);
             e.src_endpoint_ip = Some(ip);
         }
+        // sudo: "alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/bin/ls"
+        // names the user who ran it.
+        if m.app_name.as_deref() == Some("sudo")
+            && let Some(user) = e.message.as_deref().and_then(sudo_user)
+        {
+            e.actor_user_name = Some(user);
+        }
         e.unmapped = Some(serde_json::Value::Object(extra));
         e.raw_data = Some(record.to_string());
         Ok(vec![e])
     }
+}
+
+/// The user of a sudo log line that ran (or tried to run) a command.
+fn sudo_user(msg: &str) -> Option<String> {
+    let (user, rest) = msg.trim_start().split_once(" : ")?;
+    let ok = !user.is_empty()
+        && !user.contains(char::is_whitespace)
+        && (rest.contains("COMMAND=") || rest.contains("TTY="));
+    ok.then(|| user.to_string())
 }
 
 /// "Accepted password for bob from 10.0.0.1 port 22 ssh2" and
@@ -250,6 +266,19 @@ fn sshd_login(msg: &str) -> Option<(&'static str, String, String)> {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn sudo_lines_name_their_user() {
+        let e = SyslogParser
+            .parse(
+                "syslog",
+                "<85>Dec 19 10:01:02 web1 sudo:    alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/bin/id",
+            )
+            .unwrap()
+            .remove(0);
+        assert_eq!(e.actor_user_name.as_deref(), Some("alice"));
+        assert_eq!(sudo_user("pam_unix(sudo:session): session opened"), None);
+    }
 
     #[test]
     fn parses_rfc5424() {

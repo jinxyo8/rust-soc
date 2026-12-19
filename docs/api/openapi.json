@@ -3808,6 +3808,17 @@
             "format": "int64",
             "description": "Bumped on every change of the rule's definition; each alert records\nthe version it came from. 0 only in files written before versions.",
             "minimum": 0
+          },
+          "new_terms": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NewTerms",
+                "description": "Set for a first-seen rule (ADR 0038): of the rows the query returns,\nonly those whose key is new for the history window count."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -3907,6 +3918,17 @@
           "mode": {
             "$ref": "#/components/schemas/RuleMode",
             "description": "Live or test (ADR 0037); live when left out."
+          },
+          "new_terms": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NewTerms",
+                "description": "First-seen key (ADR 0038)."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false
@@ -4002,6 +4024,28 @@
         "properties": {
           "mode": {
             "$ref": "#/components/schemas/RuleMode"
+          }
+        }
+      },
+      "NewTerms": {
+        "type": "object",
+        "description": "A first-seen rule's key and memory (ADR 0038).",
+        "required": [
+          "fields"
+        ],
+        "properties": {
+          "fields": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Result columns that together make the key, such as\n`[\"actor_user_name\", \"api_operation\"]`."
+          },
+          "history_days": {
+            "type": "integer",
+            "format": "int32",
+            "description": "A key not seen for this many days is new again.",
+            "minimum": 0
           }
         }
       },
@@ -4109,6 +4153,17 @@
                 "type": "null"
               }
             ]
+          },
+          "new_terms": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NewTerms",
+                "description": "See [`AlertRule::new_terms`]."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "additionalProperties": false
@@ -4135,6 +4190,14 @@
               "state": {
                 "type": "object",
                 "description": "Where the rule's windows stand, its last run and its errors."
+              },
+              "first_seen_keys": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "description": "For a first-seen rule: how many keys it remembers (ADR 0038).",
+                "minimum": 0
               }
             }
           }
