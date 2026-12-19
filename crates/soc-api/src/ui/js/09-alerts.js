@@ -416,6 +416,7 @@ async function showAlert(id) {
     if (c.role) bits.push("role " + c.role);
     pairs.push(["Inventory / 資產清冊", bits.join(" · ")]);
   }
+  if (a.attack && a.attack.length) pairs.push(["ATT&CK", attackChips(a.attack)]);
   if (a.summary_of) pairs.push(["Summary / 彙整", `${a.summary_of} hosts, users or IPs / 個主機、使用者或 IP`]);
   pairs.push(
     ["Fired / 觸發", when(a.fired_at) + " (" + relTime(a.fired_at) + ")"],

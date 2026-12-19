@@ -10,6 +10,10 @@ pub mod exposure;
 pub mod harness;
 pub mod intel;
 pub mod silent;
+
+/// File in the data folder where replays record what they detected per
+/// ATT&CK technique (ADR 0035).
+pub const COVERAGE_REPLAYS: &str = "coverage_replays.json";
 pub mod volume;
 
 use std::collections::{BTreeMap, HashMap};
@@ -885,6 +889,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
                 }
             })
         },
+        coverage_replays: Some(cfg.data_dir.join(COVERAGE_REPLAYS)),
     };
     let listener = tokio::net::TcpListener::bind(&cfg.api.listen)
         .await

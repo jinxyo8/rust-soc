@@ -110,6 +110,9 @@ fn input(sql: &str) -> RuleInput {
         throttle_secs: 0,
         enabled: true,
         group_by: None,
+        attack: Vec::new(),
+        tags: Vec::new(),
+        source_types: Vec::new(),
     }
 }
 
@@ -350,6 +353,9 @@ fn managed(id: &str, sql: &str) -> ManagedRule {
         enabled_when_new: true,
         correlation: None,
         group_by: None,
+        attack: Vec::new(),
+        tags: Vec::new(),
+        source_types: Vec::new(),
     }
 }
 
@@ -1763,4 +1769,55 @@ mod per_entity {
         let a = &s.svc.history().recent(1, None).unwrap()[0].alert;
         assert_eq!((a.entity.as_deref(), a.row_count), (None, 3));
     }
+}
+
+/// ADR 0035: a rule's ATT&CK ids are cleaned when saved, kept through a
+/// managed sync, and copied onto every alert it raises (and its digest).
+#[tokio::test]
+async fn attack_ids_go_from_rule_to_alert() {
+    let s = setup();
+    let mut i = input(WINDOWED);
+    i.attack = vec![
+        "t1110.001".into(),
+        "Credential Access".into(),
+        "t1110.001".into(),
+    ];
+    i.tags = vec![" brute-force ".into(), "".into()];
+    i.source_types = vec!["linux_auth".into()];
+    let r = s.svc.create(i).await.unwrap();
+    assert_eq!(r.attack, vec!["T1110.001", "credential-access"]);
+    assert_eq!(r.tags, vec!["brute-force"]);
+    assert_eq!(r.source_types, vec!["linux_auth"]);
+    let mut bad = input(WINDOWED);
+    bad.attack = vec!["lateral".into()];
+    assert!(
+        matches!(s.svc.create(bad).await, Err(DetectError::Invalid(e)) if e.contains("lateral"))
+    );
+
+    let mut m = managed("m", WINDOWED);
+    m.attack = vec!["T1098.004".into(), "persistence".into()];
+    s.svc.sync_managed("sigma:", vec![m.clone()]).await.unwrap();
+    assert_eq!(s.svc.get("m").unwrap().rule.attack, m.attack);
+    // A change of tags alone updates the rule.
+    m.attack.push("T1078".into());
+    let rep = s.svc.sync_managed("sigma:", vec![m.clone()]).await.unwrap();
+    assert_eq!(rep.updated, 1);
+
+    *s.store.rows.lock().unwrap() = 2;
+    s.svc.run_due(t("2026-11-27T03:00:00Z")).await;
+    let fired = s.svc.history().recent(usize::MAX, Some("m")).unwrap();
+    assert!(!fired.is_empty());
+    assert!(
+        fired.iter().all(|e| e.alert.attack == m.attack),
+        "{:?}",
+        fired[0].alert.attack
+    );
+    let mine = s.svc.history().recent(usize::MAX, Some(&r.id)).unwrap();
+    assert!(
+        mine.iter()
+            .all(|e| e.alert.attack == vec!["T1110.001", "credential-access"])
+    );
+    // What the channel got carries them too (one alert or a digest).
+    let got = s.rec.got.lock().unwrap().clone();
+    assert!(got.iter().any(|a| a.rule_id == "m" && a.attack == m.attack));
 }

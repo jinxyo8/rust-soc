@@ -159,6 +159,11 @@ pub struct Alert {
     /// role (ADR 0033). Unset when the entity is not in the inventory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<EntityContext>,
+    /// The MITRE ATT&CK techniques (`T1098.004`) and tactics
+    /// (`persistence`) of the rule that raised it, as they were when it
+    /// fired (ADR 0035).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attack: Vec<String>,
 }
 
 impl Alert {
@@ -410,6 +415,9 @@ pub fn render_text(a: &Alert) -> String {
     }
     if let Some(c) = &a.context {
         s.push_str(&format!("Inventory: {}\n", c.text()));
+    }
+    if !a.attack.is_empty() {
+        s.push_str(&format!("ATT&CK: {}\n", a.attack.join(", ")));
     }
     s.push_str(&format!(
         "Results: {}, events from {} to {}\n",
@@ -682,5 +690,21 @@ mod tests {
         }
         assert_eq!(sent.id, a.id);
         assert_eq!(sent.rows[1][1], json!(null));
+    }
+
+    /// ADR 0035: messages name the alert's ATT&CK techniques and tactics.
+    #[test]
+    fn messages_name_attack_ids() {
+        let mut a = sample_alert();
+        assert!(!render_text(&a).contains("ATT&CK"));
+        a.attack = vec!["T1098.004".into(), "persistence".into()];
+        assert!(render_text(&a).contains("ATT&CK: T1098.004, persistence\n"));
+        assert!(
+            chat::render(&a)
+                .head
+                .contains("ATT&CK: T1098.004, persistence")
+        );
+        let v = serde_json::to_value(&a).unwrap();
+        assert_eq!(v["attack"], json!(["T1098.004", "persistence"]));
     }
 }

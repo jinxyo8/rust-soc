@@ -96,7 +96,7 @@ pub fn load_with(
             loaded
                 .correlations
                 .iter()
-                .map(|c| (c.origin.clone(), managed_correlation(c, cfg))),
+                .map(|c| (c.origin.clone(), managed_correlation(c, &loaded.rules, cfg))),
         );
     for (origin, mut m) in all {
         if let Some(r) = reasons.get(&origin) {
@@ -197,11 +197,37 @@ pub fn note_exceptions(m: &mut ManagedRule, reasons: &[String]) {
     m.description = Some(d);
 }
 
-/// One translated correlation rule as an alert rule.
+/// The ATT&CK ids in Sigma tags (ADR 0035).
+pub fn attack_ids(tags: &[String]) -> Vec<String> {
+    soc_coverage::attack_from_tags(tags, soc_coverage::Matrix::bundled())
+}
+
+fn union(into: &mut Vec<String>, more: &[String]) {
+    for x in more {
+        if !into.contains(x) {
+            into.push(x.clone());
+        }
+    }
+}
+
+/// One translated correlation rule as an alert rule. Its ATT&CK ids, tags
+/// and log sources are its own plus those of its base rules (found in
+/// `base`, as the correlation found them).
 pub fn managed_correlation(
     c: &soc_sigma::LoadedCorrelation,
+    base: &[LoadedRule],
     cfg: &DetectionsConfig,
 ) -> ManagedRule {
+    let mut attack = attack_ids(&c.rule.tags);
+    let mut tags = c.rule.tags.clone();
+    let mut source_types = Vec::new();
+    for name in &c.rule.correlation.rules {
+        if let Some(b) = soc_sigma::correlation::find_rule(base, name) {
+            union(&mut attack, &attack_ids(&b.rule.tags));
+            union(&mut tags, &b.rule.tags);
+            union(&mut source_types, &b.translated.source_types);
+        }
+    }
     let id = c
         .rule
         .id
@@ -249,6 +275,9 @@ pub fn managed_correlation(
         enabled_when_new: cfg.enable_new,
         correlation: Some(p.clone()),
         group_by: None,
+        attack,
+        tags,
+        source_types,
     }
 }
 
@@ -289,6 +318,9 @@ pub fn managed_rule(l: &LoadedRule, cfg: &DetectionsConfig) -> ManagedRule {
         enabled_when_new: cfg.enable_new,
         correlation: None,
         group_by: l.rule.group_by.clone(),
+        attack: attack_ids(&l.rule.tags),
+        tags: l.rule.tags.clone(),
+        source_types: l.translated.source_types.clone(),
     }
 }
 
@@ -394,5 +426,88 @@ when = { User = "scanner" }
         );
         assert_eq!(failed.len(), 1);
         assert!(failed[0].0.ends_with("b.yml") && failed[0].1.contains("already has id"));
+    }
+
+    /// ADR 0035: Sigma ATT&CK tags reach the rule, with its log sources,
+    /// and a correlation takes the union of its base rules'.
+    #[test]
+    fn attack_tags_and_log_sources_reach_the_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("keys.yml"),
+            "title: Key added\nname: key_added\nlogsource: {product: linux, service: auditd}\n\
+             tags: [attack.persistence, attack.t1098.004, attack.t1562.001]\n\
+             detection: {sel: {type: PATH, name|endswith: authorized_keys}, condition: sel}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("login.yml"),
+            "title: Root login\nname: root_login\nlogsource: {product: linux, service: auth}\n\
+             tags: [attack.initial_access, attack.t1078.003]\n\
+             detection: {sel: {user: root}, condition: sel}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("corr.yml"),
+            r#"title: Login then key
+correlation:
+  type: temporal
+  rules: [root_login, key_added]
+  generate: true
+  timespan: 10m
+tags: [attack.t1021.004]
+"#,
+        )
+        .unwrap();
+        let cfg = DetectionsConfig {
+            bundled: false,
+            dirs: vec![dir.path().into()],
+            ..Default::default()
+        };
+        let (rules, failed) = load(&cfg).unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        let key = rules
+            .iter()
+            .find(|r| r.origin.ends_with("keys.yml"))
+            .unwrap();
+        // T1562.001 was revoked in ATT&CK 20; it moves to its replacement.
+        assert_eq!(key.attack, vec!["persistence", "T1098.004", "T1685"]);
+        assert_eq!(key.tags.len(), 3);
+        assert_eq!(key.source_types, vec!["linux:auditd"]);
+        let corr = rules.iter().find(|r| r.correlation.is_some()).unwrap();
+        for id in [
+            "T1021.004",
+            "T1078.003",
+            "initial-access",
+            "T1098.004",
+            "persistence",
+        ] {
+            assert!(
+                corr.attack.iter().any(|a| a == id),
+                "{id} in {:?}",
+                corr.attack
+            );
+        }
+        assert_eq!(corr.attack[0], "T1021.004", "its own first");
+        assert_eq!(corr.source_types, vec!["syslog", "linux:auditd"]);
+    }
+
+    /// Every bundled rule that tags a technique names one the pinned
+    /// ATT&CK matrix knows (after revoked ids move to their replacement).
+    #[test]
+    fn bundled_rules_name_known_techniques() {
+        let (rules, _) = load(&DetectionsConfig::default()).unwrap();
+        let m = soc_coverage::Matrix::bundled();
+        let mut tagged = 0;
+        for r in &rules {
+            for a in r.attack.iter().filter(|a| soc_coverage::is_technique_id(a)) {
+                assert!(m.technique(a).is_some(), "{}: {a}", r.origin);
+            }
+            if r.attack.iter().any(|a| soc_coverage::is_technique_id(a)) {
+                tagged += 1;
+            }
+            assert!(!r.source_types.is_empty(), "{}", r.origin);
+        }
+        assert!(tagged + 3 >= rules.len(), "{tagged} of {}", rules.len());
     }
 }

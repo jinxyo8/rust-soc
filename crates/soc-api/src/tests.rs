@@ -225,6 +225,7 @@ async fn fixture_with(
             )]
             .into()
         }),
+        coverage_replays: Some(dir.path().join("coverage_replays.json")),
     };
     Fixture {
         app: router(state),
@@ -3947,4 +3948,169 @@ async fn intel_feeds_are_shown_checked_and_refreshed() {
         1,
         "the refresh was asked for"
     );
+}
+
+/// ADR 0035: the coverage view tells a technique whose rule's log source
+/// sends events (covered) from one whose log source is silent or whose
+/// rule is off (blind), counts alerts and true positives, marks what a
+/// replay detected, and its Navigator layer passes the format checks.
+/// Viewers read both.
+#[tokio::test]
+async fn coverage_shows_covered_blind_and_none() {
+    let f = fixture(None).await;
+    f.auth
+        .create_user("vic", None, soc_auth::Role::Viewer, PW)
+        .unwrap();
+    f.auth
+        .create_user("ann", None, soc_auth::Role::Analyst, PW)
+        .unwrap();
+    let vic = signed_in(&f, "vic").await;
+    let vic = Some(vic.as_str());
+    let ann = signed_in(&f, "ann").await;
+    let ann = Some(ann.as_str());
+    let now = chrono::Utc::now();
+    let mut e = soc_schema::Event::new(now - chrono::Duration::hours(1), "x", "linux:auditd");
+    e.received_time = now - chrono::Duration::hours(1);
+    f.store
+        .write(soc_schema::to_record_batch(&[e]).unwrap())
+        .await
+        .unwrap();
+    let rule = |name: &str, attack: Value, sources: Value, enabled: bool| {
+        json!({
+            "name": name,
+            "sql": "SELECT 1 WHERE false",
+            "attack": attack,
+            "source_types": sources,
+            "enabled": enabled,
+        })
+    };
+    // "attack.t1098.004" is a Sigma tag, not an id: refused, naming it.
+    let (s, v) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/alerts/rules",
+        Some(rule("bad", json!(["attack.t1098.004"]), json!([]), true)),
+        ann,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("attack.t1098.004"));
+    for body in [
+        rule(
+            "trail",
+            json!(["T1078.004"]),
+            json!(["aws:cloudtrail"]),
+            true,
+        ),
+        rule("off", json!(["T1059.004"]), json!(["linux:auditd"]), false),
+    ] {
+        let (s, v) = call(
+            &f.app,
+            Method::POST,
+            "/api/v1/alerts/rules",
+            Some(body),
+            ann,
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+    }
+    let (s, v) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/alerts/rules",
+        Some(rule(
+            "keys",
+            json!(["persistence", "t1098.004"]),
+            json!(["linux:auditd"]),
+            true,
+        )),
+        ann,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["attack"], json!(["persistence", "T1098.004"]));
+    let keys_id = v["id"].as_str().unwrap().to_string();
+    for (id, tp) in [("k1", true), ("k2", false)] {
+        let mut a = fired(id, soc_notify::Severity::High);
+        a.alert.rule_id = keys_id.clone();
+        a.alert.attack = vec!["persistence".into(), "T1098.004".into()];
+        f.history.append(&a).unwrap();
+        if tp {
+            let (s, _) = call(
+                &f.app,
+                Method::POST,
+                &format!("/api/v1/alerts/fired/{id}/triage"),
+                Some(json!({"status": "closed", "disposition": "true_positive"})),
+                ann,
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK);
+        }
+    }
+    soc_coverage::record_replays(
+        &f._dir.path().join("coverage_replays.json"),
+        "caldera-discovery",
+        now,
+        &[("T1098.004".into(), 2, 1)],
+        soc_coverage::Matrix::bundled(),
+    )
+    .unwrap();
+
+    let (s, v) = call(&f.app, Method::GET, "/api/v1/coverage?days=30", None, vic).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let tech = |id: &str| {
+        v["techniques"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    let k = tech("T1098.004");
+    assert_eq!(k["level"], "covered", "{k}");
+    assert_eq!(k["rules"][0]["status"], "live");
+    assert!(k["rules"][0]["sources_seen"]["linux:auditd"].is_string());
+    assert_eq!(
+        (k["alerts"].as_u64(), k["true_positives"].as_u64()),
+        (Some(2), Some(1))
+    );
+    assert_eq!(k["replay"]["detected"], 1);
+    assert_eq!(tech("T1098")["rollup"], "covered");
+    let trail = tech("T1078.004");
+    assert_eq!(trail["level"], "blind");
+    assert_eq!(trail["rules"][0]["status"], "no_data");
+    assert_eq!(tech("T1059.004")["rules"][0]["status"], "disabled");
+    assert_eq!(tech("T1003")["level"], "none");
+    assert_eq!(v["summary"]["covered"], 1);
+    assert_eq!(v["summary"]["blind"], 2);
+    assert_eq!(v["summary"]["tested_by_replay"], 1);
+    assert!(v["notice"].as_str().unwrap().contains("MITRE"));
+
+    let (s, _) = call(&f.app, Method::GET, "/api/v1/coverage?days=0", None, vic).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    let (s, layer) = call(&f.app, Method::GET, "/api/v1/coverage/navigator", None, vic).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        soc_coverage::check_layer(&layer, soc_coverage::Matrix::bundled()),
+        Vec::<String>::new()
+    );
+    let score = |id: &str| {
+        layer["techniques"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["techniqueID"] == id)
+            .unwrap()["score"]
+            .clone()
+    };
+    assert_eq!(
+        (score("T1098.004"), score("T1078.004"), score("T1003")),
+        (json!(2), json!(1), json!(0))
+    );
+
+    let (s, m) = call(&f.app, Method::GET, "/api/v1/coverage/matrix", None, vic).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(m["domain"], "enterprise-attack");
 }

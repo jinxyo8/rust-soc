@@ -168,6 +168,9 @@ pub struct CaseAlert {
     /// The inventory's importance of the alert's entity (ADR 0033).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub importance: Option<Importance>,
+    /// The alert's ATT&CK techniques and tactics (ADR 0035).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attack: Vec<String>,
 }
 
 /// One thing that happened to a case.
@@ -234,6 +237,18 @@ pub struct Case {
 }
 
 impl Case {
+    /// Its alerts' ATT&CK techniques and tactics, in the order first seen
+    /// (ADR 0035).
+    pub fn attack(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for a in self.alerts.iter().flat_map(|a| &a.attack) {
+            if !out.contains(a) {
+                out.push(a.clone());
+            }
+        }
+        out
+    }
+
     /// The highest inventory importance among its alerts' entities.
     pub fn importance(&self) -> Option<Importance> {
         self.alerts.iter().filter_map(|a| a.importance).max()
@@ -293,6 +308,8 @@ impl Serialize for Case {
             alerts: &'a [CaseAlert],
             #[serde(skip_serializing_if = "<[String]>::is_empty")]
             entities: &'a [String],
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            attack: Vec<String>,
             created: DateTime<Utc>,
             created_by: &'a str,
             updated: DateTime<Utc>,
@@ -310,6 +327,7 @@ impl Serialize for Case {
             assignee: &self.assignee,
             alerts: &self.alerts,
             entities: &self.entities,
+            attack: self.attack(),
             created: self.created,
             created_by: &self.created_by,
             updated: self.updated,
@@ -485,6 +503,26 @@ impl CaseService {
             .then(|| items.last().map(|i| i.entry.alert.id.clone()))
             .flatten();
         Ok(QueuePage { items, total, next })
+    }
+
+    /// Ids of the alerts closed as true positives: on their own, or as part
+    /// of a case closed so (ADR 0035, for coverage).
+    pub fn true_positive_alerts(&self) -> std::collections::HashSet<String> {
+        let db = self.db.get();
+        let mut out: std::collections::HashSet<String> = db
+            .triage
+            .iter()
+            .filter(|(_, t)| t.disposition == Some(Disposition::TruePositive))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for c in db
+            .cases
+            .iter()
+            .filter(|c| c.disposition == Some(Disposition::TruePositive))
+        {
+            out.extend(c.alerts.iter().map(|a| a.id.clone()));
+        }
+        out
     }
 
     /// One fired alert with its triage.
@@ -887,6 +925,7 @@ fn attach_as(
             fired_at: a.fired_at,
             row_count: a.row_count,
             importance: a.context.as_ref().map(|c| c.importance),
+            attack: a.attack.clone(),
         });
         added.push(a.id.clone());
     }

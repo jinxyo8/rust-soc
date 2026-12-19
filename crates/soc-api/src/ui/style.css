@@ -619,3 +619,43 @@
   }
   .toast.ok { border-left-color: var(--ok); }
   .toast.err { border-left-color: var(--err); }
+
+  /* ATT&CK coverage (ADR 0035): tactics as columns, techniques as cells coloured by level. */
+  .cov-matrix {
+    display: grid;
+    grid-template-columns: repeat(var(--cov-cols, 15), minmax(118px, 1fr));
+    gap: 6px;
+    overflow-x: auto;
+    padding-bottom: 6px;
+    margin-top: 8px;
+  }
+  .cov-col { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+  .cov-head { padding: 4px 4px 6px; border-bottom: 2px solid var(--line-strong); font-size: 12px; position: sticky; top: 0; background: var(--bg); }
+  .cov-head strong { display: block; line-height: 1.2; }
+  .cov-cell {
+    display: block; position: relative; width: 100%; text-align: left;
+    font: inherit; font-size: 11px; line-height: 1.25;
+    padding: 4px 6px; border-radius: 5px; cursor: pointer;
+    border: 1px solid var(--line); background: var(--bg-sub); color: var(--fg);
+  }
+  .cov-cell.sub { margin-left: 10px; width: calc(100% - 10px); font-size: 10.5px; }
+  .cov-cell .cov-id { display: block; font-family: var(--mono); font-size: 10px; color: var(--muted); }
+  .cov-cell .cov-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cov-cell .cov-replay {
+    position: absolute; top: 3px; right: 4px; font-size: 9px; font-weight: 700;
+    padding: 0 4px; border-radius: 6px; background: var(--accent); color: var(--accent-fg);
+  }
+  .cov-cell:hover { border-color: var(--line-strong); }
+  .cov-cell.sel { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .lvl-covered { background: var(--ok-soft); border-color: rgba(27,135,86,0.45); }
+  .lvl-blind { background: var(--warn-soft); border-color: rgba(199,119,20,0.55); }
+  .lvl-none { opacity: 0.85; }
+  .cov-cell.lvl-none .cov-name { color: var(--muted); }
+  .cov-legend { align-items: center; gap: 6px; font-size: 12px; }
+  .cov-swatch { display: inline-block; width: 12px; height: 12px; border-radius: 3px; border: 1px solid var(--line-strong); margin-left: 8px; }
+  .cov-swatch.lvl-none { background: var(--bg-sub); }
+  .cov-list { margin: 6px 0 0 18px; padding: 0; }
+  .cov-rules { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+  .cov-rule { border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; font-size: 13px; }
+  .cov-rule .muted { font-size: 12px; margin-top: 3px; }
+  .muted.small { font-size: 11px; margin-top: 10px; }

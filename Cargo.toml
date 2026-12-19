@@ -27,6 +27,7 @@ soc-secrets = { path = "crates/soc-secrets" }
 soc-lists = { path = "crates/soc-lists" }
 soc-intel = { path = "crates/soc-intel" }
 soc-sigma = { path = "crates/soc-sigma" }
+soc-coverage = { path = "crates/soc-coverage" }
 soc-cases = { path = "crates/soc-cases" }
 soc-pipes = { path = "crates/soc-pipes" }
 soc-investigate = { path = "crates/soc-investigate" }

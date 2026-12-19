@@ -51,6 +51,20 @@ pub struct AlertRule {
     /// `group-by`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_by: Option<Vec<String>>,
+    /// MITRE ATT&CK technique ids (`T1059.004`) and tactic short names
+    /// (`persistence`) the rule looks for (ADR 0035). A Sigma rule's come
+    /// from its `attack.*` tags; a correlation has its base rules' too.
+    /// Copied onto each alert the rule raises.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attack: Vec<String>,
+    /// Free tags: a Sigma rule's `tags` as written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// The event `source_type`s the rule reads, so coverage can tell a rule
+    /// whose logs stopped coming. A Sigma rule's come from its `logsource`
+    /// through the mappings; empty when not known.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_types: Vec<String>,
 }
 
 /// Fields a client sends to create or replace a rule.
@@ -76,6 +90,16 @@ pub struct RuleInput {
     /// See [`AlertRule::group_by`].
     #[serde(default)]
     pub group_by: Option<Vec<String>>,
+    /// See [`AlertRule::attack`]: `T1059.004` or `persistence`; cleaned
+    /// and checked against the ATT&CK matrix.
+    #[serde(default)]
+    pub attack: Vec<String>,
+    /// See [`AlertRule::tags`].
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// See [`AlertRule::source_types`].
+    #[serde(default)]
+    pub source_types: Vec<String>,
 }
 
 fn default_interval() -> u64 {

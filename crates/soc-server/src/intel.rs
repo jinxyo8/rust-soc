@@ -72,6 +72,9 @@ pub fn rules(
         enabled_when_new: true,
         correlation: None,
         group_by: None,
+        attack: Vec::new(),
+        tags: vec!["intel".into()],
+        source_types: Vec::new(),
     };
     let mut out = vec![rule(
         LIVE_ORIGIN,
