@@ -5167,6 +5167,7 @@ dependencies = [
  "serde",
  "serde_json",
  "soc-ai",
+ "soc-archive",
  "soc-auth",
  "soc-cases",
  "soc-coverage",
@@ -5192,6 +5193,31 @@ dependencies = [
  "tracing",
  "utoipa",
  "utoipa-axum",
+ "uuid",
+]
+
+[[package]]
+name = "soc-archive"
+version = "0.6.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "chrono",
+ "datafusion",
+ "futures",
+ "hex",
+ "object_store",
+ "serde",
+ "serde_json",
+ "sha2 0.11.2",
+ "soc-query",
+ "soc-schema",
+ "soc-store",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
  "uuid",
 ]
 
@@ -5553,6 +5579,7 @@ dependencies = [
  "soc-agent",
  "soc-ai",
  "soc-api",
+ "soc-archive",
  "soc-auth",
  "soc-cases",
  "soc-coverage",

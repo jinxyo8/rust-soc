@@ -957,6 +957,78 @@
         }
       }
     },
+    "/api/v1/archive": {
+      "get": {
+        "tags": [
+          "archive"
+        ],
+        "operationId": "archive_status",
+        "responses": {
+          "2XX": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "4XX": {
+            "description": "Refused, with {\"error\": \"...\"}",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/archive/verify": {
+      "post": {
+        "tags": [
+          "archive"
+        ],
+        "operationId": "archive_verify",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/VerifyBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "2XX": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "4XX": {
+            "description": "Refused, with {\"error\": \"...\"}",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/ask": {
       "post": {
         "tags": [
@@ -4214,6 +4286,19 @@
           "high",
           "critical"
         ]
+      },
+      "VerifyBody": {
+        "type": "object",
+        "properties": {
+          "days": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "date"
+            },
+            "description": "Days to check; all days when empty."
+          }
+        }
       }
     },
     "securitySchemes": {

@@ -25,6 +25,7 @@ soc-sigma.workspace = true
 soc-coverage.workspace = true
 soc-lists.workspace = true
 soc-intel.workspace = true
+soc-archive.workspace = true
 reqwest.workspace = true
 soc-ingest.workspace = true
 soc-pipeline.workspace = true

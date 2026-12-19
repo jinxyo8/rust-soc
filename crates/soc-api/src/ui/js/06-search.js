@@ -164,9 +164,10 @@ $("run").onclick = async () => {
   $("run").disabled = true;
   $("status").textContent = "Running… / 執行中…";
   try {
+    const archive = $("witharchive").checked;
     const out = mode === "pipe"
-      ? await api("POST", "/query/pipe", { pipe: $("sql").value })
-      : await api("POST", "/query", { sql: $("sql").value });
+      ? await api("POST", "/query/pipe", { pipe: $("sql").value, archive })
+      : await api("POST", "/query", { sql: $("sql").value, archive });
     if (mode === "pipe") { $("compiledsql").textContent = out.query.sql; show("compiled", true); }
     sortCol = -1;
     $("tfilter").value = "";
@@ -235,9 +236,32 @@ function drawResultTable(out) {
 function render(out) {
   lastOut = out;
   drawResultTable(out);
-  $("status").textContent = `${out.rows.length} rows${out.truncated ? " (truncated)" : ""} · ${out.elapsed_ms} ms / ${out.rows.length} 列${out.truncated ? "（已截斷）" : ""} · ${out.elapsed_ms} ms`;
+  const archEn = out.archive ? ` · ${out.archive.archived_days} archived days` : "";
+  const archZh = out.archive ? ` · ${out.archive.archived_days} 天封存` : "";
+  $("status").textContent = `${out.rows.length} rows${out.truncated ? " (truncated)" : ""} · ${out.elapsed_ms} ms${archEn} / ${out.rows.length} 列${out.truncated ? "（已截斷）" : ""} · ${out.elapsed_ms} ms${archZh}`;
+  archiveWarning(out.archive && out.archive.note);
   drawChart(out);
 }
+
+// Archive search (ADR 0042): the switch shows only when [archive] is set.
+let archiveInfo = null;
+function showArchiveSwitch(a) {
+  archiveInfo = a && a.configured ? a : null;
+  $("archwrap").hidden = !archiveInfo;
+  if (!archiveInfo) $("witharchive").checked = false;
+}
+function archiveWarning(note) {
+  const on = $("witharchive").checked;
+  const days = archiveInfo ? archiveInfo.max_range_days : 0;
+  const lines = [];
+  if (on) {
+    lines.push(`Archive search reads object storage: it is slower and can cost money per request. Ranges up to ${days} days. / 封存搜尋會讀取物件儲存，速度較慢，且每次請求可能產生費用。範圍最多 ${days} 天。`);
+  }
+  if (note) lines.push(note);
+  $("archwarn").textContent = lines.join("\n");
+  $("archwarn").hidden = lines.length === 0;
+}
+$("witharchive").onchange = () => archiveWarning(null);
 
 for (const id of ["tfilter", "tfilter2"]) {
   $(id).oninput = () => {

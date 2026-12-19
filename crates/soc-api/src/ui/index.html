@@ -117,8 +117,10 @@ LIMIT 100</textarea>
       <button id="save" class="secondary write">Save / 儲存</button>
       <button id="todash" class="secondary write">Add to dashboard / 加入儀表板</button>
       <span class="muted">Ctrl/⌘+Enter</span>
+      <label id="archwrap" class="muted" hidden><input type="checkbox" id="witharchive"> Include archive / 包含封存</label>
       <span id="status" class="muted spacer" role="status" style="text-align:right"></span>
     </div>
+    <div id="archwarn" class="warn" hidden></div>
     <div id="error" class="err" role="alert"></div>
     <details id="compiled" hidden>
       <summary class="muted">Compiled SQL / 編譯後的 SQL</summary>

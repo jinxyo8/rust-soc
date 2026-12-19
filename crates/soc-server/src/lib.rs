@@ -308,17 +308,71 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         tasks.spawn(pipeline.run(stop));
     }
 
-    // Retention for the local backend.
-    if cfg.store.backend == config::Backend::Local {
-        let local = LocalStore::new(cfg.data_dir.join("store"));
-        let days = cfg.store.retention_days.unwrap_or(30);
+    // Archive (ADR 0042) and retention for the local backend.
+    let hot_days = cfg.store.retention_days.unwrap_or(30);
+    let archive = match &cfg.archive {
+        Some(acfg) => {
+            if acfg.keep_days <= hot_days {
+                anyhow::bail!(
+                    "[archive] keep_days ({}) must be more than the store's retention_days ({hot_days})",
+                    acfg.keep_days
+                );
+            }
+            Some(Arc::new(
+                soc_archive::Archive::open(acfg)
+                    .await
+                    .context("opening [archive]")?,
+            ))
+        }
+        None => None,
+    };
+    let local_store = (cfg.store.backend == config::Backend::Local)
+        .then(|| LocalStore::new(cfg.data_dir.join("store")));
+    if local_store.is_some() || archive.is_some() {
+        let local = local_store.clone();
+        let archive = archive.clone();
+        let store = store.clone();
         let stop = shutdown.clone();
         tasks.spawn(async move {
             loop {
-                match local.apply_retention(days, chrono::Utc::now()) {
-                    Ok(n) if n > 0 => tracing::info!(days_removed = n, "retention applied"),
-                    Err(e) => tracing::warn!(error = %e, "retention failed"),
-                    _ => {}
+                let now = chrono::Utc::now();
+                if let Some(a) = &archive {
+                    let due = soc_archive::due_before(hot_days, now);
+                    // The local backend lists its days; GreptimeDB drops
+                    // rows by its ttl, so look at the last week of due days.
+                    let candidates: Vec<chrono::NaiveDate> = match &local {
+                        Some(l) => l
+                            .days()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .filter(|d| *d <= due)
+                            .collect(),
+                        None => (0..7)
+                            .rev()
+                            .map(|i| due - chrono::Duration::days(i))
+                            .collect(),
+                    };
+                    match a.run(store.as_ref(), &candidates, now).await {
+                        Ok(r) if !r.archived.is_empty() || !r.pruned.is_empty() => {
+                            tracing::info!(
+                                archived = r.archived.len(),
+                                rows = r.rows,
+                                pruned = r.pruned.len(),
+                                "archive pass"
+                            )
+                        }
+                        Err(e) => tracing::warn!(error = %e, "archive pass failed"),
+                        _ => {}
+                    }
+                }
+                if let Some(l) = &local {
+                    // With an archive, a day leaves only once it is archived.
+                    let hold = |d| archive.as_ref().is_some_and(|a| a.manifest(d).is_none());
+                    match l.apply_retention_except(hot_days, now, hold) {
+                        Ok(n) if n > 0 => tracing::info!(days_removed = n, "retention applied"),
+                        Err(e) => tracing::warn!(error = %e, "retention failed"),
+                        _ => {}
+                    }
                 }
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(3600)) => {}
@@ -633,6 +687,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         let dl = dead_letter.clone();
         let lists = lists.clone();
         let intel_store = intel_store.clone();
+        let archive = archive.clone();
         Arc::new(move || {
             let w = wal.stats();
             let sources: serde_json::Map<String, serde_json::Value> = source_metrics
@@ -699,6 +754,10 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
             }
             let intel_now = intel_store.status(chrono::Utc::now());
             problems.extend(intel_now.problems.iter().cloned());
+            let archive_now = archive.as_ref().map(|a| a.status());
+            if let Some(e) = archive_now.as_ref().and_then(|a| a.last_error.as_ref()) {
+                problems.push(format!("the archive pass failed: {e}"));
+            }
             let list_problems = lists.problems();
             for (name, why) in &list_problems {
                 problems.push(format!("list {name} could not be read: {why}"));
@@ -735,6 +794,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
                 "detections": detections_now,
                 "decoys": decoys,
                 "intel": intel_now,
+                "archive": archive_now,
                 "silent_assets": match &silent_now {
                     Ok(quiet) => json!(quiet),
                     Err(e) => json!({ "error": e }),
@@ -924,6 +984,21 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         },
         coverage_replays: Some(cfg.data_dir.join(COVERAGE_REPLAYS)),
         retrohunts: soc_detect::Retrohunts::open(cfg.data_dir.join("retrohunts.json")),
+        archive: archive.as_ref().map(|a| {
+            Arc::new(soc_archive::ArchiveSearch {
+                archive: Arc::clone(a),
+                hot_dir: local_store.as_ref().map(LocalStore::events_path),
+                hot_days,
+                limits: QueryLimits {
+                    max_rows: cfg.query.max_rows,
+                    max_range: Duration::from_secs(
+                        cfg.archive.as_ref().map_or(366, |c| c.max_range_days) * 86_400,
+                    ),
+                    // Object storage is slower than the store.
+                    timeout: Duration::from_secs(cfg.query.timeout_secs.max(30) * 4),
+                },
+            })
+        }),
         mcp_server: cfg.mcp_server.clone(),
     };
     let listener = tokio::net::TcpListener::bind(&cfg.api.listen)

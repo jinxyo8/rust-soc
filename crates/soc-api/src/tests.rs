@@ -229,6 +229,7 @@ async fn fixture_with(
         }),
         coverage_replays: Some(dir.path().join("coverage_replays.json")),
         retrohunts: soc_detect::Retrohunts::open(dir.path().join("retrohunts.json")),
+        archive: None,
         mcp_server: Default::default(),
     };
     Fixture {
@@ -293,6 +294,19 @@ async fn query_check_and_errors() {
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+    // No [archive]: the switch stays hidden and archive searches say why.
+    let (s, v) = call(&f.app, Method::GET, "/api/v1/archive", None, None).await;
+    assert_eq!((s, v), (StatusCode::OK, json!({"configured": false})));
+    let (s, v) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/query",
+        Some(json!({"sql": "SELECT 1", "archive": true})),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v["error"].as_str().unwrap().contains("[archive]"), "{v}");
 }
 
 #[tokio::test]
@@ -4896,6 +4910,7 @@ fn the_openapi_document_is_whole() {
     // adds a plain `.route(` that the document would miss.
     for (name, src) in [
         ("alerts", include_str!("alerts.rs")),
+        ("archive", include_str!("archive.rs")),
         ("auth", include_str!("auth.rs")),
         ("cases", include_str!("cases.rs")),
         ("coverage", include_str!("coverage.rs")),

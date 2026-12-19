@@ -276,6 +276,7 @@ async function start() {
     if (currentView === "huntingview") show("haioff", !canInvestigate);
   }).catch(() => {});
   api("GET", "/playbooks").then((p) => { playbookList = p; }).catch(() => {});
+  api("GET", "/archive").then(showArchiveSwitch).catch(() => {});
 
   const { view, subId } = parseHash();
   navigate(view, subId);
