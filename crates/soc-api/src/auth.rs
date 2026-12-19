@@ -13,6 +13,15 @@
 //! | GET/PATCH/DELETE | `/users/{id}` | admin | Read, change (role, name, disabled) or delete |
 //! | POST | `/users/{id}/password` | admin | Set a new password |
 //! | POST | `/users/{id}/reset-mfa` | admin | Clear MFA (lost phone) |
+//! | GET | `/auth/oidc` | anyone | Whether single sign-on and password sign-in are on, and the button text |
+//! | GET | `/auth/oidc/login` | anyone | Redirects to the identity provider |
+//! | GET | `/auth/oidc/callback` | anyone | The provider's answer → session cookie |
+//! | GET/POST | `/auth/keys` | signed in | Your personal API keys (`?all=true`: everyone's, admin) / make one, shown once |
+//! | DELETE | `/auth/keys/{id}` | signed in | Revoke your key (admins: anyone's) |
+//!
+//! Personal API keys (`socak_...`, ADR 0039) work as `Authorization: Bearer`
+//! and act as their owner with the key's role, which is no higher than the
+//! owner's. A key cannot make keys or change its owner's sign-in.
 //!
 //! A session token works as `Authorization: Bearer <token>` or as the
 //! `soc_session` cookie that sign-in sets. Requests that change something
@@ -86,6 +95,7 @@ fn service() -> Principal {
         username: "api-token".into(),
         role: Role::Admin,
         mfa_ok: true,
+        key_id: None,
     }
 }
 
@@ -97,6 +107,7 @@ fn open_mode() -> Principal {
         username: "open-mode".into(),
         role: Role::Admin,
         mfa_ok: true,
+        key_id: None,
     }
 }
 
@@ -117,6 +128,12 @@ pub(crate) async fn authenticate(
 ) -> Result<Response, ApiError> {
     let principal = match credential(req.headers()) {
         Some((t, Via::Bearer)) if s.api_token.as_deref().is_some_and(|k| ct_eq(&t, k)) => service(),
+        Some((t, Via::Cookie)) if t.starts_with(soc_auth::KEY_PREFIX) => {
+            return Err(ApiError(
+                StatusCode::UNAUTHORIZED,
+                "send an API key as Authorization: Bearer, not as a cookie".into(),
+            ));
+        }
         Some((t, via)) => {
             let p = s.auth.authenticate(&t, Utc::now()).ok_or_else(|| {
                 ApiError(
@@ -174,6 +191,9 @@ pub(crate) fn public_routes() -> Router<AppState> {
     Router::new()
         .route("/auth/login", post(login))
         .route("/auth/mfa", post(verify_mfa))
+        .route("/auth/oidc", get(oidc_status))
+        .route("/auth/oidc/login", get(oidc_login))
+        .route("/auth/oidc/callback", get(oidc_callback))
 }
 
 /// Routes for any signed-in caller, including sessions still setting up MFA.
@@ -184,6 +204,8 @@ pub(crate) fn self_routes() -> Router<AppState> {
         .route("/auth/mfa/setup", post(mfa_setup))
         .route("/auth/mfa/confirm", post(mfa_confirm))
         .route("/auth/password", post(change_password))
+        .route("/auth/keys", get(list_keys).post(create_key))
+        .route("/auth/keys/{id}", axum::routing::delete(revoke_key))
 }
 
 pub(crate) fn admin_routes() -> Router<AppState> {
@@ -481,5 +503,243 @@ async fn reset_mfa(
     s.auth.reset_mfa(&id)?;
     s.audit
         .record("user.reset_mfa", Some(&p.username), json!({ "id": id }));
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- single sign-on (ADR 0039) ----
+
+async fn oidc_status(State(s): State<AppState>) -> Json<Value> {
+    Json(json!({
+        "enabled": s.oidc.is_some(),
+        "label": s.oidc.as_ref().map(|o| o.config().label.clone()),
+        "local_login": s.auth.options().allow_local_login,
+    }))
+}
+
+fn oidc_of(s: &AppState) -> Result<&soc_auth::oidc::Oidc, ApiError> {
+    s.oidc.as_deref().ok_or_else(|| {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            "single sign-on is not set up ([auth.oidc])".into(),
+        )
+    })
+}
+
+fn provider_error(e: soc_auth::oidc::OidcError) -> ApiError {
+    let status = match e {
+        soc_auth::oidc::OidcError::Provider(_) => StatusCode::BAD_GATEWAY,
+        _ => StatusCode::UNAUTHORIZED,
+    };
+    ApiError(status, e.to_string())
+}
+
+/// A browser navigation, so failures answer with a page, not JSON.
+async fn oidc_login(State(s): State<AppState>) -> Response {
+    let Ok(o) = oidc_of(&s) else {
+        return callback_page(StatusCode::NOT_FOUND, Some("single sign-on is not set up"));
+    };
+    match o.begin(Utc::now()).await {
+        Ok(url) => match HeaderValue::from_str(&url) {
+            Ok(loc) => {
+                let mut r = StatusCode::SEE_OTHER.into_response();
+                r.headers_mut().insert(header::LOCATION, loc);
+                r
+            }
+            Err(_) => callback_page(
+                StatusCode::BAD_GATEWAY,
+                Some("the provider's sign-in address is not valid"),
+            ),
+        },
+        Err(e) => {
+            tracing::warn!(error = %e, "single sign-on: cannot reach the provider");
+            callback_page(
+                StatusCode::BAD_GATEWAY,
+                Some("the identity provider cannot be reached; try again later"),
+            )
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Callback {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+/// A small page for the browser after the provider's redirect: on success
+/// it moves on to the app (a same-site navigation, so the strict session
+/// cookie is sent); on failure it says why.
+fn callback_page(status: StatusCode, message: Option<&str>) -> Response {
+    let esc = |t: &str| {
+        t.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    };
+    let body = match message {
+        None => "<!DOCTYPE html><meta charset=utf-8><meta http-equiv=refresh content=\"0;url=/\">\
+                 <title>rust-soc</title><p>Signed in. <a href=\"/\">Continue / 繼續</a></p>"
+            .to_string(),
+        Some(m) => format!(
+            "<!DOCTYPE html><meta charset=utf-8><title>rust-soc</title>\
+             <p>Single sign-on failed / 單一登入失敗: {}</p><p><a href=\"/\">Back / 返回</a></p>",
+            esc(m)
+        ),
+    };
+    let mut r = (status, body).into_response();
+    r.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    r
+}
+
+async fn oidc_callback(
+    State(s): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<Callback>,
+) -> Response {
+    let fail = |s: &AppState, status: StatusCode, why: String, who: Option<&str>| {
+        s.audit.record(
+            "auth.login",
+            who,
+            json!({ "ok": false, "sso": true, "reason": why }),
+        );
+        callback_page(status, Some(&why))
+    };
+    let Ok(o) = oidc_of(&s) else {
+        return callback_page(StatusCode::NOT_FOUND, Some("single sign-on is not set up"));
+    };
+    if let Some(e) = q.error {
+        let why = match q.error_description {
+            Some(d) => format!("the provider said {e}: {d}"),
+            None => format!("the provider said {e}"),
+        };
+        return fail(&s, StatusCode::UNAUTHORIZED, why, None);
+    }
+    let (Some(code), Some(state)) = (q.code, q.state) else {
+        return fail(
+            &s,
+            StatusCode::BAD_REQUEST,
+            "the provider sent no code".into(),
+            None,
+        );
+    };
+    let now = Utc::now();
+    let signed = match o.finish(&code, &state, now).await {
+        Ok(x) => x,
+        Err(e) => {
+            let status = provider_error(e).0;
+            return fail(&s, status, "the sign-in could not be checked".into(), None);
+        }
+    };
+    let who = signed.identity.username.to_lowercase();
+    match s.auth.sso_sign_in(&signed.identity, signed.role, now) {
+        Ok(n) => {
+            s.audit.record(
+                "auth.login",
+                Some(&n.user.username),
+                json!({ "ok": true, "sso": true, "role": n.user.role, "groups": signed.groups }),
+            );
+            let mut r = callback_page(StatusCode::OK, None);
+            r.headers_mut()
+                .insert(header::SET_COOKIE, session_cookie(&s, &n));
+            r
+        }
+        Err(e) => {
+            let why = match (&e, signed.role) {
+                (_, None) => "your groups at the identity provider give no role here".to_string(),
+                (AuthError::Exists(_), _) => {
+                    "a local user already has this name; ask an admin".to_string()
+                }
+                _ => "this user is disabled or cannot sign in".to_string(),
+            };
+            fail(&s, StatusCode::FORBIDDEN, why, Some(&who))
+        }
+    }
+}
+
+// ---- personal API keys (ADR 0039) ----
+
+/// Keys are made and listed by a signed-in user, not by another key or
+/// the shared API token.
+fn key_owner(p: &Principal) -> Result<&str, ApiError> {
+    if p.user_id == "api-token" || p.user_id == "open" {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "API keys belong to users: sign in as a user to manage them".into(),
+        ));
+    }
+    if p.key_id.is_some() {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "an API key cannot manage API keys; sign in".into(),
+        ));
+    }
+    Ok(&p.user_id)
+}
+
+#[derive(Deserialize)]
+struct KeysQuery {
+    #[serde(default)]
+    all: bool,
+}
+
+async fn list_keys(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    axum::extract::Query(q): axum::extract::Query<KeysQuery>,
+) -> ApiResult<Vec<soc_auth::ApiKey>> {
+    let owner = key_owner(&p)?;
+    let scope = (!(q.all && p.role == Role::Admin)).then_some(owner);
+    Ok(Json(s.auth.list_keys(scope, Utc::now())))
+}
+
+#[derive(Deserialize)]
+struct NewKey {
+    name: String,
+    /// Defaults to the caller's role.
+    role: Option<Role>,
+    /// Defaults to 90.
+    days: Option<i64>,
+}
+
+async fn create_key(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Json(b): Json<NewKey>,
+) -> Result<(StatusCode, Json<soc_auth::NewApiKey>), ApiError> {
+    let owner = key_owner(&p)?;
+    let k = s.auth.create_key(
+        owner,
+        &b.name,
+        b.role.unwrap_or(p.role),
+        b.days.unwrap_or(90),
+        Utc::now(),
+    )?;
+    s.audit.record(
+        "auth.key_created",
+        Some(&p.username),
+        json!({ "key": k.info.id, "name": k.info.name, "role": k.info.role, "expires": k.info.expires }),
+    );
+    Ok((StatusCode::CREATED, Json(k)))
+}
+
+async fn revoke_key(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let owner = key_owner(&p)?;
+    let scope = (p.role != Role::Admin).then_some(owner);
+    let k = s.auth.revoke_key(&id, scope)?;
+    s.audit.record(
+        "auth.key_revoked",
+        Some(&p.username),
+        json!({ "key": k.id, "name": k.name, "owner": k.username }),
+    );
     Ok(StatusCode::NO_CONTENT)
 }

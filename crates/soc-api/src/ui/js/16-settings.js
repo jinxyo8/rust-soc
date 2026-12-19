@@ -231,7 +231,7 @@ async function loadUsers() {
       const nameCell = h("td", {}, tr, u.username);
       if (u.display_name) nameCell.append(" ", h("span", { class: "muted" }, null, `(${u.display_name})`));
       h("td", {}, tr).append(statusTag(u.role, u.role === "admin" ? "accent" : ""));
-      h("td", {}, tr, u.mfa_enabled ? `On (${u.recovery_codes_left})` : "Off");
+      h("td", {}, tr, u.sso ? "SSO" : u.mfa_enabled ? `On (${u.recovery_codes_left})` : "Off");
       const st = h("td", {}, tr);
       if (u.disabled) st.append(statusTag("disabled", "err"));
       else if (u.locked_until && Date.parse(u.locked_until) > Date.now()) st.append(statusTag("locked", "warn"));
@@ -240,9 +240,9 @@ async function loadUsers() {
       const acts = h("td", {}, tr);
       const row = h("span", { style: "display:inline-flex; gap:4px" }, acts);
       row.append(
-        btn("Edit / 編輯", () => userEditModal(u), "secondary xs"),
-        btn("Password / 密碼", () => userPasswordModal(u), "secondary xs")
+        btn("Edit / 編輯", () => userEditModal(u), "secondary xs")
       );
+      if (!u.sso) row.append(btn("Password / 密碼", () => userPasswordModal(u), "secondary xs"));
       if (u.mfa_enabled) {
         row.append(btn("Reset MFA / 重設 MFA", () => {
           confirmModal("Reset MFA / 重設多因素驗證", `Clear TOTP MFA for ${u.username}? They must set it up again at next sign-in. / 清除 ${u.username} 的 TOTP？下次登入須重新設定。`, async () => {

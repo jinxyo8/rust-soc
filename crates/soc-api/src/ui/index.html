@@ -37,6 +37,7 @@
     <span id="who" hidden>
       <span id="whoname" class="muted"></span>
       <button id="chpwbtn" type="button" class="secondary xs" title="Change password / 修改密碼" aria-label="Change password / 修改密碼" hidden>PW / 改密</button>
+      <button id="keysbtn" type="button" class="secondary xs" title="Personal API keys / 個人 API 金鑰" aria-label="Personal API keys / 個人 API 金鑰" hidden>Keys / 金鑰</button>
       <button id="logout" type="button" class="secondary xs">Sign out / 登出</button>
     </span>
     <a id="source" href="__SOURCE_URL__" target="_blank" rel="noopener" title="AGPL-3.0: the source of this server / 本服務的原始碼">Source / 原始碼<span> (v__VERSION__)</span></a>
@@ -45,6 +46,9 @@
 
 <div id="login" class="gate" hidden>
   <h2>Sign in / 登入</h2>
+  <div id="ssobox" hidden style="margin-bottom:12px">
+    <button type="button" id="ssobtn">Sign in with single sign-on / 使用單一登入</button>
+  </div>
   <form id="loginform">
     <input id="username" autocomplete="username" aria-label="Username / 使用者名稱" placeholder="Username / 使用者名稱" required>
     <input id="password" type="password" autocomplete="current-password" aria-label="Password / 密碼" placeholder="Password / 密碼" required>

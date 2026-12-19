@@ -381,3 +381,388 @@ fn totp_secrets_are_encrypted_at_rest_and_old_ones_migrate() {
             .is_err()
     );
 }
+
+// ---- personal API keys (ADR 0039) ----
+
+#[test]
+fn keys_act_as_their_owner_with_no_more_than_the_owners_role() {
+    let a = AuthService::in_memory(AuthOptions {
+        require_mfa: false,
+        ..Default::default()
+    });
+    let now = t("2026-12-19T00:00:00Z");
+    let ann = a.create_user("ann", None, Role::Analyst, PW).unwrap();
+    let vic = a.create_user("vic", None, Role::Viewer, PW).unwrap();
+
+    // A viewer cannot mint an analyst key; an analyst can mint a viewer key.
+    assert!(matches!(
+        a.create_key(&vic.id, "ci", Role::Analyst, 90, now),
+        Err(AuthError::Invalid(_))
+    ));
+    let k = a.create_key(&ann.id, "ci", Role::Viewer, 90, now).unwrap();
+    assert!(k.key.starts_with(KEY_PREFIX));
+    let p = a.authenticate(&k.key, now).unwrap();
+    assert_eq!((p.username.as_str(), p.role), ("ann", Role::Viewer));
+    assert_eq!(p.key_id.as_deref(), Some(k.info.id.as_str()));
+    assert!(p.mfa_ok);
+    assert!(a.list_keys(Some(&ann.id), now)[0].last_used.is_some());
+    assert!(a.list_keys(Some(&vic.id), now).is_empty());
+
+    // An owner demoted below the key's role takes the key down with them.
+    let full = a
+        .create_key(&ann.id, "full", Role::Analyst, 90, now)
+        .unwrap();
+    a.update_user(&ann.id, Some(Role::Viewer), None, None)
+        .unwrap();
+    assert_eq!(a.authenticate(&full.key, now).unwrap().role, Role::Viewer);
+
+    // A disabled owner's keys are refused; enabling them again restores them.
+    a.update_user(&ann.id, None, None, Some(true)).unwrap();
+    assert!(a.authenticate(&k.key, now).is_none());
+    a.update_user(&ann.id, None, None, Some(false)).unwrap();
+    assert!(a.authenticate(&k.key, now).is_some());
+
+    // Expired, revoked and unknown keys are refused.
+    assert!(a.authenticate(&k.key, now + Duration::days(91)).is_none());
+    assert!(
+        a.revoke_key(&k.info.id, Some(&vic.id)).is_err(),
+        "not vic's key"
+    );
+    a.revoke_key(&k.info.id, Some(&ann.id)).unwrap();
+    assert!(a.authenticate(&k.key, now).is_none());
+    assert!(a.authenticate("socak_00", now).is_none());
+
+    // Keys cannot change their owner's sign-in.
+    assert!(
+        a.change_password(&full.key, PW, "another long password")
+            .is_err()
+    );
+    assert!(a.mfa_setup(&full.key).is_err());
+
+    // Limits: a name, 1 to 365 days.
+    assert!(a.create_key(&ann.id, " ", Role::Viewer, 90, now).is_err());
+    assert!(a.create_key(&ann.id, "x", Role::Viewer, 366, now).is_err());
+    assert!(a.create_key(&ann.id, "x", Role::Viewer, 0, now).is_err());
+
+    // Deleting the user deletes their keys.
+    a.delete_user(&ann.id).unwrap();
+    assert!(a.authenticate(&full.key, now).is_none());
+    assert!(a.list_keys(None, now).is_empty());
+}
+
+#[test]
+fn keys_are_stored_as_hashes_and_survive_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("users.json");
+    let now = t("2026-12-19T00:00:00Z");
+    let a = AuthService::open(&p, AuthOptions::default()).unwrap();
+    let u = a.create_user("bo", None, Role::Admin, PW).unwrap();
+    let k = a.create_key(&u.id, "mcp", Role::Viewer, 30, now).unwrap();
+    assert!(!std::fs::read_to_string(&p).unwrap().contains(&k.key));
+    let again = AuthService::open(&p, AuthOptions::default()).unwrap();
+    assert_eq!(again.authenticate(&k.key, now).unwrap().username, "bo");
+}
+
+// ---- single sign-on (ADR 0039) ----
+
+fn ident(sub: &str, name: &str) -> SsoIdentity {
+    SsoIdentity {
+        issuer: "https://idp.example".into(),
+        subject: sub.into(),
+        username: name.into(),
+        display_name: Some("Dee Example".into()),
+    }
+}
+
+#[test]
+fn sso_users_are_created_on_first_sign_in_and_follow_their_groups() {
+    let a = AuthService::in_memory(AuthOptions::default());
+    let now = t("2026-12-19T00:00:00Z");
+    let s = a
+        .sso_sign_in(
+            &ident("sub-1", "Dee@Corp.example"),
+            Some(Role::Analyst),
+            now,
+        )
+        .unwrap();
+    assert!(!s.mfa_setup_required, "the provider did the MFA step");
+    assert_eq!(s.user.username, "dee@corp.example");
+    assert!(s.user.sso);
+    let p = a.authenticate(&s.token, now).unwrap();
+    assert_eq!((p.role, p.mfa_ok), (Role::Analyst, true));
+    // No password: local sign-in and password resets are refused.
+    assert!(a.login("dee@corp.example", "", now).is_err());
+    assert!(a.set_password(&s.user.id, "a long new password").is_err());
+
+    // The same provider account is the same user, with the role it has now.
+    let s2 = a
+        .sso_sign_in(
+            &ident("sub-1", "renamed@corp.example"),
+            Some(Role::Viewer),
+            now,
+        )
+        .unwrap();
+    assert_eq!(s2.user.id, s.user.id);
+    assert_eq!(s2.user.role, Role::Viewer);
+    let key = a
+        .create_key(&s.user.id, "k", Role::Viewer, 30, now)
+        .unwrap();
+
+    // Groups that give no role: refused and disabled; sessions and keys stop.
+    assert!(a.sso_sign_in(&ident("sub-1", "x"), None, now).is_err());
+    assert!(a.get_user(&s.user.id).unwrap().disabled);
+    assert!(a.authenticate(&s2.token, now).is_none());
+    assert!(a.authenticate(&key.key, now).is_none());
+    // A role again: enabled again.
+    a.sso_sign_in(&ident("sub-1", "x"), Some(Role::Viewer), now)
+        .unwrap();
+    assert!(a.authenticate(&key.key, now).is_some());
+
+    // An admin's disable is not undone by signing in.
+    a.update_user(&s.user.id, None, None, Some(true)).unwrap();
+    assert!(
+        a.sso_sign_in(&ident("sub-1", "x"), Some(Role::Viewer), now)
+            .is_err()
+    );
+
+    // A provider account cannot take over a local user's name.
+    a.create_user("ops@corp.example", None, Role::Admin, PW)
+        .unwrap();
+    assert!(matches!(
+        a.sso_sign_in(&ident("sub-2", "ops@corp.example"), Some(Role::Admin), now),
+        Err(AuthError::Exists(_))
+    ));
+    // Nor sign in with a password once local sign-in is off.
+    let strict = AuthService::in_memory(AuthOptions {
+        allow_local_login: false,
+        require_mfa: false,
+        ..Default::default()
+    });
+    strict.create_user("root", None, Role::Admin, PW).unwrap();
+    assert_eq!(
+        strict.login("root", PW, now).unwrap_err(),
+        AuthError::InvalidCredentials
+    );
+}
+
+#[test]
+fn oidc_roles_come_from_the_role_claim() {
+    let cfg: oidc::OidcConfig = serde_json::from_value(serde_json::json!({
+        "issuer": "https://idp.example",
+        "client_id": "soc",
+        "redirect_url": "https://soc.example/api/v1/auth/oidc/callback",
+        "admin_groups": ["soc-admins"],
+        "analyst_groups": ["soc-analysts"],
+    }))
+    .unwrap();
+    let g = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(cfg.role_for(&g(&["x", "soc-admins"])), Some(Role::Admin));
+    assert_eq!(cfg.role_for(&g(&["soc-analysts"])), Some(Role::Analyst));
+    assert_eq!(cfg.role_for(&g(&[])), Some(Role::Viewer));
+    let none = oidc::OidcConfig {
+        default_role: oidc::DefaultRole::None,
+        ..cfg.clone()
+    };
+    assert_eq!(none.role_for(&g(&["staff"])), None);
+    assert!(!cfg.insecure_issuer());
+    assert!(
+        oidc::OidcConfig {
+            issuer: "http://idp.example".into(),
+            ..cfg
+        }
+        .insecure_issuer()
+    );
+}
+
+mod mock_idp {
+    //! A provider for tests: discovery, signing keys and a token endpoint
+    //! that checks the PKCE verifier and signs the claims the test sets.
+    use std::sync::{Arc, Mutex};
+
+    use axum::extract::{Form, State};
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use base64::Engine;
+    use openidconnect::core::{CoreJwsSigningAlgorithm, CoreRsaPrivateSigningKey};
+    use openidconnect::{JsonWebKeyId, PrivateSigningKey};
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+
+    #[derive(Default)]
+    pub struct Next {
+        /// Claims for the next token; `iss`, `aud`, `iat` and `exp` are added.
+        pub claims: Value,
+        /// The PKCE challenge the sign-in URL carried.
+        pub challenge: String,
+    }
+
+    pub type Shared = Arc<Mutex<Next>>;
+
+    fn b64(b: &[u8]) -> String {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b)
+    }
+
+    fn key() -> CoreRsaPrivateSigningKey {
+        CoreRsaPrivateSigningKey::from_pem(
+            include_str!("../tests-data/test-idp-rsa.pem"),
+            Some(JsonWebKeyId::new("k1".into())),
+        )
+        .unwrap()
+    }
+
+    pub async fn start() -> (String, Shared) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}", l.local_addr().unwrap());
+        let next: Shared = Arc::default();
+        let iss = issuer.clone();
+        let app = Router::new()
+            .route(
+                "/.well-known/openid-configuration",
+                get(move || {
+                    let i = iss.clone();
+                    async move {
+                        Json(json!({
+                            "issuer": i,
+                            "authorization_endpoint": format!("{i}/authorize"),
+                            "token_endpoint": format!("{i}/token"),
+                            "jwks_uri": format!("{i}/jwks"),
+                            "response_types_supported": ["code"],
+                            "subject_types_supported": ["public"],
+                            "id_token_signing_alg_values_supported": ["RS256"],
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/jwks",
+                get(|| async { Json(json!({ "keys": [key().as_verification_key()] })) }),
+            )
+            .route("/token", post(token))
+            .with_state((issuer.clone(), next.clone()));
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        (issuer, next)
+    }
+
+    async fn token(
+        State((issuer, next)): State<(String, Shared)>,
+        Form(f): Form<std::collections::HashMap<String, String>>,
+    ) -> Result<Json<Value>, (axum::http::StatusCode, String)> {
+        let n = next.lock().unwrap();
+        let verifier = f.get("code_verifier").cloned().unwrap_or_default();
+        if b64(&Sha256::digest(verifier.as_bytes())) != n.challenge {
+            return Err((
+                axum::http::StatusCode::BAD_REQUEST,
+                r#"{"error":"invalid_grant"}"#.into(),
+            ));
+        }
+        let now = chrono::Utc::now().timestamp();
+        let mut claims = n.claims.clone();
+        claims["iss"] = json!(issuer);
+        claims["aud"] = json!("soc");
+        claims["iat"] = json!(now);
+        claims["exp"] = json!(now + 300);
+        let head = b64(br#"{"alg":"RS256","kid":"k1","typ":"JWT"}"#);
+        let body = b64(claims.to_string().as_bytes());
+        let msg = format!("{head}.{body}");
+        let sig = key()
+            .sign(
+                &CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
+                msg.as_bytes(),
+            )
+            .unwrap();
+        Ok(Json(json!({
+            "access_token": "at", "token_type": "Bearer", "expires_in": 300,
+            "id_token": format!("{msg}.{}", b64(&sig)),
+        })))
+    }
+}
+
+fn query(url: &str, name: &str) -> String {
+    let q = url.split_once('?').unwrap().1;
+    q.split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .find(|(k, _)| *k == name)
+        .map(|(_, v)| {
+            v.replace("%2B", "+")
+                .replace("%2F", "/")
+                .replace("%3D", "=")
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn oidc_sign_in_against_a_mock_provider() {
+    let (issuer, next) = mock_idp::start().await;
+    let cfg: oidc::OidcConfig = serde_json::from_value(serde_json::json!({
+        "issuer": issuer,
+        "client_id": "soc",
+        "redirect_url": "http://127.0.0.1:9/api/v1/auth/oidc/callback",
+        "admin_groups": ["soc-admins"],
+        "analyst_groups": ["soc-analysts"],
+        "require_mfa_claim": true,
+    }))
+    .unwrap();
+    let o = oidc::Oidc::new(cfg, Some("client-secret".into())).unwrap();
+    let now = Utc::now();
+    let auth = AuthService::in_memory(AuthOptions::default());
+
+    let sign_in = |claims: serde_json::Value| {
+        let o = &o;
+        let next = next.clone();
+        async move {
+            let url = o.begin(now).await.unwrap();
+            assert_eq!(query(&url, "code_challenge_method"), "S256");
+            assert!(query(&url, "scope").contains("email"));
+            let mut c = claims;
+            if c.get("nonce").is_none() {
+                c["nonce"] = serde_json::json!(query(&url, "nonce"));
+            }
+            *next.lock().unwrap() = mock_idp::Next {
+                claims: c,
+                challenge: query(&url, "code_challenge"),
+            };
+            let state = query(&url, "state");
+            (o.finish("code-1", &state, now).await, state)
+        }
+    };
+    let dee = serde_json::json!({
+        "sub": "u-1", "email": "dee@corp.example", "email_verified": true,
+        "name": "Dee", "groups": ["staff", "soc-analysts"], "amr": ["pwd", "mfa"],
+    });
+
+    let (r, state) = sign_in(dee.clone()).await;
+    let r = r.unwrap();
+    assert_eq!(r.role, Some(Role::Analyst));
+    assert_eq!(r.identity.username, "dee@corp.example");
+    assert_eq!(r.identity.issuer, issuer);
+    assert_eq!(r.groups, ["staff", "soc-analysts"]);
+    let s = auth.sso_sign_in(&r.identity, r.role, now).unwrap();
+    assert_eq!(
+        auth.authenticate(&s.token, now).unwrap().role,
+        Role::Analyst
+    );
+    // A state works once.
+    assert!(matches!(
+        o.finish("code-1", &state, now).await,
+        Err(oidc::OidcError::State)
+    ));
+
+    // A token for another sign-in (wrong nonce) is refused.
+    let mut wrong = dee.clone();
+    wrong["nonce"] = serde_json::json!("not-the-nonce");
+    assert!(matches!(
+        sign_in(wrong).await.0,
+        Err(oidc::OidcError::Refused(_))
+    ));
+    // No multi-factor step at the provider: refused.
+    let mut pwd = dee.clone();
+    pwd["amr"] = serde_json::json!(["pwd"]);
+    assert!(matches!(
+        sign_in(pwd).await.0,
+        Err(oidc::OidcError::Refused(_))
+    ));
+    // An admin group makes an admin.
+    let mut boss = dee.clone();
+    boss["groups"] = serde_json::json!("soc-admins");
+    assert_eq!(sign_in(boss).await.0.unwrap().role, Some(Role::Admin));
+}

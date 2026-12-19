@@ -72,7 +72,22 @@ function showLogin() {
   $("loginerr").textContent = "";
   $("password").value = "";
   $("username").focus();
+  showSso();
 }
+
+// Single sign-on (ADR 0039): the button appears when [auth.oidc] is set up;
+// the password form hides when local sign-in is off.
+let ssoLocal = true;
+async function showSso() {
+  let st;
+  try { st = await api("GET", "/auth/oidc"); } catch (_) { return; }
+  ssoLocal = st.local_login !== false;
+  show("ssobox", !!st.enabled);
+  if (st.enabled && st.label) $("ssobtn").textContent = st.label;
+  show("loginform", ssoLocal && !$("mfaform").offsetParent);
+  if (!ssoLocal && !st.enabled) $("loginerr").textContent = "No sign-in method is enabled; ask an admin. / 未啟用任何登入方式，請聯絡管理員。";
+}
+$("ssobtn").onclick = () => { location.href = "/api/v1/auth/oidc/login"; };
 
 $("loginform").onsubmit = async (e) => {
   e.preventDefault();
@@ -90,7 +105,7 @@ $("loginform").onsubmit = async (e) => {
     }
   } catch (err) { $("loginerr").textContent = err.message; }
 };
-$("mfaback").onclick = () => { show("loginform", true); show("mfaform", false); $("loginerr").textContent = ""; };
+$("mfaback").onclick = () => { show("loginform", ssoLocal); show("mfaform", false); $("loginerr").textContent = ""; };
 $("mfaform").onsubmit = async (e) => {
   e.preventDefault();
   $("loginerr").textContent = "";
@@ -162,6 +177,71 @@ $("chpwbtn").onclick = () => {
   });
 };
 
+// Personal API keys (ADR 0039): act as you, with your role or a lower one.
+$("keysbtn").onclick = () => {
+  openModal("Personal API keys / 個人 API 金鑰", (body, close) => {
+    h("p", { class: "muted" }, body, "Use a key as \"Authorization: Bearer <key>\" in scripts and tools. It acts as you, with the role you pick (no higher than yours), and stops working when it expires, is revoked, or your account is disabled. / 在腳本或工具中以「Authorization: Bearer <金鑰>」使用。金鑰代表您本人，角色不高於您的角色；到期、撤銷或帳號停用後即失效。");
+    const list = h("div", {}, body);
+    const form = h("form", {}, body);
+    const l1 = h("label", { class: "f" }, form, "Name / 名稱");
+    const name = h("input", { required: true, maxlength: 64, placeholder: "grafana" }, l1);
+    const l2 = h("label", { class: "f" }, form, "Role / 角色");
+    const role = h("select", {}, l2);
+    const ranks = ["viewer", "analyst", "admin"];
+    for (const r of ranks.slice(0, ranks.indexOf(principal.role) + 1)) h("option", { value: r }, role, r);
+    role.value = principal.role;
+    const l3 = h("label", { class: "f" }, form, "Days valid (1-365) / 有效天數（1-365）");
+    const days = h("input", { type: "number", min: 1, max: 365, value: 90, required: true }, l3);
+    const msg = h("div", { class: "err", style: "margin-top:8px" }, form);
+    const shown = h("div", { hidden: true }, body);
+    const row = h("div", { class: "row" }, form);
+    const sub = h("button", {}, row, "Create key / 建立金鑰");
+    row.append(btn("Close / 關閉", close, "secondary"));
+    async function refresh() {
+      list.replaceChildren();
+      let keys = [];
+      try { keys = await api("GET", "/auth/keys"); } catch (err) { msg.textContent = err.message; return; }
+      if (!keys.length) { h("div", { class: "muted" }, list, "No keys yet. / 尚無金鑰。"); return; }
+      const t = h("table", {}, list);
+      const hr = h("tr", {}, h("thead", {}, t));
+      for (const c of ["Name / 名稱", "Role / 角色", "Expires / 到期", "Last used / 最後使用", ""]) h("th", {}, hr, c);
+      const tb = h("tbody", {}, t);
+      for (const k of keys) {
+        const tr = h("tr", {}, tb);
+        h("td", {}, tr, k.name);
+        h("td", {}, tr, k.role);
+        h("td", {}, tr, when(k.expires));
+        h("td", {}, tr, k.last_used ? when(k.last_used) : "—");
+        const td = h("td", {}, tr);
+        td.append(btn("Revoke / 撤銷", async (e) => {
+          const b = e.currentTarget;
+          if (b.dataset.sure !== "1") { b.dataset.sure = "1"; b.textContent = "Sure? / 確定？"; return; }
+          b.disabled = true;
+          try { await api("DELETE", "/auth/keys/" + encodeURIComponent(k.id)); toast("Key revoked / 金鑰已撤銷", "ok"); refresh(); }
+          catch (err) { msg.textContent = err.message; b.disabled = false; }
+        }, "secondary xs", "Revoke " + k.name + " / 撤銷"));
+      }
+    }
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      msg.textContent = "";
+      sub.disabled = true;
+      try {
+        const k = await api("POST", "/auth/keys", { name: name.value, role: role.value, days: Number(days.value) });
+        shown.hidden = false;
+        shown.replaceChildren();
+        h("p", {}, shown, "Copy this key now. It will not be shown again. / 請立即複製此金鑰，之後不會再次顯示。");
+        h("div", { class: "secret" }, shown, k.key);
+        shown.append(btn("Copy key / 複製金鑰", () => copyText(k.key, "Key copied / 金鑰已複製"), "secondary sm"));
+        name.value = "";
+        refresh();
+      } catch (err) { msg.textContent = err.message; }
+      sub.disabled = false;
+    };
+    refresh();
+  });
+};
+
 for (const b of document.querySelectorAll("nav button")) {
   b.onclick = () => navigate(b.dataset.view);
 }
@@ -175,7 +255,8 @@ async function start() {
   const isRealUser = me.principal.user_id !== "open" && me.principal.user_id !== "api-token";
   $("whoname").textContent = me.principal.username + " · " + me.principal.role;
   show("who", me.principal.user_id !== "open");
-  show("chpwbtn", isRealUser);
+  show("chpwbtn", isRealUser && !(me.user && me.user.sso));
+  show("keysbtn", isRealUser && !me.principal.key_id);
   for (const b of document.querySelectorAll(".write")) b.hidden = principal.role === "viewer";
   show("navsettings", principal.role === "admin");
 

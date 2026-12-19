@@ -205,6 +205,7 @@ async fn fixture_with(
         ingest_takes_api_token: true,
         auth: auth.clone(),
         cookie_secure: false,
+        oidc: None,
         secrets,
         hunter,
         lists: soc_lists::ListStore::open(
@@ -4021,4 +4022,185 @@ async fn entity_pages_show_alerts_intel_and_activity() {
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn personal_api_keys_act_as_their_owner_and_no_more() {
+    let f = fixture(None).await;
+    f.auth
+        .create_user("root", None, soc_auth::Role::Admin, PW)
+        .unwrap();
+    f.auth
+        .create_user("ann", None, soc_auth::Role::Analyst, PW)
+        .unwrap();
+    f.auth
+        .create_user("vic", None, soc_auth::Role::Viewer, PW)
+        .unwrap();
+    let root = signed_in(&f, "root").await;
+    let ann = signed_in(&f, "ann").await;
+    let vic = signed_in(&f, "vic").await;
+
+    // A viewer cannot mint a key above their own role.
+    let (s, v) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/auth/keys",
+        Some(json!({"name": "up", "role": "analyst"})),
+        Some(&vic),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+
+    // An analyst mints a viewer key; it is shown once and reads, but does not write.
+    let (s, k) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/auth/keys",
+        Some(json!({"name": "grafana", "role": "viewer", "days": 30})),
+        Some(&ann),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{k}");
+    let key = k["key"].as_str().unwrap().to_string();
+    assert!(key.starts_with("socak_"));
+    assert_eq!(k["role"], "viewer");
+    let (s, me) = call(&f.app, Method::GET, "/api/v1/auth/me", None, Some(&key)).await;
+    assert_eq!(s, StatusCode::OK, "{me}");
+    assert_eq!(me["principal"]["username"], "ann");
+    assert_eq!(me["principal"]["role"], "viewer");
+    assert!(me["principal"]["key_id"].is_string());
+    let (s, _) = call(
+        &f.app,
+        Method::GET,
+        "/api/v1/alerts/fired",
+        None,
+        Some(&key),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/alerts/fired/x/triage",
+        Some(json!({"assignee": "ann"})),
+        Some(&key),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "a viewer key cannot triage");
+
+    // A key cannot mint keys or change the password.
+    let (s, _) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/auth/keys",
+        Some(json!({"name": "again"})),
+        Some(&key),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/auth/password",
+        Some(json!({"current": PW, "new": "another long password 1"})),
+        Some(&key),
+    )
+    .await;
+    assert!(s.is_client_error(), "{s}");
+
+    // Listing: no secret or hash; others' keys only for admins.
+    let (s, v) = call(&f.app, Method::GET, "/api/v1/auth/keys", None, Some(&ann)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v.as_array().unwrap().len(), 1);
+    assert!(
+        v[0].get("key").is_none() && v[0].get("hash").is_none(),
+        "{v}"
+    );
+    let (_, v) = call(
+        &f.app,
+        Method::GET,
+        "/api/v1/auth/keys?all=true",
+        None,
+        Some(&vic),
+    )
+    .await;
+    assert_eq!(
+        v.as_array().unwrap().len(),
+        0,
+        "a viewer sees only their own"
+    );
+    let (_, v) = call(
+        &f.app,
+        Method::GET,
+        "/api/v1/auth/keys?all=true",
+        None,
+        Some(&root),
+    )
+    .await;
+    assert_eq!(v.as_array().unwrap().len(), 1);
+
+    // A disabled owner's keys stop working.
+    let ann_id = f
+        .auth
+        .list_users()
+        .into_iter()
+        .find(|u| u.username == "ann")
+        .unwrap()
+        .id;
+    let (s, _) = call(
+        &f.app,
+        Method::PATCH,
+        &format!("/api/v1/users/{ann_id}"),
+        Some(json!({"disabled": true})),
+        Some(&root),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = call(&f.app, Method::GET, "/api/v1/auth/me", None, Some(&key)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _) = call(
+        &f.app,
+        Method::PATCH,
+        &format!("/api/v1/users/{ann_id}"),
+        Some(json!({"disabled": false})),
+        Some(&root),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = call(&f.app, Method::GET, "/api/v1/auth/me", None, Some(&key)).await;
+    assert_eq!(s, StatusCode::OK);
+
+    // An admin revokes it; then it is refused.
+    let id = k["id"].as_str().unwrap();
+    let (s, _) = call(
+        &f.app,
+        Method::DELETE,
+        &format!("/api/v1/auth/keys/{id}"),
+        None,
+        Some(&vic),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "not vic's key");
+    let (s, _) = call(
+        &f.app,
+        Method::DELETE,
+        &format!("/api/v1/auth/keys/{id}"),
+        None,
+        Some(&root),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _) = call(&f.app, Method::GET, "/api/v1/auth/me", None, Some(&key)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn sso_status_says_when_it_is_off() {
+    let f = fixture(None).await;
+    let (s, v) = call(&f.app, Method::GET, "/api/v1/auth/oidc", None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v["enabled"], false);
+    assert_eq!(v["local_login"], true);
+    let (s, _) = call(&f.app, Method::GET, "/api/v1/auth/oidc/login", None, None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
 }
