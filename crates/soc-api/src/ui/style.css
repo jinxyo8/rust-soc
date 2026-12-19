@@ -640,6 +640,8 @@
 .cvid { font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
 .cvname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cvcount { font-size: 10.5px; font-weight: 600; }
+.cvcell:has(.cvreplay) { grid-template-columns: auto 1fr auto auto; }
+.cvreplay { font-size: 9.5px; font-weight: 700; color: var(--accent); border: 1px solid var(--accent); border-radius: 3px; padding: 0 3px; }
 .cvempty { font-size: 12px; padding: 4px 6px; }
 .cvrule { border-top: 1px solid var(--line); padding: 6px 0; }
 .cvrule:first-of-type { border-top: 0; }

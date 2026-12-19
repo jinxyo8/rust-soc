@@ -170,6 +170,7 @@ fn levels_follow_rules_and_their_log_sources() {
         days: 30,
         from: now - Duration::days(30),
         active_days: 7,
+        replays: BTreeMap::new(),
     });
     let t = |id: &str| c.techniques.iter().find(|t| t.id == id).unwrap();
     assert_eq!(t("T1098.004").level, Level::Covered);
@@ -227,6 +228,7 @@ fn a_rule_with_no_known_source_counts_any_recent_event() {
         days: 30,
         from: now - Duration::days(30),
         active_days: 7,
+        replays: BTreeMap::new(),
     };
     let level = |c: Coverage| c.techniques.iter().find(|t| t.id == "T1098").unwrap().level;
     assert_eq!(level(coverage(input(Some(now)))), Level::Covered);
@@ -248,6 +250,7 @@ fn navigator_layer_is_valid_and_scores_by_level() {
         days: 30,
         from: now - Duration::days(30),
         active_days: 7,
+        replays: BTreeMap::new(),
     });
     let l = navigator::layer(&c, "rust-soc coverage");
     navigator::check_layer(&l).unwrap();
@@ -297,6 +300,68 @@ fn navigator_layer_is_valid_and_scores_by_level() {
         days: 30,
         from: now - Duration::days(30),
         active_days: 7,
+        replays: BTreeMap::new(),
     });
     navigator::check_layer(&navigator::layer(&full, "x")).unwrap();
+}
+
+#[test]
+fn replays_are_recorded_merged_and_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("coverage_replays.json");
+    assert!(replays::read(&path).is_empty());
+    let m = matrix();
+    let t0 = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+    replays::record(
+        &path,
+        "caldera:one",
+        t0,
+        &[
+            ("T1098.004".into(), 2, 1),
+            ("T1562.001".into(), 1, 1),
+            ("T9999".into(), 1, 0),
+        ],
+        &m,
+    )
+    .unwrap();
+    replays::record(
+        &path,
+        "caldera:two",
+        t0 + Duration::days(1),
+        &[("T1098.004".into(), 1, 0)],
+        &m,
+    )
+    .unwrap();
+    let r = replays::read(&path);
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert_eq!((r["T1098.004"].steps, r["T1098.004"].detected), (1, 0));
+    assert_eq!(r["T1098.004"].source, "caldera:two");
+    assert_eq!(
+        (r["T1685"].steps, r["T1685"].detected),
+        (1, 1),
+        "revoked id maps forward"
+    );
+
+    let now = Utc::now();
+    let c = coverage(CoverageInput {
+        matrix: &m,
+        rules: vec![],
+        last_seen: BTreeMap::new(),
+        now,
+        days: 30,
+        from: now - Duration::days(30),
+        active_days: 7,
+        replays: r,
+    });
+    let t = c.techniques.iter().find(|t| t.id == "T1685").unwrap();
+    assert_eq!(t.replay.as_ref().unwrap().detected, 1);
+    let l = navigator::layer(&c, "x");
+    navigator::check_layer(&l).unwrap();
+    let cell = l["techniques"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["techniqueID"] == "T1685")
+        .unwrap();
+    assert!(cell["metadata"].to_string().contains("replay"), "{cell}");
 }

@@ -96,6 +96,23 @@ pub fn caldera(cfg: &Config, args: &Args) -> anyhow::Result<String> {
         std::fs::write(p, serde_json::to_string_pretty(&card)?)
             .with_context(|| format!("writing {}", p.display()))?;
     }
+    // What each technique's steps found, for the coverage view (ADR 0036).
+    let source = format!(
+        "caldera:{}",
+        card.operations
+            .first()
+            .and_then(|o| o.name.clone())
+            .unwrap_or_else(|| "operation".into())
+    );
+    let path = cfg.data_dir.join(crate::COVERAGE_REPLAYS);
+    soc_attack::replays::record(
+        &path,
+        &source,
+        chrono::Utc::now(),
+        &card.techniques(),
+        soc_attack::Matrix::bundled(),
+    )
+    .with_context(|| format!("writing {}", path.display()))?;
     Ok(format!(
         "# Caldera operation scorecard / Caldera 演練評分\n\n{}",
         markdown(&card, Source::Live)
@@ -203,6 +220,11 @@ mod tests {
         let tie = &card["operations"][0]["steps"][0]["ties"][0];
         assert_eq!(tie["strength"], "command");
         assert_eq!(tie["latency_secs"], 296);
+        // The coverage view learns which techniques ran and were detected.
+        let replays = soc_attack::replays::read(&dir.path().join(crate::COVERAGE_REPLAYS));
+        assert!(!replays.is_empty(), "no replay recorded");
+        assert!(replays.values().all(|r| r.source.starts_with("caldera:")));
+        assert_eq!(replays.values().map(|r| r.detected).sum::<usize>(), 1);
 
         let err = caldera(
             &cfg,

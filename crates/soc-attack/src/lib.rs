@@ -15,12 +15,14 @@
 //!   enabled rule whose log source sent events lately), **blind** (rules
 //!   exist, but none is enabled with a live source), or **none**.
 //! - [`navigator`] writes the result as an ATT&CK Navigator layer.
+//! - [`replays`] keeps what emulation replays detected per technique.
 //!
 //! MITRE ATT&CK® is a registered trademark of The MITRE Corporation; the
 //! matrix is reproduced with its permission (see the content file's
 //! `attribution`).
 
 pub mod navigator;
+pub mod replays;
 
 #[cfg(test)]
 mod tests;
@@ -261,6 +263,8 @@ pub struct CoverageInput<'a> {
     pub from: DateTime<Utc>,
     /// A log source is live when it sent an event this many days back.
     pub active_days: u32,
+    /// What replays found, by technique id (see [`replays`]).
+    pub replays: BTreeMap<String, replays::Replay>,
 }
 
 /// Why a rule does not cover its techniques.
@@ -310,6 +314,9 @@ pub struct TechniqueCoverage {
     pub rules: Vec<RuleCoverage>,
     pub alerts: usize,
     pub true_positives: usize,
+    /// The latest emulation replay of this technique, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay: Option<replays::Replay>,
 }
 
 /// One tactic column.
@@ -483,6 +490,7 @@ pub fn coverage(input: CoverageInput<'_>) -> Coverage {
                 alerts: rules.iter().map(|r| r.alerts).sum(),
                 true_positives: rules.iter().map(|r| r.true_positives).sum(),
                 rules,
+                replay: input.replays.get(&t.id).cloned(),
             }
         })
         .collect();

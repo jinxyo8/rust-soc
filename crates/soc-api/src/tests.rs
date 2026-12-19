@@ -225,6 +225,7 @@ async fn fixture_with(
             )]
             .into()
         }),
+        coverage_replays: Some(dir.path().join("coverage_replays.json")),
     };
     Fixture {
         app: router(state),

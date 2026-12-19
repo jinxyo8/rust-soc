@@ -105,6 +105,9 @@ pub struct AppState {
     pub intel: soc_intel::IntelStore,
     /// The rules (and exceptions) naming each list in a `%placeholder%`.
     pub lists_in_use: ListsInUseFn,
+    /// Where emulation replays record what they detected per ATT&CK
+    /// technique (ADR 0036); `None`: no replays shown.
+    pub coverage_replays: Option<std::path::PathBuf>,
 }
 
 /// Which rules use each list, by list name.

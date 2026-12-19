@@ -12,6 +12,10 @@ pub mod intel;
 pub mod silent;
 pub mod volume;
 
+/// File in the data folder where `harness caldera` records what each
+/// ATT&CK technique's steps detected, for the coverage view (ADR 0036).
+pub const COVERAGE_REPLAYS: &str = "coverage_replays.json";
+
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -891,6 +895,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
                 }
             })
         },
+        coverage_replays: Some(cfg.data_dir.join(COVERAGE_REPLAYS)),
     };
     let listener = tokio::net::TcpListener::bind(&cfg.api.listen)
         .await

@@ -49,6 +49,16 @@ pub fn layer(c: &Coverage, name: &str) -> Value {
                     { "name": "true positives", "value": t.true_positives.to_string() },
                 ]);
             }
+            if let Some(r) = &t.replay {
+                let line = json!({
+                    "name": "replay",
+                    "value": format!("{} of {} steps detected ({}, {})", r.detected, r.steps, r.source, r.at.format("%Y-%m-%d")),
+                });
+                match v.get_mut("metadata").and_then(Value::as_array_mut) {
+                    Some(m) => m.push(line),
+                    None => v["metadata"] = json!([line]),
+                }
+            }
             if t.parent.is_none() && t.rollup != Level::None && t.level != t.rollup {
                 v["showSubtechniques"] = json!(true);
             }

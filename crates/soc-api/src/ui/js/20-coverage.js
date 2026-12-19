@@ -83,6 +83,9 @@ function renderCoverage() {
       h("span", { class: "cvname" }, cell, t.name);
       const subs = (coverageSubs.get(t.id) || []).filter((x) => x.level !== "none").length;
       const n = (t.rules || []).length;
+      // "R": an emulation replay ran this technique (or a sub-technique) and an alert caught it. / 「R」：模擬重播測試過此技術並被告警偵測到。
+      const tested = [t, ...(coverageSubs.get(t.id) || [])].some((x) => x.replay && x.replay.detected > 0);
+      if (tested) h("span", { class: "cvreplay", title: I18N.t("Detected in a replay / 重播測試已偵測") }, cell, "R");
       if (n || subs) h("span", { class: "cvcount" }, cell, n + subs);
       cell.onclick = () => showTechnique(t.id);
       if (t.id === coveragePick) cell.classList.add("sel");
@@ -112,6 +115,10 @@ function showTechnique(id) {
     [`Alerts (${coverageData.days} d) / 告警（${coverageData.days} 天）`, String(t.alerts)],
     ["True positives / 確認為真", String(t.true_positives)],
   ];
+  if (t.replay) {
+    const r = t.replay;
+    pairs.push(["Replay / 重播測試", `${r.detected} of ${r.steps} steps detected (${r.source}, ${when(r.at)}) / ${r.steps} 個步驟中偵測到 ${r.detected} 個（${r.source}，${when(r.at)}）`]);
+  }
   if (t.parent) {
     const p = coverageById.get(t.parent);
     const lk = h("a", {}, null, t.parent + (p ? " " + p.name : ""));

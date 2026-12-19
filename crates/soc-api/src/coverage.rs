@@ -10,7 +10,9 @@
 //! name it but none is like that (switched off, or its source is silent),
 //! and **none** without a rule. Alerts and true positives come from the
 //! alert history (see `/alerts/volume`); whether a log source is live comes
-//! from one grouped query over the last 7 days. Viewers can read both.
+//! from one grouped query over the last 7 days. A technique an emulation
+//! replay ran (`soc-server harness caldera`) shows how many of its steps
+//! were detected. Viewers can read both.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -113,6 +115,11 @@ async fn build(s: &AppState, days: u32) -> Result<Coverage, ApiError> {
         days,
         from: volume.from,
         active_days: ACTIVE_DAYS,
+        replays: s
+            .coverage_replays
+            .as_deref()
+            .map(soc_attack::replays::read)
+            .unwrap_or_default(),
     }))
 }
 
@@ -141,9 +148,9 @@ pub async fn last_seen(
         };
         let t = match t {
             serde_json::Value::String(s) => s.parse::<DateTime<Utc>>().ok(),
-            serde_json::Value::Number(n) => n
-                .as_i64()
-                .and_then(DateTime::<Utc>::from_timestamp_millis),
+            serde_json::Value::Number(n) => {
+                n.as_i64().and_then(DateTime::<Utc>::from_timestamp_millis)
+            }
             _ => None,
         };
         if let Some(t) = t {
