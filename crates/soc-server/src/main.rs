@@ -2,7 +2,7 @@ use anyhow::Context;
 use soc_server::{Config, printable, start};
 use tracing_subscriber::EnvFilter;
 
-const USAGE: &str = "usage:\n  soc-server [--config <path>]\n  soc-server create-admin <username> [--config <path>]\n  soc-server secret set <name> | list | delete <name> [--config <path>]\n  soc-server parser test <name> [file] [--config <path>]\n  soc-server sigma test <file>... [--config <path>]\n  soc-server lists [check <file>] [--config <path>]\n  soc-server mcp tools <server> [--config <path>]\n  soc-server mcp call <server> <tool> [<arguments as JSON>] [--config <path>]\n  soc-server alerts volume [--days <n>] [--tz <name>] [--json] [--config <path>]\n  soc-server rules export [--url <server>] [--config <path>]\n  soc-server rules import <file|-> [--apply] [--url <server>] [--config <path>]\n  soc-server harness caldera <event-logs.json> [--alerts <file>] [--skew <seconds>] [--tail <minutes>] [--min-severity <level>] [--json <file>] [--config <path>]\n\n\
+const USAGE: &str = "usage:\n  soc-server [--config <path>]\n  soc-server create-admin <username> [--config <path>]\n  soc-server secret set <name> | list | delete <name> [--config <path>]\n  soc-server parser test <name> [file] [--config <path>]\n  soc-server sigma test <file>... [--config <path>]\n  soc-server sigma import <dir> [--filter <key=value>]... [--out <dir>] [--json] [--config <path>]\n  soc-server content keygen [--out <secret-key-file>]\n  soc-server content pack <dir> --name <n> --version <v> --key <secret-key-file> [--description <text>] [--out <dir>]\n  soc-server content update <file|https-url> [--apply] [--config <path>]\n  soc-server content list [--config <path>]\n  soc-server lists [check <file>] [--config <path>]\n  soc-server mcp tools <server> [--config <path>]\n  soc-server mcp call <server> <tool> [<arguments as JSON>] [--config <path>]\n  soc-server alerts volume [--days <n>] [--tz <name>] [--json] [--config <path>]\n  soc-server rules export [--url <server>] [--config <path>]\n  soc-server rules import <file|-> [--apply] [--url <server>] [--config <path>]\n  soc-server harness caldera <event-logs.json> [--alerts <file>] [--skew <seconds>] [--tail <minutes>] [--min-severity <level>] [--json <file>] [--config <path>]\n\n\
 Starts rust-soc. Without --config, ./soc.toml is used if it exists, \
 otherwise built-in defaults (local store, API on 127.0.0.1:8080, no sources).\n\n\
 create-admin adds an admin account and exits. The password is read from \
@@ -13,6 +13,19 @@ parser test runs a parser (built-in or from [[parsers]]) on each line of \
 the file, or of standard input, and prints the events as JSON.\n\n\
 sigma test translates Sigma rule files with the configured mappings and \
 prints the alert SQL each would run, or why it cannot be used.\n\n\
+sigma import reads every Sigma rule under a folder (such as a SigmaHQ \
+checkout's rules/), keeps those matching each --filter (product, service, \
+category, status or level), translates them, runs them over the bundled \
+sample events and prints how many sample events each matches, and every \
+rule it refused with the feature it lacks. --out copies the rules that \
+translate into <dir>/rules, ready for content pack.\n\n\
+content keygen makes an ed25519 signing key pair. content pack builds a \
+signed pack (<name>-<version>.socpack and .sig) from a folder with rules/, \
+and optionally mappings.yml, parsers/ and replays/. content update checks a \
+pack's signature against [content] trusted_keys, shows which files it \
+adds, changes or removes, and with --apply installs it in the data folder; \
+its rules load at the next start, new ones in test mode. content list \
+shows the installed packs.\n\n\
 lists prints the named lists ([[lists]] and those made in Settings) with \
 their columns and size, and lists that could not be read. lists check \
 reads a list file (CSV with a header, JSON, or one value per line) the way \
@@ -46,6 +59,8 @@ enum Command {
     SecretDelete(String),
     ParserTest(String, Option<String>),
     SigmaTest(Vec<String>),
+    SigmaImport(soc_server::content_cli::ImportArgs),
+    Content(soc_server::content_cli::ContentCmd),
     Lists(Option<String>),
     McpTools(String),
     McpCall(String, String, Option<String>),
@@ -110,9 +125,31 @@ async fn main() -> anyhow::Result<()> {
                 break;
             }
             "sigma" => {
+                let sub = args.next();
+                if sub.as_deref() == Some("import") {
+                    let mut a = soc_server::content_cli::ImportArgs {
+                        dir: args.next().context("sigma import needs a folder")?.into(),
+                        ..Default::default()
+                    };
+                    while let Some(x) = args.next() {
+                        let mut value =
+                            || args.next().with_context(|| format!("{x} needs a value"));
+                        match x.as_str() {
+                            "--config" | "-c" => path = Some(value()?),
+                            "--filter" => a
+                                .filters
+                                .push(soc_server::content_cli::parse_filter(&value()?)?),
+                            "--out" => a.out = Some(value()?.into()),
+                            "--json" => a.json = true,
+                            other => anyhow::bail!("unknown argument {other}\n\n{USAGE}"),
+                        }
+                    }
+                    command = Some(Command::SigmaImport(a));
+                    break;
+                }
                 anyhow::ensure!(
-                    args.next().as_deref() == Some("test"),
-                    "usage: sigma test <file>..."
+                    sub.as_deref() == Some("test"),
+                    "usage: sigma test <file>... | sigma import <dir> [options]"
                 );
                 let mut files = Vec::new();
                 while let Some(a) = args.next() {
@@ -209,6 +246,58 @@ async fn main() -> anyhow::Result<()> {
                     Command::RulesImport(r)
                 });
             }
+            "content" => {
+                use soc_server::content_cli::ContentCmd;
+                let usage = "usage: content keygen | pack <dir> --name <n> --version <v> --key <file> | update <file|url> [--apply] | list";
+                let sub = args.next().context(usage)?;
+                let mut positional = None;
+                let mut opts: std::collections::BTreeMap<String, String> = Default::default();
+                let mut apply = false;
+                while let Some(x) = args.next() {
+                    match x.as_str() {
+                        "--config" | "-c" => {
+                            path = Some(args.next().context("--config needs a path")?)
+                        }
+                        "--apply" => apply = true,
+                        "--name" | "--version" | "--key" | "--out" | "--description" => {
+                            let v = args.next().with_context(|| format!("{x} needs a value"))?;
+                            opts.insert(x.trim_start_matches('-').to_string(), v);
+                        }
+                        p if positional.is_none() && !p.starts_with("--") => {
+                            positional = Some(p.to_string())
+                        }
+                        other => anyhow::bail!("unknown argument {other}\n\n{usage}"),
+                    }
+                }
+                let need = |k: &str| {
+                    opts.get(k)
+                        .cloned()
+                        .with_context(|| format!("content pack needs --{k}"))
+                };
+                command = Some(Command::Content(match sub.as_str() {
+                    "keygen" => ContentCmd::Keygen {
+                        out: opts.get("out").map(Into::into),
+                    },
+                    "pack" => ContentCmd::Pack {
+                        dir: positional.context("content pack needs a folder")?.into(),
+                        name: need("name")?,
+                        version: need("version")?,
+                        key: need("key")?.into(),
+                        description: opts.get("description").cloned().unwrap_or_default(),
+                        out: opts
+                            .get("out")
+                            .cloned()
+                            .unwrap_or_else(|| ".".into())
+                            .into(),
+                    },
+                    "update" => ContentCmd::Update {
+                        source: positional.context("content update needs a pack file or URL")?,
+                        apply,
+                    },
+                    "list" => ContentCmd::List,
+                    _ => anyhow::bail!("{usage}"),
+                }));
+            }
             "harness" => {
                 anyhow::ensure!(
                     args.next().as_deref() == Some("caldera"),
@@ -284,6 +373,14 @@ async fn main() -> anyhow::Result<()> {
         }
         Some(Command::ParserTest(name, file)) => return parser_test(&cfg, &name, file.as_deref()),
         Some(Command::SigmaTest(files)) => return sigma_test(&cfg, &files),
+        Some(Command::SigmaImport(a)) => {
+            print!("{}", soc_server::content_cli::sigma_import(&cfg, &a).await?);
+            return Ok(());
+        }
+        Some(Command::Content(c)) => {
+            print!("{}", soc_server::content_cli::content(&cfg, c).await?);
+            return Ok(());
+        }
         Some(Command::Lists(file)) => return lists(&cfg, file.as_deref()),
         Some(Command::McpTools(name)) => return mcp_tools(&cfg, &name).await,
         Some(Command::McpCall(server, tool, json)) => {

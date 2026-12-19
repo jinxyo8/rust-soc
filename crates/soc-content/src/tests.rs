@@ -1,0 +1,165 @@
+use super::*;
+
+fn sample_dir() -> tempfile::TempDir {
+    let d = tempfile::tempdir().unwrap();
+    let w = |p: &str, t: &str| {
+        let f = d.path().join(p);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(f, t).unwrap();
+    };
+    w("rules/linux/a.yml", "title: Rule A\nid: 1\n");
+    w("rules/b.yml", "title: 'Rule B'\n");
+    w("mappings.yml", "sources: []\n");
+    w("parsers/x.vrl", ". = .\n");
+    w("replays/r1/events.jsonl", "{}\n");
+    w("README.md", "pack\n");
+    w("notes.txt", "left out\n");
+    w(".git/config", "left out\n");
+    w("rules/.hidden.yml", "left out\n");
+    d
+}
+
+#[test]
+fn pack_round_trip_sign_verify_install_and_diff() {
+    let d = sample_dir();
+    let pack = Pack::from_dir(d.path(), "core", "1.0.0", "test").unwrap();
+    assert_eq!(
+        pack.files.keys().collect::<Vec<_>>(),
+        [
+            "README.md",
+            "mappings.yml",
+            "parsers/x.vrl",
+            "replays/r1/events.jsonl",
+            "rules/b.yml",
+            "rules/linux/a.yml"
+        ]
+    );
+    assert_eq!(pack.file_name(), "core-1.0.0.socpack");
+    let bytes = pack.encode().unwrap();
+    assert_eq!(Pack::decode(&bytes).unwrap(), pack);
+
+    let (secret, public) = keygen().unwrap();
+    assert_eq!(public_key(&secret).unwrap(), public);
+    let sig = sign(&bytes, &secret).unwrap();
+    assert_eq!(
+        verify(&bytes, &sig, std::slice::from_ref(&public)).unwrap(),
+        public
+    );
+    // Untrusted key, changed pack, garbage.
+    let (_, other) = keygen().unwrap();
+    assert!(
+        verify(&bytes, &sig, &[other])
+            .unwrap_err()
+            .to_string()
+            .contains("not in")
+    );
+    let mut changed = bytes.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    assert!(verify(&changed, &sig, std::slice::from_ref(&public)).is_err());
+    assert!(verify(&bytes, "hello", std::slice::from_ref(&public)).is_err());
+    let forged = sig.replace(&public, &B64.encode([7u8; 32]));
+    assert!(verify(&bytes, &forged, std::slice::from_ref(&public)).is_err());
+
+    let packs = tempfile::tempdir().unwrap();
+    assert!(read_installed(packs.path(), "core").unwrap().is_none());
+    let first = diff(&BTreeMap::new(), &pack);
+    assert!(first.iter().all(|c| c.kind == ChangeKind::Added));
+    assert_eq!(
+        first
+            .iter()
+            .find(|c| c.path == "rules/b.yml")
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("Rule B")
+    );
+    install(packs.path(), &pack, &bytes, &public).unwrap();
+    let (meta, files) = read_installed(packs.path(), "core").unwrap().unwrap();
+    assert_eq!(meta.version, "1.0.0");
+    assert_eq!(meta.sha256, sha256_hex(&bytes));
+    assert_eq!(files, pack.files);
+    assert_eq!(
+        installed_rules(packs.path())
+            .unwrap()
+            .iter()
+            .map(|r| r.0.as_str())
+            .collect::<Vec<_>>(),
+        ["pack/core/rules/b.yml", "pack/core/rules/linux/a.yml"]
+    );
+    assert_eq!(installed_mappings(packs.path()).unwrap().len(), 1);
+
+    // Version 2: one rule changed, one removed, one added.
+    let mut v2 = pack.clone();
+    v2.version = "1.1.0".into();
+    v2.files
+        .insert("rules/b.yml".into(), "title: Rule B v2\n".into());
+    v2.files.remove("rules/linux/a.yml");
+    v2.files
+        .insert("rules/c.yml".into(), "title: Rule C\n".into());
+    let changes = diff(&files, &v2);
+    let kinds: Vec<_> = changes.iter().map(|c| (c.path.as_str(), c.kind)).collect();
+    assert_eq!(
+        kinds,
+        [
+            ("rules/b.yml", ChangeKind::Changed),
+            ("rules/c.yml", ChangeKind::Added),
+            ("rules/linux/a.yml", ChangeKind::Removed)
+        ]
+    );
+    let b2 = v2.encode().unwrap();
+    install(packs.path(), &v2, &b2, &public).unwrap();
+    assert!(!packs.path().join("core/rules/linux/a.yml").exists());
+    assert_eq!(list_installed(packs.path()).unwrap()[0].version, "1.1.0");
+    assert!(!packs.path().join(".core.old").exists());
+}
+
+#[test]
+fn hostile_packs_are_refused() {
+    let base = Pack {
+        format: FORMAT,
+        name: "p".into(),
+        version: "1".into(),
+        created: Utc::now(),
+        description: String::new(),
+        files: BTreeMap::from([("rules/a.yml".to_string(), "x".to_string())]),
+    };
+    for bad in [
+        "../x.yml",
+        "rules/../../etc/passwd",
+        "/etc/passwd",
+        "rules//a.yml",
+        "rules/.hidden",
+        "bin/sh",
+        "rules\\a.yml",
+    ] {
+        let mut p = base.clone();
+        p.files.insert(bad.into(), "x".into());
+        assert!(Pack::decode(&p.encode().unwrap()).is_err(), "{bad}");
+    }
+    for bad_name in ["../p", "", ".p", "a/b", "p q"] {
+        let mut p = base.clone();
+        p.name = bad_name.into();
+        assert!(Pack::decode(&p.encode().unwrap()).is_err(), "{bad_name}");
+    }
+    let mut p = base.clone();
+    p.format = 2;
+    assert!(Pack::decode(&p.encode().unwrap()).is_err());
+    assert!(Pack::decode(b"not gzip").is_err());
+    // A gzip bomb stops at the limit instead of filling memory.
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    let zeros = vec![b' '; 1 << 20];
+    for _ in 0..(MAX_PACK_BYTES >> 20) + 2 {
+        gz.write_all(&zeros).unwrap();
+    }
+    let bomb = gz.finish().unwrap();
+    assert!(
+        Pack::decode(&bomb)
+            .unwrap_err()
+            .to_string()
+            .contains("too large")
+    );
+    // A folder without rules is not a pack.
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("mappings.yml"), "x").unwrap();
+    assert!(Pack::from_dir(d.path(), "p", "1", "").is_err());
+}
