@@ -10,10 +10,17 @@
 //! 3. Without MFA and with `require_mfa` on, the session only allows setting
 //!    MFA up (`mfa_setup`, then `mfa_confirm`), which then unlocks it.
 //!
-//! Only SHA-256 hashes of session tokens and recovery codes are stored.
+//! Users can also sign in through an OpenID Connect provider ([`oidc`],
+//! ADR 0039): [`AuthService::sso_sign_in`] creates the user on first sign-in
+//! and takes the role the provider's groups map to. Personal API keys
+//! ([`AuthService::create_key`]) act as their owner, with a role no higher
+//! than the owner's, until they expire.
+//!
+//! Only SHA-256 hashes of session tokens, API keys and recovery codes are stored.
 //! TOTP secrets are encrypted with the master key (see `soc-secrets`) when
 //! the service has a cipher ([`AuthService::with_cipher`]), as the server does.
 
+pub mod oidc;
 pub mod totp;
 
 use std::collections::HashMap;
@@ -78,6 +85,9 @@ pub struct AuthOptions {
     pub min_password_len: usize,
     /// Shown in authenticator apps.
     pub issuer: String,
+    /// Password sign-in for local users; off when everyone signs in through
+    /// the identity provider.
+    pub allow_local_login: bool,
 }
 
 impl Default for AuthOptions {
@@ -90,6 +100,7 @@ impl Default for AuthOptions {
             lockout: Duration::minutes(15),
             min_password_len: 12,
             issuer: "rust-soc".into(),
+            allow_local_login: true,
         }
     }
 }
@@ -122,7 +133,76 @@ struct UserRecord {
     created: DateTime<Utc>,
     #[serde(default)]
     last_login: Option<DateTime<Utc>>,
+    /// Set for users who sign in through an identity provider; they have no
+    /// password.
+    #[serde(default)]
+    sso: Option<SsoLink>,
+    /// Disabled because the provider's groups no longer give a role; the
+    /// next sign-in with a role enables the user again. An admin's disable
+    /// is not undone that way.
+    #[serde(default)]
+    idp_disabled: bool,
 }
+
+/// The identity provider account a user is.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SsoLink {
+    pub issuer: String,
+    pub subject: String,
+}
+
+/// Who signed in at the identity provider, after the ID token was checked.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SsoIdentity {
+    pub issuer: String,
+    pub subject: String,
+    /// The user name to use the first time (an email address, usually).
+    pub username: String,
+    pub display_name: Option<String>,
+}
+
+/// A personal API key as stored: only the hash of the key.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct KeyRecord {
+    id: String,
+    user_id: String,
+    name: String,
+    role: Role,
+    hash: String,
+    created: DateTime<Utc>,
+    expires: DateTime<Utc>,
+    #[serde(default)]
+    last_used: Option<DateTime<Utc>>,
+}
+
+/// A personal API key as the API shows it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ApiKey {
+    pub id: String,
+    pub user_id: String,
+    pub username: String,
+    pub name: String,
+    pub role: Role,
+    pub created: DateTime<Utc>,
+    pub expires: DateTime<Utc>,
+    pub last_used: Option<DateTime<Utc>>,
+}
+
+/// A new key: `key` is shown once and never stored.
+#[derive(Debug, Clone, Serialize)]
+pub struct NewApiKey {
+    pub key: String,
+    #[serde(flatten)]
+    pub info: ApiKey,
+}
+
+/// Personal API keys start with this, so they are told apart from session
+/// tokens (and secret scanners can find them).
+pub const KEY_PREFIX: &str = "socak_";
+/// Longest key life, in days.
+pub const MAX_KEY_DAYS: i64 = 365;
+/// Keys one user may hold.
+const MAX_KEYS_PER_USER: usize = 20;
 
 /// A user as the API shows it: no hashes or secrets.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -137,6 +217,8 @@ pub struct User {
     pub locked_until: Option<DateTime<Utc>>,
     pub created: DateTime<Utc>,
     pub last_login: Option<DateTime<Utc>>,
+    /// Signs in through the identity provider (no password).
+    pub sso: bool,
 }
 
 impl From<&UserRecord> for User {
@@ -152,6 +234,7 @@ impl From<&UserRecord> for User {
             locked_until: r.locked_until,
             created: r.created,
             last_login: r.last_login,
+            sso: r.sso.is_some(),
         }
     }
 }
@@ -173,6 +256,9 @@ pub struct Principal {
     pub role: Role,
     /// False: the session may only set up MFA, see itself, or sign out.
     pub mfa_ok: bool,
+    /// The personal API key the call came with, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
 }
 
 /// A new session. `token` is shown once and never stored.
@@ -214,6 +300,8 @@ struct Stored {
     users: Vec<UserRecord>,
     /// Session token hash → session.
     sessions: HashMap<String, SessionRecord>,
+    #[serde(default)]
+    keys: Vec<KeyRecord>,
 }
 
 /// Users and sessions, in one JSON file replaced atomically on change.
@@ -243,11 +331,11 @@ pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn sha256_hex(s: &str) -> String {
+pub(crate) fn sha256_hex(s: &str) -> String {
     hex::encode(Sha256::digest(s.as_bytes()))
 }
 
-fn new_token() -> String {
+pub(crate) fn new_token() -> String {
     hex::encode(random_bytes::<32>())
 }
 
@@ -368,6 +456,7 @@ impl AuthService {
         let mut next = Stored {
             users: g.users.clone(),
             sessions: g.sessions.clone(),
+            keys: g.keys.clone(),
         };
         let r = f(&mut next)?;
         if let Some(path) = &self.path {
@@ -429,6 +518,8 @@ impl AuthService {
                 locked_until: None,
                 created: Utc::now(),
                 last_login: None,
+                sso: None,
+                idp_disabled: false,
             };
             let u = User::from(&r);
             s.users.push(r);
@@ -490,6 +581,7 @@ impl AuthService {
             }
             keep_an_admin(had_admin, &s.users)?;
             s.sessions.retain(|_, x| x.user_id != id);
+            s.keys.retain(|k| k.user_id != id);
             Ok(())
         })
     }
@@ -504,6 +596,11 @@ impl AuthService {
                 .iter_mut()
                 .find(|u| u.id == id)
                 .ok_or_else(|| AuthError::NotFound(id.into()))?;
+            if u.sso.is_some() {
+                return Err(AuthError::Invalid(
+                    "this user signs in through the identity provider and has no password".into(),
+                ));
+            }
             u.password_hash = hash;
             u.failed_attempts = 0;
             u.locked_until = None;
@@ -533,6 +630,8 @@ impl AuthService {
     pub fn change_password(&self, token: &str, current: &str, new_password: &str) -> Result<()> {
         let p = self
             .authenticate(token, Utc::now())
+            // A session, not an API key: keys cannot change their owner's sign-in.
+            .filter(|p| p.key_id.is_none())
             .ok_or(AuthError::InvalidCredentials)?;
         let hash_now = self.read(|s| {
             s.users
@@ -574,7 +673,7 @@ impl AuthService {
     ) -> Result<LoginOutcome> {
         let name = username.trim().to_lowercase();
         let found = self.read(|s| s.users.iter().find(|u| u.username == name).cloned());
-        let Some(u) = found else {
+        let Some(u) = found.filter(|u| self.opts.allow_local_login && u.sso.is_none()) else {
             let _ = password_ok(password, &self.dummy_hash);
             return Err(AuthError::InvalidCredentials);
         };
@@ -722,9 +821,14 @@ impl AuthService {
     /// The principal for a session token, if the session is live. Refreshes
     /// its idle timer in memory; the stored time is refreshed on the next write.
     pub fn authenticate(&self, token: &str, now: DateTime<Utc>) -> Option<Principal> {
+        if token.starts_with(KEY_PREFIX) {
+            return self.authenticate_key(token, now);
+        }
         let key = sha256_hex(token);
         let mut g = self.state.lock().expect("auth lock");
-        let Stored { users, sessions } = &mut *g;
+        let Stored {
+            users, sessions, ..
+        } = &mut *g;
         let sess = sessions.get_mut(&key)?;
         if now - sess.last_seen >= self.opts.session_idle
             || now - sess.created >= self.opts.session_max
@@ -739,6 +843,225 @@ impl AuthService {
             username: u.username.clone(),
             role: u.role,
             mfa_ok: sess.mfa_ok,
+            key_id: None,
+        })
+    }
+
+    /// A personal API key: live, its owner enabled, acting with the lower
+    /// of the key's and the owner's role. Its last use is kept in memory
+    /// and saved with the next write.
+    fn authenticate_key(&self, token: &str, now: DateTime<Utc>) -> Option<Principal> {
+        let hash = sha256_hex(token);
+        let mut g = self.state.lock().expect("auth lock");
+        let Stored { users, keys, .. } = &mut *g;
+        let k = keys
+            .iter_mut()
+            .find(|k| ct_eq(k.hash.as_bytes(), hash.as_bytes()))?;
+        if now >= k.expires {
+            return None;
+        }
+        let u = users.iter().find(|u| u.id == k.user_id && !u.disabled)?;
+        k.last_used = Some(now);
+        Some(Principal {
+            user_id: u.id.clone(),
+            username: u.username.clone(),
+            role: k.role.min(u.role),
+            mfa_ok: true,
+            key_id: Some(k.id.clone()),
+        })
+    }
+
+    // ---- single sign-on ----
+
+    /// Signs in a user the identity provider vouched for. `role` is what the
+    /// provider's groups map to; `None` refuses the sign-in and disables an
+    /// existing user (their sessions end, their keys stop working). A new
+    /// user is created on first sign-in; one whose name a local user
+    /// already has is refused, so a provider account cannot take over a
+    /// local one. The provider did the multi-factor step, so the session is
+    /// full at once.
+    pub fn sso_sign_in(
+        &self,
+        id: &SsoIdentity,
+        role: Option<Role>,
+        now: DateTime<Utc>,
+    ) -> Result<NewSession> {
+        let link = SsoLink {
+            issuer: id.issuer.clone(),
+            subject: id.subject.clone(),
+        };
+        let user_id = self.update(|s| {
+            let had_admin = has_admin(&s.users);
+            let found = s.users.iter().position(|u| u.sso.as_ref() == Some(&link));
+            let Some(role) = role else {
+                if let Some(i) = found
+                    && !s.users[i].disabled
+                {
+                    let uid = s.users[i].id.clone();
+                    s.users[i].disabled = true;
+                    if had_admin && !has_admin(&s.users) {
+                        // The last enabled admin is kept (refused, not
+                        // disabled), so a group change at the provider
+                        // cannot lock everyone out.
+                        s.users[i].disabled = false;
+                        tracing::warn!(user = %s.users[i].username, "identity provider groups give no role, but this is the last admin: sign-in refused, user kept");
+                        return Ok(None);
+                    }
+                    s.users[i].idp_disabled = true;
+                    s.sessions.retain(|_, x| x.user_id != uid);
+                    tracing::warn!(user = %s.users[i].username, "identity provider groups give no role: user disabled");
+                }
+                return Ok(None);
+            };
+            let i = match found {
+                Some(i) => i,
+                None => {
+                    let username = normalize_username(&id.username)
+                        .or_else(|_| normalize_username(&format!("sso-{}", &sha256_hex(&id.subject)[..12])))?;
+                    if s.users.iter().any(|u| u.username == username) {
+                        return Err(AuthError::Exists(username));
+                    }
+                    s.users.push(UserRecord {
+                        id: uuid::Uuid::now_v7().to_string(),
+                        username,
+                        display_name: id.display_name.clone(),
+                        role,
+                        password_hash: String::new(),
+                        totp_secret: None,
+                        totp_pending: None,
+                        totp_last_step: None,
+                        recovery_codes: Vec::new(),
+                        disabled: false,
+                        failed_attempts: 0,
+                        locked_until: None,
+                        created: now,
+                        last_login: None,
+                        sso: Some(link.clone()),
+                        idp_disabled: false,
+                    });
+                    s.users.len() - 1
+                }
+            };
+            let u = &mut s.users[i];
+            if u.disabled && !u.idp_disabled {
+                return Ok(None);
+            }
+            u.disabled = false;
+            u.idp_disabled = false;
+            u.role = role;
+            if id.display_name.is_some() {
+                u.display_name = id.display_name.clone();
+            }
+            let uid = u.id.clone();
+            keep_an_admin(had_admin, &s.users)?;
+            Ok(Some(uid))
+        })?;
+        let user_id = user_id.ok_or(AuthError::InvalidCredentials)?;
+        self.start_session(&user_id, true, now)
+    }
+
+    // ---- personal API keys ----
+
+    /// A new key for `user_id`, acting with `role` (no higher than the
+    /// user's) for `days` (1 to 365). The key is returned once.
+    pub fn create_key(
+        &self,
+        user_id: &str,
+        name: &str,
+        role: Role,
+        days: i64,
+        now: DateTime<Utc>,
+    ) -> Result<NewApiKey> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 80 {
+            return Err(AuthError::Invalid(
+                "a key needs a name of 1 to 80 characters".into(),
+            ));
+        }
+        if !(1..=MAX_KEY_DAYS).contains(&days) {
+            return Err(AuthError::Invalid(format!(
+                "a key lives 1 to {MAX_KEY_DAYS} days"
+            )));
+        }
+        let key = format!("{KEY_PREFIX}{}", new_token());
+        let hash = sha256_hex(&key);
+        let info = self.update(|s| {
+            let u = s
+                .users
+                .iter()
+                .find(|u| u.id == user_id && !u.disabled)
+                .ok_or_else(|| AuthError::NotFound(user_id.into()))?;
+            if role > u.role {
+                return Err(AuthError::Invalid(
+                    format!(
+                        "a key cannot have a higher role than its owner ({:?})",
+                        u.role
+                    )
+                    .to_lowercase(),
+                ));
+            }
+            s.keys.retain(|k| k.expires > now);
+            if s.keys.iter().filter(|k| k.user_id == user_id).count() >= MAX_KEYS_PER_USER {
+                return Err(AuthError::Invalid(format!(
+                    "at most {MAX_KEYS_PER_USER} keys per user; revoke one first"
+                )));
+            }
+            let username = u.username.clone();
+            let r = KeyRecord {
+                id: uuid::Uuid::now_v7().to_string(),
+                user_id: user_id.into(),
+                name: name.into(),
+                role,
+                hash,
+                created: now,
+                expires: now + Duration::days(days),
+                last_used: None,
+            };
+            let info = key_info(&r, &username);
+            s.keys.push(r);
+            Ok(info)
+        })?;
+        Ok(NewApiKey { key, info })
+    }
+
+    /// Keys of one user, or of everyone, newest first; expired ones are left out.
+    pub fn list_keys(&self, user_id: Option<&str>, now: DateTime<Utc>) -> Vec<ApiKey> {
+        self.read(|s| {
+            let mut out: Vec<ApiKey> = s
+                .keys
+                .iter()
+                .filter(|k| k.expires > now && user_id.is_none_or(|u| k.user_id == u))
+                .map(|k| {
+                    let name = s
+                        .users
+                        .iter()
+                        .find(|u| u.id == k.user_id)
+                        .map(|u| u.username.as_str())
+                        .unwrap_or("?");
+                    key_info(k, name)
+                })
+                .collect();
+            out.sort_by_key(|k| std::cmp::Reverse(k.created));
+            out
+        })
+    }
+
+    /// Revokes a key; with `owner`, only one of that user's.
+    pub fn revoke_key(&self, id: &str, owner: Option<&str>) -> Result<ApiKey> {
+        self.update(|s| {
+            let i = s
+                .keys
+                .iter()
+                .position(|k| k.id == id && owner.is_none_or(|o| k.user_id == o))
+                .ok_or_else(|| AuthError::NotFound(id.into()))?;
+            let k = s.keys.remove(i);
+            let name = s
+                .users
+                .iter()
+                .find(|u| u.id == k.user_id)
+                .map(|u| u.username.clone())
+                .unwrap_or_default();
+            Ok(key_info(&k, &name))
         })
     }
 
@@ -756,6 +1079,8 @@ impl AuthService {
     pub fn mfa_setup(&self, token: &str) -> Result<MfaSetup> {
         let p = self
             .authenticate(token, Utc::now())
+            // A session, not an API key: keys cannot change their owner's sign-in.
+            .filter(|p| p.key_id.is_none())
             .ok_or(AuthError::InvalidCredentials)?;
         let secret = totp::new_secret();
         let issuer = self.opts.issuer.clone();
@@ -783,6 +1108,8 @@ impl AuthService {
     pub fn mfa_confirm(&self, token: &str, code: &str, now: DateTime<Utc>) -> Result<Vec<String>> {
         let p = self
             .authenticate(token, now)
+            // A session, not an API key: keys cannot change their owner's sign-in.
+            .filter(|p| p.key_id.is_none())
             .ok_or(AuthError::InvalidCredentials)?;
         let codes: Vec<String> = (0..RECOVERY_CODES).map(|_| new_recovery_code()).collect();
         let hashes: Vec<String> = codes.iter().map(|c| sha256_hex(c)).collect();
@@ -809,6 +1136,19 @@ impl AuthService {
             Ok(())
         })?;
         Ok(codes)
+    }
+}
+
+fn key_info(k: &KeyRecord, username: &str) -> ApiKey {
+    ApiKey {
+        id: k.id.clone(),
+        user_id: k.user_id.clone(),
+        username: username.to_string(),
+        name: k.name.clone(),
+        role: k.role,
+        created: k.created,
+        expires: k.expires,
+        last_used: k.last_used,
     }
 }
 

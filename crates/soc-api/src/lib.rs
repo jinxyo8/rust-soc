@@ -95,6 +95,8 @@ pub struct AppState {
     pub auth: AuthService,
     /// Mark the session cookie `Secure` (serve over HTTPS).
     pub cookie_secure: bool,
+    /// Single sign-on through an OpenID Connect provider (ADR 0039).
+    pub oidc: Option<Arc<soc_auth::oidc::Oidc>>,
     /// Encrypted secret store (admin API; values are never returned).
     pub secrets: soc_secrets::SecretStore,
     /// AI threat hunts and their last runs.
