@@ -65,6 +65,28 @@ pub struct AlertRule {
     /// through the mappings; empty when not known.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_types: Vec<String>,
+    /// Live, or test: a test rule's alerts are marked `test`, notify no
+    /// one, open no case and are left out of automatic triage, so its
+    /// noise can be measured before it goes live (ADR 0037).
+    #[serde(default)]
+    pub mode: RuleMode,
+    /// For a managed rule: the mode an analyst chose, which a later sync
+    /// keeps (a managed rule otherwise takes its mode from its file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode_override: Option<RuleMode>,
+    /// Bumped on every change of the rule's definition; each alert records
+    /// the version it came from. 0 only in files written before versions.
+    #[serde(default)]
+    pub version: u64,
+}
+
+/// Whether a rule's alerts are real.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RuleMode {
+    #[default]
+    Live,
+    Test,
 }
 
 /// Fields a client sends to create or replace a rule.
@@ -100,6 +122,10 @@ pub struct RuleInput {
     /// See [`AlertRule::source_types`].
     #[serde(default)]
     pub source_types: Vec<String>,
+    /// See [`AlertRule::mode`]. Unset: live for a new rule, unchanged for
+    /// a replaced one.
+    #[serde(default)]
+    pub mode: Option<RuleMode>,
 }
 
 fn default_interval() -> u64 {

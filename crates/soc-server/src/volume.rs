@@ -197,6 +197,7 @@ mod tests {
             benign: b,
             false_positive: fp,
             active_days: per_day.len(),
+            test: 0,
         }
     }
 

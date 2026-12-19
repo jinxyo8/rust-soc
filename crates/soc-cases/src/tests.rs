@@ -350,6 +350,72 @@ mod grouping_tests {
         assert_eq!(subject(&e.alert), None);
     }
 
+    /// Test-mode alerts (ADR 0037) open and join no case, stay out of the
+    /// default queue and its summary, and count apart in alert volume.
+    #[test]
+    fn test_mode_alerts_open_no_case_and_stay_out_of_the_queue() {
+        let h = AlertHistory::in_memory();
+        let s = CaseService::in_memory(h.clone());
+        let mut g = Grouper::new(s.clone(), h.clone(), GroupOptions::default());
+        for (id, rule, test) in [
+            ("t1", "r1", true),
+            ("t2", "r2", true),
+            ("l1", "r1", false),
+            ("l2", "r2", false),
+        ] {
+            let mut e = on(id, rule, Severity::High, &["device_hostname"], &["web01"]);
+            e.alert.test = test;
+            h.append(&e).unwrap();
+        }
+        g.tick().unwrap();
+        assert!(s.alert("t1").unwrap().triage.case_id.is_none());
+        assert!(s.alert("t2").unwrap().triage.case_id.is_none());
+        let case = s.alert("l1").unwrap().triage.case_id.unwrap();
+        assert_eq!(s.alert("l2").unwrap().triage.case_id, Some(case));
+
+        let ids = |f: QueueFilter| -> Vec<String> {
+            s.queue(&f)
+                .unwrap()
+                .into_iter()
+                .map(|i| i.entry.alert.id)
+                .collect()
+        };
+        let all = QueueFilter {
+            limit: 10,
+            ..Default::default()
+        };
+        assert_eq!(ids(all.clone()), ["l2", "l1"]);
+        assert_eq!(
+            ids(QueueFilter {
+                test: Some(true),
+                ..all.clone()
+            }),
+            ["t2", "t1"]
+        );
+        assert_eq!(
+            ids(QueueFilter {
+                rule_id: Some("r1".into()),
+                ..all
+            }),
+            ["l1", "t1"]
+        );
+        assert_eq!(s.summary().unwrap().new, 2);
+
+        let rules: Vec<crate::volume::RuleInfo> = ["r1", "r2"]
+            .iter()
+            .map(|r| crate::volume::RuleInfo {
+                id: r.to_string(),
+                name: r.to_string(),
+                severity: Severity::High,
+                enabled: true,
+                created: Utc::now() - chrono::Duration::days(30),
+            })
+            .collect();
+        let q = crate::volume::VolumeQuery::new(7, "UTC").unwrap();
+        let v = s.volume(&q, &rules, Utc::now()).unwrap();
+        assert_eq!((v.total.alerts, v.total.test), (2, 2));
+    }
+
     /// A case's priority follows its severity and the inventory importance
     /// of what it is about (ADR 0033); the severity stays as it was.
     #[test]

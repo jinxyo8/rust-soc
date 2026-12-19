@@ -221,8 +221,13 @@ pub fn managed_correlation(
     let mut attack = attack_ids(&c.rule.tags);
     let mut tags = c.rule.tags.clone();
     let mut source_types = Vec::new();
+    // In test mode while any of its base rules is (ADR 0037).
+    let mut rule_mode = soc_detect::RuleMode::Live;
     for name in &c.rule.correlation.rules {
         if let Some(b) = soc_sigma::correlation::find_rule(base, name) {
+            if mode(b.rule.status.as_deref(), cfg) == soc_detect::RuleMode::Test {
+                rule_mode = soc_detect::RuleMode::Test;
+            }
             union(&mut attack, &attack_ids(&b.rule.tags));
             union(&mut tags, &b.rule.tags);
             union(&mut source_types, &b.translated.source_types);
@@ -278,6 +283,7 @@ pub fn managed_correlation(
         attack,
         tags,
         source_types,
+        mode: rule_mode,
     }
 }
 
@@ -321,6 +327,19 @@ pub fn managed_rule(l: &LoadedRule, cfg: &DetectionsConfig) -> ManagedRule {
         attack: attack_ids(&l.rule.tags),
         tags: l.rule.tags.clone(),
         source_types: l.translated.source_types.clone(),
+        mode: mode(l.rule.status.as_deref(), cfg),
+    }
+}
+
+/// The mode a Sigma rule runs in by its `status` (ADR 0037): `test` and
+/// `unsupported` rules in test mode, `experimental` ones as
+/// `[detections] experimental` says, the rest live.
+pub fn mode(status: Option<&str>, cfg: &DetectionsConfig) -> soc_detect::RuleMode {
+    use soc_detect::RuleMode;
+    match status.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("test" | "unsupported") => RuleMode::Test,
+        Some("experimental") => cfg.experimental,
+        _ => RuleMode::Live,
     }
 }
 

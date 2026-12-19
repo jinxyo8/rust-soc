@@ -333,6 +333,8 @@ impl Grouper {
         if !notes.is_empty() {
             self.cases.note_evidence(&notes, now)?;
         }
+        // A rule in test mode opens and joins no case (ADR 0037).
+        let entries: Vec<HistoryEntry> = entries.into_iter().filter(|e| !e.alert.test).collect();
         if entries.is_empty() {
             return Ok(Vec::new());
         }
@@ -341,6 +343,7 @@ impl Grouper {
             .recent(usize::MAX, None)?
             .into_iter()
             .take_while(|e| now - e.alert.fired_at <= self.opts.window * 2)
+            .filter(|e| !e.alert.test)
             .collect();
         let mut out = Vec::new();
         for e in &entries {

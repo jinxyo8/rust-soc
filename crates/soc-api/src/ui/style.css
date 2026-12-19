@@ -659,3 +659,10 @@
   .cov-rule { border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; font-size: 13px; }
   .cov-rule .muted { font-size: 12px; margin-top: 3px; }
   .muted.small { font-size: 11px; margin-top: 10px; }
+
+/* Rule version diff (ADR 0037) / 規則版本差異 */
+.vdiff { display: grid; gap: 2px; margin-top: 6px; }
+.vdiff-field { font-weight: 600; margin-top: 6px; }
+.vdiff pre { margin: 0; padding: 4px 8px; border-radius: 4px; white-space: pre-wrap; word-break: break-word; font-size: 12px; }
+.vdiff-old { background: color-mix(in srgb, var(--err, #c0392b) 12%, transparent); text-decoration: line-through; }
+.vdiff-new { background: color-mix(in srgb, var(--ok, #2e8b57) 14%, transparent); }

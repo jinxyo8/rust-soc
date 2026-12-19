@@ -113,6 +113,7 @@ fn input(sql: &str) -> RuleInput {
         attack: Vec::new(),
         tags: Vec::new(),
         source_types: Vec::new(),
+        mode: None,
     }
 }
 
@@ -356,6 +357,7 @@ fn managed(id: &str, sql: &str) -> ManagedRule {
         attack: Vec::new(),
         tags: Vec::new(),
         source_types: Vec::new(),
+        mode: RuleMode::Live,
     }
 }
 
@@ -1820,4 +1822,264 @@ async fn attack_ids_go_from_rule_to_alert() {
     // What the channel got carries them too (one alert or a digest).
     let got = s.rec.got.lock().unwrap().clone();
     assert!(got.iter().any(|a| a.rule_id == "m" && a.attack == m.attack));
+}
+
+/// Rule versions, test mode and retrohunts (ADR 0037).
+mod lifecycle {
+    use super::*;
+    use soc_schema::Event;
+    use soc_store::local::LocalStore;
+
+    #[tokio::test]
+    async fn a_rule_edited_twice_has_three_versions_and_restore_brings_back_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(FakeStore::default());
+        let open = || {
+            AlertService::open(
+                QueryEngine::new(store.clone(), QueryLimits::default()),
+                Channels::default(),
+                dir.path(),
+                DetectOptions::default(),
+            )
+            .unwrap()
+        };
+        let svc = open();
+        let mut i = input(WINDOWED);
+        i.channels.clear();
+        let r = svc.create_as(i.clone(), "alice").await.unwrap();
+        assert_eq!(r.version, 1);
+        i.threshold = 3;
+        assert_eq!(
+            svc.replace_as(&r.id, i.clone(), "bob")
+                .await
+                .unwrap()
+                .version,
+            2
+        );
+        // Saving the same definition again is no new version.
+        assert_eq!(
+            svc.replace_as(&r.id, i.clone(), "bob")
+                .await
+                .unwrap()
+                .version,
+            2
+        );
+        i.name = "Failed logins, many".into();
+        assert_eq!(svc.replace_as(&r.id, i, "carol").await.unwrap().version, 3);
+
+        let v = open().versions(&r.id).unwrap();
+        assert_eq!(v.len(), 3);
+        assert_eq!(
+            v.iter().map(|v| v.by.as_str()).collect::<Vec<_>>(),
+            ["alice", "bob", "carol"]
+        );
+        assert_eq!(v[0].change, Change::Created);
+        assert_ne!(v[0].hash, v[2].hash);
+
+        let back = svc.restore(&r.id, 1, "dave").await.unwrap();
+        assert_eq!(back.version, 4);
+        assert_eq!((back.threshold, back.name.as_str()), (0, "Failed logins"));
+        let v = svc.versions(&r.id).unwrap();
+        assert_eq!(v[3].hash, v[0].hash);
+        assert_eq!(
+            (v[3].change, v[3].restored_from),
+            (Change::Restored, Some(1))
+        );
+        assert!(matches!(
+            svc.restore(&r.id, 9, "dave").await,
+            Err(DetectError::Invalid(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_test_rule_keeps_its_alerts_and_notifies_no_one_until_it_goes_live() {
+        let s = setup();
+        let mut i = input(WINDOWED);
+        i.mode = Some(RuleMode::Test);
+        let r = s.svc.create(i).await.unwrap();
+        *s.store.rows.lock().unwrap() = 1;
+        let o = s.svc.run_due(t("2026-11-27T03:00:00Z")).await;
+        let Outcome::Fired { deliveries, .. } = &o[0].1 else {
+            panic!("{o:?}")
+        };
+        assert!(deliveries.is_empty());
+        assert!(s.rec.got.lock().unwrap().is_empty());
+        let h = s.svc.history().recent(5, None).unwrap();
+        assert!(h[0].alert.test);
+        assert!(h[0].deliveries.is_empty());
+        assert_eq!(h[0].alert.rule_version, Some(1));
+
+        let live = s.svc.set_mode(&r.id, RuleMode::Live, "alice").unwrap();
+        assert_eq!(live.version, 2);
+        // A second host: the first one's alert goes on quietly.
+        *s.store.rows.lock().unwrap() = 2;
+        s.svc.run_due(t("2026-11-27T03:05:00Z")).await;
+        let got = s.rec.got.lock().unwrap().clone();
+        assert_eq!(got.len(), 1);
+        assert!(!got[0].test);
+        assert_eq!(got[0].rule_version, Some(2));
+        // Editing the rule without naming a mode keeps it live.
+        let again = s.svc.replace(&r.id, input(WINDOWED)).await.unwrap();
+        assert_eq!(again.mode, RuleMode::Live);
+    }
+
+    #[tokio::test]
+    async fn a_managed_rules_mode_choice_survives_a_sync() {
+        let s = setup();
+        let mut m = managed("exp", WINDOWED);
+        m.mode = RuleMode::Test;
+        s.svc.sync_managed("sigma:", vec![m.clone()]).await.unwrap();
+        assert_eq!(s.svc.get("exp").unwrap().rule.mode, RuleMode::Test);
+        // Promoted by an analyst; the file still says experimental.
+        s.svc.set_mode("exp", RuleMode::Live, "alice").unwrap();
+        s.svc.sync_managed("sigma:", vec![m]).await.unwrap();
+        let r = s.svc.get("exp").unwrap().rule;
+        assert_eq!(
+            (r.mode, r.mode_override),
+            (RuleMode::Live, Some(RuleMode::Live))
+        );
+        // Managed rules change through their file, not by restoring.
+        assert!(s.svc.restore("exp", 1, "alice").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn health_names_rules_more_than_three_intervals_behind() {
+        let s = setup();
+        let r = s.svc.create(input(WINDOWED)).await.unwrap();
+        s.svc.run_due(Utc::now()).await;
+        let h = s.svc.health();
+        assert!(h["lagging"].as_array().unwrap().is_empty());
+        // Pretend the rule has not moved for an hour, in a service started
+        // long enough ago.
+        let mut svc = s.svc.clone();
+        svc.started = Utc::now() - chrono::Duration::hours(2);
+        let mut st = s.svc.get(&r.id).unwrap().state;
+        st.last_window_end = Some(Utc::now() - chrono::Duration::hours(1));
+        s.svc.save_state(&r.id, st);
+        assert!(
+            s.svc.health()["lagging"].as_array().unwrap().is_empty(),
+            "just started"
+        );
+        let h = svc.health();
+        assert_eq!(h["lagging"][0]["id"], r.id);
+    }
+
+    /// Three hosts, one event every seven minutes for two hours.
+    async fn replay_day() -> (
+        QueryEngine,
+        Arc<Mutex<DateTime<Utc>>>,
+        DateTime<Utc>,
+        tempfile::TempDir,
+    ) {
+        let base = DateTime::from_timestamp(Utc::now().timestamp() / 300 * 300, 0).unwrap()
+            - chrono::Duration::hours(3);
+        let hosts = ["web1", "web2", "db1"];
+        let events: Vec<Event> = (0..18)
+            .map(|k| {
+                let t = base + chrono::Duration::minutes(7 * k + 1);
+                let mut e = Event::new(t, "login failed", "test:auth");
+                e.received_time = t;
+                e.device_hostname = Some(hosts[k as usize % 3].into());
+                e
+            })
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(LocalStore::new(dir.path().join("store")));
+        store.init().await.unwrap();
+        store
+            .write(soc_schema::to_record_batch(&events).unwrap())
+            .await
+            .unwrap();
+        let clock = Arc::new(Mutex::new(base));
+        let engine = {
+            let clock = clock.clone();
+            QueryEngine::new(store, QueryLimits::default())
+                .with_clock(Arc::new(move || *clock.lock().unwrap()))
+        };
+        (engine, clock, base, dir)
+    }
+
+    const AUTH: &str = "SELECT device_hostname, message FROM events \
+         WHERE source_type = 'test:auth' AND time > now() - INTERVAL '8 days' \
+         AND received_time >= $window_start AND received_time < $window_end";
+
+    #[tokio::test]
+    async fn a_retrohunt_over_a_replay_finds_the_alerts_the_live_replay_raised() {
+        let (engine, clock, base, _dir) = replay_day().await;
+        let rec = Arc::new(Recorder::default());
+        let mut ch = Channels::default();
+        ch.insert(rec.clone());
+        let opts = DetectOptions {
+            settle: Duration::ZERO,
+            ..Default::default()
+        };
+        let live = AlertService::in_memory(engine, ch, opts);
+        let r = live.create(input(AUTH)).await.unwrap();
+        let end = base + chrono::Duration::hours(2);
+
+        // Live: the scheduler every interval through the replay.
+        let mut now = base;
+        while now < end {
+            now += chrono::Duration::seconds(300);
+            *clock.lock().unwrap() = now;
+            live.run_due(now).await;
+        }
+        let mut want: Vec<(String, Option<String>, usize)> = live
+            .history()
+            .recent(usize::MAX, None)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.alert.id, e.alert.entity, e.alert.row_count))
+            .collect();
+        want.sort();
+        assert!(want.len() >= 3, "{want:?}");
+        let notified = rec.got.lock().unwrap().len();
+
+        // The same rule, hunted over the same range afterwards.
+        *clock.lock().unwrap() = end + chrono::Duration::hours(1);
+        let rule = live.get(&r.id).unwrap().rule;
+        let found = retrohunt::hunt(&live, rule, base, end, &CancellationToken::new(), |_| {})
+            .await
+            .unwrap();
+        let mut got: Vec<_> = found
+            .into_iter()
+            .map(|a| (a.id, a.entity, a.row_count))
+            .collect();
+        got.sort();
+        assert_eq!(got, want);
+        // It notified no one, and the live rule's history and state are
+        // untouched.
+        assert_eq!(rec.got.lock().unwrap().len(), notified);
+        assert_eq!(
+            live.history().recent(usize::MAX, None).unwrap().len(),
+            want.len()
+        );
+
+        // Through the run store: one at a time, then done with its alerts.
+        let hunts = Retrohunts::in_memory();
+        let run = hunts.start(&live, &r.id, base, end, "alice").unwrap();
+        assert!(hunts.start(&live, &r.id, base, end, "bob").is_err());
+        let done = loop {
+            let g = hunts.get(&run.id).unwrap();
+            if g.state != HuntState::Running {
+                break g;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(done.state, HuntState::Done, "{:?}", done.error);
+        assert_eq!(done.alert_count, want.len());
+        assert_eq!(done.windows_done, done.windows_total);
+        assert!(hunts.list()[0].alerts.is_empty(), "lists leave out alerts");
+        // Bounded by the query range limit, and never in the future.
+        assert!(
+            hunts
+                .start(&live, &r.id, base - chrono::Duration::days(40), end, "a")
+                .is_err()
+        );
+        assert!(
+            hunts
+                .start(&live, &r.id, base, end + chrono::Duration::days(1), "a")
+                .is_err()
+        );
+    }
 }
