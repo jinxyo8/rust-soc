@@ -1,7 +1,7 @@
 title: DNS Query for a Data Exfiltration or Out-of-Band Service
 id: e3ab0e6e-1140-5896-98e9-1b3466e91b57
 status: experimental
-description: A host looked up a name of a paste, webhook, file drop or out-of-band testing service (ntfy.sh, webhook.site, oast.*, burpcollaborator.net, ...). Attackers use them to send data out and to confirm blind injection. Reads Zeek dns.log.
+description: A host looked up a name of a paste, webhook, file drop or out-of-band testing service (ntfy.sh, webhook.site, oast.*, burpcollaborator.net, ...). Attackers use them to send data out and to confirm blind injection. Reads DNS from Zeek dns.log and Suricata EVE.
 author: rust-soc
 date: 2026-12-03
 tags:
@@ -9,8 +9,7 @@ tags:
   - attack.t1567
   - attack.command_and_control
 logsource:
-  product: zeek
-  service: dns
+  category: dns
 detection:
   selection_subdomain:
     query|endswith:

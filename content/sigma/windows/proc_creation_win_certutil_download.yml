@@ -1,0 +1,28 @@
+title: Certutil Used to Download a File
+id: d2ee0db9-b7df-5f4b-9c71-4d844e96827f
+status: experimental
+description: certutil.exe was run with -urlcache or -verifyctl and a URL. Attackers use this signed Windows tool to fetch payloads past application controls.
+author: rust-soc
+date: 2026-12-19
+tags:
+  - attack.command_and_control
+  - attack.defense_evasion
+  - attack.t1105
+logsource:
+  product: windows
+  category: process_creation
+detection:
+  selection_image:
+    Image|endswith: '\\certutil.exe'
+  selection_flag:
+    CommandLine|contains:
+      - 'urlcache'
+      - 'verifyctl'
+  selection_url:
+    CommandLine|contains:
+      - 'http://'
+      - 'https://'
+  condition: all of selection_*
+falsepositives:
+  - Administrators testing certificate revocation lists (rare)
+level: high

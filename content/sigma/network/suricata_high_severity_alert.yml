@@ -1,0 +1,21 @@
+title: Suricata High-Severity Alert
+id: 77e9925a-2105-5dd8-ad54-c241705594d0
+status: experimental
+description: A Suricata signature with severity 1 (the highest) fired. Suricata already decided this traffic matches a known attack or exploit; check the signature and the hosts involved. Reads Suricata EVE alert records.
+author: rust-soc
+date: 2026-12-19
+tags:
+  - attack.initial_access
+  - attack.t1190
+logsource:
+  product: suricata
+  service: alert
+detection:
+  selection:
+    alert.severity: 1
+  filter_blocked:
+    alert.action: blocked
+  condition: selection and not filter_blocked
+falsepositives:
+  - Signatures tuned too broadly for this network
+level: high

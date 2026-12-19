@@ -1,0 +1,20 @@
+title: Scheduled Task Created
+id: 138a0439-4a57-5d47-a5d9-81512ae6b16c
+status: experimental
+description: A scheduled task was created (event 4698). Attackers use scheduled tasks to run code again after a restart or on other hosts.
+author: rust-soc
+date: 2026-12-19
+tags:
+  - attack.persistence
+  - attack.execution
+  - attack.t1053.005
+logsource:
+  product: windows
+  service: security
+detection:
+  selection:
+    EventID: 4698
+  condition: selection
+falsepositives:
+  - Software installers and management tools
+level: low

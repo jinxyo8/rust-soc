@@ -1,0 +1,32 @@
+title: PowerShell With an Encoded Command
+id: 2e84f7af-6931-5410-adfa-1f84fc45cef6
+status: experimental
+description: PowerShell was started with -EncodedCommand (or a short form of it), which hides the script from command-line logs. Common in malware droppers and post-exploitation tools.
+author: rust-soc
+date: 2026-12-19
+tags:
+  - attack.execution
+  - attack.defense_evasion
+  - attack.t1059.001
+  - attack.t1027
+logsource:
+  product: windows
+  category: process_creation
+detection:
+  selection_image:
+    Image|endswith:
+      - '\\powershell.exe'
+      - '\\pwsh.exe'
+  selection_flag:
+    CommandLine|contains:
+      - ' -enc '
+      - ' -enco '
+      - ' -encodedcommand '
+      - ' -ec '
+      - ' /enc '
+      - ' /encodedcommand '
+      - ' /ec '
+  condition: all of selection_*
+falsepositives:
+  - Management agents (SCCM, Intune) that pass scripts encoded
+level: medium

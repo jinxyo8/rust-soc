@@ -68,7 +68,7 @@ wazuh_high_level_alert.yml: 1
 linux_command_burst.yml: 1
 linux_web_shell_then_ssh_key.yml: 1
 linux_web_shell_then_exfil.yml: 1
-net_dns_exfil_service.yml: 3
+net_dns_exfil_service.yml: 4
 net_internal_web_upload.yml: 2
 db_postgres_copy_program.yml: 2
 db_file_access_functions.yml: 5
@@ -78,3 +78,18 @@ net_vpcflow_rejected_scan.yml: 1
 web_post_burst_one_page.yml: 1
 linux_discovery_burst.yml: 1
 linux_daemon_shell_commands.yml: 1
+suricata_high_severity_alert.yml: 1
+win_security_audit_log_cleared.yml: 1
+win_security_user_added_to_admins.yml: 2
+win_security_service_installed.yml: 1
+win_security_scheduled_task_created.yml: 1
+win_security_rdp_logon_from_public_ip.yml: 1
+proc_creation_win_encoded_powershell.yml: 1
+proc_creation_win_certutil_download.yml: 1
+proc_creation_win_shadow_copy_deletion.yml: 1
+proc_creation_win_lsass_dump_comsvcs.yml: 1
+proc_creation_win_office_spawns_shell.yml: 1
+proc_creation_win_mshta_remote.yml: 1
+ps_script_win_download_cradle.yml: 1
+proc_access_win_lsass_read.yml: 1
+registry_set_win_run_key.yml: 1

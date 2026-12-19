@@ -1,0 +1,21 @@
+title: LSASS Memory Dumped With comsvcs.dll
+id: 4c565a45-3779-510b-a94e-d29314dd36de
+status: experimental
+description: rundll32 called the MiniDump export of comsvcs.dll, a built-in way to dump LSASS memory and read credentials from it.
+author: rust-soc
+date: 2026-12-19
+tags:
+  - attack.credential_access
+  - attack.t1003.001
+logsource:
+  product: windows
+  category: process_creation
+detection:
+  selection:
+    CommandLine|contains|all:
+      - 'comsvcs'
+      - 'minidump'
+  condition: selection
+falsepositives:
+  - None known
+level: critical

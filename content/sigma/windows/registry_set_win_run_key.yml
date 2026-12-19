@@ -1,0 +1,25 @@
+title: Program Added to a Run Key
+id: 0181c575-4a4f-5c69-af14-4f26292dcd31
+status: experimental
+description: A value was set under a Run or RunOnce key (Sysmon event 13), so the program starts at every logon. A common way for malware to persist.
+author: rust-soc
+date: 2026-12-19
+tags:
+  - attack.persistence
+  - attack.t1547.001
+logsource:
+  product: windows
+  category: registry_set
+detection:
+  selection:
+    TargetObject|contains:
+      - '\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\'
+      - '\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce\\'
+  filter_paths:
+    Details|startswith:
+      - 'C:\\Program Files\\'
+      - 'C:\\Program Files (x86)\\'
+  condition: selection and not filter_paths
+falsepositives:
+  - Software installed outside Program Files (per-user apps such as Teams)
+level: medium

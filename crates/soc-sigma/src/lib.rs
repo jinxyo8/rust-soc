@@ -1161,6 +1161,66 @@ pub static BUNDLED_RULES: &[(&str, &str)] = &[
         include_str!("../../../content/sigma/network/net_internal_web_upload.yml"),
     ),
     (
+        "suricata_high_severity_alert.yml",
+        include_str!("../../../content/sigma/network/suricata_high_severity_alert.yml"),
+    ),
+    (
+        "proc_access_win_lsass_read.yml",
+        include_str!("../../../content/sigma/windows/proc_access_win_lsass_read.yml"),
+    ),
+    (
+        "proc_creation_win_certutil_download.yml",
+        include_str!("../../../content/sigma/windows/proc_creation_win_certutil_download.yml"),
+    ),
+    (
+        "proc_creation_win_encoded_powershell.yml",
+        include_str!("../../../content/sigma/windows/proc_creation_win_encoded_powershell.yml"),
+    ),
+    (
+        "proc_creation_win_lsass_dump_comsvcs.yml",
+        include_str!("../../../content/sigma/windows/proc_creation_win_lsass_dump_comsvcs.yml"),
+    ),
+    (
+        "proc_creation_win_mshta_remote.yml",
+        include_str!("../../../content/sigma/windows/proc_creation_win_mshta_remote.yml"),
+    ),
+    (
+        "proc_creation_win_office_spawns_shell.yml",
+        include_str!("../../../content/sigma/windows/proc_creation_win_office_spawns_shell.yml"),
+    ),
+    (
+        "proc_creation_win_shadow_copy_deletion.yml",
+        include_str!("../../../content/sigma/windows/proc_creation_win_shadow_copy_deletion.yml"),
+    ),
+    (
+        "ps_script_win_download_cradle.yml",
+        include_str!("../../../content/sigma/windows/ps_script_win_download_cradle.yml"),
+    ),
+    (
+        "registry_set_win_run_key.yml",
+        include_str!("../../../content/sigma/windows/registry_set_win_run_key.yml"),
+    ),
+    (
+        "win_security_audit_log_cleared.yml",
+        include_str!("../../../content/sigma/windows/win_security_audit_log_cleared.yml"),
+    ),
+    (
+        "win_security_rdp_logon_from_public_ip.yml",
+        include_str!("../../../content/sigma/windows/win_security_rdp_logon_from_public_ip.yml"),
+    ),
+    (
+        "win_security_scheduled_task_created.yml",
+        include_str!("../../../content/sigma/windows/win_security_scheduled_task_created.yml"),
+    ),
+    (
+        "win_security_service_installed.yml",
+        include_str!("../../../content/sigma/windows/win_security_service_installed.yml"),
+    ),
+    (
+        "win_security_user_added_to_admins.yml",
+        include_str!("../../../content/sigma/windows/win_security_user_added_to_admins.yml"),
+    ),
+    (
         "net_vpcflow_rejected.yml",
         include_str!("../../../content/sigma/network/net_vpcflow_rejected.yml"),
     ),
