@@ -12,6 +12,12 @@ aws_user_added_to_admin_group.yml: 1
 gcp_service_account_key_created.yml: 1
 gcp_owner_role_granted.yml: 1
 gcp_logging_sink_changed.yml: 1
+aws_first_iam_write_by_principal.yml: 5
+aws_first_access_key_in_account.yml: 1
+gcp_first_service_account_key_in_project.yml: 1
+linux_first_sudo_by_user_on_host.yml: 3
+linux_first_program_from_tmp_on_host.yml: 4
+linux_first_ssh_source_for_user.yml: 2
 m365_inbox_rule_forwarding.yml: 1
 m365_mailbox_smtp_forwarding.yml: 1
 m365_admin_role_assigned.yml: 1

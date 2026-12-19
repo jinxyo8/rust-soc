@@ -21,9 +21,9 @@ Campaign `linux-intrusion-replay`, period 2026-12-05 00:00:00 to 2026-12-06 00:0
 | Alerts during a run tied to no step / 演練期間未對應任何步驟的告警 | 1 |
 | Alerts outside every run, benign by construction / 不在任何演練期間的告警（依定義屬正常） | 0 |
 | Evidence rows tied to no step, in alerts that tie to one / 已對應告警中未對應步驟的證據列 | 0 |
-| Alerts in the period / 期間內的告警 | 19 (18 tied to a step / 18 個對應步驟), in 1 entity / 1 個實體 |
+| Alerts in the period / 期間內的告警 | 20 (19 tied to a step / 19 個對應步驟), in 1 entity / 1 個實體 |
 | Cases opened / 開啟的案件 | 1 |
-| Busiest entity and day / 告警最多的實體與日期 | `host:lab01` on 2026-12-05: 19 alerts / 19 個告警 |
+| Busiest entity and day / 告警最多的實體與日期 | `host:lab01` on 2026-12-05: 20 alerts / 20 個告警 |
 | Time to first alert / 首個告警延遲 | n/a in a replay / 重播無此數據 |
 
 ## Exposure / 曝險
@@ -32,8 +32,8 @@ Every alert at `low` or above between 2026-12-05 00:00:00 and 2026-12-06 00:00:0
 
 | Entity / 實體 | Day (UTC) / 日期 | Alerts / 告警 | Rules / 規則 | Tied to a step / 對應步驟 | Not tied / 未對應 | Cases / 案件 |
 |---|---|---|---|---|---|---|
-| host:lab01 | 2026-12-05 | 19 | 17 | 18 | 1 | 1 |
-| **Total / 合計** | | **19** | | **18** | **1** | **1** |
+| host:lab01 | 2026-12-05 | 20 | 18 | 19 | 1 | 1 |
+| **Total / 合計** | | **20** | | **19** | **1** | **1** |
 
 The total counts each alert once; an alert about two hosts is in both rows. A case is counted for its subject on the day it opened. / 合計中每個告警只算一次；涉及兩台主機的告警會出現在兩列。案件算在其對象、開啟當天。
 
@@ -44,7 +44,7 @@ The total counts each alert once; an alert about two hosts is in both rows. A ca
 | 1 | 2026-12-05 06:02:00 | lab01 | command-and-control | T1105 | Download a loader script and pipe it into a shell | success | **detected** (labelled event) | Download Piped Into a Shell (medium, labelled event) |
 | 2 | 2026-12-05 06:07:07 | lab01 | defense-evasion | T1562.001 | Stop and disable the security agent | success | **detected** (labelled event) | Security or Monitoring Agent Stopped (high, labelled event) |
 | 3 | 2026-12-05 06:11:50 | lab01 | defense-evasion | T1562.004 | Switch off the host firewall | success | **detected** (labelled event) | Host Firewall Switched Off or Emptied (medium, labelled event) |
-| 4 | 2026-12-05 06:17:10 | lab01 | impact | T1496 | Drop a miner into /dev/shm under a kernel thread's name and start it | success | **detected** (labelled event) | Cryptocurrency Miner Started (high, labelled event); Program Named Like a Kernel Thread (high, labelled event); Program Started from /dev/shm or a Hidden Temporary Folder (high, labelled event) |
+| 4 | 2026-12-05 06:17:10 | lab01 | impact | T1496 | Drop a miner into /dev/shm under a kernel thread's name and start it | success | **detected** (labelled event) | Cryptocurrency Miner Started (high, labelled event); First Run of a Program from /tmp or /dev/shm on a Host (medium, labelled event); Program Named Like a Kernel Thread (high, labelled event); 1 more / 另有 1 個 |
 | 5 | 2026-12-05 06:22:06 | lab01 | persistence | T1053.003 | Add a cron job that runs the loader again | success | **detected** (labelled event) | Download Piped Into a Shell (medium, labelled event); Cron Table Changed (medium, labelled event) |
 | 6 | 2026-12-05 06:26:38 | lab01 | persistence | T1543.002 | Install a systemd service for the miner | success | **detected** (labelled event) | Systemd Unit File Written (medium, labelled event) |
 | 7 | 2026-12-05 06:31:47 | lab01 | persistence | T1546.004 | Start the miner from root's shell startup file | success | **detected** (labelled event) | Shell Startup File Changed (medium, labelled event) |
@@ -99,6 +99,7 @@ None. / 無。
 | Cryptocurrency Miner Started | 2 | 1 | 2 | 1 | 0 |
 | Download Piped Into a Shell | 4 | 3 | 4 | 3 | 0 |
 | Dynamic Linker Preload List Written | 1 | 1 | 1 | 1 | 0 |
+| First Run of a Program from /tmp or /dev/shm on a Host | 1 | 1 | 1 | 1 | 0 |
 | Host Firewall Switched Off or Emptied | 3 | 1 | 3 | 1 | 0 |
 | Linux Auditing Switched Off | 3 | 1 | 3 | 1 | 0 |
 | Program Named Like a Kernel Thread | 1 | 1 | 1 | 1 | 0 |
@@ -110,4 +111,4 @@ None. / 無。
 | Shell Startup File Changed | 1 | 1 | 1 | 1 | 0 |
 | System Logs Deleted or Emptied | 3 | 1 | 3 | 1 | 0 |
 | Systemd Unit File Written | 1 | 1 | 1 | 1 | 0 |
-| **Total / 合計** | 34 | 19 | 34 | 19 | 0 |
+| **Total / 合計** | 35 | 20 | 35 | 20 | 0 |

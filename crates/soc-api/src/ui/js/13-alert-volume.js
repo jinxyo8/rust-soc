@@ -280,6 +280,11 @@ function ruleModal(existing) {
         h("span", {}, lbl, `${ch.name} (${ch.type})`);
       }
     }
+    const ntRow = h("div", { class: "row" }, form);
+    const ntL1 = h("label", { class: "f", style: "flex:2" }, ntRow, "First-seen key columns (optional, comma-separated) / 首次出現鍵欄位（選填，以逗號分隔）");
+    const ntFields = h("input", { value: existing && existing.new_terms ? existing.new_terms.fields.join(", ") : "", placeholder: "actor_user_name, api_operation" }, ntL1);
+    const ntL2 = h("label", { class: "f", style: "flex:1" }, ntRow, "History (days) / 歷史天數");
+    const ntDays = h("input", { type: "number", min: 1, max: 90, value: existing && existing.new_terms ? existing.new_terms.history_days : 30 }, ntL2);
     const enLbl = h("label", { class: "c" }, form);
     const enCb = h("input", { type: "checkbox" }, enLbl);
     enCb.checked = existing ? existing.enabled : true;
@@ -308,6 +313,9 @@ function ruleModal(existing) {
         throttle_secs: +throtIn.value,
         enabled: enCb.checked,
         mode: modeCb.checked ? "test" : "live",
+        new_terms: ntFields.value.trim()
+          ? { fields: ntFields.value.split(",").map((s) => s.trim()).filter(Boolean), history_days: +ntDays.value }
+          : null,
         // Kept as they are: the form does not edit them. / 表單不編輯這些欄位，原樣保留。
         attack: existing ? existing.attack || [] : [],
         tags: existing ? existing.tags || [] : [],
@@ -366,6 +374,7 @@ async function showRule(id) {
     ["Sources / 日誌來源", sources.join(", ") || "—"],
     ["Origin / 來源", r.origin || "Custom / 自訂"],
     ...(r.attack && r.attack.length ? [["ATT&CK", attackChips(r.attack)]] : []),
+    ...(r.new_terms ? [["First seen / 首次出現", firstSeenText(r)]] : []),
     ["Runs / 執行次數", `${r.state.runs} (fires ${r.state.fires}, suppressed ${r.state.suppressed}) / ${r.state.runs}（觸發 ${r.state.fires}，抑制 ${r.state.suppressed}）`],
     ["Last run / 上次執行", r.state.last_run ? lastRunCell(when(r.state.last_run), lastRows) : "—"],
     ["Last fired / 上次觸發", r.state.last_fired ? when(r.state.last_fired) : "—"],

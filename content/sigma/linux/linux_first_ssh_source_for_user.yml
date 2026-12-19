@@ -1,0 +1,25 @@
+title: First SSH Login from a Source Address for a User
+id: 188d2ee2-6dc1-4feb-aa28-96fa506d6765
+status: experimental
+description: A user signed in over SSH from an address they had not signed in from in the last 30 days. A stolen key or password is usually used from somewhere new. A first-seen rule (x-rust-soc new_terms) on sshd's "Accepted" messages.
+author: rust-soc
+date: 2026-12-19
+tags:
+  - attack.initial_access
+  - attack.t1078
+logsource:
+  product: linux
+  service: auth
+detection:
+  keywords:
+    - 'Accepted password for '
+    - 'Accepted publickey for '
+    - 'Accepted keyboard-interactive/pam for '
+  condition: keywords
+x-rust-soc:
+  new_terms:
+    fields: [user, src_endpoint_ip]
+    history_days: 30
+falsepositives:
+  - Users on dynamic home addresses or a new VPN exit
+level: low
