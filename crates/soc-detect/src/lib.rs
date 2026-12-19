@@ -242,6 +242,12 @@ pub struct ManagedRule {
     pub correlation: Option<soc_sigma::correlation::Plan>,
     /// See [`AlertRule::group_by`]; a Sigma rule's `group-by` key.
     pub group_by: Option<Vec<String>>,
+    /// See [`AlertRule::attack`].
+    pub attack: Vec<String>,
+    /// See [`AlertRule::tags`].
+    pub tags: Vec<String>,
+    /// See [`AlertRule::source_types`].
+    pub source_types: Vec<String>,
 }
 
 /// What `sync_managed` did.
@@ -400,6 +406,8 @@ impl AlertService {
 
     pub async fn create(&self, i: RuleInput) -> Result<AlertRule> {
         let sql = self.validate(&i).await?;
+        let attack = soc_coverage::normalize_attack(&i.attack, soc_coverage::Matrix::bundled())
+            .map_err(DetectError::Invalid)?;
         let now = Utc::now();
         let rule = AlertRule {
             id: uuid::Uuid::now_v7().to_string(),
@@ -417,6 +425,9 @@ impl AlertService {
             origin: None,
             correlation: None,
             group_by: i.group_by,
+            attack,
+            tags: clean_tags(i.tags),
+            source_types: clean_tags(i.source_types),
         };
         let r = rule.clone();
         self.rules.update(|v| v.push(r))?;
@@ -427,6 +438,8 @@ impl AlertService {
     pub async fn replace(&self, id: &str, i: RuleInput) -> Result<AlertRule> {
         self.refuse_managed(id, "changed")?;
         let sql = self.validate(&i).await?;
+        let attack = soc_coverage::normalize_attack(&i.attack, soc_coverage::Matrix::bundled())
+            .map_err(DetectError::Invalid)?;
         self.rules
             .update(|v| {
                 let r = v.iter_mut().find(|r| r.id == id)?;
@@ -440,6 +453,9 @@ impl AlertService {
                 r.throttle_secs = i.throttle_secs;
                 r.enabled = i.enabled;
                 r.group_by = i.group_by;
+                r.attack = attack;
+                r.tags = clean_tags(i.tags);
+                r.source_types = clean_tags(i.source_types);
                 r.updated = Utc::now();
                 Some(r.clone())
             })?
@@ -565,7 +581,10 @@ impl AlertService {
                             || r.throttle_secs != m.throttle_secs
                             || r.origin.as_deref() != Some(&m.origin)
                             || r.correlation != m.correlation
-                            || r.group_by != m.group_by;
+                            || r.group_by != m.group_by
+                            || r.attack != m.attack
+                            || r.tags != m.tags
+                            || r.source_types != m.source_types;
                         if r.sql != m.sql
                             || r.correlation != m.correlation
                             || r.group_by != m.group_by
@@ -583,6 +602,9 @@ impl AlertService {
                             r.origin = Some(m.origin.clone());
                             r.correlation = m.correlation.clone();
                             r.group_by = m.group_by.clone();
+                            r.attack = m.attack.clone();
+                            r.tags = m.tags.clone();
+                            r.source_types = m.source_types.clone();
                             r.updated = now;
                             report.updated += 1;
                         }
@@ -604,6 +626,9 @@ impl AlertService {
                             origin: Some(m.origin.clone()),
                             correlation: m.correlation.clone(),
                             group_by: m.group_by.clone(),
+                            attack: m.attack.clone(),
+                            tags: m.tags.clone(),
+                            source_types: m.source_types.clone(),
                         });
                         report.added += 1;
                     }
@@ -1032,6 +1057,7 @@ impl AlertService {
                 entity: r.entity,
                 summary_of: r.summary_of,
                 digest_of: Vec::new(),
+                attack: rule.attack.clone(),
             })
             .collect();
         // Into the history first, then the state, then out to the channels.
@@ -1562,6 +1588,18 @@ fn summary_text(n: usize, cap: usize, description: Option<&str>) -> String {
     s
 }
 
+/// Trimmed, without empties and repeats, in the order given.
+fn clean_tags(v: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in v {
+        let t = t.trim();
+        if !t.is_empty() && !out.iter().any(|o| o == t) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
 /// Namespace of digest ids.
 const DIGEST_ID_NS: uuid::Uuid = uuid::Uuid::from_u128(0x7c41_d0a2_93be_4f15_8e6a_02d7_b5c3_19e4);
 
@@ -1617,6 +1655,15 @@ fn digest<'a>(alerts: impl Iterator<Item = &'a Alert>) -> Alert {
         summary_of: None,
         digest_of: ids,
         context: None,
+        attack: {
+            let mut a: Vec<String> = Vec::new();
+            for x in alerts.iter().flat_map(|a| &a.attack) {
+                if !a.contains(x) {
+                    a.push(x.clone());
+                }
+            }
+            a
+        },
     }
 }
 

@@ -24,6 +24,7 @@
     <button data-view="casesview" data-hash="cases">Cases / 案件<span id="opencasecount" class="badge soft" hidden></span></button>
     <button data-view="huntingview" data-hash="hunting">Hunting / 威脅獵捕<span id="huntreviewcount" class="badge" hidden></span></button>
     <button data-view="rulesview" data-hash="rules">Rules / 規則</button>
+    <button data-view="coverageview" data-hash="coverage">Coverage / 覆蓋</button>
     <button data-view="dashview" data-hash="dashboards">Dashboards / 儀表板</button>
     <button data-view="settingsview" data-hash="settings" id="navsettings" hidden>Settings / 設定</button>
   </nav>
@@ -346,6 +347,34 @@ LIMIT 100</textarea>
     <div class="table-wrap"><table id="rulelist"></table></div>
   </section>
   <aside class="detail" id="ruledetail"><span class="muted">Pick a rule / 選擇一條規則</span></aside>
+</main>
+
+<main id="coverageview" class="wide" hidden>
+  <section>
+    <div class="row" style="margin-top:0">
+      <select id="covdays" aria-label="Alerts counted over / 告警統計期間">
+        <option value="7">Alerts: 7 days / 告警：7 天</option>
+        <option value="30">Alerts: 30 days / 告警：30 天</option>
+        <option value="90">Alerts: 90 days / 告警：90 天</option>
+      </select>
+      <label class="muted" style="display:inline-flex; align-items:center; gap:5px"><input type="checkbox" id="covsubs"> Sub-techniques / 子技術</label>
+      <label class="muted" style="display:inline-flex; align-items:center; gap:5px"><input type="checkbox" id="covhide"> Hide no-rule cells / 隱藏無規則</label>
+      <button id="covrefresh" class="secondary">Refresh / 重新整理</button>
+      <span class="spacer"></span>
+      <button id="covnav" type="button" class="secondary" title="Download an ATT&amp;CK Navigator layer / 下載 ATT&amp;CK Navigator 圖層">Navigator layer / Navigator 圖層</button>
+    </div>
+    <div id="covstats" class="row"></div>
+    <div class="row muted cov-legend">
+      <span class="cov-swatch lvl-covered"></span> Enabled rule, log source sending (7 d) / 規則啟用且日誌來源 7 天內有事件
+      <span class="cov-swatch lvl-blind"></span> Rule off or log source silent / 規則停用或日誌來源無事件
+      <span class="cov-swatch lvl-none"></span> No rule / 無規則
+    </div>
+    <div id="coverror" class="err" role="alert"></div>
+    <div id="covextra"></div>
+    <div id="covmatrix" class="cov-matrix"></div>
+    <div id="covnotice" class="muted small" data-raw></div>
+  </section>
+  <aside class="detail" id="covdetail"><span class="muted">Pick a technique / 選擇一個技術</span></aside>
 </main>
 
 <main id="dashview" class="single" hidden>

@@ -96,10 +96,38 @@ pub fn caldera(cfg: &Config, args: &Args) -> anyhow::Result<String> {
         std::fs::write(p, serde_json::to_string_pretty(&card)?)
             .with_context(|| format!("writing {}", p.display()))?;
     }
+    // What each technique's steps found, for the coverage view (ADR 0036).
+    let source = format!(
+        "caldera:{}",
+        card.operations
+            .first()
+            .and_then(|o| o.name.clone())
+            .unwrap_or_else(|| "operation".into())
+    );
+    record_replay(cfg, &source, &card)?;
     Ok(format!(
         "# Caldera operation scorecard / Caldera 演練評分\n\n{}",
         markdown(&card, Source::Live)
     ))
+}
+
+/// Records a scorecard's per-technique result in the data folder, where the
+/// coverage view reads it ("tested by replay", ADR 0036).
+pub fn record_replay(
+    cfg: &Config,
+    source: &str,
+    card: &soc_harness::Scorecard,
+) -> anyhow::Result<()> {
+    let path = cfg.data_dir.join(crate::COVERAGE_REPLAYS);
+    soc_coverage::record_replays(
+        &path,
+        source,
+        chrono::Utc::now(),
+        &card.techniques(),
+        soc_coverage::Matrix::bundled(),
+    )
+    .with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -203,6 +231,11 @@ mod tests {
         let tie = &card["operations"][0]["steps"][0]["ties"][0];
         assert_eq!(tie["strength"], "command");
         assert_eq!(tie["latency_secs"], 296);
+        // The coverage view learns that T1567.004 was tested and detected.
+        let replays = soc_coverage::read_replays(&dir.path().join(crate::COVERAGE_REPLAYS));
+        let r = &replays["T1567.004"];
+        assert_eq!((r.steps, r.detected), (1, 1));
+        assert!(r.source.starts_with("caldera:"), "{}", r.source);
 
         let err = caldera(
             &cfg,

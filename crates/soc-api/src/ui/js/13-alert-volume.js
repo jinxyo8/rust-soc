@@ -354,6 +354,7 @@ async function showRule(id) {
     ["Channels / 通知管道", (r.channels || []).join(", ") || "—"],
     ["Sources / 日誌來源", sources.join(", ") || "—"],
     ["Origin / 來源", r.origin || "Custom / 自訂"],
+    ...(r.attack && r.attack.length ? [["ATT&CK", attackChips(r.attack)]] : []),
     ["Runs / 執行次數", `${r.state.runs} (fires ${r.state.fires}, suppressed ${r.state.suppressed}) / ${r.state.runs}（觸發 ${r.state.fires}，抑制 ${r.state.suppressed}）`],
     ["Last run / 上次執行", r.state.last_run ? lastRunCell(when(r.state.last_run), lastRows) : "—"],
     ["Last fired / 上次觸發", r.state.last_fired ? when(r.state.last_fired) : "—"],

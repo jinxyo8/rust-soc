@@ -24,6 +24,9 @@ pub struct AlertHead {
     pub rule_name: String,
     pub severity: soc_notify::Severity,
     pub fired_at: DateTime<Utc>,
+    /// The alert's ATT&CK ids (ADR 0036).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attack: Vec<String>,
 }
 
 /// Every alert the history still keeps.
@@ -532,6 +535,7 @@ fn head_of(a: &Alert) -> AlertHead {
         rule_name: a.rule_name.clone(),
         severity: a.severity,
         fired_at: a.fired_at,
+        attack: a.attack.clone(),
     }
 }
 

@@ -15,6 +15,7 @@
 //! | POST | `/api/v1/ingest/{source}` | Push events to an HTTP source |
 //! | * | `/api/v1/alerts/...` | Scheduled-query alert rules and history; see [`alerts`] |
 //! | * | `/api/v1/alerts/fired/...`, `/api/v1/cases/...` | Alert triage and cases; see [`cases`] |
+//! | GET | `/api/v1/coverage`, `/api/v1/coverage/navigator` | MITRE ATT&CK coverage and its Navigator layer; see [`coverage`] |
 //! | * | `/api/v1/dashboards/...` | Dashboards of checked SQL panels; see [`dashboards`] |
 //! | POST | `/api/v1/discover/...` | Filter mode: KQL-style query, filters, histogram, field values; see [`discover`] |
 //! | * | `/api/v1/playbooks`, `/api/v1/responses/...` | Response playbooks and their runs; see [`responses`] |
@@ -36,6 +37,7 @@ pub mod audit;
 pub mod auth;
 pub mod autotriage;
 pub mod cases;
+pub mod coverage;
 pub mod dashboards;
 pub mod discover;
 pub mod entities;
@@ -105,6 +107,9 @@ pub struct AppState {
     pub intel: soc_intel::IntelStore,
     /// The rules (and exceptions) naming each list in a `%placeholder%`.
     pub lists_in_use: ListsInUseFn,
+    /// Where replays of emulated attacks record what they detected, per
+    /// ATT&CK technique (ADR 0036); `None` shows no replay results.
+    pub coverage_replays: Option<std::path::PathBuf>,
 }
 
 /// Which rules use each list, by list name.
@@ -152,6 +157,7 @@ pub fn router(state: AppState) -> Router {
         .route("/saved-searches", get(list_saved))
         .merge(alerts::read_routes())
         .merge(cases::read_routes())
+        .merge(coverage::read_routes())
         .merge(dashboards::read_routes())
         .merge(discover::routes())
         .merge(entities::read_routes())
@@ -232,6 +238,7 @@ const UI_JS: &str = concat!(
     include_str!("ui/js/17-health.js"),
     include_str!("ui/js/18-motion.js"),
     include_str!("ui/js/19-entity.js"),
+    include_str!("ui/js/20-coverage.js"),
 );
 
 /// The search page, with a link to this server's source code: the AGPL asks
