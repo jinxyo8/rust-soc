@@ -33,6 +33,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+tower.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
@@ -40,4 +41,4 @@ uuid.workspace = true
 async-trait.workspace = true
 soc-wal.workspace = true
 tempfile.workspace = true
-tower.workspace = true
+soc-mcp.workspace = true

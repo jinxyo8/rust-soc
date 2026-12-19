@@ -352,6 +352,14 @@ enable_new = true        # new rules start enabled / 新规则默认启用
 # filter = 'logName:"cloudaudit.googleapis.com" AND timestamp>="{from}" AND timestamp<"{to}"'
 # pageSize = 500
 
+# rust-soc's own read-only MCP server at /mcp, for Claude Code and other agents
+# (ADR 0040). Sign in with a personal API key (Keys button).
+# rust-soc 自己的只读 MCP 服务器（/mcp），供 Claude Code 等代理使用（ADR 0040）。用个人 API 密钥登录。
+# [mcp_server]
+# enabled = true         # default / 默认
+# allow_writes = false   # true: analyst keys may add case comments / 为 true 时分析师密钥可添加案件评论
+# max_rows = 100         # most rows a search returns (at most 500) / search 最多返回的行数（上限 500）
+
 # Alert channels. Secrets come from environment variables, never this file.
 # 告警通道。密钥只从环境变量读取，不写在本文件中。
 [[notify]]
