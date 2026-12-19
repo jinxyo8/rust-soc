@@ -1,0 +1,19 @@
+title: Sensitive admin action from outside the office
+id: 7d0c4f0e-5a41-4b8e-9f0a-000000000012
+status: experimental
+description: >
+  Successful admin actions not from the office's own egress range (list
+  office_nets). An admin who signs in and works in the office is ordinary;
+  a session used from elsewhere is what the pilot asks about, including a
+  session issued in the office and replayed from outside.
+logsource:
+  product: pilot
+  service: app_audit
+detection:
+  selection:
+    event: admin.action
+    outcome: success
+  office:
+    src_ip|expand|cidr: '%office_nets%'
+  condition: selection and not office
+level: informational

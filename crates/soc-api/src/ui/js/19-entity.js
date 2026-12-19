@@ -38,7 +38,11 @@ async function loadEntity(e) {
       ? h("span", { class: "tag err" }, null, r.intel.map((x) => x.indicator + " (" + x.feed + (x.note ? ": " + x.note : "") + ")").join("; "))
       : "Not listed by any feed / 沒有來源列出"]);
   }
-  pairs.push(["Alerts / 告警", I18N.join(" · ", r.alerts_24h + " in 24 h / 24 小時內 " + r.alerts_24h + " 則", r.alerts_7d + " in 7 days / 7 天內 " + r.alerts_7d + " 則")]);
+  const alertCounts = I18N.join(" · ", r.alerts_24h + " in 24 h / 24 小時內 " + r.alerts_24h + " 則", r.alerts_7d + " in 7 days / 7 天內 " + r.alerts_7d + " 則");
+  // Counted in the newest 5,000 alerts only, which did not reach back 7 days. / 只計算最新 5,000 則告警，未涵蓋完整 7 天。
+  pairs.push(["Alerts / 告警", r.alerts_limited
+    ? I18N.join(" ", alertCounts, "(at least: counted in the newest 5,000 alerts / 至少：只計算最新 5,000 則告警)")
+    : alertCounts]);
   pairs.push(["Open cases / 未結案件", String(r.open_cases)]);
   const a = r.activity;
   if (a) {

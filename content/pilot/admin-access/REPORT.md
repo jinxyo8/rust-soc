@@ -35,30 +35,32 @@ Stored events found per stage, out of the events the ground truth lists. `missin
 | atk-session-but-denied | attack | no | yes | no | FN | no (right) | 0 | - |
 | atk-session-replay | attack | yes | yes | yes | TP | yes (right) | 1 | pilot_new_session_then_admin_action (critical): carol@corp.example |
 | atk-gaps-in-telemetry | attack | yes | yes | yes | TP | yes (right) | 0 | pilot_new_session_then_admin_action (critical): helpdesk.lead@corp.example |
-| ben-office-nat | benign | yes | no | yes | FP | yes (right) | 1 | pilot_accounts_per_source (high): 192.0.2.10; pilot_new_session_then_admin_action (critical): erin.it@corp.example |
+| ben-office-nat | benign | yes | no | no | TN | yes (right) | 1 | - |
 | ben-mobile-network | benign | yes | no | yes | FP | yes (right) | 1 | pilot_new_session_then_admin_action (critical): frank.ops@corp.example |
 | ben-sso-retries | benign | no | no | no | TN | no (right) | 0 | - |
 | ben-automation | benign | yes | no | no | TN | yes (right) | 12 | - |
 | ben-waf-false-block | benign | no | no | yes | FP | no (right) | 0 | pilot_cloud_armor_deny_login (medium) |
 
-Escalation: 5 TP, 1 FN, 3 FP, 2 TN. The pilot question was answered correctly for 11 of 11 scenarios.
+Escalation: 5 TP, 1 FN, 2 FP, 3 TN. The pilot question was answered correctly for 11 of 11 scenarios.
 
 ## Rules that fired / 觸發的規則
 
 | Rule | Level | Events | Scenarios |
 |---|---|---|---|
 | pilot_admin_action | informational | 18 | atk-stuffing-mfa-fatigue, atk-distributed-spray, atk-session-replay, atk-gaps-in-telemetry, ben-office-nat, ben-mobile-network, ben-automation |
+| pilot_admin_action_outside_office | informational | 17 | atk-stuffing-mfa-fatigue, atk-distributed-spray, atk-session-replay, atk-gaps-in-telemetry, ben-mobile-network, ben-automation |
 | pilot_authz_allowed | informational | 19 | atk-stuffing-mfa-fatigue, atk-distributed-spray, atk-session-replay, atk-gaps-in-telemetry, ben-office-nat, ben-mobile-network, ben-automation |
 | pilot_cloud_armor_deny_login | medium | 20 | ben-waf-false-block |
 | pilot_login_attempt | informational | 103 | atk-stuffing-mfa-fatigue, atk-distributed-spray, atk-session-but-denied, atk-session-replay, atk-gaps-in-telemetry, ben-office-nat, ben-mobile-network, ben-sso-retries, ben-waf-false-block |
+| pilot_login_attempt_outside_office | informational | 81 | atk-stuffing-mfa-fatigue, atk-distributed-spray, atk-session-but-denied, atk-gaps-in-telemetry, ben-mobile-network, ben-sso-retries, ben-waf-false-block |
 | pilot_login_success | informational | 29 | atk-stuffing-mfa-fatigue, atk-distributed-spray, atk-session-but-denied, atk-session-replay, atk-gaps-in-telemetry, ben-office-nat, ben-mobile-network, ben-sso-retries, ben-waf-false-block |
 | pilot_mfa_push_denied | medium | 3 | atk-stuffing-mfa-fatigue |
 | pilot_origin_admin_request | informational | 38 | atk-stuffing-mfa-fatigue, atk-distributed-spray, atk-session-but-denied, atk-session-replay, atk-gaps-in-telemetry, ben-office-nat, ben-mobile-network, ben-automation |
 | pilot_waf_block_login | medium | 15 | atk-blocked-at-waf |
 | pilot_waf_request | informational | 211 | atk-stuffing-mfa-fatigue, atk-distributed-spray, atk-blocked-at-waf, atk-session-but-denied, atk-session-replay, atk-gaps-in-telemetry, ben-office-nat, ben-mobile-network, ben-sso-retries, ben-automation |
-| pilot_accounts_per_source (correlation) | high | 2 groups | atk-stuffing-mfa-fatigue, ben-office-nat |
+| pilot_accounts_per_source (correlation) | high | 1 groups | atk-stuffing-mfa-fatigue |
 | pilot_admin_request_linked (correlation) | informational | 17 groups | atk-stuffing-mfa-fatigue, atk-distributed-spray, atk-session-replay, ben-office-nat, ben-mobile-network, ben-automation |
-| pilot_new_session_then_admin_action (correlation) | critical | 6 groups | atk-stuffing-mfa-fatigue, atk-distributed-spray, atk-session-replay, atk-gaps-in-telemetry, ben-office-nat, ben-mobile-network |
+| pilot_new_session_then_admin_action (correlation) | critical | 5 groups | atk-stuffing-mfa-fatigue, atk-distributed-spray, atk-session-replay, atk-gaps-in-telemetry, ben-mobile-network |
 | pilot_session_reached_admin (correlation) | informational | 18 groups | atk-stuffing-mfa-fatigue, atk-distributed-spray, atk-session-replay, atk-gaps-in-telemetry, ben-office-nat, ben-mobile-network, ben-automation |
 | pilot_sources_per_account (correlation) | high | 1 groups | atk-distributed-spray |
 
@@ -66,8 +68,8 @@ Escalation: 5 TP, 1 FN, 3 FP, 2 TN. The pilot question was answered correctly fo
 
 | Rule | Type | Group by | Timespan | Groups that matched |
 |---|---|---|---|---|
-| pilot_accounts_per_source | ValueCount | src_ip | 900 s | 192.0.2.10, 203.0.113.66 |
+| pilot_accounts_per_source | ValueCount | src_ip | 900 s | 203.0.113.66 |
 | pilot_admin_request_linked | Temporal | request_id | 300 s | req-00032, req-00067, req-00097, req-00171, req-00176, req-00187, req-00190, req-00193 and 9 more |
-| pilot_new_session_then_admin_action | TemporalOrdered | user | 3600 s | carol@corp.example, erin.it@corp.example, finance.admin@corp.example, frank.ops@corp.example, helpdesk.lead@corp.example, ops.intern@corp.example |
+| pilot_new_session_then_admin_action | TemporalOrdered | user | 3600 s | carol@corp.example, finance.admin@corp.example, frank.ops@corp.example, helpdesk.lead@corp.example, ops.intern@corp.example |
 | pilot_session_reached_admin | TemporalOrdered | session_id | 3600 s | s-084ccd47f6e2, s-0b74c8a994c8, s-1209a87a7519, s-1762174d3ff8, s-261366e04144, s-317b77b2e519, s-3908bd01a138, s-3fd4712a5139 and 10 more |
 | pilot_sources_per_account | ValueCount | user | 3600 s | finance.admin@corp.example |

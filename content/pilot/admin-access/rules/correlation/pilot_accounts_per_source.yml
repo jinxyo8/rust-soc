@@ -4,7 +4,7 @@ status: experimental
 correlation:
   type: value_count
   rules:
-    - 7d0c4f0e-5a41-4b8e-9f0a-000000000005
+    - 7d0c4f0e-5a41-4b8e-9f0a-000000000011  # login attempts from outside the office
   group-by:
     - src_ip
   timespan: 15m

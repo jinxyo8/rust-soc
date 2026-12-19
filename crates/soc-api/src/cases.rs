@@ -332,7 +332,12 @@ async fn investigate_case(
         })
         .collect();
     let mut brief = soc_investigate::case_brief(&case.title, &case.description, &alerts, &comments);
-    let own: Vec<String> = case.alerts.iter().map(|a| a.id.clone()).collect();
+    let own: Vec<String> = case
+        .alerts
+        .iter()
+        .map(|a| a.id.clone())
+        .chain(std::iter::once(case.id.clone()))
+        .collect();
     crate::entities::Entities::from_state(&s).add_to_brief(
         &mut brief,
         case.entities.first().map(String::as_str),
