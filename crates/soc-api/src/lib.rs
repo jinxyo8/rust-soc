@@ -110,6 +110,8 @@ pub struct AppState {
     /// Where replays of emulated attacks record what they detected, per
     /// ATT&CK technique (ADR 0036); `None` shows no replay results.
     pub coverage_replays: Option<std::path::PathBuf>,
+    /// Rules run over past time ranges (ADR 0037).
+    pub retrohunts: soc_detect::Retrohunts,
 }
 
 /// Which rules use each list, by list name.
@@ -239,6 +241,7 @@ const UI_JS: &str = concat!(
     include_str!("ui/js/18-motion.js"),
     include_str!("ui/js/19-entity.js"),
     include_str!("ui/js/20-coverage.js"),
+    include_str!("ui/js/21-rule-lifecycle.js"),
 );
 
 /// The search page, with a link to this server's source code: the AGPL asks

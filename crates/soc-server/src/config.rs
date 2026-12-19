@@ -349,6 +349,14 @@ pub struct DetectionsConfig {
     /// When true, every exception needs an `owner`.
     #[serde(default)]
     pub exception_require_owner: bool,
+    /// The mode of Sigma rules whose `status` is `experimental`:
+    /// `"live"` (the default; every bundled rule is experimental) or
+    /// `"test"`, which keeps their alerts but notifies no one, opens no
+    /// case and triages nothing (ADR 0037). `test`- and `unsupported`-
+    /// status rules always run in test mode. An analyst can switch any
+    /// rule's mode in the Rules page.
+    #[serde(default)]
+    pub experimental: soc_detect::RuleMode,
 }
 
 impl Default for DetectionsConfig {
@@ -365,6 +373,7 @@ impl Default for DetectionsConfig {
             exceptions: Vec::new(),
             exception_max_days: None,
             exception_require_owner: false,
+            experimental: soc_detect::RuleMode::Live,
         }
     }
 }

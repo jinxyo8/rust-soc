@@ -545,7 +545,8 @@ impl Responder {
             return Ok(Vec::new());
         }
         let mut proposed = Vec::new();
-        for e in fresh.iter() {
+        // A rule in test mode proposes no response (ADR 0037).
+        for e in fresh.iter().filter(|e| !e.alert.test) {
             let origin = (self.origins)(&e.alert.rule_id);
             for p in self
                 .playbooks

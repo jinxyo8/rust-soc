@@ -663,6 +663,12 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
             if failing_rules > 0 {
                 problems.push(format!("{failing_rules} alert rule(s) failing"));
             }
+            let lagging = alerts_health["lagging"].as_array().map_or(0, |a| a.len());
+            if lagging > 0 {
+                problems.push(format!(
+                    "{lagging} alert rule(s) more than 3 intervals behind"
+                ));
+            }
             let stopped = stopped_sources
                 .lock()
                 .map(|m| m.clone())
@@ -916,6 +922,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
             })
         },
         coverage_replays: Some(cfg.data_dir.join(COVERAGE_REPLAYS)),
+        retrohunts: soc_detect::Retrohunts::open(cfg.data_dir.join("retrohunts.json")),
     };
     let listener = tokio::net::TcpListener::bind(&cfg.api.listen)
         .await

@@ -122,6 +122,11 @@ pub struct QueueFilter {
     pub assignee: Option<String>,
     pub rule_id: Option<String>,
     pub case_id: Option<String>,
+    /// Alerts raised in test mode (ADR 0037): `true` only those, `false`
+    /// none of them. Unset: none, unless `rule_id` is set, which lists
+    /// all of that rule's alerts.
+    #[serde(default)]
+    pub test: Option<bool>,
     #[serde(default = "default_limit")]
     pub limit: usize,
     /// The next page: the alerts after this one (the last of the page
@@ -473,6 +478,10 @@ impl CaseService {
             })
             .filter(|i| f.status.is_none_or(|s| i.triage.status == s))
             .filter(|i| f.severity.is_none_or(|s| i.entry.alert.severity == s))
+            .filter(|i| match f.test {
+                Some(t) => i.entry.alert.test == t,
+                None => f.rule_id.is_some() || !i.entry.alert.test,
+            })
             .filter(|i| match f.assignee.as_deref() {
                 None => true,
                 Some("none") => i.triage.assignee.is_none(),
@@ -594,7 +603,13 @@ impl CaseService {
     pub fn summary(&self) -> Result<Summary> {
         let triage = self.db.get().triage;
         let mut s = Summary::default();
-        for e in self.history.recent(usize::MAX, None)? {
+        // Test-mode alerts wait for no one (ADR 0037).
+        for e in self
+            .history
+            .recent(usize::MAX, None)?
+            .into_iter()
+            .filter(|e| !e.alert.test)
+        {
             match triage
                 .get(&e.alert.id)
                 .map(|t| t.status)

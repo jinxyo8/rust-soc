@@ -89,6 +89,10 @@ pub struct Counts {
     /// Days of the window on which the rule existed and the history is kept;
     /// the average per day is alerts / active_days.
     pub active_days: usize,
+    /// Alerts raised in test mode (ADR 0037), counted here only: they are
+    /// in none of the counts above, so test rules do not swell the noise
+    /// figures.
+    pub test: usize,
 }
 
 /// One rule's alerts in the window.
@@ -169,6 +173,10 @@ impl CaseService {
                 continue;
             };
             let c = &mut e.counts;
+            if a.test {
+                c.test += 1;
+                continue;
+            }
             c.alerts += 1;
             c.per_day[i] += 1;
             let t = triage.get(&a.id);
@@ -255,6 +263,7 @@ impl CaseService {
             total.true_positive += c.true_positive;
             total.benign += c.benign;
             total.false_positive += c.false_positive;
+            total.test += c.test;
             for (t, d) in total.per_day.iter_mut().zip(&c.per_day) {
                 *t += d;
             }
