@@ -38,7 +38,7 @@ An open-source security operations platform written in Rust: a SIEM first, growi
 | `soc-agent` | Collection agent: follows log files on a host and sends them to HTTP sources |
 | `soc-script` | Add-on scripts in sandboxed Luau: parsers and event transforms |
 | `soc-notify` | `Notifier` trait; webhook (HMAC-signed), email, Slack and Telegram channels |
-| `soc-auth` | Local accounts: Argon2id passwords, TOTP MFA, recovery codes, sessions, roles |
+| `soc-auth` | Local accounts: Argon2id passwords, TOTP MFA, recovery codes, sessions, roles; OpenID Connect sign-in and personal API keys (ADR 0039) |
 | `soc-secrets` | `Secrets` trait; master key and encrypted secret store (XChaCha20-Poly1305) |
 | `soc-api` | REST API under `/api/v1` |
 | `soc-harness` | Scores detection against an adversary emulation run (MITRE Caldera event logs) |
@@ -540,6 +540,7 @@ Sources then use `parser = "cloudtrail_tagged"`. Try a parser on sample lines wi
 | M365 audit connector (Entra ID sign-ins, Exchange, SharePoint, Teams) | Done |
 | Scheduled-query alerts (email, signed webhook) | Done |
 | Local accounts, TOTP MFA, roles, audit by user | Done |
+| Single sign-on (OpenID Connect: Entra ID, Okta, Keycloak, Google) with roles from groups; personal API keys (ADR 0039) | Done |
 | Encrypted secret store (master key, CLI and admin API) | Done |
 | Charts in the search page (time series, top values) | Done |
 | VRL parsers (config content, bundled nginx parser) | Done |
@@ -623,7 +624,7 @@ Security problems: see [SECURITY.md](SECURITY.md).
 | `soc-agent` | 采集代理：在主机上跟踪日志文件并发送到 HTTP 数据源 |
 | `soc-script` | 在 Luau 沙箱中运行的附加脚本：解析器和事件转换 |
 | `soc-notify` | `Notifier` trait；Webhook（HMAC 签名）、邮件、Slack 与 Telegram 通道 |
-| `soc-auth` | 本地账号：Argon2id 密码、TOTP 多因素登录、恢复码、会话、角色 |
+| `soc-auth` | 本地账号：Argon2id 密码、TOTP 多因素登录、恢复码、会话、角色；OpenID Connect 單一登入與個人 API 金鑰（ADR 0039） |
 | `soc-secrets` | `Secrets` trait；主密钥与加密密钥存储（XChaCha20-Poly1305） |
 | `soc-api` | `/api/v1` 下的 REST API |
 | `soc-harness` | 以攻擊模擬演練（MITRE Caldera 事件紀錄）為偵測評分 |
@@ -919,6 +920,7 @@ script = "kv_auth"              # 定义了 parse() 的 [[scripts]] 条目
 | M365 审计日志连接器（Entra ID 登录、Exchange、SharePoint、Teams） | 已完成 |
 | 定时查询告警（邮件、带签名的 Webhook） | 已完成 |
 | 本地账号、TOTP 多因素登录、角色、按用户审计 | 已完成 |
+| 單一登入（OpenID Connect：Entra ID、Okta、Keycloak、Google），角色來自群組；個人 API 金鑰（ADR 0039） | 已完成 |
 | 加密密钥存储（主密钥、命令行与管理 API） | 已完成 |
 | 搜索页面图表（时间序列、Top 值） | 已完成 |
 | VRL 解析器（配置中的内容，内置 nginx 解析器） | 已完成 |
