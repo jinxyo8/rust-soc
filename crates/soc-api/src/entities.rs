@@ -94,6 +94,16 @@ pub struct Facts {
     pub open_cases: usize,
     /// Its cases, open ones first, then by last change.
     pub cases: Vec<CaseRef>,
+    /// The alert counts come from only the newest alerts in the history
+    /// (5,000), which did not reach back 7 days.
+    pub alerts_limited: bool,
+}
+
+/// One read of the alert history and the cases, shared by every entity of
+/// a brief.
+struct Snapshot {
+    alerts: Vec<soc_detect::HistoryEntry>,
+    cases: Vec<soc_cases::Case>,
 }
 
 /// `kind:value` with the kind checked and the value trimmed; hosts, users
@@ -134,9 +144,32 @@ impl Entities {
         )
     }
 
-    /// The facts about `kind:value`, leaving out the alerts in `exclude`
-    /// (the alert or case being investigated).
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            alerts: self.history.recent(HISTORY_READ, None).unwrap_or_default(),
+            cases: self.cases.cases(&CaseFilter {
+                status: None,
+                open: false,
+                assignee: None,
+                limit: usize::MAX,
+            }),
+        }
+    }
+
+    /// The facts about `kind:value`, leaving out the alerts and cases whose
+    /// ids are in `exclude` (the alert or case being investigated).
     pub fn facts(&self, kind: &str, value: &str, exclude: &[String], now: DateTime<Utc>) -> Facts {
+        self.facts_in(&self.snapshot(), kind, value, exclude, now)
+    }
+
+    fn facts_in(
+        &self,
+        snap: &Snapshot,
+        kind: &str,
+        value: &str,
+        exclude: &[String],
+        now: DateTime<Utc>,
+    ) -> Facts {
         let entity = format!("{kind}:{value}");
         let inventory = self.lists.inventory().context(&entity);
         let intel = match kind {
@@ -153,18 +186,23 @@ impl Entities {
                 .collect(),
             _ => Vec::new(),
         };
-        let mut alerts: Vec<AlertRef> = self
-            .history
-            .recent(HISTORY_READ, None)
-            .unwrap_or_default()
-            .into_iter()
+        let alerts_limited = snap.alerts.len() >= HISTORY_READ
+            && snap
+                .alerts
+                .iter()
+                .map(|h| h.alert.fired_at)
+                .min()
+                .is_some_and(|t| t > now - Duration::days(7));
+        let mut alerts: Vec<AlertRef> = snap
+            .alerts
+            .iter()
             .filter(|h| {
                 h.alert.entity.as_deref().is_some_and(|e| same(e, &entity))
                     && !exclude.contains(&h.alert.id)
             })
             .map(|h| AlertRef {
-                id: h.alert.id,
-                rule_name: h.alert.rule_name,
+                id: h.alert.id.clone(),
+                rule_name: h.alert.rule_name.clone(),
                 severity: h.alert.severity,
                 fired_at: h.alert.fired_at,
                 row_count: h.alert.row_count,
@@ -177,20 +215,14 @@ impl Entities {
             count_since(Duration::days(7)),
         );
         alerts.truncate(LISTED);
-        let mut cases: Vec<CaseRef> = self
+        let mut cases: Vec<CaseRef> = snap
             .cases
-            .cases(&CaseFilter {
-                status: None,
-                open: false,
-                assignee: None,
-                limit: usize::MAX,
-            })
-            .into_iter()
-            .filter(|c| c.entities.iter().any(|e| same(e, &entity)))
+            .iter()
+            .filter(|c| c.entities.iter().any(|e| same(e, &entity)) && !exclude.contains(&c.id))
             .map(|c| CaseRef {
                 priority: c.priority(),
-                id: c.id,
-                title: c.title,
+                id: c.id.clone(),
+                title: c.title.clone(),
                 status: c.status,
                 severity: c.severity,
                 updated: c.updated,
@@ -217,6 +249,7 @@ impl Entities {
             alerts,
             open_cases,
             cases,
+            alerts_limited,
         }
     }
 
@@ -233,6 +266,7 @@ impl Entities {
     ) -> Option<String> {
         let mut seen = HashSet::new();
         let mut lines = Vec::new();
+        let mut snap = None;
         for e in first.into_iter().chain(others.iter().map(String::as_str)) {
             let Some((kind, value)) = parse(e) else {
                 continue;
@@ -243,7 +277,8 @@ impl Entities {
             if lines.len() >= BRIEF_ENTITIES {
                 break;
             }
-            let f = self.facts(&kind, &value, exclude, now);
+            let snap = snap.get_or_insert_with(|| self.snapshot());
+            let f = self.facts_in(snap, &kind, &value, exclude, now);
             let mut parts = Vec::new();
             if let Some(c) = &f.inventory {
                 let mut p = format!("{} {} in the inventory", c.importance.label(), c.kind);
@@ -273,7 +308,8 @@ impl Entities {
                     }
                 }
                 parts.push(format!(
-                    "{} other alert(s) about it in the last 7 days ({} in 24 hours; rules: {})",
+                    "{}{} other alert(s) about it in the last 7 days ({} in 24 hours; rules: {})",
+                    if f.alerts_limited { "at least " } else { "" },
                     f.alerts_7d,
                     f.alerts_24h,
                     rules.iter().take(5).copied().collect::<Vec<_>>().join("; ")
@@ -542,6 +578,11 @@ mod tests {
         assert_eq!((f.alerts_24h, f.alerts_7d, f.alerts.len()), (2, 2, 3));
         assert_eq!(f.alerts[0].id, "now");
         assert_eq!(f.open_cases, 1);
+        assert!(!f.alerts_limited);
+        // The case being investigated is not listed as an open case of its own entity.
+        let own = f.cases[0].id.clone();
+        let f = e.facts("host", "web01", &[own], Utc::now());
+        assert_eq!((f.open_cases, f.cases.len()), (0, 0));
 
         let text = e
             .brief_text(
