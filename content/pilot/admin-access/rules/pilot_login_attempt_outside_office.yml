@@ -1,0 +1,17 @@
+title: Password login attempt from outside the office
+id: 7d0c4f0e-5a41-4b8e-9f0a-000000000011
+status: experimental
+description: >
+  Login attempts not from the office's own egress range (list office_nets).
+  Many staff behind one office NAT address look like one source trying many
+  accounts; counting only outside sources keeps that signal for attackers.
+logsource:
+  product: pilot
+  service: app_audit
+detection:
+  selection:
+    event: auth.login
+  office:
+    src_ip|expand|cidr: '%office_nets%'
+  condition: selection and not office
+level: informational
