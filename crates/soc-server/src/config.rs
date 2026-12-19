@@ -46,6 +46,9 @@ pub struct Config {
     /// poll their tools, and AI investigators may call their `agent_tools`.
     #[serde(default)]
     pub mcp: soc_mcp::McpConfig,
+    /// The read-only MCP server at `/mcp` for agents (ADR 0040).
+    #[serde(default)]
+    pub mcp_server: soc_api::mcp_server::Options,
     /// Alert channels (`[[notify]]`); rules refer to them by name.
     #[serde(default)]
     pub notify: Vec<soc_notify::ChannelConfig>,
