@@ -398,6 +398,22 @@ max_failed_attempts = 5   # then locked for lockout_minutes / 之后锁定 locko
 lockout_minutes = 15
 min_password_len = 12
 cookie_secure = false     # set true when served over HTTPS / 通过 HTTPS 提供服务时设为 true
+allow_local_login = true  # password sign-in; turn off once everyone uses SSO / 密码登录；全员改用 SSO 后可关闭
+
+# Single sign-on with an OpenID Connect provider (ADR 0039). Users are created on
+# first sign-in; their role follows role_claim on every sign-in.
+# 通过 OpenID Connect 单点登录（ADR 0039）。首次登录时创建用户；每次登录按 role_claim 更新角色。
+# [auth.oidc]
+# issuer = "https://login.microsoftonline.com/<tenant-id>/v2.0"   # or Okta, Keycloak, Authentik, https://accounts.google.com
+# client_id = "rust-soc"
+# client_secret_env = "SOC_OIDC_SECRET"   # stored secret or env var; leave out for a public client / 存储的密钥或环境变量
+# redirect_url = "https://soc.example.com/api/v1/auth/oidc/callback"
+# role_claim = "groups"           # Google sends no groups: use "email" or "hd" / Google 不提供 groups：改用 "email" 或 "hd"
+# admin_groups = ["soc-admins"]
+# analyst_groups = ["soc-analysts"]
+# default_role = "viewer"         # or "none" to refuse everyone else / 或 "none" 拒绝其他人
+# require_mfa_claim = false       # true: the ID token's amr must contain "mfa" / 为 true 时 ID 令牌的 amr 须含 "mfa"
+# label = "Sign in with Entra ID"
 
 # Master key for the encrypted secret store and TOTP secrets.
 # 加密密钥存储与 TOTP 密钥使用的主密钥。
