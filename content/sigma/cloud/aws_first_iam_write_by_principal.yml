@@ -1,0 +1,33 @@
+title: First IAM Change by a Principal
+id: d19a4a9c-b08a-4d0b-8751-c01425f5a4c5
+status: experimental
+description: An AWS principal (user or role) made an IAM change (created, attached, put, updated or deleted something in IAM) for the first time in 30 days. Most identities never touch IAM; one that suddenly does may be an attacker setting up persistence or more privilege with stolen keys. A first-seen rule (x-rust-soc new_terms); it learns the last 30 days when it starts.
+author: rust-soc
+date: 2026-12-19
+tags:
+  - attack.persistence
+  - attack.privilege_escalation
+  - attack.t1098
+logsource:
+  product: aws
+  service: cloudtrail
+detection:
+  selection:
+    eventSource: iam.amazonaws.com
+    eventName|startswith:
+      - Create
+      - Attach
+      - Put
+      - Update
+      - Delete
+      - Add
+      - Remove
+      - Detach
+  condition: selection
+x-rust-soc:
+  new_terms:
+    fields: [userIdentity.arn]
+    history_days: 30
+falsepositives:
+  - A new administrator or a new deployment role on its first day
+level: medium

@@ -227,6 +227,7 @@ async fn fixture_with(
         }),
         coverage_replays: Some(dir.path().join("coverage_replays.json")),
         retrohunts: soc_detect::Retrohunts::open(dir.path().join("retrohunts.json")),
+        archive: None,
     };
     Fixture {
         app: router(state),
@@ -289,6 +290,19 @@ async fn query_check_and_errors() {
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+    // No [archive]: the switch stays hidden and archive searches say why.
+    let (s, v) = call(&f.app, Method::GET, "/api/v1/archive", None, None).await;
+    assert_eq!((s, v), (StatusCode::OK, json!({"configured": false})));
+    let (s, v) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/query",
+        Some(json!({"sql": "SELECT 1", "archive": true})),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v["error"].as_str().unwrap().contains("[archive]"), "{v}");
 }
 
 #[tokio::test]

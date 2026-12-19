@@ -1,0 +1,23 @@
+title: First sudo by a User on a Host
+id: 2d13a5f1-a38a-4f38-9133-39242d3a81ca
+status: experimental
+description: A user ran a command with sudo on a host where they had not used sudo in the last 30 days. People who administer a host use sudo there every week; a user who suddenly does may be an intruder with a stolen account or a newly granted right. A first-seen rule (x-rust-soc new_terms) on syslog auth messages.
+author: rust-soc
+date: 2026-12-19
+tags:
+  - attack.privilege_escalation
+  - attack.t1548.003
+logsource:
+  product: linux
+  service: auth
+detection:
+  keywords:
+    - ' COMMAND='
+  condition: keywords
+x-rust-soc:
+  new_terms:
+    fields: [device_hostname, user]
+    history_days: 30
+falsepositives:
+  - A new administrator, or one back from leave
+level: low

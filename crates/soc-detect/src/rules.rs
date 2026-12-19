@@ -78,7 +78,29 @@ pub struct AlertRule {
     /// the version it came from. 0 only in files written before versions.
     #[serde(default)]
     pub version: u64,
+    /// Set for a first-seen rule (ADR 0038): of the rows the query returns,
+    /// only those whose key is new for the history window count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_terms: Option<NewTerms>,
 }
+
+/// A first-seen rule's key and memory (ADR 0038).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewTerms {
+    /// Result columns that together make the key, such as
+    /// `["actor_user_name", "api_operation"]`.
+    pub fields: Vec<String>,
+    /// A key not seen for this many days is new again.
+    #[serde(default = "default_history_days")]
+    pub history_days: u32,
+}
+
+fn default_history_days() -> u32 {
+    30
+}
+
+/// The most fields a new-terms key has.
+pub const MAX_TERM_FIELDS: usize = 5;
 
 /// Whether a rule's alerts are real.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +148,9 @@ pub struct RuleInput {
     /// a replaced one.
     #[serde(default)]
     pub mode: Option<RuleMode>,
+    /// See [`AlertRule::new_terms`].
+    #[serde(default)]
+    pub new_terms: Option<NewTerms>,
 }
 
 fn default_interval() -> u64 {
@@ -164,6 +189,10 @@ pub struct RuleState {
     /// raising a new one (ADR 0031). Keyed by the group (`host:web01`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub entities: std::collections::BTreeMap<String, EntitySeen>,
+    /// For a first-seen rule: where its warm-up from history ended, so its
+    /// key memory covers everything before (ADR 0038). Unset until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terms_from: Option<DateTime<Utc>>,
 }
 
 /// An entity a single-event rule alerted on.

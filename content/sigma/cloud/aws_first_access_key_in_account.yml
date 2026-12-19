@@ -1,0 +1,23 @@
+title: First Access Key Created in an AWS Account
+id: 217d2d06-8543-4804-85bc-08c93ac9eeb3
+status: experimental
+description: A long-lived IAM access key was created in an AWS account where none was created in the last 30 days. Accounts that rely on roles and SSO rarely make access keys; a new one is a common way for an intruder to keep access. A first-seen rule (x-rust-soc new_terms).
+author: rust-soc
+date: 2026-12-19
+tags:
+  - attack.persistence
+  - attack.t1098.001
+logsource:
+  product: aws
+  service: cloudtrail
+detection:
+  selection:
+    eventName: CreateAccessKey
+  condition: selection
+x-rust-soc:
+  new_terms:
+    fields: [recipientAccountId]
+    history_days: 30
+falsepositives:
+  - Planned key rotation in an account that rotates less than monthly
+level: medium

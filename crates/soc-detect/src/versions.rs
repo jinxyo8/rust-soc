@@ -43,6 +43,8 @@ pub struct Definition {
     pub mode: RuleMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub correlation: Option<soc_sigma::correlation::Plan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_terms: Option<crate::rules::NewTerms>,
 }
 
 impl Definition {
@@ -62,6 +64,7 @@ impl Definition {
             source_types: r.source_types.clone(),
             mode: r.mode,
             correlation: r.correlation.clone(),
+            new_terms: r.new_terms.clone(),
         }
     }
 

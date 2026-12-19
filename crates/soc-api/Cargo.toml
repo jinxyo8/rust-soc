@@ -18,6 +18,7 @@ soc-respond.workspace = true
 soc-pipes.workspace = true
 soc-lists.workspace = true
 soc-intel.workspace = true
+soc-archive.workspace = true
 soc-coverage.workspace = true
 soc-investigate.workspace = true
 soc-notify.workspace = true

@@ -17,6 +17,7 @@ soc-wal = { path = "crates/soc-wal" }
 soc-pipeline = { path = "crates/soc-pipeline" }
 soc-ingest = { path = "crates/soc-ingest" }
 soc-store = { path = "crates/soc-store" }
+soc-archive = { path = "crates/soc-archive" }
 soc-query = { path = "crates/soc-query" }
 soc-ai = { path = "crates/soc-ai" }
 soc-api = { path = "crates/soc-api" }

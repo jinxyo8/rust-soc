@@ -30,6 +30,26 @@ pub fn detection_sql(condition: &str) -> String {
     )
 }
 
+/// The alert SQL of a first-seen Sigma rule (ADR 0038): the usual columns
+/// plus each key field, and a time bound that reaches back the whole
+/// history so the warm-up can read it; each run still reads only a week
+/// before its window.
+pub fn new_terms_sql(condition: &str, terms: &[(String, String)], history_days: u32) -> String {
+    let extra: String = terms
+        .iter()
+        .map(|(col, expr)| format!(", {expr} AS {col}"))
+        .collect();
+    format!(
+        "SELECT {COLUMNS}{extra} FROM events WHERE time > now() - INTERVAL '{} days' \
+         AND time >= CAST($window_start AS TIMESTAMP) - INTERVAL '7 days' \
+         AND received_time >= $window_start AND received_time < $window_end AND ({condition})",
+        history_days + 1
+    )
+}
+
+/// The default history of a first-seen rule, in days.
+pub const NEW_TERMS_DAYS: u32 = 30;
+
 /// The mappings named in the config, or the bundled ones.
 pub fn mappings(cfg: &DetectionsConfig) -> anyhow::Result<Mappings> {
     match &cfg.mappings {
@@ -284,11 +304,27 @@ pub fn managed_correlation(
         tags,
         source_types,
         mode: rule_mode,
+        new_terms: None,
     }
 }
 
 /// One translated Sigma rule as an alert rule.
 pub fn managed_rule(l: &LoadedRule, cfg: &DetectionsConfig) -> ManagedRule {
+    let new_terms = (!l.translated.new_terms.is_empty()).then(|| soc_detect::NewTerms {
+        fields: l
+            .translated
+            .new_terms
+            .iter()
+            .map(|(c, _)| c.clone())
+            .collect(),
+        history_days: l
+            .rule
+            .x_rust_soc
+            .as_ref()
+            .and_then(|x| x.new_terms.as_ref())
+            .and_then(|n| n.history_days)
+            .unwrap_or(NEW_TERMS_DAYS),
+    });
     let id = l
         .rule
         .id
@@ -316,7 +352,14 @@ pub fn managed_rule(l: &LoadedRule, cfg: &DetectionsConfig) -> ManagedRule {
         origin: l.origin.clone(),
         name: l.rule.title.clone(),
         description: (!description.is_empty()).then_some(description),
-        sql: detection_sql(&l.translated.condition),
+        sql: match &new_terms {
+            Some(nt) => new_terms_sql(
+                &l.translated.condition,
+                &l.translated.new_terms,
+                nt.history_days,
+            ),
+            None => detection_sql(&l.translated.condition),
+        },
         severity: severity(l.rule.level.as_deref()),
         interval_secs: cfg.interval_secs,
         channels: cfg.channels.clone(),
@@ -328,6 +371,7 @@ pub fn managed_rule(l: &LoadedRule, cfg: &DetectionsConfig) -> ManagedRule {
         tags: l.rule.tags.clone(),
         source_types: l.translated.source_types.clone(),
         mode: mode(l.rule.status.as_deref(), cfg),
+        new_terms,
     }
 }
 
