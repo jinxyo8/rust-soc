@@ -188,6 +188,13 @@ pub struct AuthConfig {
     /// Mark the session cookie Secure; turn on when served over HTTPS.
     #[serde(default)]
     pub cookie_secure: bool,
+    /// Password sign-in for local accounts. Turn off once everyone signs in
+    /// with single sign-on (keep one local admin's way back first).
+    #[serde(default = "yes")]
+    pub allow_local_login: bool,
+    /// Single sign-on with an OpenID Connect provider (ADR 0039).
+    #[serde(default)]
+    pub oidc: Option<soc_auth::oidc::OidcConfig>,
 }
 
 impl Default for AuthConfig {
@@ -200,6 +207,8 @@ impl Default for AuthConfig {
             lockout_minutes: default_lockout(),
             min_password_len: default_pw_len(),
             cookie_secure: false,
+            allow_local_login: true,
+            oidc: None,
         }
     }
 }
@@ -213,6 +222,7 @@ impl AuthConfig {
             max_failed_attempts: self.max_failed_attempts.max(1),
             lockout: chrono::Duration::minutes(self.lockout_minutes as i64),
             min_password_len: self.min_password_len.max(8),
+            allow_local_login: self.allow_local_login,
             ..Default::default()
         }
     }

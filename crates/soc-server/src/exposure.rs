@@ -90,6 +90,14 @@ pub fn problems(
             },
         }
     }
+    if let Some(o) = &cfg.auth.oidc
+        && o.insecure_issuer()
+    {
+        out.push(format!(
+            "single sign-on: the issuer {} is plain http, so its keys and tokens can be changed on the way",
+            o.issuer
+        ));
+    }
     out
 }
 
@@ -112,6 +120,17 @@ mod tests {
     }
 
     const LONG: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn a_plain_http_issuer_is_a_problem_when_exposed() {
+        let cfg: Config = toml::from_str(
+            "[api]\nlisten = \"0.0.0.0:8080\"\n[auth.oidc]\nissuer = \"http://idp.example\"\n\
+             client_id = \"soc\"\nredirect_url = \"https://soc.example/api/v1/auth/oidc/callback\"\n",
+        )
+        .unwrap();
+        let p = problems(&cfg, Some(LONG), true, &Map(HashMap::new()));
+        assert!(p.iter().any(|m| m.contains("plain http")), "{p:?}");
+    }
 
     #[test]
     fn loopback_addresses_are_told_apart() {
