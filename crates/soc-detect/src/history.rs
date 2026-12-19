@@ -27,6 +27,9 @@ pub struct AlertHead {
     /// The alert's ATT&CK ids (ADR 0036).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attack: Vec<String>,
+    /// Raised in test mode (ADR 0037).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub test: bool,
 }
 
 /// Every alert the history still keeps.
@@ -536,6 +539,7 @@ fn head_of(a: &Alert) -> AlertHead {
         severity: a.severity,
         fired_at: a.fired_at,
         attack: a.attack.clone(),
+        test: a.test,
     }
 }
 

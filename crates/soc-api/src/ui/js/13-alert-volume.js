@@ -188,7 +188,8 @@ function renderRulesTable() {
     const dotCell = h("td", {}, tr);
     dotCell.append(statusTag(r.enabled ? "on" : "off", r.enabled ? "ok" : ""));
     h("td", {}, tr).append(sev(r.severity));
-    h("td", { title: r.name, style: "font-weight:500" }, tr, r.name);
+    const nameCell = h("td", { title: r.name, style: "font-weight:500" }, tr, r.name);
+    if (r.mode === "test") nameCell.append(" ", modeTag(r));
     const origCell = h("td", { title: r.origin || "" }, tr);
     const ob = ruleOriginBadge(r);
     const origRow = h("div", { class: "badge-row" }, origCell);
@@ -283,6 +284,10 @@ function ruleModal(existing) {
     const enCb = h("input", { type: "checkbox" }, enLbl);
     enCb.checked = existing ? existing.enabled : true;
     h("span", {}, enLbl, "Enabled / 啟用");
+    const modeLbl = h("label", { class: "c" }, form);
+    const modeCb = h("input", { type: "checkbox" }, modeLbl);
+    modeCb.checked = existing ? existing.mode === "test" : false;
+    h("span", {}, modeLbl, "Test mode: keep alerts, notify no one / 測試模式：保留告警，不發通知");
 
     const msg = h("div", { class: "err", style: "margin-top:6px" }, form);
     const brow = h("div", { class: "row" }, form);
@@ -302,6 +307,11 @@ function ruleModal(existing) {
         channels: [...chSelected],
         throttle_secs: +throtIn.value,
         enabled: enCb.checked,
+        mode: modeCb.checked ? "test" : "live",
+        // Kept as they are: the form does not edit them. / 表單不編輯這些欄位，原樣保留。
+        attack: existing ? existing.attack || [] : [],
+        tags: existing ? existing.tags || [] : [],
+        source_types: existing ? existing.source_types || [] : [],
       };
       try {
         const saved = existing
@@ -309,6 +319,7 @@ function ruleModal(existing) {
           : await api("POST", "/alerts/rules", payload);
         close();
         await loadRules();
+        retroOffer = saved.id;
         showRule(saved.id);
         toast(existing ? "Rule updated / 規則已更新" : "Rule created / 規則已建立", "ok");
       } catch (err) { msg.textContent = err.message; sub.disabled = false; }
@@ -362,6 +373,7 @@ async function showRule(id) {
   kv(box, pairs);
   h("div", { class: "subcard", id: "rulevol" }, box);
   drawRuleVolume(r);
+  ruleLifecycle(box, r);
 
   if (r.correlation) {
     const corr = r.correlation;

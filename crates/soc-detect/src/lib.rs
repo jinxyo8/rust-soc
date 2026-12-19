@@ -31,7 +31,9 @@
 
 pub mod entity;
 pub mod history;
+pub mod retrohunt;
 pub mod rules;
+pub mod versions;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -46,8 +48,10 @@ use tokio_util::sync::CancellationToken;
 pub use history::{
     AlertHead, AlertHistory, EvidenceNote, HistoryEntry, HistoryPos, KeptAlerts, merge_rows,
 };
-pub use rules::{AlertRule, EntitySeen, RuleInput, RuleState};
+pub use retrohunt::{HuntRun, HuntState, Retrohunts};
+pub use rules::{AlertRule, EntitySeen, RuleInput, RuleMode, RuleState};
 use rules::{MAX_INTERVAL_SECS, MAX_THROTTLE_SECS, MIN_INTERVAL_SECS, Rules, States};
+pub use versions::{Change, Definition, RuleVersion, Versions};
 
 pub const WINDOW_START: &str = "$window_start";
 pub const WINDOW_END: &str = "$window_end";
@@ -248,6 +252,10 @@ pub struct ManagedRule {
     pub tags: Vec<String>,
     /// See [`AlertRule::source_types`].
     pub source_types: Vec<String>,
+    /// The mode the source asks for (a Sigma rule's `status`, see
+    /// `[detections] experimental`); an analyst's choice
+    /// ([`AlertRule::mode_override`]) wins.
+    pub mode: RuleMode,
 }
 
 /// What `sync_managed` did.
@@ -303,7 +311,11 @@ pub struct AlertService {
     rules: Rules,
     states: States,
     history: AlertHistory,
+    versions: Versions,
     opts: DetectOptions,
+    /// When this service was made, by the engine's clock: a rule is not
+    /// called behind before it had three intervals to catch up.
+    started: DateTime<Utc>,
 }
 
 impl AlertService {
@@ -314,24 +326,50 @@ impl AlertService {
         dir: &std::path::Path,
         opts: DetectOptions,
     ) -> Result<Self> {
-        Ok(Self {
-            engine,
+        let s = Self {
             channels,
             rules: Rules::open(dir.join("alert_rules.json"))?,
             states: States::open(dir.join("alert_state.json"))?,
             history: AlertHistory::open(dir.join("alert_history.jsonl")),
+            versions: Versions::open(dir.join("rule_versions.jsonl"))?,
             opts,
-        })
+            started: engine.now(),
+            engine,
+        };
+        s.baseline_versions()?;
+        Ok(s)
+    }
+
+    /// Rules saved before versions were kept become version 1.
+    fn baseline_versions(&self) -> Result<()> {
+        let records = self.rules.update(|v| {
+            let mut out = Vec::new();
+            for r in v.iter_mut().filter(|r| r.version == 0) {
+                r.version = 1;
+                out.push(versions::record(r, "rust-soc", Change::Existing, None));
+            }
+            out
+        })?;
+        self.versions.append(records)?;
+        Ok(())
+    }
+
+    /// A rule's versions, oldest first.
+    pub fn versions(&self, id: &str) -> Result<Vec<RuleVersion>> {
+        self.get(id)?;
+        Ok(self.versions.of(id))
     }
 
     pub fn in_memory(engine: QueryEngine, channels: Channels, opts: DetectOptions) -> Self {
         Self {
-            engine,
             channels,
             rules: Rules::in_memory(),
             states: States::in_memory(),
             history: AlertHistory::in_memory(),
+            versions: Versions::in_memory(),
             opts,
+            started: engine.now(),
+            engine,
         }
     }
 
@@ -405,6 +443,11 @@ impl AlertService {
     }
 
     pub async fn create(&self, i: RuleInput) -> Result<AlertRule> {
+        self.create_as(i, "api").await
+    }
+
+    /// [`create`](Self::create), recording who made it.
+    pub async fn create_as(&self, i: RuleInput, by: &str) -> Result<AlertRule> {
         let sql = self.validate(&i).await?;
         let attack = soc_coverage::normalize_attack(&i.attack, soc_coverage::Matrix::bundled())
             .map_err(DetectError::Invalid)?;
@@ -428,14 +471,42 @@ impl AlertService {
             attack,
             tags: clean_tags(i.tags),
             source_types: clean_tags(i.source_types),
+            mode: i.mode.unwrap_or_default(),
+            mode_override: None,
+            version: 1,
         };
         let r = rule.clone();
         self.rules.update(|v| v.push(r))?;
+        self.save_versions(vec![versions::record(&rule, by, Change::Created, None)]);
         Ok(rule)
+    }
+
+    /// Versions are a record, not the rule itself: a failed write is
+    /// logged and the change stands.
+    fn save_versions(&self, v: Vec<RuleVersion>) {
+        if let Err(e) = self.versions.append(v) {
+            tracing::error!(error = %e, "saving rule versions");
+        }
     }
 
     /// Replaces a rule's settings. Its run state (and window position) is kept.
     pub async fn replace(&self, id: &str, i: RuleInput) -> Result<AlertRule> {
+        self.replace_as(id, i, "api").await
+    }
+
+    /// [`replace`](Self::replace), recording who changed it.
+    pub async fn replace_as(&self, id: &str, i: RuleInput, by: &str) -> Result<AlertRule> {
+        self.replace_with(id, i, by, Change::Updated, None).await
+    }
+
+    async fn replace_with(
+        &self,
+        id: &str,
+        i: RuleInput,
+        by: &str,
+        change: Change,
+        restored_from: Option<u64>,
+    ) -> Result<AlertRule> {
         self.refuse_managed(id, "changed")?;
         let sql = self.validate(&i).await?;
         let attack = soc_coverage::normalize_attack(&i.attack, soc_coverage::Matrix::bundled())
@@ -443,6 +514,7 @@ impl AlertService {
         self.rules
             .update(|v| {
                 let r = v.iter_mut().find(|r| r.id == id)?;
+                let old = versions::Definition::of(r);
                 r.name = i.name.trim().to_string();
                 r.description = i.description;
                 r.sql = sql;
@@ -456,10 +528,76 @@ impl AlertService {
                 r.attack = attack;
                 r.tags = clean_tags(i.tags);
                 r.source_types = clean_tags(i.source_types);
+                r.mode = i.mode.unwrap_or(r.mode);
+                let before = r.version;
+                if versions::Definition::of(r) != old {
+                    r.version = before.max(1) + 1;
+                }
                 r.updated = Utc::now();
-                Some(r.clone())
+                Some((r.clone(), r.version != before))
             })?
             .ok_or_else(|| DetectError::NotFound(id.into()))
+            .map(|(r, bumped)| {
+                if bumped {
+                    self.save_versions(vec![versions::record(&r, by, change, restored_from)]);
+                }
+                r
+            })
+    }
+
+    /// Brings back an earlier version of a custom rule, as a new version.
+    /// Managed rules change through their file.
+    pub async fn restore(&self, id: &str, version: u64, by: &str) -> Result<AlertRule> {
+        self.refuse_managed(id, "restored")?;
+        let cur = self.get(id)?.rule;
+        let v = self
+            .versions
+            .get(id, version)
+            .ok_or_else(|| DetectError::Invalid(format!("rule {id} has no version {version}")))?;
+        let d = v.definition;
+        let i = RuleInput {
+            name: d.name,
+            description: d.description,
+            sql: d.sql,
+            interval_secs: d.interval_secs,
+            threshold: d.threshold,
+            severity: d.severity,
+            channels: d.channels,
+            throttle_secs: d.throttle_secs,
+            enabled: cur.enabled,
+            group_by: d.group_by,
+            attack: d.attack,
+            tags: d.tags,
+            source_types: d.source_types,
+            mode: Some(d.mode),
+        };
+        self.replace_with(id, i, by, Change::Restored, Some(version))
+            .await
+    }
+
+    /// Puts a rule in test or live mode. For a managed rule the choice is
+    /// kept across syncs (promoting an experimental Sigma rule).
+    pub fn set_mode(&self, id: &str, mode: RuleMode, by: &str) -> Result<AlertRule> {
+        let (r, bumped) = self
+            .rules
+            .update(|v| {
+                let r = v.iter_mut().find(|r| r.id == id)?;
+                if r.origin.is_some() {
+                    r.mode_override = Some(mode);
+                }
+                let bumped = r.mode != mode;
+                if bumped {
+                    r.mode = mode;
+                    r.version = r.version.max(1) + 1;
+                    r.updated = Utc::now();
+                }
+                Some((r.clone(), bumped))
+            })?
+            .ok_or_else(|| DetectError::NotFound(id.into()))?;
+        if bumped {
+            self.save_versions(vec![versions::record(&r, by, Change::Mode, None)]);
+        }
+        Ok(r)
     }
 
     /// Switches a rule on or off. Decoy rules (origin `decoy:`) cannot be
@@ -558,6 +696,7 @@ impl AlertService {
         }
         let keep: std::collections::HashSet<String> = good.iter().map(|m| m.id.clone()).collect();
         let mut logic_changed: Vec<String> = Vec::new();
+        let mut records: Vec<RuleVersion> = Vec::new();
         let removed_ids = self.rules.update(|v| {
             let mut removed = Vec::new();
             v.retain(|r| {
@@ -572,6 +711,7 @@ impl AlertService {
             for m in &good {
                 match v.iter_mut().find(|r| r.id == m.id) {
                     Some(r) => {
+                        let old = versions::Definition::of(r);
                         let changed = r.sql != m.sql
                             || r.name != m.name
                             || r.severity != m.severity
@@ -584,7 +724,8 @@ impl AlertService {
                             || r.group_by != m.group_by
                             || r.attack != m.attack
                             || r.tags != m.tags
-                            || r.source_types != m.source_types;
+                            || r.source_types != m.source_types
+                            || r.mode != r.mode_override.unwrap_or(m.mode);
                         if r.sql != m.sql
                             || r.correlation != m.correlation
                             || r.group_by != m.group_by
@@ -605,12 +746,17 @@ impl AlertService {
                             r.attack = m.attack.clone();
                             r.tags = m.tags.clone();
                             r.source_types = m.source_types.clone();
+                            r.mode = r.mode_override.unwrap_or(m.mode);
                             r.updated = now;
+                            if versions::Definition::of(r) != old {
+                                r.version = r.version.max(1) + 1;
+                                records.push(versions::record(r, &m.origin, Change::Synced, None));
+                            }
                             report.updated += 1;
                         }
                     }
                     None => {
-                        v.push(AlertRule {
+                        let r = AlertRule {
                             id: m.id.clone(),
                             name: m.name.clone(),
                             description: m.description.clone(),
@@ -629,13 +775,19 @@ impl AlertService {
                             attack: m.attack.clone(),
                             tags: m.tags.clone(),
                             source_types: m.source_types.clone(),
-                        });
+                            mode: m.mode,
+                            mode_override: None,
+                            version: 1,
+                        };
+                        records.push(versions::record(&r, &m.origin, Change::Created, None));
+                        v.push(r);
                         report.added += 1;
                     }
                 }
             }
             removed
         })?;
+        self.save_versions(records);
         report.removed = removed_ids.len();
         // A burst remembered under the old logic must not hold back the
         // first alert of the new one.
@@ -1058,8 +1210,17 @@ impl AlertService {
                 summary_of: r.summary_of,
                 digest_of: Vec::new(),
                 attack: rule.attack.clone(),
+                test: rule.mode == RuleMode::Test,
+                rule_version: (rule.version > 0).then_some(rule.version),
             })
             .collect();
+        // A rule in test mode keeps its alerts and notifies no one
+        // (ADR 0037).
+        let channels: &[String] = if rule.mode == RuleMode::Test {
+            &[]
+        } else {
+            &rule.channels
+        };
         // Into the history first, then the state, then out to the channels.
         // A stop before the state is saved repeats this run, which makes
         // the same alert ids, so the alerts already written are not written
@@ -1077,8 +1238,7 @@ impl AlertService {
             }
             // Into the history before delivering: triage and the responder
             // read it, and should not wait for slow channels and their retries.
-            let pending: Vec<Delivery> = rule
-                .channels
+            let pending: Vec<Delivery> = channels
                 .iter()
                 .map(|c| Delivery {
                     channel: c.clone(),
@@ -1109,7 +1269,7 @@ impl AlertService {
         for alert in alerts {
             if new_ids.contains(&alert.id) {
                 batch.push(Pending {
-                    waiting: rule.channels.clone(),
+                    waiting: channels.to_vec(),
                     done: Vec::new(),
                     alert,
                 });
@@ -1273,6 +1433,36 @@ impl AlertService {
         }
     }
 
+    /// Enabled windowed rules whose last window ended more than three
+    /// intervals (plus the settle time) ago (ADR 0037), with how far behind
+    /// they are in seconds. A rule that has not run yet is not behind, nor
+    /// is one within three intervals of the service starting (a restart
+    /// after a stop catches up on its first run).
+    fn lagging(
+        views: &[RuleView],
+        now: DateTime<Utc>,
+        started: DateTime<Utc>,
+        settle: Duration,
+    ) -> Vec<serde_json::Value> {
+        let settle = chrono::Duration::from_std(settle).unwrap_or_default();
+        views
+            .iter()
+            .filter(|v| v.rule.enabled && v.rule.sql.contains(WINDOW_START))
+            .filter_map(|v| {
+                let end = v.state.last_window_end?;
+                let behind = now - settle - end;
+                let limit = chrono::Duration::seconds(3 * v.rule.interval_secs as i64);
+                (behind > limit && now - started > limit).then(|| {
+                    serde_json::json!({
+                        "id": v.rule.id,
+                        "name": v.rule.name,
+                        "behind_secs": behind.num_seconds(),
+                    })
+                })
+            })
+            .collect()
+    }
+
     /// Summary for the health page.
     pub fn health(&self) -> serde_json::Value {
         let views = self.list();
@@ -1283,10 +1473,12 @@ impl AlertService {
             .filter(|v| v.rule.enabled && v.state.last_error.is_some())
             .map(|v| v.rule.name.as_str())
             .collect();
+        let lagging = Self::lagging(&views, self.engine.now(), self.started, self.opts.settle);
         serde_json::json!({
             "rules": views.len(),
             "enabled": views.iter().filter(|v| v.rule.enabled).count(),
             "failing": failing,
+            "lagging": lagging,
             "channels": self.channels.list().len(),
         })
     }
@@ -1664,6 +1856,8 @@ fn digest<'a>(alerts: impl Iterator<Item = &'a Alert>) -> Alert {
             }
             a
         },
+        test: first.test,
+        rule_version: first.rule_version,
     }
 }
 

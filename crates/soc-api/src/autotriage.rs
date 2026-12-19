@@ -642,7 +642,9 @@ impl AutoTriage {
         }
         for e in entries {
             let a = e.alert;
-            if a.severity < auto.min_severity
+            // A rule in test mode is not triaged (ADR 0037).
+            if a.test
+                || a.severity < auto.min_severity
                 || now - a.fired_at > MAX_AGE
                 || st.waiting.iter().any(|w| w.id == a.id)
             {

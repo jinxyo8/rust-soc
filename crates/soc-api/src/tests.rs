@@ -226,6 +226,7 @@ async fn fixture_with(
             .into()
         }),
         coverage_replays: Some(dir.path().join("coverage_replays.json")),
+        retrohunts: soc_detect::Retrohunts::open(dir.path().join("retrohunts.json")),
     };
     Fixture {
         app: router(state),
@@ -525,6 +526,91 @@ async fn alert_rule_lifecycle() {
         (s, v["name"].clone()),
         (StatusCode::OK, json!("Root console logins"))
     );
+
+    // Versions, restore and mode (ADR 0037).
+    let (s, v) = call(
+        &f.app,
+        Method::GET,
+        &format!("/api/v1/alerts/rules/{id}/versions"),
+        None,
+        tok,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v.as_array().unwrap().len(), 2);
+    assert_eq!(v[1]["definition"]["name"], "Root console logins");
+    let (s, v) = call(
+        &f.app,
+        Method::POST,
+        &format!("/api/v1/alerts/rules/{id}/versions/1/restore"),
+        None,
+        tok,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        (v["name"].clone(), v["version"].clone()),
+        (json!("Root logins"), json!(3))
+    );
+    let (s, v) = call(
+        &f.app,
+        Method::POST,
+        &format!("/api/v1/alerts/rules/{id}/mode"),
+        Some(json!({"mode": "test"})),
+        tok,
+    )
+    .await;
+    assert_eq!((s, v["mode"].clone()), (StatusCode::OK, json!("test")));
+
+    // A retrohunt over the last hour: accepted, listed, then done.
+    let to = chrono::Utc::now();
+    let from = to - chrono::Duration::hours(1);
+    let (s, v) = call(
+        &f.app,
+        Method::POST,
+        &format!("/api/v1/alerts/rules/{id}/retrohunt"),
+        Some(json!({"from": from, "to": to})),
+        tok,
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let run = v["id"].as_str().unwrap().to_string();
+    let (s, v) = call(&f.app, Method::GET, "/api/v1/retrohunts", None, tok).await;
+    assert_eq!((s, v[0]["id"].clone()), (StatusCode::OK, json!(run)));
+    let state = loop {
+        let (_, v) = call(
+            &f.app,
+            Method::GET,
+            &format!("/api/v1/retrohunts/{run}"),
+            None,
+            tok,
+        )
+        .await;
+        if v["state"] != "running" {
+            break v;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert_eq!(state["state"], "done", "{state}");
+    assert_eq!(state["windows_total"], 12);
+    let (s, _) = call(
+        &f.app,
+        Method::POST,
+        &format!("/api/v1/retrohunts/{run}/cancel"),
+        None,
+        tok,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, _) = call(
+        &f.app,
+        Method::POST,
+        &format!("/api/v1/alerts/rules/{id}/retrohunt"),
+        Some(json!({"from": to, "to": from})),
+        tok,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
 
     let (s, v) = call(&f.app, Method::GET, "/api/v1/alerts/channels", None, tok).await;
     assert_eq!(

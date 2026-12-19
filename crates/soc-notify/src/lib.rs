@@ -164,6 +164,13 @@ pub struct Alert {
     /// fired (ADR 0036).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attack: Vec<String>,
+    /// Raised by a rule in test mode (ADR 0037): kept and counted, but
+    /// sent to no channel, grouped into no case and not triaged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub test: bool,
+    /// The version of the rule that raised it (ADR 0037).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_version: Option<u64>,
 }
 
 impl Alert {

@@ -292,6 +292,7 @@ pub fn rules(
             attack: Vec::new(),
             tags: vec!["decoy".into()],
             source_types: Vec::new(),
+            mode: soc_detect::RuleMode::Live,
         });
     }
     Ok(out)
