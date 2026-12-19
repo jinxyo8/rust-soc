@@ -8,23 +8,31 @@
 //! Searches take `"archive": true` on `POST /query` and `/query/pipe`.
 
 use axum::extract::State;
-use axum::routing::{get, post};
-use axum::{Extension, Json, Router};
+use axum::{Extension, Json};
 use chrono::NaiveDate;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use soc_auth::Principal;
 
+use utoipa_axum::{router::OpenApiRouter, routes};
+
 use crate::{ApiError, ApiResult, AppState};
 
-pub(crate) fn read_routes() -> Router<AppState> {
-    Router::new().route("/archive", get(status))
+pub(crate) fn read_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new().routes(routes!(status))
 }
 
-pub(crate) fn write_routes() -> Router<AppState> {
-    Router::new().route("/archive/verify", post(verify))
+pub(crate) fn write_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new().routes(routes!(verify))
 }
 
+#[utoipa::path(
+    get,
+    path = "/archive",
+    tag = "archive",
+    operation_id = "archive_status",
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn status(State(s): State<AppState>) -> Json<Value> {
     match &s.archive {
         None => Json(json!({ "configured": false })),
@@ -38,13 +46,21 @@ async fn status(State(s): State<AppState>) -> Json<Value> {
     }
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, utoipa::ToSchema)]
 struct VerifyBody {
     /// Days to check; all days when empty.
     #[serde(default)]
     days: Vec<NaiveDate>,
 }
 
+#[utoipa::path(
+    post,
+    path = "/archive/verify",
+    tag = "archive",
+    operation_id = "archive_verify",
+    request_body(content = Option<VerifyBody>),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn verify(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,

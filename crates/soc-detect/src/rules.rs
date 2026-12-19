@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use soc_notify::Severity;
 
 /// A scheduled-query alert rule.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct AlertRule {
     pub id: String,
     pub name: String,
@@ -40,6 +40,7 @@ pub struct AlertRule {
     /// events and this plan decides which groups alert (see
     /// `soc_sigma::correlation`). Managed rules only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
     pub correlation: Option<soc_sigma::correlation::Plan>,
     /// How a single-event rule splits a run's rows into alerts (ADR 0031).
     /// Unset: one alert per entity (host, session, user, source address, in
@@ -85,7 +86,7 @@ pub struct AlertRule {
 }
 
 /// A first-seen rule's key and memory (ADR 0038).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct NewTerms {
     /// Result columns that together make the key, such as
     /// `["actor_user_name", "api_operation"]`.
@@ -103,7 +104,7 @@ fn default_history_days() -> u32 {
 pub const MAX_TERM_FIELDS: usize = 5;
 
 /// Whether a rule's alerts are real.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum RuleMode {
     #[default]
@@ -112,7 +113,7 @@ pub enum RuleMode {
 }
 
 /// Fields a client sends to create or replace a rule.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RuleInput {
     pub name: String,
@@ -156,6 +157,145 @@ pub struct RuleInput {
 fn default_interval() -> u64 {
     300
 }
+
+/// A custom rule as an export writes it (one JSON object per line) and an
+/// import reads it: the fields of [`RuleInput`] and the rule's id (ADR 0041).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExportedRule {
+    /// Kept across export and import, so the same rule is updated, not
+    /// copied. Left out: a new rule with a new id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub sql: String,
+    #[serde(default = "default_interval")]
+    pub interval_secs: u64,
+    #[serde(default)]
+    pub threshold: usize,
+    #[serde(default)]
+    pub severity: Severity,
+    #[serde(default)]
+    pub channels: Vec<String>,
+    #[serde(default)]
+    pub throttle_secs: u64,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_by: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attack: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_types: Vec<String>,
+    /// Live or test (ADR 0037); live when left out.
+    #[serde(default)]
+    pub mode: RuleMode,
+    /// First-seen key (ADR 0038).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_terms: Option<NewTerms>,
+}
+
+impl From<&AlertRule> for ExportedRule {
+    fn from(r: &AlertRule) -> Self {
+        Self {
+            id: Some(r.id.clone()),
+            name: r.name.clone(),
+            description: r.description.clone(),
+            sql: r.sql.clone(),
+            interval_secs: r.interval_secs,
+            threshold: r.threshold,
+            severity: r.severity,
+            channels: r.channels.clone(),
+            throttle_secs: r.throttle_secs,
+            enabled: r.enabled,
+            group_by: r.group_by.clone(),
+            attack: r.attack.clone(),
+            tags: r.tags.clone(),
+            source_types: r.source_types.clone(),
+            mode: r.mode,
+            new_terms: r.new_terms.clone(),
+        }
+    }
+}
+
+impl ExportedRule {
+    pub fn input(&self) -> RuleInput {
+        RuleInput {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            sql: self.sql.clone(),
+            interval_secs: self.interval_secs,
+            threshold: self.threshold,
+            severity: self.severity,
+            channels: self.channels.clone(),
+            throttle_secs: self.throttle_secs,
+            enabled: self.enabled,
+            group_by: self.group_by.clone(),
+            attack: self.attack.clone(),
+            tags: self.tags.clone(),
+            source_types: self.source_types.clone(),
+            mode: Some(self.mode),
+            new_terms: self.new_terms.clone(),
+        }
+    }
+
+    /// The same rule as a stored one would hold it (name and SQL trimmed,
+    /// ATT&CK ids and tags cleaned as on save), to tell an unchanged rule
+    /// from a changed one.
+    pub fn normalized(&self) -> Self {
+        let mut r = self.clone();
+        r.name = r.name.trim().to_string();
+        r.sql = r.sql.trim().trim_end_matches(';').trim().to_string();
+        if let Ok(a) = soc_coverage::normalize_attack(&r.attack, soc_coverage::Matrix::bundled()) {
+            r.attack = a;
+        }
+        r.tags = crate::clean_tags(std::mem::take(&mut r.tags));
+        r.source_types = crate::clean_tags(std::mem::take(&mut r.source_types));
+        r
+    }
+}
+
+/// What an import does, or would do, with each rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ImportAction {
+    Create,
+    Update,
+    Unchanged,
+    Error,
+}
+
+/// One line of an import.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub struct ImportItem {
+    /// The line of the input, from 1.
+    pub line: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub name: String,
+    pub action: ImportAction,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// The outcome of an import. Nothing is changed unless `applied`: a dry run
+/// (the default) or any error leaves every rule as it was.
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub struct ImportReport {
+    pub applied: bool,
+    pub create: usize,
+    pub update: usize,
+    pub unchanged: usize,
+    pub errors: usize,
+    pub rules: Vec<ImportItem>,
+}
+
+/// The most rules one import takes.
+pub const MAX_IMPORT: usize = 1000;
 
 fn yes() -> bool {
     true
@@ -306,5 +446,18 @@ mod tests {
         assert_eq!(i.severity, Severity::Medium);
         assert!(i.enabled);
         assert!(serde_json::from_str::<RuleInput>(r#"{"name":"n","sql":"x","bogus":1}"#).is_err());
+    }
+
+    #[test]
+    fn exported_rules_keep_their_first_seen_key() {
+        let e: ExportedRule = serde_json::from_str(
+            r#"{"name":"n","sql":"SELECT 1","new_terms":{"fields":["actor_user_name"]}}"#,
+        )
+        .unwrap();
+        let nt = e.input().new_terms.unwrap();
+        assert_eq!(nt.fields, vec!["actor_user_name".to_string()]);
+        assert_eq!(nt.history_days, 30);
+        let back = serde_json::to_value(&e).unwrap();
+        assert_eq!(back["new_terms"]["history_days"], 30);
     }
 }

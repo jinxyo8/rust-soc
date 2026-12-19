@@ -494,7 +494,13 @@ claude mcp add --transport http rust-soc https://soc.example.com/mcp \
   --header "Authorization: Bearer socak_..."
 ```
 
-Tools: `catalog` (columns and sources), `search` (SQL or a pipe search, with the search page's checks: a time range is required, rows and run time are capped, at most `max_rows` rows back), `get_entity` (what fired about a host, user or address, its inventory record and intel), `list_alerts`, `get_alert`, `list_cases`, `get_case`, `list_rules`, `alert_volume` and `coverage` (ATT&CK coverage: covered and blind techniques, or one `level`). All say `readOnlyHint: true`. Each call runs as the key's user with the key's role, through the REST API's own checks, and is audited (`mcp.call`, plus the query itself). Results are redacted for credentials, put between random-tag markers like the AI investigators' evidence, and scanned for text written to instruct an AI: hits are named outside the markers. `add_case_comment` is offered only with `[mcp_server] allow_writes = true` and an analyst or admin key. Only personal keys are taken (not sessions or the API token), a request from another site's page (`Origin`) is refused, and answers come as plain JSON (no sessions, no event stream). It speaks MCP `2026-07-28` and the older `2025-11-25`, `2025-06-18` and `2025-03-26`. See ADR 0040.
+Tools: `catalog` (columns and sources), `search` (SQL or a pipe search, with the search page's checks: a time range is required, rows and run time are capped, at most `max_rows` rows back), `get_entity` (what fired about a host, user or address, its inventory record and intel), `list_alerts`, `get_alert`, `list_cases`, `get_case`, `list_rules`, `alert_volume` and `coverage` (ATT&CK coverage: covered and blind techniques, or one `level`). All say `readOnlyHint: true`. Each call runs as the key's user with the key's role, through the REST API's own checks, and is audited (`mcp.call`, plus the query itself). Results are redacted for credentials, put between random-tag markers like the AI investigators' evidence, and scanned for text written to instruct an AI: hits are named outside the markers. `add_case_comment` is offered only with `[mcp_server] allow_writes = true` and an analyst or admin key. Only personal keys are taken (not sessions or the API token), a request from another site's page (`Origin`) is refused (`Origin`, when sent, must name the same host as `Host`: behind a reverse proxy, pass the original `Host` through, or browser-based MCP clients are refused; command-line agents send no `Origin`), and answers come as plain JSON (no sessions, no event stream). It speaks MCP `2026-07-28` and the older `2025-11-25`, `2025-06-18` and `2025-03-26`. See ADR 0040.
+
+#### API document and rules as code
+
+The REST API is described by an OpenAPI 3.1 document, served at `/api/v1/openapi.json` and committed as `docs/api/openapi.json`; a test fails when the code and the committed copy differ, so API changes show in review (`UPDATE_OPENAPI=1 cargo test -p soc-api openapi` refreshes it). Generate a client from it (for example `openapi-python-client generate --path docs/api/openapi.json`). Rules have typed schemas; other bodies are documented as JSON objects for now.
+
+Custom rules (made in the UI or API; Sigma and other managed rules stay in their files) can be kept in git: `GET /api/v1/alerts/rules/export` gives NDJSON, one rule per line with its id, and `POST /api/v1/alerts/rules/import` checks such a file and says what each rule would do (create, update, unchanged, or why it is refused); `?apply=true` makes the changes when nothing is refused. From a shell or CI: `SOC_API_KEY=socak_... soc-server rules export > rules.ndjson` and `soc-server rules import rules.ndjson [--apply] [--url https://soc.example.com]`. Exporting and importing again changes nothing. See ADR 0041.
 
 ### Measuring detection (Caldera)
 
@@ -561,6 +567,7 @@ Sources then use `parser = "cloudtrail_tagged"`. Try a parser on sample lines wi
 | Local accounts, TOTP MFA, roles, audit by user | Done |
 | Single sign-on (OpenID Connect: Entra ID, Okta, Keycloak, Google) with roles from groups; personal API keys (ADR 0039) | Done |
 | Read-only MCP server at `/mcp` for Claude Code and other agents (ADR 0040) | Done |
+| OpenAPI document (`/api/v1/openapi.json`) and rule export/import as NDJSON (ADR 0041) | Done |
 | Encrypted secret store (master key, CLI and admin API) | Done |
 | Charts in the search page (time series, top values) | Done |
 | VRL parsers (config content, bundled nginx parser) | Done |
@@ -894,7 +901,11 @@ Web shell、持久化和資料外洩都是以指令執行，網站和登入記�
 
 #### 供代理使用的 MCP 伺服器
 
-rust-soc 本身也是 MCP 伺服器，Claude Code、Claude Desktop 與其他代理可以搜尋事件並讀取告警與案件。先建立個人 API 金鑰（「Keys」按鈕或 `POST /api/v1/auth/keys`；檢視者金鑰即可），再執行英文部分的 `claude mcp add --transport http rust-soc https://<主機>/mcp --header "Authorization: Bearer socak_..."`。工具：`catalog`（欄位與來源）、`search`（SQL 或管道搜尋，與搜尋頁相同的檢查：必須有時間範圍、列數與執行時間有上限，最多回傳 `max_rows` 列）、`get_entity`（某主機、使用者或位址的告警、清冊記錄與情資）、`list_alerts`、`get_alert`、`list_cases`、`get_case`、`list_rules`、`alert_volume` 與 `coverage`（ATT&CK 覆蓋：已覆蓋與盲點的技術，或指定一個 `level`），全部標明 `readOnlyHint: true`。每次呼叫都以金鑰的使用者與金鑰的角色執行，經過 REST API 本身的檢查，並記入稽核（`mcp.call` 以及查詢本身）。結果會遮蔽憑證、放在與 AI 調查者證據相同的隨機標記之間，並掃描試圖向 AI 下指令的文字，命中內容在標記外列出。只有設定 `[mcp_server] allow_writes = true` 且使用分析師或管理員金鑰時才提供 `add_case_comment`。只接受個人金鑰（不接受工作階段或 API 權杖），拒絕來自其他網站頁面（`Origin`）的請求，回應為一般 JSON（沒有工作階段與事件串流）。支援 MCP `2026-07-28` 以及較舊的 `2025-11-25`、`2025-06-18`、`2025-03-26`。詳見 ADR 0040。
+rust-soc 本身也是 MCP 伺服器，Claude Code、Claude Desktop 與其他代理可以搜尋事件並讀取告警與案件。先建立個人 API 金鑰（「Keys」按鈕或 `POST /api/v1/auth/keys`；檢視者金鑰即可），再執行英文部分的 `claude mcp add --transport http rust-soc https://<主機>/mcp --header "Authorization: Bearer socak_..."`。工具：`catalog`（欄位與來源）、`search`（SQL 或管道搜尋，與搜尋頁相同的檢查：必須有時間範圍、列數與執行時間有上限，最多回傳 `max_rows` 列）、`get_entity`（某主機、使用者或位址的告警、清冊記錄與情資）、`list_alerts`、`get_alert`、`list_cases`、`get_case`、`list_rules`、`alert_volume` 與 `coverage`（ATT&CK 覆蓋：已覆蓋與盲點的技術，或指定一個 `level`），全部標明 `readOnlyHint: true`。每次呼叫都以金鑰的使用者與金鑰的角色執行，經過 REST API 本身的檢查，並記入稽核（`mcp.call` 以及查詢本身）。結果會遮蔽憑證、放在與 AI 調查者證據相同的隨機標記之間，並掃描試圖向 AI 下指令的文字，命中內容在標記外列出。只有設定 `[mcp_server] allow_writes = true` 且使用分析師或管理員金鑰時才提供 `add_case_comment`。只接受個人金鑰（不接受工作階段或 API 權杖），拒絕來自其他網站頁面（`Origin`）的請求（若送出 `Origin`，必須與 `Host` 同一主機：在反向代理之後請保留原本的 `Host`，否則瀏覽器型 MCP 用戶端會被拒絕；命令列代理不送 `Origin`），回應為一般 JSON（沒有工作階段與事件串流）。支援 MCP `2026-07-28` 以及較舊的 `2025-11-25`、`2025-06-18`、`2025-03-26`。詳見 ADR 0040。
+
+#### API 文件與規則即程式碼
+
+REST API 以 OpenAPI 3.1 文件描述，於 `/api/v1/openapi.json` 提供，並提交為 `docs/api/openapi.json`；程式與提交的副本不一致時測試會失敗，因此 API 變更會出現在審查中（以 `UPDATE_OPENAPI=1 cargo test -p soc-api openapi` 更新）。可用它產生用戶端（例如 `openapi-python-client generate --path docs/api/openapi.json`）。規則有型別化的結構描述，其他內容目前以 JSON 物件描述。自訂規則（在介面或 API 建立的規則；Sigma 等受管規則仍由其檔案管理）可放進 git：`GET /api/v1/alerts/rules/export` 輸出 NDJSON，每行一條含 id 的規則；`POST /api/v1/alerts/rules/import` 檢查此類檔案並說明每條規則會如何處理（建立、更新、不變，或被拒的原因），加上 `?apply=true` 且沒有任何被拒時才會變更。命令列或 CI：`SOC_API_KEY=socak_... soc-server rules export > rules.ndjson` 與 `soc-server rules import rules.ndjson [--apply] [--url https://soc.example.com]`。匯出後再匯入不會有任何變更。詳見 ADR 0041。
 
 ### 衡量偵測能力（Caldera）
 
@@ -954,6 +965,7 @@ script = "kv_auth"              # 定义了 parse() 的 [[scripts]] 条目
 | 本地账号、TOTP 多因素登录、角色、按用户审计 | 已完成 |
 | 單一登入（OpenID Connect：Entra ID、Okta、Keycloak、Google），角色來自群組；個人 API 金鑰（ADR 0039） | 已完成 |
 | 供 Claude Code 等代理使用的唯讀 MCP 伺服器 `/mcp`（ADR 0040） | 已完成 |
+| OpenAPI 文件（`/api/v1/openapi.json`）與以 NDJSON 匯出／匯入規則（ADR 0041） | 已完成 |
 | 加密密钥存储（主密钥、命令行与管理 API） | 已完成 |
 | 搜索页面图表（时间序列、Top 值） | 已完成 |
 | VRL 解析器（配置中的内容，内置 nginx 解析器） | 已完成 |
