@@ -529,11 +529,14 @@ create_key_file = true       # create the key file on first start / 首次启动
 
 # Enrichment before approval (ADR 0044). An `enrich` step only reads, so it
 # runs when the run is proposed; later steps may branch on it with `if`.
-# Private addresses are never sent out. Keys come from the secret store.
+# Private addresses and internal names are never sent out (add your own
+# domains to internal_domains). Keys come from the secret store.
 # 核准前的資訊補充（ADR 0044）。`enrich` 步驟只讀取，因此在提議時就執行；之後的步驟
-# 可用 `if` 依結果分支。私有位址永不送出。金鑰來自密鑰庫。
+# 可用 `if` 依結果分支。私有位址與內部名稱永不送出（自家網域請加入
+# internal_domains）。金鑰來自密鑰庫。
 # [enrich]
 # cache_hours = 24
+# internal_domains = ["corp.example.com"]
 # abuseipdb = { key_secret = "ABUSEIPDB_KEY", per_minute = 30 }
 # virustotal = { key_secret = "VT_KEY", per_minute = 4 }
 # rdap = { url = "https://rdap.org", per_minute = 30 }
