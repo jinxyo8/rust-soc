@@ -13,6 +13,8 @@
 
 pub mod chat;
 pub mod email;
+pub mod jira;
+pub mod pagerduty;
 pub mod slack;
 pub mod telegram;
 pub mod webhook;
@@ -269,6 +271,8 @@ pub enum ChannelConfig {
     Email(email::EmailConfig),
     Slack(slack::SlackConfig),
     Telegram(telegram::TelegramConfig),
+    Jira(jira::JiraConfig),
+    PagerDuty(pagerduty::PagerDutyConfig),
 }
 
 impl ChannelConfig {
@@ -278,6 +282,8 @@ impl ChannelConfig {
             ChannelConfig::Email(c) => &c.name,
             ChannelConfig::Slack(c) => &c.name,
             ChannelConfig::Telegram(c) => &c.name,
+            ChannelConfig::Jira(c) => &c.name,
+            ChannelConfig::PagerDuty(c) => &c.name,
         }
     }
 }
@@ -300,6 +306,10 @@ impl Channels {
                 ChannelConfig::Slack(c) => Arc::new(slack::Slack::new(c.clone(), secrets)?),
                 ChannelConfig::Telegram(c) => {
                     Arc::new(telegram::Telegram::new(c.clone(), secrets)?)
+                }
+                ChannelConfig::Jira(c) => Arc::new(jira::Jira::new(c.clone(), secrets)?),
+                ChannelConfig::PagerDuty(c) => {
+                    Arc::new(pagerduty::PagerDuty::new(c.clone(), secrets)?)
                 }
             };
             if by_name.insert(c.name().to_string(), n).is_some() {

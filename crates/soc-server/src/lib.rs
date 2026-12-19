@@ -862,6 +862,23 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
             )
         }
     });
+    // Enrichment before approval (ADR 0044): keys from the secret store,
+    // the internal lists and inventory for `lists`.
+    let enricher = soc_respond::Enricher::new(
+        cfg.enrich.clone(),
+        {
+            let secrets = secrets.clone();
+            std::sync::Arc::new(move |name: &str| soc_secrets::Secrets::get(secrets.as_ref(), name))
+        },
+        {
+            let lists = lists.clone();
+            std::sync::Arc::new(move |kind: &str, value: &str| {
+                enrich_list_tags(&lists, kind, value)
+            })
+        },
+    )
+    .map_err(|e| anyhow::anyhow!("[enrich]: {e}"))?;
+    let responder = responder.with_enricher(std::sync::Arc::new(enricher));
     if cfg.alerts.enabled && !cfg.playbooks.is_empty() {
         tasks.spawn(responder.clone().watch(
             Duration::from_secs(cfg.alerts.tick_secs.max(1)),
@@ -1131,4 +1148,51 @@ async fn sync_detections(
             json!({ "enabled": true, "error": e.to_string() })
         }
     }
+}
+
+/// Tags the internal lists give an observable: the inventory's importance
+/// (`asset:critical`, `identity:high`) and each list with a matching value
+/// in a column named after the kind (`list:office_nets`).
+fn enrich_list_tags(lists: &soc_lists::ListStore, kind: &str, value: &str) -> Vec<String> {
+    let mut tags = Vec::new();
+    if let Some(c) = lists.inventory().context(&format!("{kind}:{value}")) {
+        tags.push(format!(
+            "{}:{}",
+            c.kind,
+            format!("{:?}", c.importance).to_lowercase()
+        ));
+    }
+    let column = match kind {
+        "ip" => ["ip", "src_ip", "cidr", "address"].as_slice(),
+        "host" => ["host", "hostname"].as_slice(),
+        "user" => ["user", "username"].as_slice(),
+        "domain" => ["domain"].as_slice(),
+        "hash" => ["hash", "sha256", "md5", "sha1"].as_slice(),
+        _ => [].as_slice(),
+    };
+    for (name, list) in lists.snapshot() {
+        if name == "assets" || name == "identities" {
+            continue;
+        }
+        let Some(i) = list
+            .columns
+            .iter()
+            .position(|c| column.contains(&c.to_lowercase().as_str()))
+        else {
+            continue;
+        };
+        let hit = list.rows.iter().any(|r| {
+            r.get(i).is_some_and(|v| {
+                let v = v.trim();
+                v.eq_ignore_ascii_case(value)
+                    || (kind == "ip"
+                        && v.contains('/')
+                        && soc_schema::cidr::Cidr::parse(v).is_ok_and(|c| c.contains(value)))
+            })
+        });
+        if hit {
+            tags.push(format!("list:{name}"));
+        }
+    }
+    tags
 }

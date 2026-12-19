@@ -24,10 +24,14 @@ use soc_detect::{AlertHistory, HistoryEntry, HistoryPos};
 use soc_notify::{Alert, Channels, RetryPolicy, Severity};
 use tokio_util::sync::CancellationToken;
 
+pub mod cond;
+pub mod enrich;
 pub mod external;
 #[cfg(test)]
 mod tests;
 
+pub use cond::Condition;
+pub use enrich::{EnrichConfig, Enricher, Finding};
 pub use external::{ExternalAction, SecretLookup};
 
 #[derive(Debug, thiserror::Error)]
@@ -86,6 +90,53 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         params: BTreeMap<String, String>,
     },
+    /// Look up the alert's IPs, domains, hashes, users and hosts (ADR
+    /// 0044). Read-only: it runs when the run is proposed, before
+    /// approval; afterwards it adds the findings to the alert's case.
+    /// Empty `providers` asks every configured one.
+    Enrich {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        providers: Vec<String>,
+    },
+}
+
+/// A playbook step with an optional condition: `if = "enrich.abuseipdb.score >= 80"`
+/// (see [`cond`]). A step whose condition is false is skipped.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaybookStep {
+    pub step: Step,
+    pub when: Option<Condition>,
+}
+
+impl From<Step> for PlaybookStep {
+    fn from(step: Step) -> Self {
+        Self { step, when: None }
+    }
+}
+
+impl Serialize for PlaybookStep {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut v = serde_json::to_value(&self.step).map_err(serde::ser::Error::custom)?;
+        if let (Some(c), Some(m)) = (&self.when, v.as_object_mut()) {
+            m.insert("if".into(), serde_json::Value::String(c.text().to_string()));
+        }
+        v.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for PlaybookStep {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let mut v = serde_json::Value::deserialize(d)?;
+        let when = match v.as_object_mut().and_then(|m| m.remove("if")) {
+            None => None,
+            Some(serde_json::Value::String(t)) => {
+                Some(Condition::parse(&t).map_err(serde::de::Error::custom)?)
+            }
+            Some(_) => return Err(serde::de::Error::custom("`if` is a text condition")),
+        };
+        let step = Step::deserialize(v).map_err(serde::de::Error::custom)?;
+        Ok(Self { step, when })
+    }
 }
 
 impl Step {
@@ -95,6 +146,8 @@ impl Step {
             Step::OpenCase { .. } => "open a case".into(),
             Step::CaseComment { .. } => "comment on the case".into(),
             Step::Run { name, .. } => format!("run {name}"),
+            Step::Enrich { providers } if providers.is_empty() => "enrich".into(),
+            Step::Enrich { providers } => format!("enrich with {}", providers.join(", ")),
         }
     }
 }
@@ -107,7 +160,29 @@ pub struct Playbook {
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<Match>,
-    pub steps: Vec<Step>,
+    pub steps: Vec<PlaybookStep>,
+}
+
+impl Playbook {
+    /// The providers its `enrich` steps ask (empty: all), if it has any.
+    fn enrich_providers(&self) -> Option<Vec<String>> {
+        let mut any = false;
+        let mut out: Vec<String> = Vec::new();
+        for s in &self.steps {
+            if let Step::Enrich { providers } = &s.step {
+                if providers.is_empty() {
+                    return Some(Vec::new());
+                }
+                any = true;
+                for p in providers {
+                    if !out.contains(p) {
+                        out.push(p.clone());
+                    }
+                }
+            }
+        }
+        any.then_some(out)
+    }
 }
 
 impl Playbook {
@@ -169,6 +244,11 @@ pub struct Run {
     pub reason: Option<String>,
     #[serde(default)]
     pub results: Vec<StepResult>,
+    /// What the playbook's `enrich` steps found, before approval (ADR 0044).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enrichment: Vec<Finding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enriched_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -231,6 +311,8 @@ pub struct Responder {
     /// How long `approve` waits for the steps before it returns the run as
     /// running.
     approve_wait: Duration,
+    /// Lookups for `enrich` steps; none without `[enrich]`.
+    enricher: Option<Arc<Enricher>>,
 }
 
 /// `approve` waits this long for the steps by default: less than a reverse
@@ -266,12 +348,23 @@ impl Responder {
                 )));
             }
             for s in &p.steps {
-                if let Step::Notify { channel } = s
+                if let Step::Notify { channel } = &s.step
                     && !channels.contains(channel)
                 {
                     return Err(RespondError::Invalid(format!(
                         "playbook `{}`: no notification channel named `{channel}`",
                         p.name
+                    )));
+                }
+                if let Step::Enrich { providers } = &s.step
+                    && let Some(bad) = providers
+                        .iter()
+                        .find(|x| !enrich::PROVIDERS.contains(&x.as_str()))
+                {
+                    return Err(RespondError::Invalid(format!(
+                        "playbook `{}`: no enrichment provider `{bad}` (use {})",
+                        p.name,
+                        enrich::PROVIDERS.join(", ")
                     )));
                 }
             }
@@ -304,7 +397,44 @@ impl Responder {
             actions: Arc::default(),
             secrets: Arc::new(|_| None),
             approve_wait: DEFAULT_APPROVE_WAIT,
+            enricher: None,
         })
+    }
+
+    /// Lookups for `enrich` steps (ADR 0044).
+    pub fn with_enricher(mut self, e: Arc<Enricher>) -> Self {
+        self.enricher = Some(e);
+        self
+    }
+
+    /// Runs the enrichment of a proposed run, if its playbook has `enrich`
+    /// steps, and stores the findings on the run. Read-only, so it needs no
+    /// approval. Does nothing for a run already enriched.
+    pub async fn enrich_run(&self, id: &str) -> Result<Run> {
+        let run = self.run(id)?;
+        let Some(p) = self.playbooks.iter().find(|p| p.name == run.playbook) else {
+            return Ok(run);
+        };
+        let (Some(providers), Some(e)) = (p.enrich_providers(), self.enricher.clone()) else {
+            return Ok(run);
+        };
+        if run.enriched_at.is_some() {
+            return Ok(run);
+        }
+        let entry = self.find_alert(&run.alert_id)?;
+        let observables = soc_cases::workflow::extract(std::slice::from_ref(&entry));
+        let findings = e.enrich(&observables, &providers).await;
+        let now = Utc::now();
+        self.db.update(|db| {
+            let r = db
+                .runs
+                .iter_mut()
+                .find(|r| r.id == id)
+                .ok_or_else(|| RespondError::NotFound(format!("response {id}")))?;
+            r.enrichment = findings.clone();
+            r.enriched_at = Some(now);
+            Ok::<_, RespondError>(r.clone())
+        })?
     }
 
     /// How long `approve` waits for the steps before returning the run as
@@ -340,7 +470,7 @@ impl Responder {
     fn check_run_steps(&self) -> Result<()> {
         for p in self.playbooks.iter() {
             for s in &p.steps {
-                if let Step::Run { name, .. } = s
+                if let Step::Run { name, .. } = &s.step
                     && !self.actions.contains_key(name)
                 {
                     return Err(RespondError::Invalid(format!(
@@ -426,28 +556,43 @@ impl Responder {
     fn plan(&self, p: &Playbook, a: &Alert) -> Vec<String> {
         p.steps
             .iter()
-            .map(|s| match s {
-                Step::Run { name, params } => {
-                    let cmd = self
-                        .actions
-                        .get(name)
-                        .map(|x| format!(" ({})", x.shown()))
-                        .unwrap_or_default();
-                    let params = fill_params(params, a);
-                    if params.is_empty() {
-                        format!("run {name}{cmd}")
-                    } else {
-                        let ps: Vec<String> =
-                            params.iter().map(|(k, v)| format!("{k}={v}")).collect();
-                        format!("run {name}{cmd} with {}", ps.join(", "))
-                    }
-                }
-                Step::Notify { .. } => s.describe(),
-                Step::OpenCase { title } => format!(
-                    "open a case: {}",
-                    fill(title.as_deref().unwrap_or("{rule_name}"), a)
-                ),
-                Step::CaseComment { text } => format!("comment on the case: {}", fill(text, a)),
+            .map(|ps| (ps, &ps.step))
+            .map(|(ps, s)| {
+                (
+                    ps,
+                    match s {
+                        Step::Run { name, params } => {
+                            let cmd = self
+                                .actions
+                                .get(name)
+                                .map(|x| format!(" ({})", x.shown()))
+                                .unwrap_or_default();
+                            let params = fill_params(params, a);
+                            if params.is_empty() {
+                                format!("run {name}{cmd}")
+                            } else {
+                                let ps: Vec<String> =
+                                    params.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                                format!("run {name}{cmd} with {}", ps.join(", "))
+                            }
+                        }
+                        Step::Notify { .. } => s.describe(),
+                        Step::OpenCase { title } => format!(
+                            "open a case: {}",
+                            fill(title.as_deref().unwrap_or("{rule_name}"), a)
+                        ),
+                        Step::CaseComment { text } => {
+                            format!("comment on the case: {}", fill(text, a))
+                        }
+                        Step::Enrich { .. } => {
+                            format!("{} (read-only, runs before approval)", s.describe())
+                        }
+                    },
+                )
+            })
+            .map(|(ps, line)| match &ps.when {
+                Some(c) => format!("if {}: {line}", c.text()),
+                None => line,
             })
             .collect()
     }
@@ -467,6 +612,8 @@ impl Responder {
             decided: None,
             reason: None,
             results: Vec::new(),
+            enrichment: Vec::new(),
+            enriched_at: None,
         }
     }
 
@@ -716,8 +863,73 @@ impl Responder {
 
     async fn execute(&self, run_id: &str, p: &Playbook, a: &Alert, by: &str) -> Vec<StepResult> {
         let mut out = Vec::new();
-        for step in &p.steps {
+        // Enrichment normally ran at proposal; a run proposed before
+        // `[enrich]` was set, or whose lookups never ran, gets it now.
+        let findings = match self.enrich_run(run_id).await {
+            Ok(r) => r.enrichment,
+            Err(_) => Vec::new(),
+        };
+        for ps in &p.steps {
+            let step = &ps.step;
+            if let Some(c) = &ps.when
+                && !c.holds(a, &findings)
+            {
+                out.push(result(
+                    &step.describe(),
+                    true,
+                    format!("skipped: `{}` is not true", c.text()),
+                ));
+                continue;
+            }
             let (ok, detail) = match step {
+                Step::Enrich { providers } => {
+                    if self.enricher.is_none() {
+                        (
+                            false,
+                            "no [enrich] providers are set up on this server".to_string(),
+                        )
+                    } else {
+                        let mine: Vec<Finding> = findings
+                            .iter()
+                            .filter(|f| providers.is_empty() || providers.contains(&f.provider))
+                            .cloned()
+                            .collect();
+                        let n = mine.iter().filter(|f| f.found).count();
+                        match self.cases.alert(&a.id).map(|i| i.triage.case_id) {
+                            Ok(Some(case_id)) => {
+                                let tags: Vec<(String, String, Vec<String>)> = mine
+                                    .iter()
+                                    .filter(|f| !f.tags.is_empty())
+                                    .map(|f| (f.kind.clone(), f.value.clone(), f.tags.clone()))
+                                    .collect();
+                                let text = enrich::comment(&p.name, &mine);
+                                match self.cases.tag_observables(
+                                    &case_id,
+                                    &tags,
+                                    text.as_deref(),
+                                    by,
+                                ) {
+                                    Ok(_) => (
+                                        true,
+                                        format!(
+                                            "{} lookups, {n} with findings; added to case {case_id}",
+                                            mine.len()
+                                        ),
+                                    ),
+                                    Err(e) => (false, e.to_string()),
+                                }
+                            }
+                            Ok(None) => (
+                                true,
+                                format!(
+                                    "{} lookups, {n} with findings; the alert is in no case",
+                                    mine.len()
+                                ),
+                            ),
+                            Err(e) => (false, e.to_string()),
+                        }
+                    }
+                }
                 Step::Notify { channel } => match self.channels.get(channel) {
                     None => (false, format!("no channel named `{channel}`")),
                     Some(n) => {
@@ -807,7 +1019,14 @@ impl Responder {
                     match tokio::task::spawn_blocking(move || me.scan()).await {
                         Ok(Err(e)) => tracing::warn!(error = %e, "looking for alerts to respond to"),
                         Err(e) => tracing::warn!(error = %e, "alert scan stopped"),
-                        Ok(Ok(_)) => {}
+                        Ok(Ok(proposed)) => {
+                            // Read-only lookups run before anyone approves.
+                            for r in proposed {
+                                if let Err(e) = self.enrich_run(&r.id).await {
+                                    tracing::warn!(error = %e, run = %r.id, "enrichment failed");
+                                }
+                            }
+                        }
                     }
                 }
             }

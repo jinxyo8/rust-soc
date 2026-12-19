@@ -204,6 +204,9 @@ pub struct Observable {
     pub value: String,
     /// The alerts it came from.
     pub alerts: Vec<String>,
+    /// What enrichment found (`abuseipdb:85`, `asset:critical`; ADR 0044).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 /// Adds `more` to `into`, joining the alert lists of equal observables.
@@ -288,6 +291,7 @@ pub fn extract(entries: &[HistoryEntry]) -> Vec<Observable> {
             kind,
             value,
             alerts: alerts.into_iter().collect(),
+            tags: Vec::new(),
         })
         .collect()
 }
@@ -787,6 +791,56 @@ impl CaseService {
             Ok(())
         })?;
         Ok(found)
+    }
+
+    /// Adds tags to the case's observables (from enrichment), and records
+    /// the comment when one is given. Unknown observables are added.
+    pub fn tag_observables(
+        &self,
+        id: &str,
+        tags: &[(String, String, Vec<String>)],
+        comment: Option<&str>,
+        by: &str,
+    ) -> Result<Case> {
+        let comment = match comment {
+            Some(c) => clean_text(Some(c), "comment")?,
+            None => None,
+        };
+        let now = Utc::now();
+        self.with_case(id, |c| {
+            for (kind, value, add) in tags {
+                let o = match c
+                    .observables
+                    .iter_mut()
+                    .position(|o| o.kind == *kind && o.value == *value)
+                {
+                    Some(i) => &mut c.observables[i],
+                    None if c.observables.len() < MAX_OBSERVABLES => {
+                        c.observables.push(Observable {
+                            kind: kind.clone(),
+                            value: value.clone(),
+                            alerts: Vec::new(),
+                            tags: Vec::new(),
+                        });
+                        c.observables.last_mut().expect("just pushed")
+                    }
+                    None => continue,
+                };
+                for t in add {
+                    if !o.tags.contains(t) && o.tags.len() < 20 {
+                        o.tags.push(t.clone());
+                    }
+                }
+            }
+            if let Some(text) = &comment {
+                c.timeline.push(TimelineEntry {
+                    at: now,
+                    by: by.to_string(),
+                    event: CaseEvent::Comment { text: text.clone() },
+                });
+            }
+            Ok(())
+        })
     }
 
     /// Other cases holding the same observable, by `kind:value`.

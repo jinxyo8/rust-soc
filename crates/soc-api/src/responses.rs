@@ -103,6 +103,9 @@ async fn propose(
     Json(b): Json<ProposeBody>,
 ) -> Result<(StatusCode, Json<Run>), ApiError> {
     let run = s.responder.propose(&b.alert_id, &b.playbook, &p.username)?;
+    // Lookups run before anyone approves (ADR 0044); a failed lookup is
+    // noted on the run, never a reason to refuse it.
+    let run = s.responder.enrich_run(&run.id).await.unwrap_or(run);
     s.audit.record(
         "response.propose",
         Some(&p.username),
