@@ -51,6 +51,22 @@ pub struct AlertRule {
     /// `group-by`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_by: Option<Vec<String>>,
+    /// MITRE ATT&CK techniques (`T1059.004`) and tactics (`persistence`)
+    /// the rule detects (ADR 0036). A Sigma rule takes them from its
+    /// `attack.*` tags, a correlation from its own and its base rules'.
+    /// Copied onto every alert the rule raises.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attack: Vec<String>,
+    /// Free-form tags; a Sigma rule's `tags` as written.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    /// The `source_type`s the rule's events come from: a Sigma rule's
+    /// log source through the mappings; for a custom rule, the
+    /// `source_type = '...'` and `source_type IN (...)` its SQL names.
+    /// Empty when not known. Coverage uses it to tell whether the rule can
+    /// see anything (ADR 0036).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_types: Vec<String>,
 }
 
 /// Fields a client sends to create or replace a rule.
@@ -76,6 +92,147 @@ pub struct RuleInput {
     /// See [`AlertRule::group_by`].
     #[serde(default)]
     pub group_by: Option<Vec<String>>,
+    /// ATT&CK technique ids or tactic names; see [`AlertRule::attack`].
+    /// `attack.t1059.004` and `t1059.004` are read as `T1059.004`.
+    #[serde(default)]
+    pub attack: Vec<String>,
+    /// See [`AlertRule::tags`].
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+/// The most ATT&CK references and tags a rule may have, and the longest tag.
+pub const MAX_TAGS: usize = 64;
+pub const MAX_TAG_LEN: usize = 128;
+
+/// Checks a custom rule's ATT&CK references and tags; returns them in the
+/// stored form, each once.
+pub fn check_metadata(
+    attack: &[String],
+    tags: &[String],
+) -> Result<(Vec<String>, Vec<String>), String> {
+    if attack.len() > MAX_TAGS || tags.len() > MAX_TAGS {
+        return Err(format!(
+            "a rule has at most {MAX_TAGS} ATT&CK references and {MAX_TAGS} tags"
+        ));
+    }
+    let mut a: Vec<String> = Vec::new();
+    for r in attack {
+        let r = soc_attack::check_ref(r)?;
+        if !a.contains(&r) {
+            a.push(r);
+        }
+    }
+    let mut t: Vec<String> = Vec::new();
+    for tag in tags {
+        let tag = tag.trim();
+        if tag.is_empty() || tag.len() > MAX_TAG_LEN || tag.chars().any(char::is_control) {
+            return Err(format!(
+                "a tag is 1 to {MAX_TAG_LEN} characters with no control characters"
+            ));
+        }
+        if !t.iter().any(|x| x == tag) {
+            t.push(tag.to_string());
+        }
+    }
+    Ok((a, t))
+}
+
+/// The `source_type` values a rule's SQL compares with: `source_type =
+/// 'x'` and `source_type IN ('x', 'y')`, any case, optionally quoted or
+/// qualified. A rule naming none gets an empty list (any source).
+pub fn source_types_in(sql: &str) -> Vec<String> {
+    let lower = sql.to_ascii_lowercase();
+    let bytes = sql.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut from = 0;
+    while let Some(i) = lower[from..].find("source_type") {
+        let start = from + i;
+        from = start + "source_type".len();
+        // A whole word: not part of `xsource_type` or `source_type_x`.
+        let before = start.checked_sub(1).map(|j| bytes[j]);
+        if before.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            continue;
+        }
+        let mut j = from;
+        if bytes.get(j) == Some(&b'"') {
+            j += 1;
+        }
+        if bytes
+            .get(j)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        {
+            continue;
+        }
+        while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
+            j += 1;
+        }
+        let values = if bytes.get(j) == Some(&b'=') {
+            j += 1;
+            literals(sql, j, false)
+        } else if lower[j..].starts_with("in") {
+            j += 2;
+            while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
+                j += 1;
+            }
+            if bytes.get(j) != Some(&b'(') {
+                continue;
+            }
+            literals(sql, j + 1, true)
+        } else {
+            continue;
+        };
+        for v in values {
+            if !out.contains(&v) {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
+/// String literals from `at`: one, or (`list`) a comma-separated list up to `)`.
+fn literals(sql: &str, mut at: usize, list: bool) -> Vec<String> {
+    let b = sql.as_bytes();
+    let mut out = Vec::new();
+    loop {
+        while b.get(at).is_some_and(u8::is_ascii_whitespace) {
+            at += 1;
+        }
+        if b.get(at) != Some(&b'\'') {
+            return out;
+        }
+        at += 1;
+        let mut v = String::new();
+        loop {
+            match sql[at..].chars().next() {
+                None => return out,
+                Some('\'') if b.get(at + 1) == Some(&b'\'') => {
+                    v.push('\'');
+                    at += 2;
+                }
+                Some('\'') => {
+                    at += 1;
+                    break;
+                }
+                Some(c) => {
+                    v.push(c);
+                    at += c.len_utf8();
+                }
+            }
+        }
+        out.push(v);
+        if !list {
+            return out;
+        }
+        while b.get(at).is_some_and(u8::is_ascii_whitespace) {
+            at += 1;
+        }
+        if b.get(at) != Some(&b',') {
+            return out;
+        }
+        at += 1;
+    }
 }
 
 fn default_interval() -> u64 {
@@ -227,5 +384,47 @@ mod tests {
         assert_eq!(i.severity, Severity::Medium);
         assert!(i.enabled);
         assert!(serde_json::from_str::<RuleInput>(r#"{"name":"n","sql":"x","bogus":1}"#).is_err());
+    }
+
+    #[test]
+    fn rules_saved_before_attack_metadata_still_load() {
+        let old = r#"[{"id":"r","name":"n","sql":"SELECT 1","interval_secs":300,"threshold":0,
+            "severity":"high","channels":[],"throttle_secs":0,"enabled":true,
+            "created":"2026-12-01T00:00:00Z","updated":"2026-12-01T00:00:00Z"}]"#;
+        let v: Vec<AlertRule> = serde_json::from_str(old).unwrap();
+        assert!(v[0].attack.is_empty() && v[0].tags.is_empty() && v[0].source_types.is_empty());
+        let back = serde_json::to_string(&v[0]).unwrap();
+        assert!(!back.contains("attack") && !back.contains("source_types"));
+    }
+
+    #[test]
+    fn metadata_is_checked_and_normalized() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let (a, t) = check_metadata(
+            &s(&["attack.t1059.004", "T1059.004", "privilege_escalation"]),
+            &s(&[" team:web ", "team:web"]),
+        )
+        .unwrap();
+        assert_eq!(a, s(&["T1059.004", "privilege-escalation"]));
+        assert_eq!(t, s(&["team:web"]));
+        assert!(check_metadata(&s(&["T12"]), &[]).is_err());
+        assert!(check_metadata(&[], &s(&[""])).is_err());
+        assert!(check_metadata(&[], &s(&["a\nb"])).is_err());
+    }
+
+    #[test]
+    fn source_types_are_read_from_sql() {
+        assert_eq!(
+            source_types_in(
+                "SELECT * FROM events WHERE source_type = 'linux:auditd' AND x = 1 \
+                 OR \"source_type\" IN ('aws:cloudtrail', 'it''s') OR e.SOURCE_TYPE='linux:auditd'"
+            ),
+            ["linux:auditd", "aws:cloudtrail", "it's"]
+        );
+        assert!(source_types_in("SELECT source_type, count(*) FROM events GROUP BY 1").is_empty());
+        assert!(
+            source_types_in("SELECT 1 WHERE my_source_type = 'x' OR source_types = 'y'").is_empty()
+        );
+        assert!(source_types_in("WHERE source_type = 'unterminated").is_empty());
     }
 }

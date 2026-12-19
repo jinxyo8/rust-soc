@@ -24,6 +24,7 @@
     <button data-view="casesview" data-hash="cases">Cases / 案件<span id="opencasecount" class="badge soft" hidden></span></button>
     <button data-view="huntingview" data-hash="hunting">Hunting / 威脅獵捕<span id="huntreviewcount" class="badge" hidden></span></button>
     <button data-view="rulesview" data-hash="rules">Rules / 規則</button>
+    <button data-view="coverageview" data-hash="coverage">Coverage / 覆蓋率</button>
     <button data-view="dashview" data-hash="dashboards">Dashboards / 儀表板</button>
     <button data-view="settingsview" data-hash="settings" id="navsettings" hidden>Settings / 設定</button>
   </nav>
@@ -342,6 +343,36 @@ LIMIT 100</textarea>
     <div class="table-wrap"><table id="rulelist"></table></div>
   </section>
   <aside class="detail" id="ruledetail"><span class="muted">Pick a rule / 選擇一條規則</span></aside>
+</main>
+
+<main id="coverageview" class="wide" hidden>
+  <section>
+    <div class="row" style="margin-top:0">
+      <select id="cvdays" aria-label="Days of alerts counted / 統計告警天數">
+        <option value="7">Alerts: 7 days / 告警：7 天</option>
+        <option value="30" selected>Alerts: 30 days / 告警：30 天</option>
+        <option value="90">Alerts: 90 days / 告警：90 天</option>
+      </select>
+      <select id="cvshow" aria-label="Techniques shown / 顯示的技術">
+        <option value="all">All techniques / 全部技術</option>
+        <option value="rules">With rules / 有規則的技術</option>
+        <option value="blind">Blind spots / 盲點</option>
+      </select>
+      <input id="cvsearch" aria-label="Search techniques / 搜尋技術" placeholder="T1059, shell, rule name / 搜尋技術或規則">
+      <button id="cvrefresh" class="secondary">Refresh / 重新整理</button>
+      <button id="cvnav" class="secondary" title="ATT&amp;CK Navigator layer file; open it at mitre-attack.github.io/attack-navigator / 可在 ATT&amp;CK Navigator 開啟的圖層檔">Navigator layer / Navigator 圖層</button>
+    </div>
+    <div id="cvstats" class="muted"></div>
+    <div class="cvlegend muted">
+      <span><i class="cvdot covered"></i>Covered: an enabled rule whose log source sent events in the last 7 days / 已覆蓋：已啟用且日誌來源近 7 天有事件</span>
+      <span><i class="cvdot blind"></i>Blind: rules exist but are off or their log source is silent / 盲點：有規則但已停用或日誌來源無事件</span>
+      <span><i class="cvdot none"></i>No rule / 無規則</span>
+    </div>
+    <div id="cverror" class="err" role="alert"></div>
+    <div id="cvmatrix" class="cvmatrix"></div>
+    <div id="cvattr" class="muted" style="margin-top:8px; font-size:11px"></div>
+  </section>
+  <aside class="detail" id="cvdetail"><span class="muted">Pick a technique / 選擇一項技術</span></aside>
 </main>
 
 <main id="dashview" class="single" hidden>

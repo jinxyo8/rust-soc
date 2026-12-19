@@ -159,6 +159,11 @@ pub struct Alert {
     /// role (ADR 0033). Unset when the entity is not in the inventory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<EntityContext>,
+    /// The MITRE ATT&CK techniques (`T1059.004`) and tactics
+    /// (`persistence`) of the rule that raised it (ADR 0036). A digest
+    /// has those of every alert it stands for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attack: Vec<String>,
 }
 
 impl Alert {
@@ -410,6 +415,9 @@ pub fn render_text(a: &Alert) -> String {
     }
     if let Some(c) = &a.context {
         s.push_str(&format!("Inventory: {}\n", c.text()));
+    }
+    if !a.attack.is_empty() {
+        s.push_str(&format!("ATT&CK: {}\n", a.attack.join(", ")));
     }
     s.push_str(&format!(
         "Results: {}, events from {} to {}\n",

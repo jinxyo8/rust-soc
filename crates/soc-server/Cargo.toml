@@ -22,6 +22,7 @@ soc-mcp.workspace = true
 soc-harness.workspace = true
 soc-notify.workspace = true
 soc-sigma.workspace = true
+soc-attack.workspace = true
 soc-lists.workspace = true
 soc-intel.workspace = true
 reqwest.workspace = true

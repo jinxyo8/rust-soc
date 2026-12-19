@@ -238,6 +238,7 @@ async function showCase(id) {
     ["Opened / 建立", c.created_by + " · " + when(c.created)],
     ["Updated / 更新", when(c.updated) + " (" + relTime(c.updated) + ")"],
     ["Alert counts / 告警統計", `${c.alerts.length} alert(s) / ${c.alerts.length} 筆告警 · ${info.distinctRules} distinct rule(s) / ${info.distinctRules} 條規則`],
+    ["ATT&CK", attackChips([...new Set(c.alerts.flatMap((a) => a.attack || []))])],
   ]);
 
   if (info.isGrouped || info.entities.length) {
@@ -310,6 +311,7 @@ async function showCase(id) {
     const matchedItem = alertItemById.get(a.id);
     const subTags = h("div", { class: "badge-row", style: "margin-top:2px" }, left);
     h("span", { class: "muted" }, subTags, `${a.row_count} row(s) / ${a.row_count} 筆`);
+    if (a.attack && a.attack.length) subTags.append(attackChips(a.attack));
     if (matchedItem) {
       if (isDecoyAlert(matchedItem)) h("span", { class: "tag decoy" }, subTags, "Decoy / 誘餌");
       if (isHuntAlert(matchedItem)) h("span", { class: "tag hunt" }, subTags, "Hunt lead / 獵捕線索");

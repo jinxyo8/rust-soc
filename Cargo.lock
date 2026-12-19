@@ -4463,6 +4463,7 @@ dependencies = [
  "serde",
  "serde_json",
  "soc-ai",
+ "soc-attack",
  "soc-auth",
  "soc-cases",
  "soc-detect",
@@ -4485,6 +4486,15 @@ dependencies = [
  "tower",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "soc-attack"
+version = "0.6.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -4533,6 +4543,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "soc-attack",
  "soc-notify",
  "soc-query",
  "soc-schema",
@@ -4825,6 +4836,7 @@ dependencies = [
  "soc-agent",
  "soc-ai",
  "soc-api",
+ "soc-attack",
  "soc-auth",
  "soc-cases",
  "soc-detect",

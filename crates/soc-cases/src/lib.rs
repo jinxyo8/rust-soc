@@ -168,6 +168,9 @@ pub struct CaseAlert {
     /// The inventory's importance of the alert's entity (ADR 0033).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub importance: Option<Importance>,
+    /// The alert's ATT&CK techniques and tactics (ADR 0036).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attack: Vec<String>,
 }
 
 /// One thing that happened to a case.
@@ -887,6 +890,7 @@ fn attach_as(
             fired_at: a.fired_at,
             row_count: a.row_count,
             importance: a.context.as_ref().map(|c| c.importance),
+            attack: a.attack.clone(),
         });
         added.push(a.id.clone());
     }

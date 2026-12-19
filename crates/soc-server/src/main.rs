@@ -426,12 +426,17 @@ fn sigma_test(cfg: &Config, files: &[String]) -> anyhow::Result<()> {
             soc_server::detections::note_exceptions(&mut m, r);
         }
         println!(
-            "# {} ({})\n# id {}  severity {:?}  sources {}",
+            "# {} ({})\n# id {}  severity {:?}  sources {}  ATT&CK {}",
             l.origin,
             m.name,
             m.id,
             m.severity,
-            l.translated.source_types.join(", ")
+            l.translated.source_types.join(", "),
+            if m.attack.is_empty() {
+                "-".to_string()
+            } else {
+                m.attack.join(", ")
+            }
         );
         println!("{}\n", m.sql);
     }
@@ -440,7 +445,7 @@ fn sigma_test(cfg: &Config, files: &[String]) -> anyhow::Result<()> {
         .iter()
         .filter(|c| given.contains(&c.origin))
     {
-        let m = soc_server::detections::managed_correlation(c, &cfg.detections);
+        let m = soc_server::detections::managed_correlation(c, &loaded.rules, &cfg.detections);
         println!(
             "# {} ({})\n# id {}  severity {:?}  correlation {}",
             c.origin,

@@ -30,6 +30,7 @@ An open-source security operations platform written in Rust: a SIEM first, growi
 | `soc-ai` | `LlmProvider` trait; AI ask mode (question to SQL) with field masking |
 | `soc-detect` | Scheduled-query alert rules, scheduler and alert history |
 | `soc-sigma` | Sigma rules translated to checked SQL; logsource mappings and the bundled content pack |
+| `soc-attack` | Pinned MITRE ATT&CK matrix, rule ATT&CK references and detection coverage (Navigator layers) |
 | `soc-cases` | Alert triage (status, assignee, disposition, notes) and cases with a timeline |
 | `soc-pipes` | Piped, Splunk-style search language compiled to checked SQL |
 | `soc-investigate` | AI investigation agent: read-only queries step by step, then a report |
@@ -264,6 +265,14 @@ API: `GET /api/v1/alerts/volume?days=14&tz=Asia/Taipei` (1 to 90 days, an IANA t
 How SOCs use it: review the noisiest rules every week. A rule whose closed alerts are mostly benign needs an exception (`[[detections.exceptions]]`); mostly false positives, its logic or threshold needs changing; true positives mean keep it as it is. The daily total is the team's load: if it outgrows what analysts can read, that is the time to prioritise alerts with risk scoring, not before.
 
 It counts what the alert history keeps. The history file is rotated at 20 MB and one old file is kept, so a busy server forgets its oldest alerts; the page and the CLI say so when days may be missing alerts.
+
+### ATT&CK coverage
+
+Every rule carries the MITRE ATT&CK techniques and tactics it detects: Sigma rules from their `attack.*` tags (`attack.t1098.004` becomes `T1098.004`), correlations from their own tags and their base rules', and custom rules from an `attack` list in the API (`["T1078.004", "initial-access"]`). Alerts copy them, so they show on the Alerts and Cases pages and in email, Slack and Telegram messages (`ATT&CK: T1098.004, persistence`), and webhooks get an `attack` field.
+
+The **Coverage** page shows the ATT&CK Enterprise matrix (tactics as columns, techniques as cells) coloured by level: **covered** when an enabled rule names the technique and that rule's log source sent events in the last 7 days, **blind** when rules exist but are off or watch a source that sends nothing, and **none** without a rule. Pick a technique to see its rules, their sources and last event, alerts and true positives, and sub-techniques. "Blind spots" lists exactly the rules that cannot fire today. The **Navigator layer** button downloads the same view for the [ATT&CK Navigator](https://mitre-attack.github.io/attack-navigator/) (Open Existing Layer, Upload from local).
+
+API: `GET /api/v1/coverage?days=30` and `GET /api/v1/coverage/navigator` (1 to 90 days of alerts; viewers can read both). The matrix is pinned in `content/attack/enterprise-attack.json` (ATT&CK v20.1), built by `scripts/attack/gen_matrix.py`; rules tagged with ids MITRE has since replaced (such as T1562.001) count for the replacement. See ADR 0036. MITRE ATT&CK® is a registered trademark of The MITRE Corporation, reproduced with its permission.
 
 ### Dashboards
 
@@ -608,6 +617,7 @@ Security problems: see [SECURITY.md](SECURITY.md).
 | `soc-ai` | `LlmProvider` trait；AI 提问模式（问题转 SQL），带字段脱敏 |
 | `soc-detect` | 定时查询告警规则、调度器与告警历史 |
 | `soc-sigma` | 将 Sigma 规则转换为经检查的 SQL；日志源映射与内置规则包 |
+| `soc-attack` | 固定版本的 MITRE ATT&CK 矩陣、規則的 ATT&CK 標記與偵測覆蓋率（Navigator 圖層） |
 | `soc-cases` | 告警分诊（状态、负责人、处置结论、备注）与带时间线的案件 |
 | `soc-pipes` | Splunk 风格的管道搜索语言，编译为经检查的 SQL |
 | `soc-investigate` | AI 调查代理：逐步运行只读查询，然后给出报告 |
@@ -749,6 +759,14 @@ API：`GET /api/v1/alerts/volume?days=14&tz=Asia/Taipei`（1 到 90 天，時區
 SOC 的用法：每週檢視雜訊最高的規則。已結案告警多為正常活動的規則需要例外（`[[detections.exceptions]]`）；多為誤報的規則需要修改邏輯或閾值；有真實威脅的規則則維持原樣。每日總量就是團隊的負擔：若總量超出分析員讀得完的程度，才是用風險評分排序告警的時機，在那之前不必。
 
 統計的是告警歷史仍保留的內容。歷史檔在 20 MB 時輪替，只保留一個舊檔，所以繁忙的伺服器會遺忘最舊的告警；日期可能缺少告警時，頁面與命令列都會說明。
+
+### ATT&CK 覆蓋率
+
+每條規則都帶有它偵測的 MITRE ATT&CK 技術與戰術：Sigma 規則取自 `attack.*` 標籤（`attack.t1098.004` 會變成 `T1098.004`），關聯規則取自身與基礎規則的標籤，自訂規則則在 API 中以 `attack` 清單指定（`["T1078.004", "initial-access"]`）。告警會複製這些標記，因此告警頁、案件頁與電子郵件、Slack、Telegram 訊息都會顯示（`ATT&CK: T1098.004, persistence`），webhook 也會收到 `attack` 欄位。
+
+**覆蓋率**頁以 ATT&CK Enterprise 矩陣（戰術為欄、技術為格）依等級著色：已啟用的規則標記該技術、且其日誌來源近 7 天有事件時為**已覆蓋**；有規則但已停用或監看的來源沒有事件時為**盲點**；沒有規則則為**無規則**。點選技術可看到其規則、規則的來源與最新事件、告警與確認為真數，以及子技術。「盲點」篩選正好列出今天無法觸發的規則。**Navigator 圖層**按鈕下載相同內容，可在 [ATT&CK Navigator](https://mitre-attack.github.io/attack-navigator/) 開啟（Open Existing Layer → Upload from local）。
+
+API：`GET /api/v1/coverage?days=30` 與 `GET /api/v1/coverage/navigator`（告警 1 到 90 天；查看者可讀取）。矩陣固定於 `content/attack/enterprise-attack.json`（ATT&CK v20.1），由 `scripts/attack/gen_matrix.py` 產生；標記 MITRE 已取代編號（如 T1562.001）的規則會算到取代者。詳見 ADR 0036。MITRE ATT&CK® 為 The MITRE Corporation 的註冊商標，經其許可轉載。
 
 ### 仪表盘
 

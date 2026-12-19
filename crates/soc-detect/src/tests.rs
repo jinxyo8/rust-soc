@@ -110,6 +110,8 @@ fn input(sql: &str) -> RuleInput {
         throttle_secs: 0,
         enabled: true,
         group_by: None,
+        attack: vec![],
+        tags: vec![],
     }
 }
 
@@ -350,6 +352,9 @@ fn managed(id: &str, sql: &str) -> ManagedRule {
         enabled_when_new: true,
         correlation: None,
         group_by: None,
+        attack: vec![],
+        tags: vec![],
+        source_types: vec![],
     }
 }
 
@@ -1763,4 +1768,50 @@ mod per_entity {
         let a = &s.svc.history().recent(1, None).unwrap()[0].alert;
         assert_eq!((a.entity.as_deref(), a.row_count), (None, 3));
     }
+}
+
+#[tokio::test]
+async fn attack_references_go_from_the_rule_onto_its_alerts() {
+    let s = setup();
+    let mut m = managed("keys", WINDOWED);
+    m.attack = vec!["persistence".into(), "T1098.004".into()];
+    m.tags = vec!["attack.persistence".into(), "attack.t1098.004".into()];
+    m.source_types = vec!["linux:auditd".into()];
+    s.svc.sync_managed("sigma:", vec![m.clone()]).await.unwrap();
+    let r = s.svc.get("keys").unwrap().rule;
+    assert_eq!(r.attack, m.attack);
+    assert_eq!(r.source_types, m.source_types);
+
+    *s.store.rows.lock().unwrap() = 1;
+    s.svc.run_due(t("2026-11-27T03:00:00Z")).await;
+    let got = s.rec.got.lock().unwrap().clone();
+    assert!(!got.is_empty());
+    assert!(got.iter().all(|a| a.attack == m.attack), "{got:?}");
+    let h = s.svc.history().recent(10, Some("keys")).unwrap();
+    assert_eq!(h[0].alert.attack, m.attack);
+
+    // A changed tag is a change the next sync picks up.
+    m.attack = vec!["T1098".into()];
+    let rep = s.svc.sync_managed("sigma:", vec![m]).await.unwrap();
+    assert_eq!(rep.updated, 1);
+    assert_eq!(s.svc.get("keys").unwrap().rule.attack, ["T1098"]);
+
+    // Custom rules: references are checked and normalized, and the
+    // source types come from the SQL.
+    let mut i = input(&format!("{WINDOWED} AND source_type = 'aws:cloudtrail'"));
+    i.attack = vec!["attack.t1078.004".into(), "initial_access".into()];
+    i.tags = vec!["team:cloud".into()];
+    let c = s.svc.create(i.clone()).await.unwrap();
+    assert_eq!(c.attack, ["T1078.004", "initial-access"]);
+    assert_eq!(c.tags, ["team:cloud"]);
+    assert_eq!(c.source_types, ["aws:cloudtrail"]);
+    i.attack = vec!["not a technique".into()];
+    assert!(matches!(
+        s.svc.create(i.clone()).await,
+        Err(DetectError::Invalid(_))
+    ));
+    assert!(matches!(
+        s.svc.replace(&c.id, i).await,
+        Err(DetectError::Invalid(_))
+    ));
 }

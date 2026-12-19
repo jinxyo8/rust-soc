@@ -633,3 +633,16 @@ function renderAiInvestigationCard(box, runs, opts) {
   }
 }
 
+
+// ---- ATT&CK references / ATT&CK 標記 ----
+// Chips for a rule's or alert's ATT&CK techniques and tactics; each opens it on the Coverage page. / 規則或告警的 ATT&CK 技術與戰術標籤，點擊開啟覆蓋率頁。
+function attackChips(ids) {
+  if (!ids || !ids.length) return "—";
+  const row = h("span", { class: "badge-row", style: "display:inline-flex; flex-wrap:wrap; gap:4px" });
+  for (const id of ids) {
+    const tech = /^T\d{4}(\.\d{3})?$/.test(id);
+    const a = h("a", { class: "tag " + (tech ? "accent" : "neutral"), title: tech ? "Show on the Coverage page / 在覆蓋率頁顯示" : "ATT&CK tactic / ATT&CK 戰術" }, row, id);
+    a.onclick = () => navigate("coverageview", tech ? id : null);
+  }
+  return row;
+}

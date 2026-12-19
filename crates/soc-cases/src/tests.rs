@@ -938,3 +938,27 @@ fn cursor_pages_hold_still_while_alerts_fire() {
         .is_err()
     );
 }
+
+#[test]
+fn a_case_keeps_its_alerts_attack_references() {
+    let h = AlertHistory::in_memory();
+    let mut e = alert("k1", Severity::High);
+    e.alert.attack = vec!["T1098.004".into(), "persistence".into()];
+    h.append(&e).unwrap();
+    let s = CaseService::in_memory(h);
+    let c = s
+        .create_case(
+            NewCase {
+                title: "Key added".into(),
+                description: String::new(),
+                severity: None,
+                assignee: None,
+                alert_ids: vec!["k1".into()],
+            },
+            "bo",
+        )
+        .unwrap();
+    assert_eq!(c.alerts[0].attack, ["T1098.004", "persistence"]);
+    let back: Case = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+    assert_eq!(back.alerts[0].attack, c.alerts[0].attack);
+}

@@ -4022,3 +4022,114 @@ async fn entity_pages_show_alerts_intel_and_activity() {
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn coverage_levels_and_navigator_layer() {
+    let f = fixture(None).await;
+    f.auth
+        .create_user("ann", None, soc_auth::Role::Analyst, PW)
+        .unwrap();
+    f.auth
+        .create_user("vic", None, soc_auth::Role::Viewer, PW)
+        .unwrap();
+    let ann = signed_in(&f, "ann").await;
+    let vic = signed_in(&f, "vic").await;
+    let (ann, vic) = (Some(ann.as_str()), Some(vic.as_str()));
+    // Only CloudTrail sent events lately.
+    let now = chrono::Utc::now();
+    let e = soc_schema::Event::new(now - chrono::Duration::minutes(5), "t", "aws:cloudtrail");
+    f.store
+        .write(soc_schema::to_record_batch(&[e]).unwrap())
+        .await
+        .unwrap();
+    let rule = |name: &str, source: &str, attack: Value| {
+        json!({
+            "name": name,
+            "sql": format!("SELECT uid FROM events WHERE time > now() - INTERVAL '1 hour' AND source_type = '{source}'"),
+            "attack": attack,
+        })
+    };
+    for body in [
+        rule(
+            "Root key made",
+            "aws:cloudtrail",
+            json!(["attack.t1098.001", "persistence"]),
+        ),
+        rule("SSH key added", "linux:auditd", json!(["T1098.004"])),
+    ] {
+        let (s, v) = call(
+            &f.app,
+            Method::POST,
+            "/api/v1/alerts/rules",
+            Some(body),
+            ann,
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+    }
+    let (s, v) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/alerts/rules",
+        Some(rule("Bad", "x", json!(["not-an-id!"]))),
+        ann,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+
+    let (s, v) = call(&f.app, Method::GET, "/api/v1/coverage?days=30", None, vic).await;
+    assert_eq!(s, StatusCode::OK, "viewers read: {v}");
+    let tech = |id: &str| {
+        v["techniques"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(tech("T1098.001")["level"], "covered");
+    assert_eq!(
+        tech("T1098.001")["rules"][0]["source_types"],
+        json!(["aws:cloudtrail"])
+    );
+    // The rule exists but its log source sent nothing: a blind spot.
+    assert_eq!(tech("T1098.004")["level"], "blind");
+    assert_eq!(tech("T1098.004")["rules"][0]["blind"], "no_events");
+    assert_eq!(tech("T1098")["rollup"], "covered");
+    assert_eq!(tech("T1110")["level"], "none");
+    assert_eq!(v["summary"]["covered"], 1);
+    assert!(v["attribution"].as_str().unwrap().contains("MITRE"));
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/v1/coverage/navigator")
+        .header("authorization", format!("Bearer {}", vic.unwrap()))
+        .body(Body::empty())
+        .unwrap();
+    let resp = f.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        resp.headers()["content-disposition"]
+            .to_str()
+            .unwrap()
+            .starts_with("attachment;")
+    );
+    let layer: Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), 1 << 22).await.unwrap()).unwrap();
+    soc_attack::navigator::check_layer(&layer).unwrap();
+
+    for q in ["days=0", "days=91"] {
+        let (s, _) = call(
+            &f.app,
+            Method::GET,
+            &format!("/api/v1/coverage?{q}"),
+            None,
+            vic,
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{q}");
+    }
+    let (s, _) = call(&f.app, Method::GET, "/api/v1/coverage", None, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}

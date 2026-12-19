@@ -46,7 +46,7 @@ use tokio_util::sync::CancellationToken;
 pub use history::{
     AlertHead, AlertHistory, EvidenceNote, HistoryEntry, HistoryPos, KeptAlerts, merge_rows,
 };
-pub use rules::{AlertRule, EntitySeen, RuleInput, RuleState};
+pub use rules::{AlertRule, EntitySeen, RuleInput, RuleState, source_types_in};
 use rules::{MAX_INTERVAL_SECS, MAX_THROTTLE_SECS, MIN_INTERVAL_SECS, Rules, States};
 
 pub const WINDOW_START: &str = "$window_start";
@@ -242,6 +242,12 @@ pub struct ManagedRule {
     pub correlation: Option<soc_sigma::correlation::Plan>,
     /// See [`AlertRule::group_by`]; a Sigma rule's `group-by` key.
     pub group_by: Option<Vec<String>>,
+    /// See [`AlertRule::attack`].
+    pub attack: Vec<String>,
+    /// See [`AlertRule::tags`].
+    pub tags: Vec<String>,
+    /// See [`AlertRule::source_types`].
+    pub source_types: Vec<String>,
 }
 
 /// What `sync_managed` did.
@@ -400,7 +406,10 @@ impl AlertService {
 
     pub async fn create(&self, i: RuleInput) -> Result<AlertRule> {
         let sql = self.validate(&i).await?;
+        let (attack, tags) =
+            rules::check_metadata(&i.attack, &i.tags).map_err(DetectError::Invalid)?;
         let now = Utc::now();
+        let source_types = rules::source_types_in(&sql);
         let rule = AlertRule {
             id: uuid::Uuid::now_v7().to_string(),
             name: i.name.trim().to_string(),
@@ -417,6 +426,9 @@ impl AlertService {
             origin: None,
             correlation: None,
             group_by: i.group_by,
+            attack,
+            tags,
+            source_types,
         };
         let r = rule.clone();
         self.rules.update(|v| v.push(r))?;
@@ -427,9 +439,15 @@ impl AlertService {
     pub async fn replace(&self, id: &str, i: RuleInput) -> Result<AlertRule> {
         self.refuse_managed(id, "changed")?;
         let sql = self.validate(&i).await?;
+        let (attack, tags) =
+            rules::check_metadata(&i.attack, &i.tags).map_err(DetectError::Invalid)?;
+        let source_types = rules::source_types_in(&sql);
         self.rules
             .update(|v| {
                 let r = v.iter_mut().find(|r| r.id == id)?;
+                r.source_types = source_types;
+                r.attack = attack;
+                r.tags = tags;
                 r.name = i.name.trim().to_string();
                 r.description = i.description;
                 r.sql = sql;
@@ -565,7 +583,10 @@ impl AlertService {
                             || r.throttle_secs != m.throttle_secs
                             || r.origin.as_deref() != Some(&m.origin)
                             || r.correlation != m.correlation
-                            || r.group_by != m.group_by;
+                            || r.group_by != m.group_by
+                            || r.attack != m.attack
+                            || r.tags != m.tags
+                            || r.source_types != m.source_types;
                         if r.sql != m.sql
                             || r.correlation != m.correlation
                             || r.group_by != m.group_by
@@ -583,6 +604,9 @@ impl AlertService {
                             r.origin = Some(m.origin.clone());
                             r.correlation = m.correlation.clone();
                             r.group_by = m.group_by.clone();
+                            r.attack = m.attack.clone();
+                            r.tags = m.tags.clone();
+                            r.source_types = m.source_types.clone();
                             r.updated = now;
                             report.updated += 1;
                         }
@@ -604,6 +628,9 @@ impl AlertService {
                             origin: Some(m.origin.clone()),
                             correlation: m.correlation.clone(),
                             group_by: m.group_by.clone(),
+                            attack: m.attack.clone(),
+                            tags: m.tags.clone(),
+                            source_types: m.source_types.clone(),
                         });
                         report.added += 1;
                     }
@@ -1032,6 +1059,7 @@ impl AlertService {
                 entity: r.entity,
                 summary_of: r.summary_of,
                 digest_of: Vec::new(),
+                attack: rule.attack.clone(),
             })
             .collect();
         // Into the history first, then the state, then out to the channels.
@@ -1617,6 +1645,15 @@ fn digest<'a>(alerts: impl Iterator<Item = &'a Alert>) -> Alert {
         summary_of: None,
         digest_of: ids,
         context: None,
+        attack: {
+            let mut a: Vec<String> = Vec::new();
+            for x in alerts.iter().flat_map(|a| &a.attack) {
+                if !a.contains(x) {
+                    a.push(x.clone());
+                }
+            }
+            a
+        },
     }
 }
 

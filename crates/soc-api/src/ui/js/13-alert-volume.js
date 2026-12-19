@@ -353,6 +353,7 @@ async function showRule(id) {
     ["Throttle / 抑制", r.throttle_secs + "s"],
     ["Channels / 通知管道", (r.channels || []).join(", ") || "—"],
     ["Sources / 日誌來源", sources.join(", ") || "—"],
+    ["ATT&CK", attackChips(r.attack)],
     ["Origin / 來源", r.origin || "Custom / 自訂"],
     ["Runs / 執行次數", `${r.state.runs} (fires ${r.state.fires}, suppressed ${r.state.suppressed}) / ${r.state.runs}（觸發 ${r.state.fires}，抑制 ${r.state.suppressed}）`],
     ["Last run / 上次執行", r.state.last_run ? lastRunCell(when(r.state.last_run), lastRows) : "—"],

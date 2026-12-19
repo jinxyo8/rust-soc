@@ -96,7 +96,7 @@ pub fn load_with(
             loaded
                 .correlations
                 .iter()
-                .map(|c| (c.origin.clone(), managed_correlation(c, cfg))),
+                .map(|c| (c.origin.clone(), managed_correlation(c, &loaded.rules, cfg))),
         );
     for (origin, mut m) in all {
         if let Some(r) = reasons.get(&origin) {
@@ -200,6 +200,7 @@ pub fn note_exceptions(m: &mut ManagedRule, reasons: &[String]) {
 /// One translated correlation rule as an alert rule.
 pub fn managed_correlation(
     c: &soc_sigma::LoadedCorrelation,
+    base: &[LoadedRule],
     cfg: &DetectionsConfig,
 ) -> ManagedRule {
     let id = c
@@ -236,6 +237,24 @@ pub fn managed_correlation(
         description.push_str("\n\nTags: ");
         description.push_str(&c.rule.tags.join(", "));
     }
+    // A correlation detects what its base rules detect, from the sources
+    // they read.
+    let mut attack = soc_attack::from_tags(&c.rule.tags);
+    let mut source_types: Vec<String> = Vec::new();
+    for name in &c.rule.correlation.rules {
+        if let Some(b) = soc_sigma::correlation::find_rule(base, name) {
+            for a in soc_attack::from_tags(&b.rule.tags) {
+                if !attack.contains(&a) {
+                    attack.push(a);
+                }
+            }
+            for s in &b.translated.source_types {
+                if !source_types.contains(s) {
+                    source_types.push(s.clone());
+                }
+            }
+        }
+    }
     ManagedRule {
         id,
         origin: c.origin.clone(),
@@ -249,6 +268,9 @@ pub fn managed_correlation(
         enabled_when_new: cfg.enable_new,
         correlation: Some(p.clone()),
         group_by: None,
+        attack,
+        tags: c.rule.tags.clone(),
+        source_types,
     }
 }
 
@@ -289,6 +311,9 @@ pub fn managed_rule(l: &LoadedRule, cfg: &DetectionsConfig) -> ManagedRule {
         enabled_when_new: cfg.enable_new,
         correlation: None,
         group_by: l.rule.group_by.clone(),
+        attack: soc_attack::from_tags(&l.rule.tags),
+        tags: l.rule.tags.clone(),
+        source_types: l.translated.source_types.clone(),
     }
 }
 
@@ -324,6 +349,64 @@ mod tests {
         assert_eq!(rules.iter().filter(|r| r.correlation.is_some()).count(), 7);
         assert!(rules.iter().all(|r| r.origin.starts_with("sigma:bundled/")));
         assert!(rules.iter().all(|r| r.sql.contains("$window_start")));
+    }
+
+    #[test]
+    fn sigma_attack_tags_reach_rules_and_correlations_take_their_base_rules() {
+        let (rules, _) = load(&DetectionsConfig::default()).unwrap();
+        // Every bundled rule that alerts on its own names a technique,
+        // except the Wazuh passthrough, whose alerts carry their own.
+        for r in &rules {
+            assert!(
+                r.attack.iter().any(|a| soc_attack::is_technique(a))
+                    || r.origin.ends_with("/wazuh_high_level_alert.yml"),
+                "{} has no ATT&CK technique",
+                r.origin
+            );
+            assert!(!r.source_types.is_empty(), "{}", r.origin);
+        }
+        let keys = rules
+            .iter()
+            .find(|r| r.tags.iter().any(|t| t == "attack.t1098.004"))
+            .expect("a bundled rule tagged attack.t1098.004");
+        assert!(
+            keys.attack.iter().any(|a| a == "T1098.004"),
+            "{:?}",
+            keys.attack
+        );
+        assert!(keys.attack.iter().any(|a| a == "persistence"));
+        for c in rules.iter().filter(|r| r.correlation.is_some()) {
+            assert!(
+                !c.attack.is_empty() && !c.source_types.is_empty(),
+                "{}",
+                c.origin
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("base.yml"),
+            "title: Base\nname: base_rule\nlogsource: {product: aws, service: cloudtrail}\n\
+             tags: [attack.t1078.004, attack.initial_access]\n\
+             detection: {sel: {eventName: ConsoleLogin}, condition: sel}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("corr.yml"),
+            "title: Many\ncorrelation: {type: event_count, rules: [base_rule], group-by: [sourceIPAddress], \
+             timespan: 5m, condition: {gte: 3}}\ntags: [attack.t1110]\n",
+        )
+        .unwrap();
+        let cfg = DetectionsConfig {
+            bundled: false,
+            dirs: vec![dir.path().into()],
+            ..Default::default()
+        };
+        let (rules, failed) = load(&cfg).unwrap();
+        assert!(failed.is_empty(), "{failed:?}");
+        let corr = rules.iter().find(|r| r.correlation.is_some()).unwrap();
+        assert_eq!(corr.attack, ["T1110", "T1078.004", "initial-access"]);
+        assert_eq!(corr.source_types, ["aws:cloudtrail"]);
     }
 
     #[test]
