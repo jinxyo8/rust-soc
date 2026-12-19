@@ -1018,6 +1018,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
                 },
             })
         }),
+        mcp_server: cfg.mcp_server.clone(),
     };
     let listener = tokio::net::TcpListener::bind(&cfg.api.listen)
         .await

@@ -45,6 +45,7 @@ pub mod entities;
 pub mod hunting;
 pub mod intel;
 pub mod lists;
+pub mod mcp_server;
 pub mod responses;
 pub mod saved;
 pub mod secrets;
@@ -115,6 +116,8 @@ pub struct AppState {
     pub retrohunts: soc_detect::Retrohunts,
     /// Searches over archived days (ADR 0042); `None` without `[archive]`.
     pub archive: Option<Arc<soc_archive::ArchiveSearch>>,
+    /// The MCP server at `/mcp` (ADR 0040).
+    pub mcp_server: mcp_server::Options,
 }
 
 /// Which rules use each list, by list name.
@@ -198,12 +201,25 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             auth::authenticate,
         ));
+    // The MCP server signs in like the API; it then checks for a personal key.
+    let mcp = Router::new()
+        .route(
+            "/mcp",
+            post(mcp_server::handle)
+                .get(mcp_server::not_offered)
+                .delete(mcp_server::not_offered),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::authenticate,
+        ));
     let open = Router::new()
         .route("/health", get(health))
         .route("/ingest/{source}", post(ingest))
         .merge(auth::public_routes());
     Router::new()
         .route("/", get(index))
+        .merge(mcp)
         .nest("/api/v1", protected.merge(open))
         .with_state(state)
 }
