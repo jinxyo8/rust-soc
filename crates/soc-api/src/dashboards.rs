@@ -14,11 +14,11 @@
 
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex};
+use utoipa_axum::{router::OpenApiRouter, routes};
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post};
-use axum::{Extension, Json, Router};
+use axum::{Extension, Json};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -256,24 +256,38 @@ async fn validate(engine: &QueryEngine, i: &DashboardInput) -> Result<(), ApiErr
     Ok(())
 }
 
-pub(crate) fn read_routes() -> Router<AppState> {
-    Router::new()
-        .route("/dashboards", get(list))
-        .route("/dashboards/{id}", get(read))
-        .route("/dashboards/{id}/panels/{n}/run", post(run_panel))
+pub(crate) fn read_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(list))
+        .routes(routes!(read))
+        .routes(routes!(run_panel))
 }
 
-pub(crate) fn write_routes() -> Router<AppState> {
-    Router::new().route("/dashboards", post(create)).route(
-        "/dashboards/{id}",
-        axum::routing::put(replace).delete(remove),
-    )
+pub(crate) fn write_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(create))
+        .routes(routes!(replace, remove))
 }
 
+#[utoipa::path(
+    get,
+    path = "/dashboards",
+    tag = "dashboards",
+    operation_id = "dashboards_list",
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn list(State(s): State<AppState>) -> Json<Vec<Dashboard>> {
     Json(s.dashboards.list())
 }
 
+#[utoipa::path(
+    get,
+    path = "/dashboards/{id}",
+    tag = "dashboards",
+    operation_id = "dashboards_read",
+    params(("id" = String, Path)),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn read(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Dashboard> {
     s.dashboards
         .get(&id)
@@ -288,6 +302,15 @@ struct RunBody {
     to: DateTime<Utc>,
 }
 
+#[utoipa::path(
+    post,
+    path = "/dashboards/{id}/panels/{n}/run",
+    tag = "dashboards",
+    operation_id = "dashboards_run_panel",
+    params(("id" = String, Path), ("n" = String, Path)),
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn run_panel(
     State(s): State<AppState>,
     Path((id, n)): Path<(String, usize)>,
@@ -331,6 +354,14 @@ fn build(id: String, i: DashboardInput, by: &str) -> Dashboard {
     }
 }
 
+#[utoipa::path(
+    post,
+    path = "/dashboards",
+    tag = "dashboards",
+    operation_id = "dashboards_create",
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn create(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -350,6 +381,15 @@ async fn create(
     Ok((StatusCode::CREATED, Json(d)))
 }
 
+#[utoipa::path(
+    put,
+    path = "/dashboards/{id}",
+    tag = "dashboards",
+    operation_id = "dashboards_replace",
+    params(("id" = String, Path)),
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn replace(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -375,6 +415,14 @@ async fn replace(
     Ok(Json(d))
 }
 
+#[utoipa::path(
+    delete,
+    path = "/dashboards/{id}",
+    tag = "dashboards",
+    operation_id = "dashboards_remove",
+    params(("id" = String, Path)),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn remove(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,

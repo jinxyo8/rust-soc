@@ -2,7 +2,7 @@ use anyhow::Context;
 use soc_server::{Config, printable, start};
 use tracing_subscriber::EnvFilter;
 
-const USAGE: &str = "usage:\n  soc-server [--config <path>]\n  soc-server create-admin <username> [--config <path>]\n  soc-server secret set <name> | list | delete <name> [--config <path>]\n  soc-server parser test <name> [file] [--config <path>]\n  soc-server sigma test <file>... [--config <path>]\n  soc-server lists [check <file>] [--config <path>]\n  soc-server mcp tools <server> [--config <path>]\n  soc-server mcp call <server> <tool> [<arguments as JSON>] [--config <path>]\n  soc-server alerts volume [--days <n>] [--tz <name>] [--json] [--config <path>]\n  soc-server harness caldera <event-logs.json> [--alerts <file>] [--skew <seconds>] [--tail <minutes>] [--min-severity <level>] [--json <file>] [--config <path>]\n\n\
+const USAGE: &str = "usage:\n  soc-server [--config <path>]\n  soc-server create-admin <username> [--config <path>]\n  soc-server secret set <name> | list | delete <name> [--config <path>]\n  soc-server parser test <name> [file] [--config <path>]\n  soc-server sigma test <file>... [--config <path>]\n  soc-server lists [check <file>] [--config <path>]\n  soc-server mcp tools <server> [--config <path>]\n  soc-server mcp call <server> <tool> [<arguments as JSON>] [--config <path>]\n  soc-server alerts volume [--days <n>] [--tz <name>] [--json] [--config <path>]\n  soc-server rules export [--url <server>] [--config <path>]\n  soc-server rules import <file|-> [--apply] [--url <server>] [--config <path>]\n  soc-server harness caldera <event-logs.json> [--alerts <file>] [--skew <seconds>] [--tail <minutes>] [--min-severity <level>] [--json <file>] [--config <path>]\n\n\
 Starts rust-soc. Without --config, ./soc.toml is used if it exists, \
 otherwise built-in defaults (local store, API on 127.0.0.1:8080, no sources).\n\n\
 create-admin adds an admin account and exits. The password is read from \
@@ -26,6 +26,12 @@ alerts volume counts each rule's alerts per day over the last --days (1 to \
 default UTC), with how analysts closed them and which enabled rules raised \
 none, as a table or as JSON. It reads the data directory and can run while \
 the server runs.\n\n\
+rules export prints the custom rules (not Sigma or other managed rules) \
+as NDJSON, one per line; rules import checks such a file and prints what \
+each rule would do (create, update, unchanged, or why it is refused), and \
+with --apply makes the changes if none is refused. Both use a running \
+server's API (--url, default the [api] listen address) with a personal API \
+key from SOC_API_KEY.\n\n\
 harness caldera scores a Caldera operation: it ties each step of the \
 operation's event logs (downloaded from Caldera) to the alerts in this \
 server's alert history, and prints which steps and ATT&CK techniques were \
@@ -44,6 +50,8 @@ enum Command {
     McpTools(String),
     McpCall(String, String, Option<String>),
     AlertsVolume(soc_server::volume::Args),
+    RulesExport(soc_server::rules_cli::Args),
+    RulesImport(soc_server::rules_cli::Args),
     HarnessCaldera(soc_server::harness::Args),
 }
 
@@ -175,6 +183,32 @@ async fn main() -> anyhow::Result<()> {
                 }
                 command = Some(Command::AlertsVolume(v));
             }
+            "rules" => {
+                let usage = "usage: rules export [--url <server>] | rules import <file|-> [--apply] [--url <server>]";
+                let export = match args.next().as_deref() {
+                    Some("export") => true,
+                    Some("import") => false,
+                    _ => anyhow::bail!("{usage}"),
+                };
+                let mut r = soc_server::rules_cli::Args::default();
+                while let Some(a) = args.next() {
+                    let mut value = || args.next().with_context(|| format!("{a} needs a value"));
+                    match a.as_str() {
+                        "--config" | "-c" => path = Some(value()?),
+                        "--url" => r.url = Some(value()?),
+                        "--apply" if !export => r.apply = true,
+                        f if !export && r.file.is_none() && (f == "-" || !f.starts_with('-')) => {
+                            r.file = Some(f.to_string())
+                        }
+                        other => anyhow::bail!("unknown argument {other}\n\n{usage}"),
+                    }
+                }
+                command = Some(if export {
+                    Command::RulesExport(r)
+                } else {
+                    Command::RulesImport(r)
+                });
+            }
             "harness" => {
                 anyhow::ensure!(
                     args.next().as_deref() == Some("caldera"),
@@ -257,6 +291,14 @@ async fn main() -> anyhow::Result<()> {
         }
         Some(Command::AlertsVolume(v)) => {
             print!("{}", soc_server::volume::report(&cfg, &v)?);
+            return Ok(());
+        }
+        Some(Command::RulesExport(r)) => {
+            print!("{}", soc_server::rules_cli::export(&cfg, &r).await?);
+            return Ok(());
+        }
+        Some(Command::RulesImport(r)) => {
+            print!("{}", soc_server::rules_cli::import(&cfg, &r).await?);
             return Ok(());
         }
         Some(Command::HarnessCaldera(h)) => {

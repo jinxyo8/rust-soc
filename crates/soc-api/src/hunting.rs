@@ -23,11 +23,11 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use utoipa_axum::{router::OpenApiRouter, routes};
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post};
-use axum::{Extension, Json, Router};
+use axum::{Extension, Json};
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -591,14 +591,21 @@ pub fn lead(
 
 /// `GET /hunts`: the hunts and their last runs. `POST /hunts/{name}/run`:
 /// run one now, as the analyst.
-pub(crate) fn read_routes() -> Router<AppState> {
-    Router::new().route("/hunts", get(list))
+pub(crate) fn read_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new().routes(routes!(list))
 }
 
-pub(crate) fn write_routes() -> Router<AppState> {
-    Router::new().route("/hunts/{name}/run", post(run_now))
+pub(crate) fn write_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new().routes(routes!(run_now))
 }
 
+#[utoipa::path(
+    get,
+    path = "/hunts",
+    tag = "hunting",
+    operation_id = "hunting_list",
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn list(State(s): State<AppState>) -> ApiResult<serde_json::Value> {
     let hunts: Vec<_> = s
         .hunter
@@ -609,6 +616,14 @@ async fn list(State(s): State<AppState>) -> ApiResult<serde_json::Value> {
     Ok(Json(json!(hunts)))
 }
 
+#[utoipa::path(
+    post,
+    path = "/hunts/{name}/run",
+    tag = "hunting",
+    operation_id = "hunting_run_now",
+    params(("name" = String, Path)),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn run_now(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,

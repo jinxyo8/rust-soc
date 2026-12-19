@@ -50,7 +50,10 @@ pub use history::{
     AlertHead, AlertHistory, EvidenceNote, HistoryEntry, HistoryPos, KeptAlerts, merge_rows,
 };
 pub use retrohunt::{HuntRun, HuntState, Retrohunts};
-pub use rules::{AlertRule, EntitySeen, NewTerms, RuleInput, RuleMode, RuleState};
+pub use rules::{
+    AlertRule, EntitySeen, ExportedRule, ImportAction, ImportItem, ImportReport, NewTerms,
+    RuleInput, RuleMode, RuleState,
+};
 use rules::{MAX_INTERVAL_SECS, MAX_THROTTLE_SECS, MIN_INTERVAL_SECS, Rules, States};
 pub use terms::TermStore;
 pub use versions::{Change, Definition, RuleVersion, Versions};
@@ -221,10 +224,12 @@ impl std::fmt::Debug for StoredThrough {
 }
 
 /// A rule with its run state, as the API shows it.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
 pub struct RuleView {
     #[serde(flatten)]
     pub rule: AlertRule,
+    /// Where the rule's windows stand, its last run and its errors.
+    #[schema(value_type = Object)]
     pub state: RuleState,
     /// For a first-seen rule: how many keys it remembers (ADR 0038).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -507,12 +512,17 @@ impl AlertService {
 
     /// [`create`](Self::create), recording who made it.
     pub async fn create_as(&self, i: RuleInput, by: &str) -> Result<AlertRule> {
+        self.create_with(None, i, by).await
+    }
+
+    /// Creates a rule with `id` when given (an import keeps ids).
+    async fn create_with(&self, id: Option<String>, i: RuleInput, by: &str) -> Result<AlertRule> {
         let sql = self.validate(&i).await?;
         let attack = soc_coverage::normalize_attack(&i.attack, soc_coverage::Matrix::bundled())
             .map_err(DetectError::Invalid)?;
         let now = Utc::now();
         let rule = AlertRule {
-            id: uuid::Uuid::now_v7().to_string(),
+            id: id.unwrap_or_else(|| uuid::Uuid::now_v7().to_string()),
             name: i.name.trim().to_string(),
             description: i.description,
             sql,
@@ -685,6 +695,113 @@ impl AlertService {
             self.save_versions(vec![versions::record(&r, by, Change::Mode, None)]);
         }
         Ok(r)
+    }
+
+    /// The custom rules (made through the API, not from Sigma files, decoys
+    /// or other managed sources), for `rules export`.
+    pub fn export(&self) -> Vec<rules::ExportedRule> {
+        self.rules
+            .get()
+            .iter()
+            .filter(|r| r.origin.is_none())
+            .map(rules::ExportedRule::from)
+            .collect()
+    }
+
+    /// Checks each rule and says what importing it would do: create (with
+    /// its id when given), update the custom rule with its id, or nothing.
+    /// With `apply` and no errors, does it; otherwise changes nothing.
+    /// Managed rules stay file-driven: an id of one is an error.
+    pub async fn import(
+        &self,
+        input: Vec<rules::ExportedRule>,
+        apply: bool,
+        by: &str,
+    ) -> Result<rules::ImportReport> {
+        use rules::{ImportAction, ImportItem};
+        if input.len() > rules::MAX_IMPORT {
+            return Err(DetectError::Invalid(format!(
+                "at most {} rules in one import",
+                rules::MAX_IMPORT
+            )));
+        }
+        let current = self.rules.get();
+        let mut seen = std::collections::HashSet::new();
+        let mut items = Vec::with_capacity(input.len());
+        for (n, r) in input.iter().enumerate() {
+            let mut item = ImportItem {
+                line: n + 1,
+                id: r.id.clone(),
+                name: r.name.trim().to_string(),
+                action: ImportAction::Create,
+                error: None,
+            };
+            let existing =
+                r.id.as_ref()
+                    .and_then(|id| current.iter().find(|c| &c.id == id));
+            let problem = if let Some(id) = &r.id
+                && !seen.insert(id.clone())
+            {
+                Some(format!("the id {id} appears twice"))
+            } else if let Some(c) = existing {
+                if let Some(origin) = &c.origin {
+                    Some(format!(
+                        "rule {} comes from {origin}; managed rules stay file-driven",
+                        c.id
+                    ))
+                } else if rules::ExportedRule::from(c) == r.normalized() {
+                    item.action = ImportAction::Unchanged;
+                    None
+                } else {
+                    item.action = ImportAction::Update;
+                    None
+                }
+            } else if let Some(id) = &r.id
+                && (id.is_empty()
+                    || id.len() > 100
+                    || !id
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c)))
+            {
+                Some("an id is 1 to 100 letters, digits, '-', '_', '.' or ':'".into())
+            } else {
+                None
+            };
+            item.error = match problem {
+                Some(p) => Some(p),
+                None if item.action == ImportAction::Unchanged => None,
+                None => self.validate(&r.input()).await.err().map(|e| e.to_string()),
+            };
+            if item.error.is_some() {
+                item.action = ImportAction::Error;
+            }
+            items.push(item);
+        }
+        let count = |a| items.iter().filter(|i| i.action == a).count();
+        let errors = count(ImportAction::Error);
+        let applied = apply && errors == 0;
+        if applied {
+            for (item, r) in items.iter().zip(&input) {
+                match item.action {
+                    ImportAction::Create => {
+                        self.create_with(r.id.clone(), r.input(), by).await?;
+                    }
+                    ImportAction::Update => {
+                        let id = r.id.as_deref().expect("updates have an id");
+                        self.replace_as(id, r.input(), by).await?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(rules::ImportReport {
+            applied,
+            create: count(ImportAction::Create),
+            update: count(ImportAction::Update),
+            unchanged: count(ImportAction::Unchanged),
+            errors,
+            rules: items,
+        })
     }
 
     /// Switches a rule on or off. Decoy rules (origin `decoy:`) cannot be
@@ -2054,7 +2171,7 @@ fn summary_text(n: usize, cap: usize, description: Option<&str>) -> String {
 }
 
 /// Trimmed, without empties and repeats, in the order given.
-fn clean_tags(v: Vec<String>) -> Vec<String> {
+pub(crate) fn clean_tags(v: Vec<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for t in v {
         let t = t.trim();

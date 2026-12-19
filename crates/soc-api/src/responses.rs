@@ -13,12 +13,12 @@
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post};
-use axum::{Extension, Json, Router};
+use axum::{Extension, Json};
 use serde::Deserialize;
 use serde_json::json;
 use soc_auth::Principal;
 use soc_respond::{Playbook, RespondError, Run, RunFilter};
+use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{ApiError, ApiResult, AppState};
 
@@ -34,28 +34,50 @@ impl From<RespondError> for ApiError {
     }
 }
 
-pub(crate) fn read_routes() -> Router<AppState> {
-    Router::new()
-        .route("/playbooks", get(playbooks))
-        .route("/responses", get(list))
-        .route("/responses/{id}", get(read))
+pub(crate) fn read_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(playbooks))
+        .routes(routes!(list))
+        .routes(routes!(read))
 }
 
-pub(crate) fn write_routes() -> Router<AppState> {
-    Router::new()
-        .route("/responses", post(propose))
-        .route("/responses/{id}/approve", post(approve))
-        .route("/responses/{id}/reject", post(reject))
+pub(crate) fn write_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(propose))
+        .routes(routes!(approve))
+        .routes(routes!(reject))
 }
 
+#[utoipa::path(
+    get,
+    path = "/playbooks",
+    tag = "responses",
+    operation_id = "responses_playbooks",
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn playbooks(State(s): State<AppState>) -> Json<Vec<Playbook>> {
     Json(s.responder.playbooks().to_vec())
 }
 
+#[utoipa::path(
+    get,
+    path = "/responses",
+    tag = "responses",
+    operation_id = "responses_list",
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn list(State(s): State<AppState>, Query(f): Query<RunFilter>) -> Json<Vec<Run>> {
     Json(s.responder.runs(&f))
 }
 
+#[utoipa::path(
+    get,
+    path = "/responses/{id}",
+    tag = "responses",
+    operation_id = "responses_read",
+    params(("id" = String, Path)),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn read(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Run> {
     Ok(Json(s.responder.run(&id)?))
 }
@@ -67,6 +89,14 @@ struct ProposeBody {
     playbook: String,
 }
 
+#[utoipa::path(
+    post,
+    path = "/responses",
+    tag = "responses",
+    operation_id = "responses_propose",
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn propose(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -81,6 +111,14 @@ async fn propose(
     Ok((StatusCode::CREATED, Json(run)))
 }
 
+#[utoipa::path(
+    post,
+    path = "/responses/{id}/approve",
+    tag = "responses",
+    operation_id = "responses_approve",
+    params(("id" = String, Path)),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn approve(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
@@ -98,6 +136,15 @@ struct RejectBody {
     reason: Option<String>,
 }
 
+#[utoipa::path(
+    post,
+    path = "/responses/{id}/reject",
+    tag = "responses",
+    operation_id = "responses_reject",
+    params(("id" = String, Path)),
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn reject(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
