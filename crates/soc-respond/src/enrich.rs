@@ -30,6 +30,12 @@ pub struct EnrichConfig {
     /// How long an answer is reused.
     #[serde(default = "default_cache_hours")]
     pub cache_hours: u64,
+    /// Domain suffixes that are the organisation's own (`corp.example.com`):
+    /// names under them are never sent to an outside provider. Reserved
+    /// and private suffixes (`.internal`, `.local`, `.corp`, `.lan`,
+    /// `.home.arpa`, ...) and one-label names are always kept inside.
+    #[serde(default)]
+    pub internal_domains: Vec<String>,
 }
 
 fn default_cache_hours() -> u64 {
@@ -217,7 +223,7 @@ impl Enricher {
             .collect();
         for o in observables.iter().take(50) {
             for p in &asked {
-                if !handles(p, &o.kind, &o.value) {
+                if !handles(p, &o.kind, &o.value, &self.cfg.internal_domains) {
                     continue;
                 }
                 out.push(self.lookup(p, &o.kind, &o.value).await);
@@ -460,9 +466,76 @@ fn clean(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(80).collect()
 }
 
+/// Suffixes that never name a public domain (RFC 6761, RFC 8375, ICANN
+/// name-collision names and common private ones).
+const PRIVATE_SUFFIXES: &[&str] = &[
+    "arpa",
+    "corp",
+    "example",
+    "home",
+    "internal",
+    "intranet",
+    "invalid",
+    "lan",
+    "local",
+    "localdomain",
+    "localhost",
+    "mail",
+    "onion",
+    "private",
+    "test",
+];
+
+/// A domain an outside provider may be asked about: a plain host name
+/// (letters, digits, `-` labels of 1 to 63 characters, at least two labels,
+/// a letter TLD, 253 characters at most), so it cannot change the request
+/// path or query, and not under a private or `internal` suffix.
+fn public_domain(value: &str, internal: &[String]) -> bool {
+    let d = value
+        .strip_suffix('.')
+        .unwrap_or(value)
+        .to_ascii_lowercase();
+    if d.is_empty() || d.len() > 253 {
+        return false;
+    }
+    let labels: Vec<&str> = d.split('.').collect();
+    if labels.len() < 2
+        || !labels.iter().all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return false;
+    }
+    let tld = labels[labels.len() - 1];
+    if tld.len() < 2
+        || !(tld.bytes().all(|b| b.is_ascii_alphabetic()) || tld.starts_with("xn--"))
+        || PRIVATE_SUFFIXES.contains(&tld)
+    {
+        return false;
+    }
+    !internal.iter().any(|s| {
+        let s = s.trim().trim_start_matches('.').trim_end_matches('.');
+        !s.is_empty()
+            && (d.eq_ignore_ascii_case(s)
+                || d.len() > s.len()
+                    && d.as_bytes()[d.len() - s.len() - 1] == b'.'
+                    && d[d.len() - s.len()..].eq_ignore_ascii_case(s))
+    })
+}
+
+/// A file hash a provider may be asked about: MD5, SHA-1 or SHA-256 hex.
+fn file_hash(value: &str) -> bool {
+    matches!(value.len(), 32 | 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Whether a provider looks up this kind of value. Private and reserved
-/// addresses are never sent outside.
-fn handles(provider: &str, kind: &str, value: &str) -> bool {
+/// addresses, private and internal domain names, and values that are not
+/// plain addresses, host names or hashes are never sent outside.
+fn handles(provider: &str, kind: &str, value: &str, internal: &[String]) -> bool {
     let public_ip = || {
         value.parse::<IpAddr>().is_ok_and(|ip| match ip {
             IpAddr::V4(v4) => {
@@ -482,10 +555,13 @@ fn handles(provider: &str, kind: &str, value: &str) -> bool {
             }
         })
     };
+    let domain = || kind == "domain" && public_domain(value, internal);
     match provider {
         "abuseipdb" => kind == "ip" && public_ip(),
-        "virustotal" => (kind == "ip" && public_ip()) || kind == "domain" || kind == "hash",
-        "rdap" => (kind == "ip" && public_ip()) || kind == "domain",
+        "virustotal" => {
+            (kind == "ip" && public_ip()) || domain() || (kind == "hash" && file_hash(value))
+        }
+        "rdap" => (kind == "ip" && public_ip()) || domain(),
         "lists" => true,
         _ => false,
     }
@@ -543,7 +619,7 @@ mod tests {
             .route(
                 "/api/v3/{kind}/{value}",
                 get(|Path((_, value)): Path<(String, String)>| async move {
-                    if value == "unknown.example" {
+                    if value == "unknown-site.com" {
                         return (StatusCode::NOT_FOUND, "{}".to_string());
                     }
                     (StatusCode::OK, r#"{"data":{"attributes":{"last_analysis_stats":{"malicious":5,"suspicious":1,"harmless":60}}}}"#.to_string())
@@ -570,6 +646,7 @@ mod tests {
                 }),
                 rdap: None,
                 cache_hours: 24,
+                internal_domains: vec!["corp.acme.com".into()],
             },
             Arc::new(|name| {
                 (name == "abuse")
@@ -596,7 +673,7 @@ mod tests {
                 &[
                     obs("ip", "8.8.8.8"),
                     obs("ip", "10.0.0.5"),
-                    obs("domain", "unknown.example"),
+                    obs("domain", "unknown-site.com"),
                     obs("host", "web01"),
                 ],
                 &[],
@@ -612,7 +689,7 @@ mod tests {
         assert_eq!(abuse.score, Some(92.0));
         assert!(abuse.summary.contains("Bad Hosting"), "{abuse:?}");
         assert_eq!(by("virustotal", "8.8.8.8").unwrap().score, Some(5.0));
-        assert!(!by("virustotal", "unknown.example").unwrap().found);
+        assert!(!by("virustotal", "unknown-site.com").unwrap().found);
         assert!(
             by("abuseipdb", "10.0.0.5").is_none(),
             "private addresses stay inside"
@@ -655,5 +732,50 @@ mod tests {
             f[0].summary.contains("401") && !f[0].summary.contains("wrong-key"),
             "{f:?}"
         );
+    }
+
+    #[test]
+    fn only_plain_public_names_and_hashes_leave() {
+        let internal = vec!["corp.acme.com".to_string(), ".lab.io".to_string()];
+        let vt = |kind: &str, v: &str| handles("virustotal", kind, v, &internal);
+        for ok in [
+            "evil.com",
+            "Bad-Site.co.uk.",
+            "xn--80ak6aa92e.com",
+            "a.b.c.dev",
+        ] {
+            assert!(vt("domain", ok), "{ok}");
+            assert!(handles("rdap", "domain", ok, &internal), "{ok}");
+        }
+        for bad in [
+            "x/../../api/v3/users/me",
+            "evil.com?x=1",
+            "evil.com#a",
+            "evil.com/a",
+            "evil%2fcom.com",
+            "ev il.com",
+            "db01",
+            "db01.corp",
+            "db01.internal",
+            "printer.local",
+            "router.home.arpa",
+            "host.lan",
+            "app.corp.acme.com",
+            "corp.acme.com",
+            "ci.lab.io",
+            "-bad.com",
+            "1.2.3",
+            "a..com",
+            "",
+        ] {
+            assert!(!vt("domain", bad), "{bad}");
+            assert!(!handles("rdap", "domain", bad, &internal), "{bad}");
+        }
+        assert!(vt("domain", "notcorp.acme.com.evil.com"));
+        assert!(vt("domain", "xcorp.acme.com"));
+        assert!(vt("hash", &"ab".repeat(32)));
+        assert!(vt("hash", &"0".repeat(32)));
+        assert!(!vt("hash", "../files/x"));
+        assert!(!vt("hash", &"g".repeat(64)));
     }
 }
