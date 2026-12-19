@@ -923,6 +923,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         },
         coverage_replays: Some(cfg.data_dir.join(COVERAGE_REPLAYS)),
         retrohunts: soc_detect::Retrohunts::open(cfg.data_dir.join("retrohunts.json")),
+        mcp_server: cfg.mcp_server.clone(),
     };
     let listener = tokio::net::TcpListener::bind(&cfg.api.listen)
         .await
