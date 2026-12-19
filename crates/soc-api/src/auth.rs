@@ -71,15 +71,32 @@ enum Via {
 }
 
 fn cookie_token(headers: &HeaderMap) -> Option<String> {
+    cookie_named(headers, COOKIE)
+}
+
+fn cookie_named(headers: &HeaderMap, name: &str) -> Option<String> {
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|kv| kv.trim().split_once('='))
-        .find(|(k, _)| *k == COOKIE)
+        .find(|(k, _)| *k == name)
         .map(|(_, v)| v.to_string())
         .filter(|v| !v.is_empty())
+}
+
+/// Ties a single sign-on to the browser that started it (ADR 0039).
+const OIDC_COOKIE: &str = "soc_oidc";
+
+/// `SameSite=Lax`: the provider's redirect back is a cross-site top-level
+/// navigation, which a strict cookie would not come with.
+fn oidc_cookie(s: &AppState, value: &str, max_age: i64) -> Option<HeaderValue> {
+    let secure = if s.cookie_secure { "; Secure" } else { "" };
+    HeaderValue::from_str(&format!(
+        "{OIDC_COOKIE}={value}; Path=/api/v1/auth/oidc; HttpOnly; SameSite=Lax; Max-Age={max_age}{secure}"
+    ))
+    .ok()
 }
 
 fn credential(headers: &HeaderMap) -> Option<(String, Via)> {
@@ -539,13 +556,17 @@ async fn oidc_login(State(s): State<AppState>) -> Response {
         return callback_page(StatusCode::NOT_FOUND, Some("single sign-on is not set up"));
     };
     match o.begin(Utc::now()).await {
-        Ok(url) => match HeaderValue::from_str(&url) {
-            Ok(loc) => {
+        Ok(b) => match (
+            HeaderValue::from_str(&b.url),
+            oidc_cookie(&s, &b.browser, 600),
+        ) {
+            (Ok(loc), Some(cookie)) => {
                 let mut r = StatusCode::SEE_OTHER.into_response();
                 r.headers_mut().insert(header::LOCATION, loc);
+                r.headers_mut().insert(header::SET_COOKIE, cookie);
                 r
             }
-            Err(_) => callback_page(
+            _ => callback_page(
                 StatusCode::BAD_GATEWAY,
                 Some("the provider's sign-in address is not valid"),
             ),
@@ -600,8 +621,20 @@ fn callback_page(status: StatusCode, message: Option<&str>) -> Response {
 
 async fn oidc_callback(
     State(s): State<AppState>,
+    headers: HeaderMap,
     axum::extract::Query(q): axum::extract::Query<Callback>,
 ) -> Response {
+    let browser = cookie_named(&headers, OIDC_COOKIE);
+    let mut r = finish_sign_in(&s, q, browser.as_deref()).await;
+    // The sign-in is over either way: drop the browser's cookie.
+    if let Some(c) = oidc_cookie(&s, "", 0) {
+        r.headers_mut().append(header::SET_COOKIE, c);
+    }
+    r
+}
+
+async fn finish_sign_in(s: &AppState, q: Callback, browser: Option<&str>) -> Response {
+    let s = s.clone();
     let fail = |s: &AppState, status: StatusCode, why: String, who: Option<&str>| {
         s.audit.record(
             "auth.login",
@@ -629,8 +662,17 @@ async fn oidc_callback(
         );
     };
     let now = Utc::now();
-    let signed = match o.finish(&code, &state, now).await {
+    let signed = match o.finish(&code, &state, browser, now).await {
         Ok(x) => x,
+        Err(soc_auth::oidc::OidcError::State) => {
+            return fail(
+                &s,
+                StatusCode::UNAUTHORIZED,
+                "the sign-in expired, was already used, or was started in another browser; start again"
+                    .into(),
+                None,
+            );
+        }
         Err(e) => {
             let status = provider_error(e).0;
             return fail(&s, status, "the sign-in could not be checked".into(), None);

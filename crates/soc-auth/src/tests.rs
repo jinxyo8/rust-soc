@@ -525,6 +525,15 @@ fn sso_users_are_created_on_first_sign_in_and_follow_their_groups() {
             .is_err()
     );
 
+    // The last enabled admin is refused, not disabled, when their groups
+    // stop giving a role: a change at the provider cannot lock everyone out.
+    let solo = AuthService::in_memory(AuthOptions::default());
+    let boss = solo
+        .sso_sign_in(&ident("sub-9", "boss@corp.example"), Some(Role::Admin), now)
+        .unwrap();
+    assert!(solo.sso_sign_in(&ident("sub-9", "x"), None, now).is_err());
+    assert!(!solo.get_user(&boss.user.id).unwrap().disabled);
+
     // A provider account cannot take over a local user's name.
     a.create_user("ops@corp.example", None, Role::Admin, PW)
         .unwrap();
@@ -710,7 +719,8 @@ async fn oidc_sign_in_against_a_mock_provider() {
         let o = &o;
         let next = next.clone();
         async move {
-            let url = o.begin(now).await.unwrap();
+            let begun = o.begin(now).await.unwrap();
+            let url = begun.url.clone();
             assert_eq!(query(&url, "code_challenge_method"), "S256");
             assert!(query(&url, "scope").contains("email"));
             let mut c = claims;
@@ -722,7 +732,10 @@ async fn oidc_sign_in_against_a_mock_provider() {
                 challenge: query(&url, "code_challenge"),
             };
             let state = query(&url, "state");
-            (o.finish("code-1", &state, now).await, state)
+            (
+                o.finish("code-1", &state, Some(&begun.browser), now).await,
+                (state, begun.browser),
+            )
         }
     };
     let dee = serde_json::json!({
@@ -730,7 +743,7 @@ async fn oidc_sign_in_against_a_mock_provider() {
         "name": "Dee", "groups": ["staff", "soc-analysts"], "amr": ["pwd", "mfa"],
     });
 
-    let (r, state) = sign_in(dee.clone()).await;
+    let (r, (state, browser)) = sign_in(dee.clone()).await;
     let r = r.unwrap();
     assert_eq!(r.role, Some(Role::Analyst));
     assert_eq!(r.identity.username, "dee@corp.example");
@@ -743,9 +756,19 @@ async fn oidc_sign_in_against_a_mock_provider() {
     );
     // A state works once.
     assert!(matches!(
-        o.finish("code-1", &state, now).await,
+        o.finish("code-1", &state, Some(&browser), now).await,
         Err(oidc::OidcError::State)
     ));
+    // A valid state in another browser (no cookie, or another one) is
+    // refused: a callback link sent to someone else signs no one in.
+    for other in [None, Some("another-browser")] {
+        let begun = o.begin(now).await.unwrap();
+        let state = query(&begun.url, "state");
+        assert!(matches!(
+            o.finish("code-1", &state, other, now).await,
+            Err(oidc::OidcError::State)
+        ));
+    }
 
     // A token for another sign-in (wrong nonce) is refused.
     let mut wrong = dee.clone();

@@ -335,7 +335,7 @@ pub(crate) fn sha256_hex(s: &str) -> String {
     hex::encode(Sha256::digest(s.as_bytes()))
 }
 
-fn new_token() -> String {
+pub(crate) fn new_token() -> String {
     hex::encode(random_bytes::<32>())
 }
 
@@ -899,6 +899,14 @@ impl AuthService {
                 {
                     let uid = s.users[i].id.clone();
                     s.users[i].disabled = true;
+                    if had_admin && !has_admin(&s.users) {
+                        // The last enabled admin is kept (refused, not
+                        // disabled), so a group change at the provider
+                        // cannot lock everyone out.
+                        s.users[i].disabled = false;
+                        tracing::warn!(user = %s.users[i].username, "identity provider groups give no role, but this is the last admin: sign-in refused, user kept");
+                        return Ok(None);
+                    }
                     s.users[i].idp_disabled = true;
                     s.sessions.retain(|_, x| x.user_id != uid);
                     tracing::warn!(user = %s.users[i].username, "identity provider groups give no role: user disabled");

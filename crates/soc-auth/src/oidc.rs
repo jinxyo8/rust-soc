@@ -27,7 +27,7 @@ use openidconnect::{
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::{Role, SsoIdentity, sha256_hex};
+use crate::{Role, SsoIdentity, ct_eq, new_token, sha256_hex};
 
 /// `[auth.oidc]` in the server config.
 #[derive(Debug, Clone, Deserialize)]
@@ -143,7 +143,17 @@ pub enum OidcError {
 struct Pending {
     verifier: String,
     nonce: String,
+    /// SHA-256 of the secret the browser that started it keeps in a cookie.
+    browser: String,
     created: DateTime<Utc>,
+}
+
+/// A new sign-in: send the browser to `url`, and give it `browser` to keep
+/// (a short-lived cookie) for [`Oidc::finish`].
+#[derive(Debug, Clone)]
+pub struct Begun {
+    pub url: String,
+    pub browser: String,
 }
 
 const PENDING_TTL_MINUTES: i64 = 10;
@@ -210,11 +220,15 @@ impl Oidc {
             .map_err(|e| HttpError(e.to_string()))?;
         let status = resp.status();
         let headers = resp.headers().clone();
-        let bytes = resp.bytes().await.map_err(|e| HttpError(e.to_string()))?;
-        if bytes.len() > MAX_RESPONSE {
-            return Err(HttpError("answer larger than 1 MiB".into()));
+        let mut resp = resp;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|e| HttpError(e.to_string()))? {
+            if bytes.len() + chunk.len() > MAX_RESPONSE {
+                return Err(HttpError("answer larger than 1 MiB".into()));
+            }
+            bytes.extend_from_slice(&chunk);
         }
-        let mut out = http::Response::new(bytes.to_vec());
+        let mut out = http::Response::new(bytes);
         *out.status_mut() = status;
         *out.headers_mut() = headers;
         Ok(out)
@@ -242,8 +256,9 @@ impl Oidc {
         RedirectUrl::new(self.cfg.redirect_url.clone()).expect("checked in new")
     }
 
-    /// The provider's sign-in URL for a new sign-in.
-    pub async fn begin(&self, now: DateTime<Utc>) -> Result<String, OidcError> {
+    /// The provider's sign-in URL for a new sign-in, and the secret that
+    /// ties it to the browser (login CSRF, RFC 6749 section 10.12).
+    pub async fn begin(&self, now: DateTime<Utc>) -> Result<Begun, OidcError> {
         let m = self.provider(false).await?;
         let client = CoreClient::from_provider_metadata(
             m,
@@ -261,29 +276,44 @@ impl Oidc {
             req = req.add_scope(Scope::new(s.clone()));
         }
         let (url, state, nonce) = req.set_pkce_challenge(challenge).url();
+        let browser = new_token();
         let mut p = self.pending.lock().expect("oidc lock");
         p.retain(|_, x| now - x.created < Duration::minutes(PENDING_TTL_MINUTES));
-        if p.len() >= MAX_PENDING {
-            return Err(OidcError::Provider(
-                "too many sign-ins waiting; try again in a few minutes".into(),
-            ));
+        // Full (a script calling the open login route): the oldest waiting
+        // sign-in makes room, so sign-in is never refused outright.
+        while p.len() >= MAX_PENDING {
+            let Some(oldest) = p
+                .iter()
+                .min_by_key(|(_, x)| x.created)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            p.remove(&oldest);
         }
         p.insert(
             sha256_hex(state.secret()),
             Pending {
                 verifier: verifier.secret().clone(),
                 nonce: nonce.secret().clone(),
+                browser: sha256_hex(&browser),
                 created: now,
             },
         );
-        Ok(url.to_string())
+        Ok(Begun {
+            url: url.to_string(),
+            browser,
+        })
     }
 
-    /// Finishes a sign-in the provider sent back. Each `state` works once.
+    /// Finishes a sign-in the provider sent back, in the browser that
+    /// started it (`browser`: the secret from [`Oidc::begin`], from its
+    /// cookie). Each `state` works once, whoever presents it.
     pub async fn finish(
         &self,
         code: &str,
         state: &str,
+        browser: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<SignedIn, OidcError> {
         let pending = self
@@ -293,6 +323,11 @@ impl Oidc {
             .remove(&sha256_hex(state))
             .filter(|p| now - p.created < Duration::minutes(PENDING_TTL_MINUTES))
             .ok_or(OidcError::State)?;
+        let same_browser =
+            browser.is_some_and(|b| ct_eq(sha256_hex(b).as_bytes(), pending.browser.as_bytes()));
+        if !same_browser {
+            return Err(OidcError::State);
+        }
         let m = self.provider(false).await?;
         let client = CoreClient::from_provider_metadata(
             m,
@@ -338,7 +373,11 @@ impl Oidc {
             })
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .unwrap_or(Value::Null);
-        let groups = claim_values(&payload[self.cfg.role_claim.as_str()]);
+        let mut groups = claim_values(&payload[self.cfg.role_claim.as_str()]);
+        // An address the provider has not confirmed gives no role.
+        if self.cfg.role_claim == "email" && claims.email_verified() != Some(true) {
+            groups.clear();
+        }
         if self.cfg.require_mfa_claim {
             let mfa = claims
                 .auth_method_refs()
