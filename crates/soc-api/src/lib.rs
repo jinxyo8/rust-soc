@@ -38,6 +38,7 @@ pub mod autotriage;
 pub mod cases;
 pub mod dashboards;
 pub mod discover;
+pub mod entities;
 pub mod hunting;
 pub mod intel;
 pub mod lists;
@@ -151,6 +152,7 @@ pub fn router(state: AppState) -> Router {
         .merge(cases::read_routes())
         .merge(dashboards::read_routes())
         .merge(discover::routes())
+        .merge(entities::read_routes())
         .merge(hunting::read_routes())
         .merge(intel::read_routes())
         .merge(lists::read_routes())
@@ -227,6 +229,7 @@ const UI_JS: &str = concat!(
     include_str!("ui/js/16-settings.js"),
     include_str!("ui/js/17-health.js"),
     include_str!("ui/js/18-motion.js"),
+    include_str!("ui/js/19-entity.js"),
 );
 
 /// The search page, with a link to this server's source code: the AGPL asks

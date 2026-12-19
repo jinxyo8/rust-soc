@@ -1,5 +1,5 @@
 // ---- Auth & Navigation / 驗證與導覽 ----
-const VIEWS = ["login", "enroll", "app", "discoverview", "alertsview", "casesview", "huntingview", "rulesview", "dashview", "settingsview", "healthview"];
+const VIEWS = ["login", "enroll", "app", "discoverview", "alertsview", "casesview", "huntingview", "rulesview", "dashview", "settingsview", "healthview", "entityview"];
 
 function screen(name) {
   currentView = name;
@@ -18,7 +18,7 @@ function screen(name) {
 
 function viewHash(name, subId) {
   const b = document.querySelector(`nav button[data-view="${name}"]`);
-  const base = b ? b.dataset.hash : (name === "healthview" ? "health" : "search");
+  const base = b ? b.dataset.hash : (name === "healthview" ? "health" : name === "entityview" ? "entity" : "search");
   return "#" + base + (subId ? "/" + encodeURIComponent(subId) : "");
 }
 
@@ -39,6 +39,7 @@ function navigate(name, subId) {
   if (name === "discoverview") openDiscover();
   if (name === "settingsview") loadSettings();
   if (name === "healthview") loadHealth();
+  if (name === "entityview") loadEntity(subId);
 }
 
 function parseHash() {
@@ -48,6 +49,7 @@ function parseHash() {
   let subId = null;
   if (rest.length) { try { subId = decodeURIComponent(rest.join("/")); } catch (_) { subId = null; } }
   if (seg === "health") return { view: "healthview", subId: null };
+  if (seg === "entity") return { view: "entityview", subId };
   const b = [...document.querySelectorAll("nav button")].find((x) => x.dataset.hash === seg);
   return { view: b ? b.dataset.view : "app", subId };
 }
