@@ -199,7 +199,12 @@ url = "{hook}"
     }
     let critical = cases
         .iter()
-        .find(|c| c["entities"].as_array().unwrap().contains(&json!("host:web07")))
+        .find(|c| {
+            c["entities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("host:web07"))
+        })
         .expect("the inventory host's case");
     assert_eq!(critical["priority"], 1, "high severity on a critical asset");
 
