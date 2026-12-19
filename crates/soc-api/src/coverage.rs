@@ -15,27 +15,30 @@
 
 use std::collections::BTreeMap;
 
+use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
-use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::Value;
 use soc_coverage::{AlertInfo, Inputs, Matrix, Report, RuleInfo};
 
+use utoipa_axum::{router::OpenApiRouter, routes};
+
 use crate::{ApiError, AppState};
 
-pub(crate) fn read_routes() -> Router<AppState> {
-    Router::new()
-        .route("/coverage", get(report))
-        .route("/coverage/navigator", get(navigator))
-        .route("/coverage/matrix", get(matrix))
+pub(crate) fn read_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(report))
+        .routes(routes!(navigator))
+        .routes(routes!(matrix))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
 struct Window {
+    /// The window for alerts and true positives, in days (default 30).
     #[serde(default = "default_days")]
     days: i64,
 }
@@ -127,6 +130,14 @@ pub async fn build(s: &AppState, days: i64) -> Result<Report, ApiError> {
     }))
 }
 
+#[utoipa::path(
+    get,
+    path = "/coverage",
+    tag = "coverage",
+    operation_id = "coverage_report",
+    params(Window),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn report(
     State(s): State<AppState>,
     Query(w): Query<Window>,
@@ -134,6 +145,14 @@ async fn report(
     Ok(Json(build(&s, w.days).await?))
 }
 
+#[utoipa::path(
+    get,
+    path = "/coverage/navigator",
+    tag = "coverage",
+    operation_id = "coverage_navigator",
+    params(Window),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn navigator(
     State(s): State<AppState>,
     Query(w): Query<Window>,
@@ -151,6 +170,13 @@ async fn navigator(
         .into_response())
 }
 
+#[utoipa::path(
+    get,
+    path = "/coverage/matrix",
+    tag = "coverage",
+    operation_id = "coverage_matrix",
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn matrix() -> Json<&'static Matrix> {
     Json(Matrix::bundled())
 }

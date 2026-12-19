@@ -11,24 +11,31 @@
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post};
-use axum::{Extension, Json, Router};
+use axum::{Extension, Json};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use soc_auth::Principal;
+use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{ApiError, ApiResult, AppState};
 
-pub(crate) fn read_routes() -> Router<AppState> {
-    Router::new()
-        .route("/intel", get(status))
-        .route("/intel/check", get(check))
+pub(crate) fn read_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new()
+        .routes(routes!(status))
+        .routes(routes!(check))
 }
 
-pub(crate) fn write_routes() -> Router<AppState> {
-    Router::new().route("/intel/feeds/{name}/refresh", post(refresh))
+pub(crate) fn write_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new().routes(routes!(refresh))
 }
 
+#[utoipa::path(
+    get,
+    path = "/intel",
+    tag = "intel",
+    operation_id = "intel_status",
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn status(State(s): State<AppState>) -> Json<Value> {
     Json(serde_json::to_value(s.intel.status(chrono::Utc::now())).expect("status serializes"))
 }
@@ -38,6 +45,13 @@ struct CheckQuery {
     value: String,
 }
 
+#[utoipa::path(
+    get,
+    path = "/intel/check",
+    tag = "intel",
+    operation_id = "intel_check",
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn check(State(s): State<AppState>, Query(q): Query<CheckQuery>) -> ApiResult<Value> {
     let value = q.value.trim();
     if value.is_empty() || value.len() > 2048 {
@@ -62,6 +76,14 @@ async fn check(State(s): State<AppState>, Query(q): Query<CheckQuery>) -> ApiRes
     Ok(Json(json!({ "value": value, "hits": hits })))
 }
 
+#[utoipa::path(
+    post,
+    path = "/intel/feeds/{name}/refresh",
+    tag = "intel",
+    operation_id = "intel_refresh",
+    params(("name" = String, Path)),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
 async fn refresh(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
