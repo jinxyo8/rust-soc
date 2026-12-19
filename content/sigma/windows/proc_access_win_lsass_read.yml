@@ -1,0 +1,30 @@
+title: LSASS Opened for Memory Read
+id: 8072682c-1e15-504a-96f3-f8f3f8738c43
+status: experimental
+description: A process opened lsass.exe with rights that allow reading its memory (Sysmon event 10), as credential dumpers do. Security products and Windows itself are left out.
+author: rust-soc
+date: 2026-12-19
+tags:
+  - attack.credential_access
+  - attack.t1003.001
+logsource:
+  product: windows
+  category: process_access
+detection:
+  selection:
+    TargetImage|endswith: '\\lsass.exe'
+    GrantedAccess:
+      - '0x1010'
+      - '0x1410'
+      - '0x1438'
+      - '0x143a'
+      - '0x1fffff'
+  filter_system:
+    SourceImage|startswith:
+      - 'C:\\Windows\\System32\\'
+      - 'C:\\Program Files\\Windows Defender\\'
+      - 'C:\\ProgramData\\Microsoft\\Windows Defender\\'
+  condition: selection and not filter_system
+falsepositives:
+  - Other endpoint security products (add them to the filter)
+level: high

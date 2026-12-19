@@ -1,0 +1,35 @@
+title: RDP Logon From a Public Address
+id: 00281abb-ba13-5874-aac0-5de156088a59
+status: experimental
+description: A successful remote-desktop logon (event 4624, logon type 10) came from an address outside private ranges. Exposed RDP is a common way in.
+author: rust-soc
+date: 2026-12-19
+tags:
+  - attack.initial_access
+  - attack.lateral_movement
+  - attack.t1133
+  - attack.t1021.001
+logsource:
+  product: windows
+  service: security
+detection:
+  selection:
+    EventID: 4624
+    LogonType: 10
+  filter_private:
+    IpAddress|cidr:
+      - '10.0.0.0/8'
+      - '172.16.0.0/12'
+      - '192.168.0.0/16'
+      - '127.0.0.0/8'
+      - '::1/128'
+      - 'fe80::/10'
+      - 'fc00::/7'
+  filter_empty:
+    IpAddress:
+      - '-'
+      - ''
+  condition: selection and not 1 of filter_*
+falsepositives:
+  - Administrators connecting from home without a VPN
+level: high

@@ -424,6 +424,7 @@ mod content_pack {
             "linux",
             "correlation",
             "network",
+            "windows",
             "database",
             "siem",
         ]
@@ -529,11 +530,13 @@ mod content_pack {
             ("auditd", "linux_audit.log"),
             ("aws_vpcflow", "aws_vpcflow.log"),
             ("zeek", "zeek.jsonl"),
+            ("suricata_eve", "suricata_eve.jsonl"),
             ("netfilter", "netfilter.log"),
             ("pgaudit", "pgaudit.log"),
             ("mysql_audit", "mysql_audit.jsonl"),
             ("wazuh_alerts", "wazuh_alerts.jsonl"),
             ("ecs", "ecs.jsonl"),
+            ("ecs", "windows_ecs.jsonl"),
         ] {
             let text = if parser == "auditd" {
                 shift_audit(&read(file))

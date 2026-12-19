@@ -1,0 +1,26 @@
+title: User Added to the Local or Domain Administrators Group
+id: 3e57c416-3494-54cc-ab61-14085d5c68ae
+status: experimental
+description: A member was added to the built-in Administrators group (S-1-5-32-544), Domain Admins (-512) or Enterprise Admins (-519). Attackers add an account to keep administrator access.
+author: rust-soc
+date: 2026-12-19
+tags:
+  - attack.persistence
+  - attack.privilege_escalation
+  - attack.t1098
+logsource:
+  product: windows
+  service: security
+detection:
+  selection_local:
+    EventID: 4732
+    TargetSid: S-1-5-32-544
+  selection_domain:
+    EventID: 4728
+    TargetSid|endswith:
+      - '-512'
+      - '-519'
+  condition: 1 of selection_*
+falsepositives:
+  - Administrators granting rights on purpose (check the change ticket)
+level: high

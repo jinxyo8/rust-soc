@@ -1,0 +1,25 @@
+title: Mshta Runs Remote or Inline Script
+id: 92e78192-ffbf-55ca-aae4-5087cadfac9f
+status: experimental
+description: mshta.exe was given a URL or inline JavaScript/VBScript. Phishing payloads use it to run code through a signed Windows binary.
+author: rust-soc
+date: 2026-12-19
+tags:
+  - attack.defense_evasion
+  - attack.t1218.005
+logsource:
+  product: windows
+  category: process_creation
+detection:
+  selection_image:
+    Image|endswith: '\\mshta.exe'
+  selection_arg:
+    CommandLine|contains:
+      - 'http://'
+      - 'https://'
+      - 'javascript:'
+      - 'vbscript:'
+  condition: all of selection_*
+falsepositives:
+  - Old intranet HTA applications
+level: high

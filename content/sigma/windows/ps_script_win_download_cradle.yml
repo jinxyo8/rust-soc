@@ -1,0 +1,29 @@
+title: PowerShell Download Cradle or Credential Tool in a Script Block
+id: c02313ae-a5d4-56d0-a5cf-ed26712985b6
+status: experimental
+description: A logged PowerShell script block (event 4104) downloads and runs code in memory or names a well-known credential tool.
+author: rust-soc
+date: 2026-12-19
+tags:
+  - attack.execution
+  - attack.t1059.001
+  - attack.credential_access
+  - attack.t1003
+logsource:
+  product: windows
+  category: ps_script
+detection:
+  selection_cradle:
+    ScriptBlockText|contains|all:
+      - 'DownloadString'
+      - 'IEX'
+  selection_tools:
+    ScriptBlockText|contains:
+      - 'Invoke-Mimikatz'
+      - 'Invoke-Kerberoast'
+      - 'Invoke-ShellCode'
+      - 'sekurlsa::'
+  condition: 1 of selection_*
+falsepositives:
+  - Installers that bootstrap with IEX (Chocolatey); check the URL
+level: high

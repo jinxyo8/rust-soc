@@ -29,7 +29,9 @@ pub use database::{MysqlAuditParser, PgAuditParser};
 pub use gcp::{GcpAuditParser, GcpCloudArmorParser};
 pub use json::JsonParser;
 pub use m365::M365AuditParser;
-pub use network::{AwsVpcFlowParser, NetfilterParser, ZeekParser};
+pub use network::{
+    AwsVpcFlowParser, NetfilterParser, SuricataEveParser, ZeekParser, suricata_severity,
+};
 pub use siem::{EcsParser, WazuhAlertsParser};
 pub use syslog::SyslogParser;
 pub use vrl::{VrlCompileError, VrlParser};
@@ -242,6 +244,7 @@ impl ParserRegistry {
         r.register("auditd", AuditdParser);
         r.register("aws_vpcflow", AwsVpcFlowParser);
         r.register("zeek", ZeekParser);
+        r.register("suricata_eve", SuricataEveParser);
         r.register("netfilter", NetfilterParser);
         r.register("pgaudit", PgAuditParser);
         r.register("mysql_audit", MysqlAuditParser);
@@ -357,6 +360,7 @@ mod tests {
             "auditd",
             "aws_vpcflow",
             "zeek",
+            "suricata_eve",
             "netfilter",
             "pgaudit",
             "mysql_audit",
@@ -378,7 +382,7 @@ mod tests {
     /// parse or be refused, never panic.
     #[test]
     fn no_parser_panics_on_multibyte_text_anywhere_in_a_line() {
-        let samples: [(&str, &str); 7] = [
+        let samples: [(&str, &str); 8] = [
             (
                 "auditd",
                 include_str!("../../../../content/sigma/samples/linux_audit.log"),
@@ -402,6 +406,10 @@ mod tests {
             (
                 "zeek",
                 include_str!("../../../../content/sigma/samples/zeek.jsonl"),
+            ),
+            (
+                "suricata_eve",
+                include_str!("../../../../content/sigma/samples/suricata_eve.jsonl"),
             ),
             (
                 "aws_vpcflow",

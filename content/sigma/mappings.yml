@@ -132,7 +132,7 @@ sources:
   # Elastic Common Schema documents (parser "ecs"), with ECS field names:
   # event.category, process.command_line, source.ip, ...
   - product: ecs
-    source_types: [ecs, ecs:process, ecs:web]
+    source_types: [ecs, ecs:process, ecs:web, ecs:windows]
     delay: 5m
     json: true
     fields:
@@ -200,6 +200,88 @@ sources:
     where: {_path: ssl}
     fields: *zeek_endpoints
 
+  # Suricata EVE JSON (parser "suricata_eve"), one entry per event type.
+  # Suricata's own names (alert.signature, alert.severity, dns.rrname,
+  # http.hostname, tls.sni, flow.state, ...); `_path` is the event type.
+  - product: suricata
+    service: alert
+    source_types: [suricata]
+    delay: 5m
+    json: true
+    where: {_path: alert}
+    fields: &suricata_endpoints
+      src_ip: src_endpoint_ip
+      src_port: src_endpoint_port
+      dest_ip: dst_endpoint_ip
+      dest_port: dst_endpoint_port
+      host: device_hostname
+
+  - product: suricata
+    service: dns
+    source_types: [suricata]
+    delay: 5m
+    json: true
+    where: {_path: dns}
+    fields: *suricata_endpoints
+
+  - product: suricata
+    service: http
+    source_types: [suricata]
+    delay: 5m
+    json: true
+    where: {_path: http}
+    fields: *suricata_endpoints
+
+  - product: suricata
+    service: tls
+    source_types: [suricata]
+    delay: 5m
+    json: true
+    where: {_path: tls}
+    fields: *suricata_endpoints
+
+  - product: suricata
+    service: flow
+    source_types: [suricata]
+    delay: 5m
+    json: true
+    where: {_path: flow}
+    fields: *suricata_endpoints
+
+  # Sigma's network categories over Zeek and Suricata alike: both keep the
+  # log type in `_path`, and the DNS name in `query`.
+  - category: dns
+    source_types: [zeek, suricata]
+    delay: 5m
+    json: true
+    where: {_path: dns}
+    fields:
+      src_ip: src_endpoint_ip
+      dst_ip: dst_endpoint_ip
+
+  - category: proxy
+    source_types: [zeek, suricata]
+    delay: 5m
+    json: true
+    where: {_path: http}
+    fields:
+      c-uri: http_request_url
+      c-useragent: http_request_user_agent
+      cs-method: http_request_method
+      sc-status: http_response_code
+      src_ip: src_endpoint_ip
+      dst_ip: dst_endpoint_ip
+
+  - category: firewall
+    source_types: [zeek, suricata, aws:vpcflow, linux:netfilter]
+    delay: 1h
+    json: true
+    fields:
+      src_ip: src_endpoint_ip
+      dst_ip: dst_endpoint_ip
+      src_port: src_endpoint_port
+      dst_port: dst_endpoint_port
+
   # Linux kernel firewall logs (parser "netfilter"): iptables, nftables, UFW.
   # KEY=VALUE names as in the log (IN, OUT, SRC, DST, PROTO, SPT, DPT, ...)
   # plus `prefix`.
@@ -225,3 +307,209 @@ sources:
       client: src_endpoint_ip
       statement: message
       command: api_operation
+
+  # Windows event logs from Winlogbeat or Elastic Agent (parser "ecs",
+  # source type ecs:windows). The parser puts every winlog.event_data field
+  # at the top level under its own name, plus EventID, Channel,
+  # Provider_Name and Computer, and the Sigma category in `_category`, so
+  # SigmaHQ's Windows rules read as written.
+  - product: windows
+    service: security
+    source_types: [ecs:windows]
+    delay: 5m
+    json: true
+    where: {Channel: Security}
+    fields: &windows_host
+      ComputerName: device_hostname
+
+  - product: windows
+    service: system
+    source_types: [ecs:windows]
+    delay: 5m
+    json: true
+    where: {Channel: System}
+    fields: *windows_host
+
+  - product: windows
+    service: sysmon
+    source_types: [ecs:windows]
+    delay: 5m
+    json: true
+    where: {Channel: Microsoft-Windows-Sysmon/Operational}
+    fields: *windows_host
+
+  - product: windows
+    service: powershell
+    source_types: [ecs:windows]
+    delay: 5m
+    json: true
+    where: {Channel: Microsoft-Windows-PowerShell/Operational}
+    fields: *windows_host
+
+  - product: windows
+    service: powershell-classic
+    source_types: [ecs:windows]
+    delay: 5m
+    json: true
+    where: {Channel: Windows PowerShell}
+    fields: *windows_host
+
+  - product: windows
+    category: process_creation
+    source_types: [ecs:windows]
+    delay: 5m
+    json: true
+    where: {_category: process_creation}
+    fields: *windows_host
+
+  - product: windows
+    category: network_connection
+    source_types: [ecs:windows]
+    delay: 5m
+    json: true
+    where: {_category: network_connection}
+    fields: *windows_host
+
+  - product: windows
+    category: process_termination
+    source_types: [ecs:windows]
+    delay: 5m
+    json: true
+    where: {_category: process_termination}
+    fields: *windows_host
+
+  - product: windows
+    category: driver_load
+    source_types: [ecs:windows]
+    delay: 5m
+    json: true
+    where: {_category: driver_load}
+    fields: *windows_host
+
+  - product: windows
+    category: image_load
+    source_types: [ecs:windows]
+    delay: 5m
+    json: true
+    where: {_category: image_load}
+    fields: *windows_host
+
+  - product: windows
+    category: create_remote_thread
+    source_types: [ecs:windows]
+    delay: 5m
+    json: true
+    where: {_category: create_remote_thread}
+    fields: *windows_host
+
+  - product: windows
+    category: process_access
+    source_types: [ecs:windows]
+    delay: 5m
+    json: true
+    where: {_category: process_access}
+    fields: *windows_host
+
+  - product: windows
+    category: file_event
+    source_types: [ecs:windows]
+    delay: 5m
+    json: true
+    where: {_category: file_event}
+    fields: *windows_host
+
+  - product: windows
+    category: registry_add
+    source_types: [ecs:windows]
+    delay: 5m
+    json: true
+    where: {_category: registry_add}
+    fields: *windows_host
+
+  - product: windows
+    category: registry_set
+    source_types: [ecs:windows]
+    delay: 5m
+    json: true
+    where: {_category: registry_set}
+    fields: *windows_host
+
+  - product: windows
+    category: registry_rename
+    source_types: [ecs:windows]
+    delay: 5m
+    json: true
+    where: {_category: registry_rename}
+    fields: *windows_host
+
+  - product: windows
+    category: create_stream_hash
+    source_types: [ecs:windows]
+    delay: 5m
+    json: true
+    where: {_category: create_stream_hash}
+    fields: *windows_host
+
+  - product: windows
+    category: pipe_created
+    source_types: [ecs:windows]
+    delay: 5m
+    json: true
+    where: {_category: pipe_created}
+    fields: *windows_host
+
+  - product: windows
+    category: wmi_event
+    source_types: [ecs:windows]
+    delay: 5m
+    json: true
+    where: {_category: wmi_event}
+    fields: *windows_host
+
+  - product: windows
+    category: dns_query
+    source_types: [ecs:windows]
+    delay: 5m
+    json: true
+    where: {_category: dns_query}
+    fields: *windows_host
+
+  - product: windows
+    category: file_delete
+    source_types: [ecs:windows]
+    delay: 5m
+    json: true
+    where: {_category: file_delete}
+    fields: *windows_host
+
+  - product: windows
+    category: ps_script
+    source_types: [ecs:windows]
+    delay: 5m
+    json: true
+    where: {_category: ps_script}
+    fields: *windows_host
+
+  - product: windows
+    category: ps_module
+    source_types: [ecs:windows]
+    delay: 5m
+    json: true
+    where: {_category: ps_module}
+    fields: *windows_host
+
+  - product: windows
+    category: ps_classic_start
+    source_types: [ecs:windows]
+    delay: 5m
+    json: true
+    where: {_category: ps_classic_start}
+    fields: *windows_host
+
+  - product: windows
+    category: registry_event
+    source_types: [ecs:windows]
+    delay: 5m
+    json: true
+    where: {_category_group: registry_event}
+    fields: *windows_host

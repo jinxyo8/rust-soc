@@ -1,0 +1,19 @@
+title: Windows Security Log Cleared
+id: 5be10a2d-a51d-5106-bab9-515d14984144
+status: experimental
+description: The Security event log was cleared (event 1102). Attackers clear it to remove traces of logons and privilege use.
+author: rust-soc
+date: 2026-12-19
+tags:
+  - attack.defense_evasion
+  - attack.t1070.001
+logsource:
+  product: windows
+  service: security
+detection:
+  selection:
+    EventID: 1102
+  condition: selection
+falsepositives:
+  - Planned log maintenance by administrators
+level: high
