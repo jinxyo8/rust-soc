@@ -27,8 +27,13 @@ pub enum ContentCmd {
         out: PathBuf,
     },
     /// Shows what a pack (file or https URL) would change; installs it
-    /// with `apply`.
-    Update { source: String, apply: bool },
+    /// with `apply`. An older version than the installed one is refused
+    /// unless `allow_downgrade`.
+    Update {
+        source: String,
+        apply: bool,
+        allow_downgrade: bool,
+    },
     /// The installed packs.
     List,
 }
@@ -77,7 +82,11 @@ pub async fn content(cfg: &Config, cmd: ContentCmd) -> anyhow::Result<String> {
                 soc_content::public_key(&secret)?
             ))
         }
-        ContentCmd::Update { source, apply } => {
+        ContentCmd::Update {
+            source,
+            apply,
+            allow_downgrade,
+        } => {
             anyhow::ensure!(
                 !cfg.content.trusted_keys.is_empty(),
                 "no [content] trusted_keys: add the public key of whoever signs the packs"
@@ -90,6 +99,16 @@ pub async fn content(cfg: &Config, cmd: ContentCmd) -> anyhow::Result<String> {
                 Some((m, f)) => (Some(m.version.clone()), f.clone()),
                 None => (None, BTreeMap::new()),
             };
+            if let Some(v) = &old_version
+                && soc_content::version_cmp(&pack.version, v).is_lt()
+                && !allow_downgrade
+            {
+                anyhow::bail!(
+                    "pack {} {} is older than the installed {v}; run again with --allow-downgrade to go back",
+                    pack.name,
+                    pack.version
+                );
+            }
             let changes = soc_content::diff(&old_files, &pack);
             let mut s = format!(
                 "pack {} {} (signed by {key}){}\n",
@@ -691,7 +710,8 @@ mod tests {
                 &other,
                 ContentCmd::Update {
                     source: source.clone(),
-                    apply: true
+                    apply: true,
+                    allow_downgrade: false,
                 }
             )
             .await
@@ -702,6 +722,7 @@ mod tests {
             ContentCmd::Update {
                 source: source.clone(),
                 apply: false,
+                allow_downgrade: false,
             },
         )
         .await
@@ -718,6 +739,7 @@ mod tests {
             ContentCmd::Update {
                 source,
                 apply: true,
+                allow_downgrade: false,
             },
         )
         .await
@@ -733,5 +755,43 @@ mod tests {
         assert_eq!(r.mode, soc_detect::RuleMode::Test);
         let listed = content(&cfg, ContentCmd::List).await.unwrap();
         assert!(listed.starts_with("lab\t1.0.0"), "{listed}");
+        // An older, validly signed version is refused unless asked for.
+        content(
+            &cfg,
+            ContentCmd::Pack {
+                dir: src.path().into(),
+                name: "lab".into(),
+                version: "0.9.0".into(),
+                description: String::new(),
+                key: key.clone(),
+                out: built.path().into(),
+            },
+        )
+        .await
+        .unwrap();
+        let older = built.path().join("lab-0.9.0.socpack").display().to_string();
+        let refused = content(
+            &cfg,
+            ContentCmd::Update {
+                source: older.clone(),
+                apply: true,
+                allow_downgrade: false,
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(refused.contains("--allow-downgrade"), "{refused}");
+        let back = content(
+            &cfg,
+            ContentCmd::Update {
+                source: older,
+                apply: true,
+                allow_downgrade: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(back.contains("pack lab 0.9.0"), "{back}");
     }
 }
