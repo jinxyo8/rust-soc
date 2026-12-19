@@ -1,0 +1,3 @@
+# The office's egress range (its NAT address 192.0.2.10 is in it).
+# 辦公室對外網段（其 NAT 位址 192.0.2.10 在其中）。
+192.0.2.0/28

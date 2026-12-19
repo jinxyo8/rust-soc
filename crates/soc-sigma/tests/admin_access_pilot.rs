@@ -110,7 +110,15 @@ fn pilot_mappings() -> Mappings {
         only: Default::default(),
         native: Vec::new(),
     });
-    m
+    // The office's egress range, for rules that leave office logins out.
+    let office: Vec<String> = std::fs::read_to_string(format!("{DIR}lists/office_nets.txt"))
+        .unwrap()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(String::from)
+        .collect();
+    m.with_lists([("office_nets".to_string(), office)].into())
 }
 
 async fn refs(engine: &QueryEngine, sql: &str) -> Vec<String> {
