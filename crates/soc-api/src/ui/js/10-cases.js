@@ -238,6 +238,7 @@ async function showCase(id) {
     ["Opened / 建立", c.created_by + " · " + when(c.created)],
     ["Updated / 更新", when(c.updated) + " (" + relTime(c.updated) + ")"],
     ["Alert counts / 告警統計", `${c.alerts.length} alert(s) / ${c.alerts.length} 筆告警 · ${info.distinctRules} distinct rule(s) / ${info.distinctRules} 條規則`],
+    ...(c.attack && c.attack.length ? [["ATT&CK", attackChips(c.attack)]] : []),
   ]);
 
   if (info.isGrouped || info.entities.length) {

@@ -1,5 +1,5 @@
 // ---- Auth & Navigation / 驗證與導覽 ----
-const VIEWS = ["login", "enroll", "app", "discoverview", "alertsview", "casesview", "huntingview", "rulesview", "dashview", "settingsview", "healthview", "entityview"];
+const VIEWS = ["login", "enroll", "app", "discoverview", "alertsview", "casesview", "huntingview", "rulesview", "coverageview", "dashview", "settingsview", "healthview", "entityview"];
 
 function screen(name) {
   currentView = name;
@@ -35,6 +35,7 @@ function navigate(name, subId) {
   if (name === "casesview") { loadCases().then(() => { if (subId) showCase(subId); }); }
   if (name === "huntingview") { loadHunts().then(() => { if (subId) showHunt(subId); }); }
   if (name === "rulesview") { loadRules().then(() => { if (subId) showRule(subId); }); }
+  if (name === "coverageview") loadCoverage(subId);
   if (name === "dashview") loadDashboards(subId);
   if (name === "discoverview") openDiscover();
   if (name === "settingsview") loadSettings();

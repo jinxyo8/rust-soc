@@ -37,6 +37,9 @@ pub fn render(a: &Alert) -> ChatText {
     if let Some(c) = &a.context {
         head.push_str(&format!("Inventory: {}\n", clean(&c.text())));
     }
+    if !a.attack.is_empty() {
+        head.push_str(&format!("ATT&CK: {}\n", clean(&a.attack.join(", "))));
+    }
     head.push_str(&format!(
         "{} between {} and {} UTC",
         a.count_text(),

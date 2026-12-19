@@ -4465,6 +4465,7 @@ dependencies = [
  "soc-ai",
  "soc-auth",
  "soc-cases",
+ "soc-coverage",
  "soc-detect",
  "soc-ingest",
  "soc-intel",
@@ -4526,6 +4527,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "soc-coverage"
+version = "0.6.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "soc-detect"
 version = "0.6.0"
 dependencies = [
@@ -4533,6 +4543,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "soc-coverage",
  "soc-notify",
  "soc-query",
  "soc-schema",
@@ -4827,6 +4838,7 @@ dependencies = [
  "soc-api",
  "soc-auth",
  "soc-cases",
+ "soc-coverage",
  "soc-detect",
  "soc-harness",
  "soc-ingest",

@@ -440,7 +440,7 @@ fn sigma_test(cfg: &Config, files: &[String]) -> anyhow::Result<()> {
         .iter()
         .filter(|c| given.contains(&c.origin))
     {
-        let m = soc_server::detections::managed_correlation(c, &cfg.detections);
+        let m = soc_server::detections::managed_correlation(c, &loaded.rules, &cfg.detections);
         println!(
             "# {} ({})\n# id {}  severity {:?}  correlation {}",
             c.origin,
