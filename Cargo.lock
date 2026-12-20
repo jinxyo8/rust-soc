@@ -5137,6 +5137,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "soc-agentmon"
+version = "0.6.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "soc-lists",
+ "soc-notify",
+ "soc-pipeline",
+ "soc-schema",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
 name = "soc-ai"
 version = "0.6.0"
 dependencies = [
@@ -5166,6 +5181,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "soc-agentmon",
  "soc-ai",
  "soc-archive",
  "soc-auth",
@@ -5597,6 +5613,7 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "soc-agent",
+ "soc-agentmon",
  "soc-ai",
  "soc-api",
  "soc-archive",

@@ -1,10 +1,12 @@
-//! What an alert is about: the host, session, user or source address in
-//! its rows (ADR 0031).
+//! What an alert is about: the agent, host, session, user or source address
+//! in its rows (ADR 0031, ADR 0047).
 //!
 //! A single-event rule raises one alert per entity in a run, and automatic
 //! cases group alerts by the same entity (ADR 0021), so both use the order
-//! here: host first, because accounts such as `root` or `www-data` exist on
-//! every server; then the session, the user and the source address.
+//! here: an AI agent first, since a rule that names one is about what that
+//! agent did, wherever it ran; then the host, because accounts such as
+//! `root` or `www-data` exist on every server; then the session, the user
+//! and the source address.
 
 use serde_json::Value;
 use soc_notify::Alert;
@@ -12,6 +14,7 @@ use soc_notify::Alert;
 /// The kinds of entity, each with the columns that name it, most specific
 /// first. Column names are compared without case.
 pub const KINDS: &[(&str, &[&str])] = &[
+    ("agent", &["agent_id"]),
     (
         "host",
         &["device_hostname", "computername", "hostname", "host"],

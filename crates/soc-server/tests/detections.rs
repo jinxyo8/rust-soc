@@ -21,6 +21,9 @@ flush_interval_ms = 50
 [alerts]
 enabled = false
 settle_secs = 0
+# Only Sigma rules (and decoys below).
+[agents]
+enabled = false
 [detections]
 {detections}
 

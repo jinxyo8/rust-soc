@@ -220,6 +220,7 @@ async fn fixture_with(
         )
         .unwrap(),
         intel: intel.clone(),
+        agents: Arc::new(soc_agentmon::Directory::in_memory()),
         lists_in_use: Arc::new(|| {
             [(
                 "office_nets".to_string(),

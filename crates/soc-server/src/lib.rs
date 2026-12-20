@@ -1,6 +1,7 @@
 //! Wires the modules into one server. Each module is switched on by its
 //! config section; add-ons register extra sources, parsers or stores here.
 
+pub mod agents;
 pub mod backlog;
 pub mod cloud;
 pub mod config;
@@ -292,6 +293,14 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         },
     )
     .context("opening WAL")?;
+    // Lists (and the inventory in them) before the pipeline: the agent
+    // tagger reads the declared agents.
+    let lists =
+        soc_lists::ListStore::open(Some(&cfg.data_dir.join("lists.json")), cfg.lists.clone())
+            .context("opening lists")?;
+    let seen_agents = Arc::new(soc_agentmon::Directory::open(Some(
+        &cfg.data_dir.join("agents_seen.json"),
+    )));
     let pipeline = Pipeline::new(
         wal.clone(),
         store.clone(),
@@ -300,7 +309,14 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
             flush_interval: Duration::from_millis(cfg.pipeline.flush_interval_ms),
             ..Default::default()
         },
-    );
+    )
+    // AI agents and what they do (ADR 0047).
+    .with_transform(soc_agentmon::AgentTagger::new(
+        cfg.agents.clone(),
+        lists.clone(),
+        seen_agents.clone(),
+    ));
+    tasks.spawn(agents::save_task(seen_agents.clone(), shutdown.clone()));
     let pipeline_metrics = pipeline.metrics();
     // The pipeline stops after sources, so it drains what they wrote.
     let pipeline_stop = CancellationToken::new();
@@ -502,9 +518,6 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
              escalations will not reach it until the settings are fixed"
         );
     }
-    let lists =
-        soc_lists::ListStore::open(Some(&cfg.data_dir.join("lists.json")), cfg.lists.clone())
-            .context("opening lists")?;
     cfg.intel
         .check()
         .map_err(|e| anyhow::anyhow!("checking [intel]: {e}"))?;
@@ -644,6 +657,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
     }
     let decoys = sync_decoys(&cfg, &alerts).await?;
     intel::sync(&cfg, &alerts).await?;
+    agents::sync(&cfg.agents, &cfg.detections.channels, &alerts).await?;
     if cfg.intel.enabled_feeds().next().is_some() {
         let secrets = secrets.clone();
         tasks.spawn(intel::refresh_task(
@@ -992,6 +1006,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         oidc,
         secrets: secrets.as_ref().clone(),
         intel: intel_store,
+        agents: seen_agents,
         lists,
         lists_in_use: {
             let dcfg = cfg.detections.clone();

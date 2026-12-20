@@ -32,6 +32,7 @@
 //!   triage alerts and work on cases;
 //! - **admin**: also manage users, secrets and settings.
 
+pub mod agents;
 pub mod alerts;
 pub mod archive;
 pub mod audit;
@@ -108,6 +109,8 @@ pub struct AppState {
     pub hunter: hunting::Hunter,
     /// Named lists and lookup tables.
     pub lists: soc_lists::ListStore,
+    /// AI agents seen in events (ADR 0047).
+    pub agents: std::sync::Arc<soc_agentmon::Directory>,
     /// Threat-intel feeds (ADR 0034).
     pub intel: soc_intel::IntelStore,
     /// The rules (and exceptions) naming each list in a `%placeholder%`.
@@ -169,6 +172,7 @@ fn api_parts() -> (Router<AppState>, Router<AppState>, utoipa::openapi::OpenApi)
         .routes(routes!(run_pipe))
         .routes(routes!(check_pipe))
         .routes(routes!(list_saved))
+        .merge(agents::read_routes())
         .merge(alerts::read_routes())
         .merge(archive::read_routes())
         .merge(cases::read_routes())

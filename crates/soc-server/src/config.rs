@@ -39,6 +39,10 @@ pub struct Config {
     /// their indicators alert (ADR 0034).
     #[serde(default)]
     pub intel: soc_intel::IntelConfig,
+    /// AI agent monitoring (`[agents]`, ADR 0047): agents are found in
+    /// program starts and their activity is tagged and checked by rules.
+    #[serde(default)]
+    pub agents: soc_agentmon::AgentsConfig,
     /// AI threat hunts (`[[hunting.hunts]]`); leads go to the alert queue.
     #[serde(default)]
     pub hunting: soc_api::hunting::HuntingConfig,

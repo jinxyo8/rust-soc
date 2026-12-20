@@ -8,7 +8,8 @@
 //!
 //! - **Subject.** The entity the alert is about: since ADR 0031 a
 //!   single-event rule raises one alert per entity, and the alert names it.
-//!   Otherwise the first of these found in the alert's rows: the host
+//!   Otherwise the first of these found in the alert's rows: the AI agent
+//!   (`agent_id`, ADR 0047), the host
 //!   (`device_hostname`, `ComputerName`, `hostname`, `host`), the session
 //!   (`session_id`), the user (`actor_user_name`, `user`, `User`), the
 //!   source address (`src_endpoint_ip`, `src_ip`, `c-ip`). Host comes first
@@ -278,6 +279,7 @@ impl CaseService {
 
 fn title_kind(kind: &str) -> &'static str {
     match kind {
+        "agent" => "Agent",
         "host" => "Host",
         "session" => "Session",
         "user" => "User",

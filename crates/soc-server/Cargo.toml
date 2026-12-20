@@ -24,6 +24,7 @@ soc-notify.workspace = true
 soc-sigma.workspace = true
 soc-coverage.workspace = true
 soc-lists.workspace = true
+soc-agentmon.workspace = true
 soc-intel.workspace = true
 soc-archive.workspace = true
 soc-content.workspace = true

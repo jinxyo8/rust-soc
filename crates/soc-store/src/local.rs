@@ -292,6 +292,40 @@ mod tests {
         assert_eq!(r.rows[0][1], serde_json::json!(2));
     }
 
+    /// Files written before a column was added (ADR 0047 added
+    /// `agent_id`) still read; the new column is empty in them.
+    #[tokio::test]
+    async fn files_without_a_newer_column_still_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::new(dir.path());
+        store.init().await.unwrap();
+        let full = to_record_batch(&[ev(25, "CreateAccessKey", "alice")]).unwrap();
+        let last = full.num_columns() - 1;
+        assert_eq!(full.schema().field(last).name(), "agent_id");
+        store
+            .write(full.project(&(0..last).collect::<Vec<_>>()).unwrap())
+            .await
+            .unwrap();
+        let mut e = ev(25, "ListBuckets", "bob");
+        e.agent_id = Some("ci-bot".into());
+        store.write(to_record_batch(&[e]).unwrap()).await.unwrap();
+        let r = store
+            .query(
+                "SELECT actor_user_name, agent_id FROM events \
+                 WHERE time >= TIMESTAMP '2026-11-20T00:00:00Z' ORDER BY 1",
+                100,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r.rows,
+            [
+                vec![serde_json::json!("alice"), serde_json::Value::Null],
+                vec![serde_json::json!("bob"), serde_json::json!("ci-bot")],
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn runs_matches_term() {
         let dir = tempfile::tempdir().unwrap();

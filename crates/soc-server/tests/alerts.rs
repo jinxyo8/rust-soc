@@ -57,6 +57,8 @@ settle_secs = 0
 # Only the rule this test creates.
 [detections]
 enabled = false
+[agents]
+enabled = false
 
 [[sources]]
 name = "app"
