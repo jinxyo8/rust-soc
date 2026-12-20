@@ -16,6 +16,7 @@
 //! and kept in one JSON file. Every change bumps a version that the server
 //! watches to translate Sigma rules again.
 
+pub mod agents;
 pub mod inventory;
 
 use std::collections::{BTreeMap, BTreeSet};

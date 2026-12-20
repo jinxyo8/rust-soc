@@ -94,6 +94,11 @@ pub struct Event {
     pub unmapped: Option<serde_json::Value>,
     /// The original input line, kept for full-text search.
     pub raw_data: Option<String>,
+    /// The AI agent that did this (ADR 0047): the agent's own process, or
+    /// one it started; set by the agent tagger in the pipeline, never by a
+    /// parser. Missing in WAL records written before the column existed.
+    #[serde(default)]
+    pub agent_id: Option<String>,
 }
 
 impl Event {
@@ -133,6 +138,7 @@ impl Event {
             http_response_code: None,
             unmapped: None,
             raw_data: None,
+            agent_id: None,
         }
     }
 
@@ -255,6 +261,7 @@ pub static FIELDS: &[FieldDef] = fields! {
     "http_response_code", Int, true, "http_response.code", "HTTP status code";
     "unmapped", String, true, "unmapped", "Other attributes as a JSON string; use json functions to read";
     "raw_data", String, true, "raw_data", "Original log line, for full-text search";
+    "agent_id", String, true, "actor.agent.uid", "AI agent that did this (its own process, a process it started, its cloud identity or its MCP calls); see the agent inventory";
 };
 
 static SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
@@ -361,6 +368,7 @@ pub fn to_record_batch(events: &[Event]) -> Result<RecordBatch, SchemaError> {
             Arc::new(b.finish())
         },
         s(&|e| e.raw_data.as_deref()),
+        s(&|e| e.agent_id.as_deref()),
     ];
     debug_assert_eq!(columns.len(), FIELDS.len());
     Ok(RecordBatch::try_new(arrow_schema(), columns)?)

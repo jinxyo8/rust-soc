@@ -21,6 +21,7 @@ use std::time::Duration;
 use soc_notify::{EntityContext, Importance};
 use soc_schema::cidr::Cidr;
 
+use crate::agents::{self, AGENTS, AgentDecl};
 use crate::{List, ListError, Result};
 
 pub const ASSETS: &str = "assets";
@@ -177,6 +178,7 @@ pub fn check(name: &str, columns: &[String], rows: &[Vec<String>]) -> Result<()>
     match name {
         ASSETS => assets(columns, rows).map(|_| ()),
         IDENTITIES => identities(columns, rows).map(|_| ()),
+        AGENTS => agents::agents(columns, rows).map(|_| ()),
         _ => Ok(()),
     }
 }
@@ -191,6 +193,9 @@ pub struct Inventory {
     /// Ranges, most specific first.
     nets: Vec<(Cidr, usize)>,
     users: HashMap<String, usize>,
+    /// Declared agents (ADR 0047), in list order.
+    agents: Vec<AgentDecl>,
+    agent_ids: HashMap<String, usize>,
 }
 
 fn short(host: &str) -> &str {
@@ -218,6 +223,14 @@ impl Inventory {
         {
             inv.identities = i;
         }
+        if let Some(l) = lists.get(AGENTS)
+            && let Ok(a) = agents::agents(&l.columns, &l.rows)
+        {
+            inv.agents = a;
+        }
+        for (i, a) in inv.agents.iter().enumerate() {
+            inv.agent_ids.entry(a.agent.clone()).or_insert(i);
+        }
         for (i, a) in inv.assets.iter().enumerate() {
             if let Some(h) = &a.host {
                 inv.hosts.entry(h.clone()).or_insert(i);
@@ -237,7 +250,19 @@ impl Inventory {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.assets.is_empty() && self.identities.is_empty()
+        self.assets.is_empty() && self.identities.is_empty() && self.agents.is_empty()
+    }
+
+    /// The declared agents, in list order.
+    pub fn agents(&self) -> &[AgentDecl] {
+        &self.agents
+    }
+
+    /// The declared agent with this id.
+    pub fn agent(&self, id: &str) -> Option<&AgentDecl> {
+        self.agent_ids
+            .get(&id.trim().to_lowercase())
+            .map(|i| &self.agents[*i])
     }
 
     fn asset_context(&self, i: usize, name: String) -> EntityContext {
@@ -289,6 +314,16 @@ impl Inventory {
                     importance: u.importance,
                     owner: u.owner.clone(),
                     role: u.role.clone(),
+                })
+            }
+            "agent" => {
+                let a = self.agent(value)?;
+                Some(EntityContext {
+                    kind: "agent".into(),
+                    name: a.agent.clone(),
+                    importance: a.importance,
+                    owner: a.owner.clone(),
+                    role: a.kind.map(|k| k.label().to_string()),
                 })
             }
             _ => None,
@@ -388,6 +423,27 @@ mod tests {
                 Duration::from_secs(3600)
             )]
         );
+    }
+
+    #[test]
+    fn agents_have_context() {
+        let lists: BTreeMap<_, _> = [list(
+            AGENTS,
+            "agent,kind,owner,importance,programs\nci-reviewer,coding_cli,platform,high,claude\n",
+        )]
+        .into();
+        let inv = Inventory::from_lists(&lists);
+        assert!(!inv.is_empty());
+        let c = inv.context("agent:CI-Reviewer").unwrap();
+        assert_eq!(
+            c.text(),
+            "ci-reviewer (high agent, owner platform, role coding_cli)"
+        );
+        assert!(inv.context("agent:claude:bob@web01").is_none());
+        assert_eq!(inv.agents().len(), 1);
+        // A bad agents list is refused like the others.
+        let (c, r) = crate::parse_csv("agent,kind\nx,robot\n").unwrap();
+        assert!(check(AGENTS, &c, &r).is_err());
     }
 
     #[test]

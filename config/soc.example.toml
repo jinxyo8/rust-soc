@@ -318,6 +318,29 @@ enable_new = true        # new rules start enabled / 新规则默认启用
 # path = "/etc/rust-soc/intel/indicators.json"   # STIX 2.1 bundle, read again when it changes
 # format = "stix"
 
+# AI agents (ADR 0047). Coding agent CLIs (claude, codex, gemini, aider, ...)
+# and MCP servers are found in program starts (auditd, Auditbeat, Wazuh);
+# events they make get an agent_id, and the entity page, cases and rules
+# treat each agent as one entity. Declare the agents you run on purpose in
+# the reserved list "agents"; one that starts and is not declared raises an
+# "Undeclared AI agent" alert (shadow AI), once a day per agent.
+# AI 代理（ADR 0047）。程式碼代理 CLI（claude、codex、gemini、aider 等）與 MCP
+# 伺服器從程式啟動記錄（auditd、Auditbeat、Wazuh）中發現；它們產生的事件帶有
+# agent_id，實體頁面、案件與規則把每個代理視為一個實體。請在保留名稱的清單
+# "agents" 中登記刻意執行的代理；啟動但未登記的代理會產生「未登記的 AI 代理」
+# 告警（影子 AI），每個代理每天一則。
+# [agents]
+# enabled = true
+# programs = ["goose"]             # more coding agent program names / 其他程式碼代理的程式名稱
+# severity = "medium"              # of "Undeclared AI agent" / 「未登記的 AI 代理」的嚴重級別
+# interval_secs = 300
+# undeclared_throttle_hours = 24
+# channels = []                    # default: [detections] channels / 預設為 [detections] 的通道
+# [[lists]]
+# name = "agents"   # agent,kind,owner,importance,programs,hosts,users,identities,allowed_tools,allowed_egress,model_providers,read_only
+# file = "/etc/rust-soc/lists/agents.csv"
+# # ci-reviewer,coding_cli,platform,high,claude,build01;build02,ci,arn:aws:sts::*:assumed-role/ci-agent/*,search;get_*,github.com,anthropic,yes
+
 # Decoys (honeytokens): any event naming one alerts at once, from any source.
 # 誘餌：任何提及誘餌的事件都會立即告警，不論來源。
 # [decoys]
