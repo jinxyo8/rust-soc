@@ -5334,3 +5334,66 @@ async fn mcp_tool_calls_are_recorded_for_agent_monitoring() {
     assert_eq!(seen[1]["outcome"], "refused");
     assert_eq!(seen[1]["read_only"], false);
 }
+
+#[tokio::test]
+async fn agents_inventory_merges_rows_and_sightings() {
+    use soc_agentmon::Sighting;
+    use soc_lists::agents::AgentKind;
+    let f = fixture(Some("svc-token")).await;
+    let svc = Some("svc-token");
+    let (s, v) = call(
+        &f.app,
+        Method::PUT,
+        "/api/v1/lists/agents",
+        Some(json!({"text": "agent,kind,owner,programs\nreviewer,coding_cli,platform,claude\nidle,coding_cli,,aider\n"})),
+        svc,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let now = chrono::Utc::now();
+    let start = |program| Sighting {
+        program: Some(program),
+        product: None,
+        host: Some("h1"),
+        user: Some("u"),
+        start: true,
+    };
+    f.state
+        .agents
+        .saw("reviewer", AgentKind::CodingCli, true, now, start("claude"));
+    f.state.agents.saw(
+        "codex:u@h1",
+        AgentKind::CodingCli,
+        false,
+        now,
+        start("codex"),
+    );
+    f.state.agents.saw(
+        "mcp:bob",
+        AgentKind::ApiKey,
+        false,
+        now,
+        Sighting {
+            program: None,
+            product: None,
+            host: None,
+            user: Some("bob"),
+            start: false,
+        },
+    );
+    let (s, v) = call(&f.app, Method::GET, "/api/v1/agents", None, svc).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let ids: Vec<&str> = v["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["agent_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 4, "{ids:?}");
+    assert_eq!(&ids[..2], ["reviewer", "idle"], "declared rows first");
+    assert_eq!(v["agents"][0]["owner"], "platform");
+    assert_eq!(v["agents"][0]["seen"]["starts"], 1);
+    assert!(v["agents"][1].get("seen").is_none());
+    assert_eq!(v["undeclared"], 1, "only programs that started");
+    assert_eq!(v["unknown_identities"], 1);
+}

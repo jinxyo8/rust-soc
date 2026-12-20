@@ -11,7 +11,9 @@
 //! showed (`seen`: `first_seen`, `last_seen`, `hosts`, `users`, `programs`,
 //! `starts`). A declared agent not seen yet has no `seen`; an agent seen
 //! but not declared is shadow AI, and the rule "Undeclared AI agent"
-//! alerts on it.
+//! alerts on it. `undeclared` counts the undeclared agents seen starting
+//! as a program; `unknown_identities` the MCP callers and cloud
+//! identities that no row names (`mcp:<caller>`, `aws-bedrock:<role>`).
 
 use axum::Json;
 use axum::extract::State;
@@ -77,6 +79,22 @@ fn seen_json(a: &soc_agentmon::SeenAgent) -> Value {
 )]
 async fn list(State(s): State<AppState>) -> Json<Value> {
     let agents = inventory(&s);
-    let undeclared = agents.iter().filter(|a| a["declared"] == false).count();
-    Json(json!({ "agents": agents, "undeclared": undeclared }))
+    // Shadow AI is a program that started; keys and cloud identities that
+    // no row names are counted apart (no rule alerts on them as such).
+    let started = |a: &&Value| a["seen"]["starts"].as_u64().unwrap_or(0) > 0;
+    let undeclared = agents
+        .iter()
+        .filter(|a| a["declared"] == false)
+        .filter(started)
+        .count();
+    let unknown_identities = agents
+        .iter()
+        .filter(|a| a["declared"] == false)
+        .filter(|a| !started(a))
+        .count();
+    Json(json!({
+        "agents": agents,
+        "undeclared": undeclared,
+        "unknown_identities": unknown_identities,
+    }))
 }

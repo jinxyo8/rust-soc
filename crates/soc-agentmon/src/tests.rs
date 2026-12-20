@@ -468,3 +468,98 @@ fn ignored_programs_and_ids_a_row_already_uses() {
     assert_eq!(e.agent_id.as_deref(), Some("undeclared:codex:bob@ws1"));
     assert_eq!(agent(&e)["status"], "undeclared");
 }
+
+#[test]
+fn untrusted_input_is_marked() {
+    let t = AgentTagger::new(
+        AgentsConfig::default(),
+        lists(None),
+        Arc::new(Directory::in_memory()),
+    );
+    let mut e = spawn("h1", "/usr/bin/node", "node /usr/bin/claude", "100", "1");
+    t.apply(&mut e);
+    for (image, cmd, input) in [
+        (
+            "/usr/bin/curl",
+            "curl -sL https://paste.example/x",
+            Some("web"),
+        ),
+        (
+            "/usr/bin/git",
+            "git -C /src clone https://github.com/a/b",
+            Some("repo"),
+        ),
+        ("/usr/bin/git", "git status", None),
+        ("/usr/bin/gh", "gh pr checkout 12", Some("repo")),
+        ("/usr/bin/ls", "ls", None),
+    ] {
+        let mut e = spawn("h1", image, cmd, "200", "100");
+        t.apply(&mut e);
+        assert_eq!(
+            agent(&e).get("input").and_then(|v| v.as_str()),
+            input,
+            "{cmd}"
+        );
+    }
+    // The agent's own connection out is a fetch; a model call is not.
+    t.apply(&mut dns("docs.example", "198.51.100.20"));
+    let mut e = connect("h1", "100", "198.51.100.20");
+    t.apply(&mut e);
+    assert_eq!(agent(&e)["input"], "web");
+    t.apply(&mut dns("api.anthropic.com", "160.79.104.10"));
+    let mut e = connect("h1", "100", "160.79.104.10");
+    t.apply(&mut e);
+    assert!(agent(&e).get("input").is_none());
+    // MCP tools named for the web or a repository.
+    for (tool, input) in [
+        ("fetch_url", Some("web")),
+        ("github_get_file", Some("repo")),
+        ("search_events", None),
+    ] {
+        let mut e = mcp("bob", "k", tool, true);
+        t.apply(&mut e);
+        assert_eq!(
+            agent(&e).get("input").and_then(|v| v.as_str()),
+            input,
+            "{tool}"
+        );
+    }
+}
+
+#[test]
+fn model_keys_in_any_event_are_noted_and_masked() {
+    let key = format!("sk-ant-api03-{}", "Zq9_".repeat(24));
+    let mut e = Event::new(Utc::now(), "web", "nginx");
+    e.message = Some(format!("GET /?k={key} 200"));
+    e.raw_data = Some(json!({"request": format!("/?k={key}")}).to_string());
+    let t = AgentTagger::new(
+        AgentsConfig::default(),
+        lists(None),
+        Arc::new(Directory::in_memory()),
+    );
+    t.apply(&mut e);
+    let s = &e.unmapped.as_ref().unwrap()["secret"];
+    assert_eq!(s["kind"], "model_api_key");
+    assert_eq!(s["provider"], "anthropic");
+    assert_eq!(s["count"], "1");
+    assert!(!e.message.as_deref().unwrap().contains(&key));
+    assert!(!e.raw_data.as_deref().unwrap().contains(&key));
+    assert_eq!(e.agent_id, None, "not an agent's event by itself");
+    // Kept as it was when redaction is off.
+    let t = AgentTagger::new(
+        AgentsConfig {
+            redact_keys: false,
+            ..Default::default()
+        },
+        lists(None),
+        Arc::new(Directory::in_memory()),
+    );
+    let mut e = Event::new(Utc::now(), "web", "nginx");
+    e.message = Some(format!("key {key}"));
+    t.apply(&mut e);
+    assert!(e.message.as_deref().unwrap().contains(&key));
+    assert_eq!(
+        e.unmapped.as_ref().unwrap()["secret"]["provider"],
+        "anthropic"
+    );
+}

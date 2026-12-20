@@ -9,7 +9,7 @@ use soc_pipeline::Transform;
 use soc_schema::Event;
 
 use crate::state::{AgentRef, Names, ProcessTable};
-use crate::{AgentsConfig, Directory, Sighting, catalog, credentials, discovered_id, models};
+use crate::{AgentsConfig, Directory, Sighting, catalog, credentials, discovered_id, keys, models};
 
 /// What the tagger decided about one event, stored as `unmapped.agent`.
 /// Every value is text, so SQL reads it with `json_get_string` the same way
@@ -52,6 +52,10 @@ pub struct Tag {
     pub outcome: Option<String>,
     pub args_digest: Option<String>,
     pub bytes_out: Option<String>,
+    /// Untrusted content the agent took in: `web` (a download, a web
+    /// fetch tool, a connection of its own out) or `repo` (a clone or
+    /// pull). The first step of the injected-chain correlation.
+    pub input: Option<&'static str>,
 }
 
 impl Tag {
@@ -88,6 +92,7 @@ impl Tag {
         put("outcome", self.outcome.as_deref());
         put("args_digest", self.args_digest.as_deref());
         put("bytes_out", self.bytes_out.as_deref());
+        put("input", self.input);
         Value::Object(o)
     }
 
@@ -198,6 +203,48 @@ fn local(ip: &str) -> bool {
     }
 }
 
+/// Whether a program start takes in content from outside: `web` for
+/// downloads, `repo` for source fetched from a repository.
+fn fetches(program: &str, cmd: Option<&str>) -> Option<&'static str> {
+    let args: Vec<&str> = cmd
+        .unwrap_or_default()
+        .split_whitespace()
+        .skip(1)
+        .filter(|a| !a.starts_with('-'))
+        .collect();
+    // Options can take values (`git -C dir clone`): any word counts.
+    let has = |words: &[&str]| args.iter().any(|a| words.contains(a));
+    match program {
+        "curl" | "wget" | "aria2c" | "http" | "https" | "xh" | "lynx" | "w3m" | "links" => {
+            Some("web")
+        }
+        "git" if has(&["clone", "pull", "fetch", "submodule"]) => Some("repo"),
+        "gh" if has(&["repo", "pr", "issue", "api", "release", "gist"]) => Some("repo"),
+        "glab" if !args.is_empty() => Some("repo"),
+        "svn" if has(&["checkout", "co", "update", "up", "export"]) => Some("repo"),
+        "hg" if has(&["clone", "pull"]) => Some("repo"),
+        _ => None,
+    }
+}
+
+/// Whether an MCP tool's name says it reads from the web or a repository.
+fn fetch_tool(tool: &str) -> Option<&'static str> {
+    let t = tool.to_ascii_lowercase();
+    if ["github", "gitlab", "repo", "git_", "pull_request", "issue"]
+        .iter()
+        .any(|w| t.contains(w))
+    {
+        return Some("repo");
+    }
+    [
+        "fetch", "web", "browse", "browser", "http", "url", "scrape", "crawl", "download",
+        "navigate",
+    ]
+    .iter()
+    .any(|w| t.contains(w))
+    .then_some("web")
+}
+
 /// Bedrock and Vertex AI calls that run a model.
 fn cloud_model_call(cfg: &AgentsConfig, service: &str, op: &str) -> Option<&'static str> {
     let s = service.to_ascii_lowercase();
@@ -272,9 +319,17 @@ impl AgentTagger {
     /// What `e` is, as agent activity; `None` for anything else. Process
     /// records also update what the tagger remembers.
     pub fn tag(&self, e: &Event) -> Option<Tag> {
+        self.tag_with(e, network_record(e).as_ref())
+    }
+
+    /// [`tag`](Self::tag), with a Zeek or Suricata record already parsed.
+    fn tag_with(&self, e: &Event, net: Option<&Value>) -> Option<Tag> {
         let now = e.time.timestamp();
         let mut st = self.state.lock().expect("tagger lock");
-        self.learn_names(&mut st.names, e, now);
+        // Names only matter for connections by an agent's processes.
+        if let Some(v) = net.filter(|_| !st.procs.is_empty()) {
+            self.learn_names(&mut st.names, v, e, now);
+        }
         if self.process_type(&e.source_type) {
             return self.process_event(&mut st, e, now);
         }
@@ -288,22 +343,11 @@ impl AgentTagger {
 
     /// Address names from DNS answers, TLS server names and HTTP hosts
     /// (Zeek and Suricata).
-    fn learn_names(&self, names: &mut Names, e: &Event, now: i64) {
-        if !matches!(e.source_type.as_str(), "zeek" | "suricata") {
-            return;
-        }
-        let Some(v) = e
-            .raw_data
-            .as_deref()
-            .and_then(|r| serde_json::from_str::<Value>(r).ok())
-        else {
-            return;
-        };
+    fn learn_names(&self, names: &mut Names, v: &Value, e: &Event, now: i64) {
         // Zeek dns: query + answers.
-        if let (Some(q), Some(answers)) = (
-            text(&v, "query"),
-            v.get("answers").and_then(Value::as_array),
-        ) {
+        if let (Some(q), Some(answers)) =
+            (text(v, "query"), v.get("answers").and_then(Value::as_array))
+        {
             for a in answers.iter().filter_map(Value::as_str) {
                 names.learn(a, &q, now);
             }
@@ -347,10 +391,10 @@ impl AgentTagger {
         let dst = e
             .dst_endpoint_ip
             .clone()
-            .or_else(|| first(&v, &["id.resp_h", "dest_ip"]));
-        let name = first(&v, &["server_name", "tls.sni", "http.hostname"]).or_else(|| {
-            (text(&v, "_path").as_deref() == Some("http"))
-                .then(|| text(&v, "host"))
+            .or_else(|| first(v, &["id.resp_h", "dest_ip"]));
+        let name = first(v, &["server_name", "tls.sni", "http.hostname"]).or_else(|| {
+            (text(v, "_path").as_deref() == Some("http"))
+                .then(|| text(v, "host"))
                 .flatten()
         });
         if let (Some(ip), Some(n)) = (dst, name) {
@@ -493,6 +537,7 @@ impl AgentTagger {
         t.process = image.clone();
         t.parent_process = parent_image;
         let program = image.as_deref().map(base).unwrap_or_default();
+        t.input = fetches(&program, p.command_line.as_deref());
         if !self
             .readers
             .iter()
@@ -572,6 +617,10 @@ impl AgentTagger {
             });
             t.domain = st.names.name(&ip, now);
             self.judge_egress(&mut t, &ip);
+            // The agent itself reaching a web site (a fetch tool built in).
+            if proc.own && t.action == "net_connect" && t.egress != Some("local") {
+                t.input = Some("web");
+            }
             return Some(t);
         }
         Some(t)
@@ -667,6 +716,7 @@ impl AgentTagger {
         t.role = "caller";
         t.action = "tool_call";
         t.user = caller;
+        t.input = fetch_tool(&tool);
         t.tool = Some(tool.clone());
         t.target = e.api_service_name.clone().map(|s| format!("{s}/{tool}"));
         t.write = write.map(|w| if w { "yes" } else { "no" });
@@ -741,12 +791,53 @@ impl AgentTagger {
     }
 }
 
+impl AgentTagger {
+    /// Model API keys in the raw record or the message: `unmapped.secret`
+    /// (`kind`, `provider`, `fingerprint`, `count`), and the keys masked in
+    /// the stored text unless `[agents] redact_keys` is off.
+    fn scan_keys(&self, e: &mut Event) {
+        let (mut keys, raw) = e.raw_data.as_deref().map(keys::scan).unwrap_or_default();
+        let (more, message) = e.message.as_deref().map(keys::scan).unwrap_or_default();
+        for k in more {
+            if !keys.iter().any(|x| x.fingerprint == k.fingerprint) {
+                keys.push(k);
+            }
+        }
+        let Some(first) = keys.first() else {
+            return;
+        };
+        let secret = json!({
+            "kind": "model_api_key",
+            "provider": first.provider,
+            "fingerprint": first.fingerprint,
+            "count": keys.len().to_string(),
+        });
+        if self.cfg.redact_keys {
+            if let Some(r) = raw {
+                e.raw_data = Some(r);
+            }
+            if let Some(m) = message {
+                e.message = Some(m);
+            }
+        }
+        match &mut e.unmapped {
+            Some(Value::Object(o)) => {
+                o.insert("secret".into(), secret);
+            }
+            Some(_) => {}
+            None => e.unmapped = Some(json!({ "secret": secret })),
+        }
+    }
+}
+
 impl Transform for AgentTagger {
     fn apply(&self, e: &mut Event) {
         if !self.cfg.enabled {
             return;
         }
-        if let Some(m) = model_api_of(&self.models, e) {
+        self.scan_keys(e);
+        let net = network_record(e);
+        if let Some(m) = net.as_ref().and_then(|v| model_api_in(&self.models, v)) {
             match &mut e.unmapped {
                 Some(Value::Object(o)) => {
                     o.insert("model_api".into(), m);
@@ -755,7 +846,7 @@ impl Transform for AgentTagger {
                 None => e.unmapped = Some(json!({ "model_api": m })),
             }
         }
-        let Some(tag) = self.tag(e) else {
+        let Some(tag) = self.tag_with(e, net.as_ref()) else {
             return;
         };
         let product = tag.program.as_deref().and_then(|p| {
@@ -785,13 +876,9 @@ impl Transform for AgentTagger {
 /// and Suricata TLS, HTTP and DNS records naming a model API get
 /// `unmapped.model_api` (`provider`, `domain`). Kept apart from `agent`,
 /// because a network record does not say which program made it.
-pub fn model_api_of(models: &models::ModelDomains, e: &Event) -> Option<Value> {
-    if !matches!(e.source_type.as_str(), "zeek" | "suricata") {
-        return None;
-    }
-    let v: Value = serde_json::from_str(e.raw_data.as_deref()?).ok()?;
+fn model_api_in(models: &models::ModelDomains, v: &Value) -> Option<Value> {
     let name = first(
-        &v,
+        v,
         &[
             "server_name",
             "query",
@@ -801,10 +888,18 @@ pub fn model_api_of(models: &models::ModelDomains, e: &Event) -> Option<Value> {
         ],
     )
     .or_else(|| {
-        (text(&v, "_path").as_deref() == Some("http"))
-            .then(|| text(&v, "host"))
+        (text(v, "_path").as_deref() == Some("http"))
+            .then(|| text(v, "host"))
             .flatten()
     })?;
     let p = models.provider(name.split(':').next().unwrap_or(&name))?;
     Some(json!({"provider": p, "domain": name.to_lowercase()}))
+}
+
+/// A Zeek or Suricata event's raw record, parsed.
+fn network_record(e: &Event) -> Option<Value> {
+    if !matches!(e.source_type.as_str(), "zeek" | "suricata") {
+        return None;
+    }
+    serde_json::from_str(e.raw_data.as_deref()?).ok()
 }

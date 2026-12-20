@@ -1,6 +1,6 @@
 # ADR 0047: AI agent activity monitoring / AI 代理活動監控
 
-Status: accepted, 2026-12-20 (agent activity monitoring, parts 1 and 2 of 4: the agent entity and inventory; what agents do)
+Status: accepted, 2026-12-20 (agent activity monitoring, parts 1 to 3 of 4: the agent entity and inventory; what agents do; the agent rules)
 
 ## English
 
@@ -35,6 +35,28 @@ The work comes in four parts, one pull request each: (1) the agent entity and in
 
 **Compatibility (part 2).** The auditd parser turns connect records with a `SOCKADDR` into network activity with destination address and port (they were plain audit events). The MCP server's calls are new events (source `rust-soc-mcp`), counted on the Sources page; `[mcp_server] record_calls = false` turns them off. `[agents]` is on by default: after upgrading, agents already running produce one "Undeclared AI agent" alert each until declared.
 
+**What (part 3): the agent rules.** Managed rules (origin prefix `agent:`, tag `agent`; `[agents] enabled = false` removes them all), plain SQL over the tags of part 2, so they run the same on GreptimeDB and the local store. Each selects `agent_id`, so alerts and cases are one per agent.
+
+| # | Rule (origin) | Fires when | Severity | ATT&CK |
+|---|---|---|---|---|
+| 1 | Undeclared AI agent (`agent:undeclared`) | an agent no row declares starts | `[agents] severity` | none |
+| 2 | AI agent reads credentials (`agent:cred-read`) | `action = cred_read` | high | T1552.001 |
+| 3 | AI agent egress off its list (`agent:egress`) | a connection or model call with `egress = off_list` | high | T1567 |
+| 4 | Model API key in logs (`agent:key-in-logs`) | any event with a model API key (`unmapped.secret`) | high | T1552 |
+| 5 | AI agent calls a tool outside its list (`agent:tool-not-allowed`) | `tool_allowed = no` | medium | none |
+| 6 | AI agent identity changes IAM (`agent:iam-change`) | `cloud_api` by an agent's identity whose operation ends in an IAM write (CreateAccessKey, AttachRolePolicy, PutRolePolicy, SetIamPolicy, CreateServiceAccountKey, ...) | high | T1098 |
+| 7 | Runaway AI agent (`agent:runaway`) | tool and model calls in a 5-minute run above `runaway_factor` (10) times the agent's median per 5 minutes over the 7 days before, and at least `runaway_min_calls` (100) | medium | T1496 |
+| 8 | Model use from a new place (`agent:model-new-place`) | a Bedrock or Vertex AI model call whose principal, region and source address were not seen together in 30 days (a first-seen rule, ADR 0038) | medium | T1496 |
+| C1 | Injected AI agent chain (`agent:injected-chain`) | within 15 minutes one agent takes in untrusted content (`input`), then rule 2's event, then rule 3's (an ordered temporal correlation grouped by `agent_id`) | critical | T1552.001, T1567 |
+
+- **Rule 1 is discovery only by default.** The design leaves the alert on undeclared agents until the agents on company hosts are known, so it runs in test mode (hits kept, no notifications or cases) unless `[agents] alert_undeclared = true`; an analyst can also switch it to live on the Rules page.
+- **Untrusted input.** For C1 the tagger marks `input`: `web` for downloads by an agent's descendants (`curl`, `wget`, ...), web-named MCP tools (`fetch`, `browse`, `url`, ...) and an agent's own connections out (its built-in fetch tool), `repo` for `git clone|pull|fetch`, `gh`, `glab`, `svn` and `hg` fetches and repository-named tools.
+- **Keys in logs.** The tagger looks for model API keys (Anthropic, OpenAI, OpenRouter, DeepSeek, Google, Groq, xAI, Hugging Face, by their published formats) in every event's raw record and message, records `unmapped.secret` (`kind`, `provider`, a 12-hex SHA-256 fingerprint, `count`) and masks the key in the stored text (first 7 and last 4 characters stay) unless `[agents] redact_keys = false`.
+- **Runaway baseline.** Rule 7 runs every 5 minutes and computes the median in SQL (`date_bin` buckets, `median`); buckets with no calls are not counted, so a bursty agent's median is high, not low. An agent with no history has median 0, so only the floor applies. One alert per agent per hour.
+- **Rule 8** exists only with `[agents] bedrock` or `vertex_ai` on.
+
+**Not included in part 3.** The replay with a stub agent, the entity page's Agent section and the AI brief (part 4).
+
 ## 繁體中文
 
 **為什麼。** 程式碼代理（Claude Code、Codex、Gemini CLI、Aider）與它們啟動的 MCP 伺服器，如今在開發者機器與建置主機上以啟動者的權限執行：讀取檔案、執行命令、對外連線並呼叫雲端 API。當代理遭到濫用，不論是被其擁有者，還是被它讀到的文字（提示注入），日誌只會顯示一般帳號下的一串一般命令，沒有任何資訊說明這些是代理做的。企業代理的治理正成為獨立的資安領域。rust-soc 已經收集了相關資料（auditd 與 HIDS 的程式啟動、檔案監看、網路與雲端日誌、自己的 MCP 伺服器呼叫），缺少的是「代理」這個概念：哪些代理在哪裡、替誰執行，每個代理碰了什麼，以及何時做了擁有者沒有預期的事。
@@ -67,3 +89,25 @@ The work comes in four parts, one pull request each: (1) the agent entity and in
 **第 2 部分不包含。** 以這些標記為基礎的規則（第 3 部分）、實體頁面與 AI 簡報（第 4 部分）。只有位址的對外連線只能與位址範圍比對：名稱需要路徑上有 Zeek 或 Suricata。v1 不為其他 MCP 伺服器提供代理伺服器。
 
 **相容性（第 2 部分）。** auditd 解析器把帶 `SOCKADDR` 的 connect 記錄轉為帶目的位址與連接埠的網路活動（原本是一般稽核事件）。MCP 伺服器的呼叫是新事件（來源 `rust-soc-mcp`），計入來源頁面；設定 `[mcp_server] record_calls = false` 可關閉。`[agents]` 預設開啟：升級後，已在執行的代理在登記前各會產生一則「未登記的 AI 代理」告警。
+
+**內容（第 3 部分）：代理規則。** 受管規則（origin 前綴 `agent:`，標籤 `agent`；`[agents] enabled = false` 會全部移除），是以第 2 部分標記為基礎的一般 SQL，因此在 GreptimeDB 與本機儲存上同樣執行。每條規則都選取 `agent_id`，因此告警與案件以代理為單位。
+
+| # | 規則（origin） | 觸發條件 | 嚴重級別 | ATT&CK |
+|---|---|---|---|---|
+| 1 | 未登記的 AI 代理（`agent:undeclared`） | 沒有任何列登記的代理啟動 | `[agents] severity` | 無 |
+| 2 | AI 代理讀取憑證（`agent:cred-read`） | `action = cred_read` | high | T1552.001 |
+| 3 | AI 代理連線超出允許清單（`agent:egress`） | `egress = off_list` 的連線或模型呼叫 | high | T1567 |
+| 4 | 日誌中出現模型 API 金鑰（`agent:key-in-logs`） | 任何帶有模型 API 金鑰的事件（`unmapped.secret`） | high | T1552 |
+| 5 | AI 代理呼叫清單外的工具（`agent:tool-not-allowed`） | `tool_allowed = no` | medium | 無 |
+| 6 | AI 代理身分變更 IAM（`agent:iam-change`） | 代理身分的 `cloud_api`，其操作以 IAM 寫入結尾（CreateAccessKey、AttachRolePolicy、PutRolePolicy、SetIamPolicy、CreateServiceAccountKey 等） | high | T1098 |
+| 7 | AI 代理失控（`agent:runaway`） | 一次 5 分鐘執行中的工具與模型呼叫，超過該代理前 7 天每 5 分鐘中位數的 `runaway_factor`（10）倍，且至少 `runaway_min_calls`（100）次 | medium | T1496 |
+| 8 | 從新位置使用模型（`agent:model-new-place`） | 主體、區域與來源位址的組合在 30 天內未曾一起出現的 Bedrock 或 Vertex AI 模型呼叫（首次出現規則，ADR 0038） | medium | T1496 |
+| C1 | AI 代理遭注入的行為鏈（`agent:injected-chain`） | 15 分鐘內同一代理先取得不受信任的內容（`input`），接著出現規則 2 的事件，再出現規則 3 的事件（依 `agent_id` 分組的有序時間關聯） | critical | T1552.001、T1567 |
+
+- **規則 1 預設只做發現。** 設計文件要求在確認公司主機上有哪些代理之前不對未登記代理告警，因此除非設定 `[agents] alert_undeclared = true`，否則它以測試模式執行（保留命中結果，不通知、不建立案件）；分析師也可以在規則頁面切換為正式模式。
+- **不受信任的輸入。** 為了 C1，標記器會標出 `input`：代理子孫程序的下載（`curl`、`wget` 等）、名稱與網頁相關的 MCP 工具（`fetch`、`browse`、`url` 等），以及代理本身的對外連線（其內建擷取工具）為 `web`；`git clone|pull|fetch`、`gh`、`glab`、`svn`、`hg` 的擷取與名稱與程式庫相關的工具為 `repo`。
+- **日誌中的金鑰。** 標記器在每個事件的原始記錄與訊息中尋找模型 API 金鑰（Anthropic、OpenAI、OpenRouter、DeepSeek、Google、Groq、xAI、Hugging Face，依其公開格式），記錄 `unmapped.secret`（`kind`、`provider`、12 位十六進位的 SHA-256 指紋、`count`），並在儲存的文字中遮蔽金鑰（保留前 7 與後 4 個字元），除非設定 `[agents] redact_keys = false`。
+- **失控基準。** 規則 7 每 5 分鐘執行一次，以 SQL 計算中位數（`date_bin` 分桶、`median`）；沒有呼叫的時段不計入，因此忽快忽慢的代理中位數偏高而非偏低。沒有歷史的代理中位數為 0，只適用下限。每個代理每小時一則告警。
+- **規則 8** 只在開啟 `[agents] bedrock` 或 `vertex_ai` 時存在。
+
+**第 3 部分不包含。** 以模擬代理執行的重播、實體頁面的代理區塊與 AI 簡報（第 4 部分）。

@@ -24,6 +24,7 @@
 pub mod catalog;
 pub mod credentials;
 pub mod directory;
+pub mod keys;
 pub mod models;
 pub mod state;
 mod tagger;
@@ -92,6 +93,21 @@ pub struct AgentsConfig {
     /// the records are confirmed to carry the parent process id.
     #[serde(default)]
     pub qingteng_lineage: bool,
+    /// Mask model API keys found in stored text (rule 4 still sees them).
+    #[serde(default = "yes")]
+    pub redact_keys: bool,
+    /// "Undeclared AI agent" notifies and opens cases. Off, its hits are
+    /// kept in test mode only (discovery without alerts) until the agents
+    /// on your hosts are known and declared.
+    #[serde(default)]
+    pub alert_undeclared: bool,
+    /// "Runaway agent": tool and model calls in 5 minutes above this many
+    /// times the agent's 7-day median...
+    #[serde(default = "default_runaway_factor")]
+    pub runaway_factor: u32,
+    /// ...and at least this many.
+    #[serde(default = "default_runaway_min")]
+    pub runaway_min_calls: u32,
     /// The source type of Qingteng records.
     #[serde(default = "default_qingteng_type")]
     pub qingteng_source_type: String,
@@ -114,6 +130,14 @@ fn default_interval() -> u64 {
 fn default_throttle() -> u64 {
     24
 }
+fn default_runaway_factor() -> u32 {
+    10
+}
+
+fn default_runaway_min() -> u32 {
+    100
+}
+
 fn default_qingteng_type() -> String {
     "qingteng".into()
 }
@@ -136,6 +160,10 @@ impl Default for AgentsConfig {
             vertex_ai: false,
             qingteng_lineage: false,
             qingteng_source_type: default_qingteng_type(),
+            redact_keys: true,
+            alert_undeclared: false,
+            runaway_factor: default_runaway_factor(),
+            runaway_min_calls: default_runaway_min(),
         }
     }
 }
