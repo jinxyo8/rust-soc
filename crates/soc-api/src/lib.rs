@@ -111,6 +111,8 @@ pub struct AppState {
     pub lists: soc_lists::ListStore,
     /// AI agents seen in events (ADR 0047).
     pub agents: std::sync::Arc<soc_agentmon::Directory>,
+    /// Where the MCP server's tool calls are recorded as events (ADR 0047).
+    pub mcp_calls: Option<mcp_server::CallLog>,
     /// Threat-intel feeds (ADR 0034).
     pub intel: soc_intel::IntelStore,
     /// The rules (and exceptions) naming each list in a `%placeholder%`.

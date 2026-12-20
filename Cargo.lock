@@ -5181,6 +5181,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "sha2 0.11.2",
  "soc-agentmon",
  "soc-ai",
  "soc-archive",

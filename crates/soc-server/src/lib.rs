@@ -449,6 +449,26 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
             }
         });
     }
+    // The MCP server's tool calls (ADR 0047), stored like a source's
+    // events so searches and the agent rules see them.
+    let mcp_calls: Option<soc_api::mcp_server::CallLog> =
+        if cfg.mcp_server.enabled && cfg.mcp_server.record_calls {
+            let (tx, rx) = tokio::sync::mpsc::channel::<serde_json::Value>(10_000);
+            let metrics = Arc::new(SourceMetrics::default());
+            source_metrics.push((agents::MCP_CALLS_SOURCE.to_string(), metrics.clone()));
+            source_tasks.spawn(agents::record_mcp_calls(
+                rx,
+                sink.with_metrics(metrics),
+                shutdown.clone(),
+            ));
+            Some(Arc::new(move |record| {
+                if tx.try_send(record).is_err() {
+                    tracing::warn!("MCP call records are not kept up with; one was dropped");
+                }
+            }))
+        } else {
+            None
+        };
     {
         let stop = shutdown.clone();
         let pipeline_stop = pipeline_stop.clone();
@@ -1007,6 +1027,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         secrets: secrets.as_ref().clone(),
         intel: intel_store,
         agents: seen_agents,
+        mcp_calls,
         lists,
         lists_in_use: {
             let dcfg = cfg.detections.clone();
