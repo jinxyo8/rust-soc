@@ -272,6 +272,37 @@ fn program_start(records: &[Record]) -> bool {
         })
 }
 
+/// The internet address and port of a `saddr` (a `struct sockaddr` in
+/// hex: the family in host order, then the port in network order). Other
+/// families (local sockets, netlink) give `None`.
+fn sockaddr(hex: &str) -> Option<(std::net::IpAddr, u16)> {
+    if !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let b: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+        .collect::<Option<_>>()?;
+    let family = u16::from_le_bytes([*b.first()?, *b.get(1)?]);
+    let port = u16::from_be_bytes([*b.get(2)?, *b.get(3)?]);
+    match family {
+        2 => {
+            let a: [u8; 4] = b.get(4..8)?.try_into().ok()?;
+            Some((std::net::IpAddr::from(a), port))
+        }
+        10 => {
+            let a: [u8; 16] = b.get(8..24)?.try_into().ok()?;
+            let ip = std::net::Ipv6Addr::from(a);
+            Some((
+                ip.to_ipv4_mapped()
+                    .map_or(std::net::IpAddr::V6(ip), std::net::IpAddr::V4),
+                port,
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// Records that describe the event; the rest add context.
 fn primary(records: &[Record]) -> &Record {
     const CONTEXT: &[&str] = &[
@@ -403,6 +434,18 @@ fn event(
     if let Some(a) = first("addr").filter(|a| *a != "?" && a.parse::<std::net::IpAddr>().is_ok()) {
         e.src_endpoint_ip = Some(a.to_string());
     }
+    // A connect (rule key rust-soc-net, ADR 0047): the address it named.
+    let peer = records
+        .iter()
+        .filter(|r| r.kind == "SOCKADDR")
+        .find_map(|r| r.get("saddr").and_then(sockaddr));
+    if let Some((ip, port)) = &peer
+        && execve.is_none()
+    {
+        e = e.with_class(ocsf::class::NETWORK_ACTIVITY, 1); // Open
+        e.dst_endpoint_ip = Some(ip.to_string());
+        e.dst_endpoint_port = Some(*port);
+    }
     e.message = Some(match &cmdline {
         Some(c) => c.clone(),
         None => format!("{} {}", main.kind, first("op").unwrap_or(""))
@@ -465,6 +508,10 @@ fn event(
     if let Some(p) = first("pid") {
         obj.insert("ProcessId".into(), p.into());
     }
+    if let Some((ip, port)) = &peer {
+        obj.insert("DestinationIp".into(), ip.to_string().into());
+        obj.insert("DestinationPort".into(), port.to_string().into());
+    }
     if let Some(p) = first("ppid") {
         obj.insert("ParentProcessId".into(), p.into());
     }
@@ -474,6 +521,35 @@ fn event(
     obj.insert("raw".into(), raw.join("\n").into());
     e.raw_data = Some(Value::Object(obj).to_string());
     e
+}
+
+#[cfg(test)]
+mod sockaddr_tests {
+    use super::*;
+
+    #[test]
+    fn connects_name_their_peer() {
+        assert_eq!(
+            sockaddr("020001BBC0A80001"),
+            Some(("192.168.0.1".parse().unwrap(), 443))
+        );
+        // ::ffff:203.0.113.9 port 80
+        assert_eq!(
+            sockaddr("0A0000500000000000000000000000000000FFFFCB007109"),
+            Some(("203.0.113.9".parse().unwrap(), 80))
+        );
+        assert_eq!(sockaddr("01002F746D702F78"), None, "a local socket");
+        assert_eq!(sockaddr("02"), None);
+        let line = "type=SYSCALL msg=audit(1796180530.000:77): arch=c000003e syscall=42 success=no exit=-115 ppid=10 pid=4300 uid=1000 comm=\"node\" exe=\"/usr/bin/node\" key=\"rust-soc-net\"\u{1e}type=SOCKADDR msg=audit(1796180530.000:77): saddr=020001BBA29FC823\u{1e}type=PROCTITLE msg=audit(1796180530.000:77): proctitle=6E6F6465";
+        let e = AuditdParser.parse("a", line).unwrap().remove(0);
+        assert_eq!(e.class_uid, ocsf::class::NETWORK_ACTIVITY);
+        assert_eq!(e.dst_endpoint_ip.as_deref(), Some("162.159.200.35"));
+        assert_eq!(e.dst_endpoint_port, Some(443));
+        let raw: serde_json::Value = serde_json::from_str(e.raw_data.as_deref().unwrap()).unwrap();
+        assert_eq!(raw["DestinationPort"], "443");
+        assert_eq!(raw["ProcessId"], "4300");
+        assert!(raw.get("Image").is_none(), "not a program start");
+    }
 }
 
 #[cfg(test)]

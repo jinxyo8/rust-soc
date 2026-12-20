@@ -11,6 +11,7 @@ mod database;
 mod gcp;
 mod json;
 mod m365;
+mod mcp_call;
 mod network;
 mod siem;
 pub mod syslog;
@@ -29,6 +30,7 @@ pub use database::{MysqlAuditParser, PgAuditParser};
 pub use gcp::{GcpAuditParser, GcpCloudArmorParser};
 pub use json::JsonParser;
 pub use m365::M365AuditParser;
+pub use mcp_call::McpCallParser;
 pub use network::{
     AwsVpcFlowParser, NetfilterParser, SuricataEveParser, ZeekParser, suricata_severity,
 };
@@ -255,6 +257,7 @@ impl ParserRegistry {
         r.register("m365", M365AuditParser);
         r.register("wazuh_alerts", WazuhAlertsParser);
         r.register("ecs", EcsParser);
+        r.register("mcp_call", McpCallParser);
         // Bundled VRL content.
         for (name, st, src) in BUNDLED_VRL {
             match VrlParser::compile(name, src, Some(st)) {
@@ -369,6 +372,7 @@ mod tests {
             "gcp_audit",
             "gcp_cloud_armor",
             "m365",
+            "mcp_call",
             "nginx_access",
         ] {
             assert!(r.get(n).is_some(), "{n}");

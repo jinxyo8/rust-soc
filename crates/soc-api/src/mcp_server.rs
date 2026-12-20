@@ -58,6 +58,9 @@ pub struct Options {
     /// The most rows `search` returns (at most 500).
     #[serde(default = "default_max_rows")]
     pub max_rows: usize,
+    /// Record each tool call as an `mcp:call` event (ADR 0047).
+    #[serde(default = "yes")]
+    pub record_calls: bool,
 }
 
 fn yes() -> bool {
@@ -74,6 +77,7 @@ impl Default for Options {
             enabled: true,
             allow_writes: false,
             max_rows: default_max_rows(),
+            record_calls: true,
         }
     }
 }
@@ -285,7 +289,11 @@ pub async fn handle(
             }
             Ok(r)
         }
-        "tools/call" => call(&s, &p, &auth, &params).await,
+        "tools/call" => {
+            let out = call(&s, &p, &auth, &params).await;
+            log_call(&s, &p, &headers, &params, &out);
+            out
+        }
         m => Err((METHOD_NOT_FOUND, format!("rust-soc does not offer {m}"))),
     };
     let v = match outcome {
@@ -485,6 +493,66 @@ fn query_string(pairs: &[(&str, Option<String>)]) -> String {
 }
 
 type Rpc = Result<Value, (i64, String)>;
+
+/// Where each tool call's record goes (ADR 0047): the server turns it
+/// into an `mcp:call` event through the `mcp_call` parser, so the calls
+/// are searchable and the agent rules can read them.
+pub type CallLog = std::sync::Arc<dyn Fn(Value) + Send + Sync>;
+
+/// The record of one tool call: who, with which key and client, which
+/// tool, how it ended and how big the arguments and the answer were. The
+/// arguments themselves are not kept, only their SHA-256.
+pub fn call_record(
+    p: &Principal,
+    client: Option<&str>,
+    params: &Value,
+    out: &Rpc,
+    refused: bool,
+) -> Value {
+    use sha2::{Digest, Sha256};
+    let tool = params.get("name").and_then(Value::as_str).unwrap_or("");
+    let args = params
+        .get("arguments")
+        .map(Value::to_string)
+        .unwrap_or_default();
+    let digest: String = Sha256::digest(args.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let (outcome, result_bytes) = match out {
+        Ok(v) if refused => ("refused", v.to_string().len()),
+        Ok(v) if v.get("isError").and_then(Value::as_bool) == Some(true) => {
+            ("error", v.to_string().len())
+        }
+        Ok(v) => ("ok", v.to_string().len()),
+        Err(_) => ("error", 0),
+    };
+    json!({
+        "time": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        "server": "rust-soc",
+        "tool": tool,
+        "caller": p.username,
+        "key_id": p.key_id,
+        "client": client,
+        "outcome": outcome,
+        "read_only": tool != "add_case_comment",
+        "args_digest": format!("sha256:{digest}"),
+        "args_bytes": args.len(),
+        "result_bytes": result_bytes,
+    })
+}
+
+fn log_call(s: &AppState, p: &Principal, headers: &HeaderMap, params: &Value, out: &Rpc) {
+    let Some(log) = &s.mcp_calls else {
+        return;
+    };
+    let tool = params.get("name").and_then(Value::as_str);
+    let refused = tool == Some("add_case_comment") && !can_write(s, p);
+    let client = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok());
+    log(call_record(p, client, params, out, refused));
+}
 
 fn arg_str(args: &Map<String, Value>, k: &str) -> Option<String> {
     args.get(k).and_then(Value::as_str).map(str::to_string)

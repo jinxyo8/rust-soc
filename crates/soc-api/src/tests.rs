@@ -221,6 +221,7 @@ async fn fixture_with(
         .unwrap(),
         intel: intel.clone(),
         agents: Arc::new(soc_agentmon::Directory::in_memory()),
+        mcp_calls: None,
         lists_in_use: Arc::new(|| {
             [(
                 "office_nets".to_string(),
@@ -5273,4 +5274,63 @@ async fn rules_export_then_import_changes_nothing() {
     let (s, v) = ndjson(&f.app, "/api/v1/alerts/rules/import", "{not json", "t0k").await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert!(v["error"].as_str().unwrap().starts_with("line 1:"));
+}
+
+#[tokio::test]
+async fn mcp_tool_calls_are_recorded_for_agent_monitoring() {
+    let f = fixture(None).await;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let mut state = f.state.clone();
+    state.mcp_calls = Some({
+        let seen = seen.clone();
+        Arc::new(move |r| seen.lock().unwrap().push(r))
+    });
+    let app = router(state);
+    let key = key_for(&f, "bot", soc_auth::Role::Analyst);
+    let ua = [("user-agent", "triage-bot/1.0")];
+    let (_, v) = mcp(
+        &app,
+        &key,
+        rpc(
+            1,
+            "tools/call",
+            json!({"name": "list_cases", "arguments": {"limit": 3}}),
+        ),
+        &ua,
+    )
+    .await;
+    assert_eq!(v["result"]["isError"], false, "{v}");
+    // A write the server does not allow is recorded as refused.
+    mcp(
+        &app,
+        &key,
+        rpc(
+            2,
+            "tools/call",
+            json!({"name": "add_case_comment", "arguments": {"case_id": "c1", "text": "x"}}),
+        ),
+        &ua,
+    )
+    .await;
+    // Other methods are not tool calls.
+    mcp(&app, &key, rpc(3, "tools/list", json!({})), &ua).await;
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    let r = &seen[0];
+    assert_eq!(r["tool"], "list_cases");
+    assert_eq!(r["server"], "rust-soc");
+    assert_eq!(r["caller"], "bot");
+    assert_eq!(r["client"], "triage-bot/1.0");
+    assert_eq!(r["outcome"], "ok");
+    assert_eq!(r["read_only"], true);
+    assert!(r["key_id"].as_str().is_some_and(|k| !k.is_empty()), "{r}");
+    assert!(
+        r["args_digest"]
+            .as_str()
+            .is_some_and(|d| d.starts_with("sha256:") && d.len() == 71),
+        "{r}"
+    );
+    assert!(r.get("arguments").is_none(), "arguments are not kept");
+    assert_eq!(seen[1]["outcome"], "refused");
+    assert_eq!(seen[1]["read_only"], false);
 }

@@ -332,6 +332,12 @@ enable_new = true        # new rules start enabled / 新规则默认启用
 # [agents]
 # enabled = true
 # programs = ["goose"]             # more coding agent program names / 其他程式碼代理的程式名稱
+# ignore_programs = ["*/projects/*/gemini*"]  # not agents despite the name / 名稱相同但不是代理
+# credential_paths = ["/vault/token"]         # more credential files / 其他憑證檔
+# model_domains = ["llm.corp.example=internal"] # more model APIs / 其他模型 API
+# bedrock = false                  # Bedrock model calls in CloudTrail / CloudTrail 中的 Bedrock 模型呼叫
+# vertex_ai = false                # Vertex AI model calls in audit logs / 稽核記錄中的 Vertex AI 模型呼叫
+# qingteng_lineage = false         # lineage from Qingteng process records / 從青藤程序記錄追蹤血緣
 # severity = "medium"              # of "Undeclared AI agent" / 「未登記的 AI 代理」的嚴重級別
 # interval_secs = 300
 # undeclared_throttle_hours = 24
@@ -410,6 +416,7 @@ enable_new = true        # new rules start enabled / 新规则默认启用
 # enabled = true         # default / 默认
 # allow_writes = false   # true: analyst keys may add case comments / 为 true 时分析师密钥可添加案件评论
 # max_rows = 100         # most rows a search returns (at most 500) / search 最多返回的行数（上限 500）
+# record_calls = true    # store tool calls as events for agent monitoring / 将工具调用存为事件供代理监控
 
 # Alert channels. Secrets come from environment variables, never this file.
 # 告警通道。密钥只从环境变量读取，不写在本文件中。

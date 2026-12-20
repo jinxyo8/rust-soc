@@ -108,6 +108,45 @@ pub async fn sync(
     Ok(())
 }
 
+/// The source name of the MCP server's call records.
+pub const MCP_CALLS_SOURCE: &str = "rust-soc-mcp";
+
+/// Turns the MCP server's call records into `mcp:call` events (through the
+/// `mcp_call` parser, as an external MCP proxy's log would be) and stores
+/// them. Stops at shutdown, after storing what is already queued.
+pub async fn record_mcp_calls(
+    mut rx: tokio::sync::mpsc::Receiver<serde_json::Value>,
+    sink: soc_ingest::EventSink,
+    stop: CancellationToken,
+) {
+    use soc_ingest::parsers::Parser;
+    let parser = soc_ingest::parsers::McpCallParser;
+    let mut buf = Vec::new();
+    loop {
+        let n = tokio::select! {
+            n = rx.recv_many(&mut buf, 256) => n,
+            _ = stop.cancelled() => {
+                rx.close();
+                rx.recv_many(&mut buf, 10_000).await
+            }
+        };
+        if n == 0 && buf.is_empty() {
+            return;
+        }
+        let events: Vec<soc_schema::Event> = buf
+            .drain(..)
+            .filter_map(|r| parser.parse(MCP_CALLS_SOURCE, &r.to_string()).ok())
+            .flatten()
+            .collect();
+        if let Err(e) = sink.send(events).await {
+            tracing::warn!(error = %e, "storing MCP call records");
+        }
+        if stop.is_cancelled() {
+            return;
+        }
+    }
+}
+
 /// Saves the seen agents once a minute when they changed, and at shutdown.
 pub async fn save_task(directory: Arc<Directory>, stop: CancellationToken) {
     loop {
@@ -255,5 +294,43 @@ mod tests {
                 .iter()
                 .all(|v| v.rule.origin.as_deref() != Some(UNDECLARED))
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_call_records_are_stored_as_events_and_tagged() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = soc_wal::Wal::open(dir.path(), Default::default()).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(record_mcp_calls(
+            rx,
+            soc_ingest::EventSink::new(wal.clone()),
+            stop.clone(),
+        ));
+        tx.send(serde_json::json!({"time": Utc::now().to_rfc3339(), "server": "rust-soc",
+            "tool": "list_cases", "caller": "bot", "key_id": "k1", "outcome": "ok", "read_only": true}))
+            .await
+            .unwrap();
+        tx.send(serde_json::json!({"no": "tool"})).await.unwrap();
+        drop(tx);
+        task.await.unwrap();
+        let mut events: Vec<_> = wal
+            .reader()
+            .next_batch(10)
+            .unwrap()
+            .into_iter()
+            .map(|(_, b)| soc_schema::decode_event(&b).unwrap())
+            .collect();
+        assert_eq!(events.len(), 1, "the record with no tool is dropped");
+        assert_eq!(events[0].source_name, MCP_CALLS_SOURCE);
+        assert_eq!(events[0].source_type, "mcp:call");
+        let lists = soc_lists::ListStore::in_memory();
+        let tagger = soc_agentmon::AgentTagger::new(
+            AgentsConfig::default(),
+            lists,
+            Arc::new(Directory::in_memory()),
+        );
+        tagger.apply(&mut events[0]);
+        assert_eq!(events[0].agent_id.as_deref(), Some("mcp:bot"));
     }
 }

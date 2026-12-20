@@ -1,0 +1,26 @@
+## Audit rules for AI agent monitoring (ADR 0047). Use with rust-soc.rules,
+## which records program starts. Install as
+## /etc/audit/rules.d/rust-soc-agents.rules and load with `augenrules --load`.
+## AI 代理監控用的稽核規則（ADR 0047）。請與記錄程式啟動的 rust-soc.rules 一起使用。
+## 安裝到 /etc/audit/rules.d/rust-soc-agents.rules，再執行 `augenrules --load`。
+
+## Outgoing connections by people's sessions (auid set), not by system
+## services, and not on local sockets (addrlen 110 is a Unix socket). Key:
+## rust-soc-net. rust-soc keeps only the ones made by an agent or a process
+## it started; on a busy host, start with one host and watch the volume.
+## 由使用者工作階段（auid 已設定）發起的對外連線，不含系統服務與本機 Unix socket
+## （addrlen 110）。標籤：rust-soc-net。rust-soc 只保留代理或其子行程的連線；
+## 繁忙的主機請先從一台開始，留意資料量。
+-a always,exit -F arch=b64 -S connect -F a2!=110 -F auid>=1000 -F auid!=unset -k rust-soc-net
+-a always,exit -F arch=b32 -S connect -F a2!=110 -F auid>=1000 -F auid!=unset -k rust-soc-net
+
+## Reads of credential files. Key: rust-soc-cred. Watches take no
+## wildcards: generate a line per account with agent-cred-watches.sh.
+## 讀取憑證檔。標籤：rust-soc-cred。監看不支援萬用字元：請用
+## agent-cred-watches.sh 為每個帳號產生規則。
+-w /root/.aws/credentials -p r -k rust-soc-cred
+-w /root/.ssh/id_rsa -p r -k rust-soc-cred
+-w /root/.ssh/id_ed25519 -p r -k rust-soc-cred
+-w /root/.kube/config -p r -k rust-soc-cred
+-w /root/.docker/config.json -p r -k rust-soc-cred
+-w /var/run/secrets/kubernetes.io/serviceaccount/token -p r -k rust-soc-cred
