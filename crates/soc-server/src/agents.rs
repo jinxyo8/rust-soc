@@ -19,10 +19,7 @@ use tokio_util::sync::CancellationToken;
 pub const ORIGIN_PREFIX: &str = "agent:";
 const UNDECLARED: &str = "agent:undeclared";
 
-/// Reads a text field of the `agent` object the tagger adds.
-pub fn field(name: &str) -> String {
-    format!("json_get_string(parse_json(unmapped), 'agent.{name}')")
-}
+pub use soc_agentmon::sql::field;
 
 /// The columns every agent rule returns.
 fn columns() -> String {
@@ -874,6 +871,32 @@ mod tests {
             .find(|v| v.rule.origin.as_deref() == Some(UNDECLARED))
             .unwrap();
         assert_eq!(undeclared_rule.rule.mode, soc_detect::RuleMode::Test);
+        // The entity page reads the same fields (ADR 0035, ADR 0047).
+        let engine = QueryEngine::new(store.clone(), QueryLimits::default());
+        let seen = async |id: &str| {
+            soc_api::entities::activity(&engine, "agent", id)
+                .await
+                .unwrap()
+        };
+        let a = seen("reviewer").await;
+        assert_eq!(a["events_24h"], 5, "{a}");
+        assert_eq!(a["related"][0]["values"][0]["value"], "ci01", "{a}");
+        let actions = a["actions_24h"].as_array().unwrap();
+        assert!(
+            actions.contains(&json!({"action": "cred_read", "count": 1})),
+            "{a}"
+        );
+        assert_eq!(
+            a["egress_24h"],
+            json!([{"destination": "drop.example", "egress": "off_list", "count": 1}])
+        );
+        assert_eq!(a["tools_24h"], json!([]));
+        let a = seen("triage-bot").await;
+        let tools = a["tools_24h"].as_array().unwrap();
+        assert_eq!(tools.len(), 2, "{a}");
+        assert!(
+            tools.contains(&json!({"tool": "add_case_comment", "tool_allowed": "no", "count": 1}))
+        );
         // Rule 8 only with a model-provider flag.
         let off = rules(&AgentsConfig::default(), &[]);
         assert!(off.iter().all(|r| r.origin != NEW_PLACE));

@@ -15,6 +15,7 @@
 //!   and HTTP logs, and the model API list in [`models`]), the cloud
 //!   identities agents act as, and MCP tool calls.
 //! - [`directory::Directory`]: the agents seen so far, declared or not.
+//! - [`sql`]: how SQL reads the stored fields.
 //!
 //! Declared agents are rows of the reserved list `agents`
 //! ([`soc_lists::agents`]); an agent that starts and matches no row is
@@ -26,6 +27,7 @@ pub mod credentials;
 pub mod directory;
 pub mod keys;
 pub mod models;
+pub mod sql;
 pub mod state;
 mod tagger;
 
