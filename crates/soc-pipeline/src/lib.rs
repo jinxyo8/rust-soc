@@ -213,6 +213,9 @@ impl Pipeline {
             for (seq, payload) in &records {
                 match decode_event(payload) {
                     Ok(mut e) => {
+                        // The ingest side does this too; records written to
+                        // the WAL by an older version still need it.
+                        e.bound_time();
                         for t in &self.transforms {
                             t.apply(&mut e);
                         }
@@ -738,6 +741,53 @@ mod tests {
             store.stored.lock().unwrap().as_slice(),
             ["1", "2", "3", "4", "5"]
         );
+    }
+
+    /// Regression: one record with an impossible time, already in the WAL
+    /// from an older version, held up everything behind it. After a restart
+    /// (or a failed write) the pipeline asks the store which of a batch's
+    /// events it holds, by their time; the store could not take that time,
+    /// so the batch was retried forever, or the task panicked.
+    #[tokio::test]
+    async fn an_impossible_time_does_not_hold_up_the_log() {
+        use soc_store::local::LocalStore;
+        for claimed in [
+            "2300-01-01T00:00:00Z",
+            "9999-12-31T23:59:59Z",
+            "0001-01-01T00:00:00Z",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let wal = open_wal(&dir.path().join("wal"));
+            let mut bad = Event::new(claimed.parse().unwrap(), "t", "syslog");
+            bad.message = Some("bad".into());
+            let good = Event::new(Utc::now(), "t", "syslog");
+            // Both are in the WAL before the pipeline starts: a replay.
+            wal.append(&[encode_event(&bad), encode_event(&good)])
+                .unwrap();
+            let store = Arc::new(LocalStore::new(dir.path().join("store")));
+            store.init().await.unwrap();
+            let p = Pipeline::new(wal.clone(), store.clone(), opts());
+            let stop = CancellationToken::new();
+            let h = tokio::spawn(p.run(stop.clone()));
+            let done = tokio::time::timeout(Duration::from_secs(20), async {
+                while wal.committed() < 2 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            assert!(done.is_ok(), "{claimed}: the batch is not stored");
+            stop.cancel();
+            h.await.unwrap();
+            let r = store
+                .query(
+                    "SELECT message FROM events WHERE time > now() - INTERVAL '1 hour' \
+                     AND unmapped LIKE '%event_time_original%'",
+                    10,
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.rows, [[serde_json::json!("bad")]], "{claimed}");
+        }
     }
 
     /// Each logical event once (trustworthy pilot item 5).
