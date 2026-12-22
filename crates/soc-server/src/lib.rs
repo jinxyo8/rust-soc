@@ -11,6 +11,7 @@ pub mod detections;
 pub mod exposure;
 pub mod harness;
 pub mod intel;
+mod late;
 pub mod rules_cli;
 pub mod silent;
 
@@ -383,9 +384,14 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
                     }
                 }
                 if let Some(l) = &local {
-                    // With an archive, a day leaves only once it is archived.
-                    let hold = |d| archive.as_ref().is_some_and(|a| a.manifest(d).is_none());
-                    match l.apply_retention_except(hot_days, now, hold) {
+                    let removed = match &archive {
+                        // A day leaves only once it is archived.
+                        Some(a) => {
+                            l.apply_retention_except(hot_days, now, |d| a.manifest(d).is_none())
+                        }
+                        None => l.apply_retention(hot_days, now),
+                    };
+                    match removed {
                         Ok(n) if n > 0 => tracing::info!(days_removed = n, "retention applied"),
                         Err(e) => tracing::warn!(error = %e, "retention failed"),
                         _ => {}
@@ -678,6 +684,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
     let decoys = sync_decoys(&cfg, &alerts).await?;
     intel::sync(&cfg, &alerts).await?;
     agents::sync(&cfg.agents, &cfg.detections.channels, &alerts).await?;
+    late::sync(&cfg.detections, &alerts).await?;
     if cfg.intel.enabled_feeds().next().is_some() {
         let secrets = secrets.clone();
         tasks.spawn(intel::refresh_task(

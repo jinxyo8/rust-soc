@@ -275,10 +275,14 @@ fn json_text(v: &Value) -> Option<String> {
 
 fn mysql_time(s: &str) -> Option<DateTime<Utc>> {
     let s = s.trim();
-    let bare = s.strip_suffix(" UTC").unwrap_or(s);
+    let utc = s.strip_suffix(" UTC");
+    let bare = utc.unwrap_or(s);
     NaiveDateTime::parse_from_str(bare, "%Y-%m-%dT%H:%M:%S")
         .or_else(|_| NaiveDateTime::parse_from_str(bare, "%Y-%m-%d %H:%M:%S"))
-        .map(|n| n.and_utc())
+        .map(|n| match utc {
+            Some(_) => n.and_utc(),
+            None => super::zone::to_utc(n),
+        })
         .ok()
         .or_else(|| {
             DateTime::parse_from_rfc3339(s)

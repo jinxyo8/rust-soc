@@ -16,8 +16,9 @@ use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::time::Instant;
 
-use super::{Batcher, FLUSH_EVERY};
+use super::{Batcher, FLUSH_EVERY, Times};
 use crate::parsers::Parser;
+use crate::parsers::zone::{self, Zone};
 use crate::registry::{BuildEnv, SourceConfig};
 use crate::{IngestError, Result, Source, SourceContext};
 
@@ -46,6 +47,8 @@ struct Options {
     /// Close a TCP connection after this long without data. 0: never.
     #[serde(default = "default_idle_timeout")]
     idle_timeout_secs: u64,
+    #[serde(flatten)]
+    times: Times,
 }
 
 fn default_protocol() -> Protocol {
@@ -88,6 +91,8 @@ struct Inner {
     max_line: usize,
     max_connections: usize,
     idle_timeout: Option<Duration>,
+    zone: Option<Zone>,
+    late_notices: bool,
     /// Set once bound, so tests can listen on port 0.
     bound: std::sync::OnceLock<SocketAddr>,
 }
@@ -117,6 +122,8 @@ impl SyslogSource {
                 max_connections: o.max_connections.max(1),
                 idle_timeout: (o.idle_timeout_secs > 0)
                     .then(|| Duration::from_secs(o.idle_timeout_secs)),
+                zone: o.times.zone(&cfg.name)?,
+                late_notices: o.times.late_notices,
                 bound: std::sync::OnceLock::new(),
             }),
         })
@@ -181,7 +188,7 @@ impl Inner {
         ctx.metrics
             .bytes
             .fetch_add(line.len() as u64, Ordering::Relaxed);
-        match self.parser.parse(&self.name, line) {
+        match zone::within(self.zone, || self.parser.parse(&self.name, line)) {
             Ok(mut events) => {
                 for e in &mut events {
                     if e.device_hostname.is_none() {
@@ -350,7 +357,10 @@ impl Source for SyslogSource {
         &self.inner.name
     }
 
-    async fn run(&self, ctx: SourceContext) -> Result<()> {
+    async fn run(&self, mut ctx: SourceContext) -> Result<()> {
+        if self.inner.late_notices {
+            ctx.out = ctx.out.watching_late(&self.inner.name);
+        }
         match self.inner.protocol {
             Protocol::Udp => self.inner.run_udp(ctx).await,
             Protocol::Tcp => self.inner.clone().run_tcp(ctx).await,
@@ -370,7 +380,9 @@ mod tests {
 
     fn source_with(protocol: &str, options: serde_json::Value) -> Arc<SyslogSource> {
         let mut cfg = serde_json::json!({
-            "name": "sys", "type": "syslog", "listen": "127.0.0.1:0", "protocol": protocol
+            "name": "sys", "type": "syslog", "listen": "127.0.0.1:0", "protocol": protocol,
+            // The messages below have fixed times, long past.
+            "late_notices": false
         });
         let more = options.as_object().unwrap().clone();
         cfg.as_object_mut().unwrap().extend(more);
@@ -391,6 +403,61 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("not bound");
+    }
+
+    /// The source's own options about time: a BSD stamp in its zone, and a
+    /// notice for a host that is days behind.
+    #[tokio::test]
+    async fn local_stamps_and_late_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = Wal::open(dir.path(), WalOptions::default()).unwrap();
+        let ctx = SourceContext::for_test("sys", wal.clone());
+        let src = source_with(
+            "udp",
+            serde_json::json!({"timezone": "Asia/Taipei", "late_notices": true}),
+        );
+        let (s2, c2) = (src.clone(), ctx.clone());
+        let h = tokio::spawn(async move { s2.run(c2).await });
+        let addr = addr_of(&src).await;
+        let now = chrono::Utc::now();
+        let stamp = |days: i64, hours: i64| {
+            let t = now - chrono::Duration::days(days) + chrono::Duration::hours(hours);
+            t.format("%b %e %H:%M:%S").to_string()
+        };
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // Taipei is eight hours ahead of UTC.
+        let msg = format!(
+            "<34>{} fw1 app: now\n<34>{} fw2 app: old\n",
+            stamp(0, 8),
+            stamp(30, 8)
+        );
+        sock.send_to(msg.as_bytes(), addr).await.unwrap();
+        for _ in 0..200 {
+            if wal.last_seq() >= 3 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        ctx.shutdown.cancel();
+        h.await.unwrap().unwrap();
+        let got: Vec<soc_schema::Event> = (wal.reader_from(1).next_batch(10).unwrap().iter())
+            .map(|(_, p)| soc_schema::decode_event(p).unwrap())
+            .collect();
+        assert_eq!(got.len(), 3);
+        assert!((now - got[0].time).num_seconds().abs() <= 1, "{:?}", got[0]);
+        assert_eq!((now - got[1].time).num_days(), 30);
+        assert_eq!(got[2].source_type, crate::LATE_EVENTS_TYPE);
+        assert_eq!(got[2].device_hostname.as_deref(), Some("fw2"));
+
+        let bad: SourceConfig = serde_json::from_value(serde_json::json!({
+            "name": "sys", "type": "syslog", "listen": "127.0.0.1:0", "timezone": "Taipei"
+        }))
+        .unwrap();
+        let e = crate::SourceRegistry::with_builtins()
+            .build(&bad)
+            .err()
+            .unwrap();
+        assert!(e.to_string().contains("unknown timezone"), "{e}");
     }
 
     async fn run_and_send(

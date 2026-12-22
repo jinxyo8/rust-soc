@@ -16,6 +16,7 @@ mod network;
 mod siem;
 pub mod syslog;
 pub mod vrl;
+pub mod zone;
 
 use std::collections::HashMap;
 use std::sync::Arc;

@@ -9,7 +9,9 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use crate::parsers::Parser;
+use super::Times;
+use crate::parsers::zone::{self, Zone};
+use crate::parsers::{Parsed, Parser};
 use crate::registry::{BuildEnv, SourceConfig};
 use crate::{IngestError, Result, Source, SourceContext};
 
@@ -23,6 +25,8 @@ struct Options {
     /// Take events from anyone who can reach the API, without a token.
     #[serde(default)]
     allow_anonymous: bool,
+    #[serde(flatten)]
+    times: Times,
 }
 
 fn default_parser() -> String {
@@ -69,6 +73,7 @@ pub struct HttpReceiver {
     parser: Arc<dyn Parser>,
     token: Option<String>,
     allow_anonymous: bool,
+    zone: Option<Zone>,
     ctx: SourceContext,
 }
 
@@ -150,8 +155,15 @@ impl HttpReceiver {
         let mut summary = IngestSummary::default();
         let mut events = Vec::new();
         for (i, r) in records.iter().enumerate() {
-            match self.parser.parse(&self.name, r) {
-                Ok(mut ev) => {
+            match zone::within(self.zone, || self.parser.parse_each(&self.name, r)) {
+                Ok(Parsed {
+                    events: mut ev,
+                    failed,
+                }) => {
+                    for (e, text) in failed {
+                        summary.rejected += 1;
+                        self.ctx.parse_failed("http", &e.0, &text);
+                    }
                     if let Some((file, offset, n)) = origin.as_ref().and_then(|o| o.locate(i)) {
                         let agent = &origin.as_ref().expect("origin").agent;
                         let (offset, n) = (offset.to_string(), n.to_string());
@@ -243,6 +255,8 @@ pub struct HttpSource {
     parser: Arc<dyn Parser>,
     token_secret: Option<String>,
     allow_anonymous: bool,
+    zone: Option<Zone>,
+    late_notices: bool,
     receivers: HttpReceivers,
 }
 
@@ -256,6 +270,8 @@ pub(crate) fn build(cfg: &SourceConfig, env: &BuildEnv) -> Result<Arc<dyn Source
         parser,
         token_secret: o.token_secret,
         allow_anonymous: o.allow_anonymous,
+        zone: o.times.zone(&cfg.name)?,
+        late_notices: o.times.late_notices,
         receivers: env.http.clone(),
     }))
 }
@@ -266,7 +282,10 @@ impl Source for HttpSource {
         &self.name
     }
 
-    async fn run(&self, ctx: SourceContext) -> Result<()> {
+    async fn run(&self, mut ctx: SourceContext) -> Result<()> {
+        if self.late_notices {
+            ctx.out = ctx.out.watching_late(&self.name);
+        }
         let token = match &self.token_secret {
             Some(s) => Some(ctx.secrets.get(s).ok_or_else(|| {
                 IngestError::Config(format!("source {}: secret {s} is not set", self.name))
@@ -278,6 +297,7 @@ impl Source for HttpSource {
             parser: self.parser.clone(),
             token,
             allow_anonymous: self.allow_anonymous,
+            zone: self.zone,
             ctx: ctx.clone(),
         }));
         ctx.shutdown.cancelled().await;
@@ -393,6 +413,7 @@ mod tests {
             parser: Arc::new(crate::parsers::JsonParser),
             token: token.map(str::to_string),
             allow_anonymous,
+            zone: None,
             ctx: SourceContext::for_test("app", wal.clone()),
         };
         use Refused::*;

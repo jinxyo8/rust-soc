@@ -10,9 +10,43 @@ pub mod syslog;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use serde::Deserialize;
 use soc_schema::Event;
 
-use crate::{Result, SourceContext};
+use crate::parsers::zone::Zone;
+use crate::{IngestError, Result, SourceContext};
+
+/// Options about event times, for the sources that are sent logs as they
+/// happen (syslog, http).
+#[derive(Debug, Deserialize)]
+pub(crate) struct Times {
+    /// Zone of times that carry none, such as `Asia/Taipei`. Without it they
+    /// are read as UTC.
+    #[serde(default)]
+    timezone: Option<String>,
+    /// Report hosts whose events arrive days after their own time.
+    #[serde(default = "yes")]
+    pub late_notices: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Times {
+    pub fn zone(&self, source: &str) -> Result<Option<Zone>> {
+        self.timezone
+            .as_deref()
+            .map(|z| {
+                Zone::parse(z).ok_or_else(|| {
+                    IngestError::Config(format!(
+                        "source {source}: unknown timezone {z:?} (use a name such as \"Asia/Taipei\")"
+                    ))
+                })
+            })
+            .transpose()
+    }
+}
 
 /// Collects events and sends them to the WAL in batches.
 pub(crate) struct Batcher {

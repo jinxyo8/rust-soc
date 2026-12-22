@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use soc_schema::{Event, encode_event};
 use soc_wal::Wal;
@@ -38,18 +38,104 @@ pub struct SourceContext {
 pub struct EventSink {
     wal: Wal,
     metrics: Option<Arc<SourceMetrics>>,
+    late: Option<Arc<LateWatch>>,
+}
+
+/// Log type of the platform's own notices about events that came in with a
+/// time far in the past ([`EventSink::watching_late`]).
+pub const LATE_EVENTS_TYPE: &str = "rust-soc:late-events";
+/// Detection rules read events whose own time is at most seven days old. An
+/// event this much older than its arrival is about to be, or already is, out
+/// of their sight.
+const LATE_AFTER: chrono::TimeDelta = chrono::TimeDelta::days(6);
+/// One notice per host in this time.
+const LATE_NOTICE_EVERY: chrono::TimeDelta = chrono::TimeDelta::hours(1);
+/// Hosts remembered; past it all are forgotten, which repeats notices early.
+const MAX_LATE_HOSTS: usize = 10_000;
+
+/// Watches a live source (syslog, a forwarder) for events far behind.
+struct LateWatch {
+    source: String,
+    /// When each host's last notice was made.
+    told: Mutex<HashMap<String, DateTime<Utc>>>,
+}
+
+impl LateWatch {
+    /// Notices for the hosts whose late events were not reported lately.
+    fn notices(&self, events: &[Event], now: DateTime<Utc>) -> Vec<Event> {
+        let mut late: std::collections::BTreeMap<&str, (usize, DateTime<Utc>)> = Default::default();
+        for e in events.iter().filter(|e| now - e.time > LATE_AFTER) {
+            let host = e.device_hostname.as_deref().unwrap_or("");
+            let l = late.entry(host).or_insert((0, e.time));
+            *l = (l.0 + 1, l.1.min(e.time));
+        }
+        if late.is_empty() {
+            return Vec::new();
+        }
+        let told = self.told.lock().expect("late events lock");
+        late.retain(|h, _| told.get(*h).is_none_or(|t| now - *t >= LATE_NOTICE_EVERY));
+        drop(told);
+        late.into_iter()
+            .map(|(host, (n, oldest))| {
+                let mut e = Event::new(now, &self.source, LATE_EVENTS_TYPE);
+                e.received_time = now;
+                e.severity_id = soc_schema::ocsf::severity::LOW;
+                e.device_hostname = (!host.is_empty()).then(|| host.to_string());
+                e.message = Some(format!(
+                    "events from {} arrived up to {} days after their own time; detection rules only read events at most 7 days old",
+                    if host.is_empty() { "an unnamed host" } else { host },
+                    (now - oldest).num_days()
+                ));
+                e.unmapped = Some(serde_json::json!({
+                    "events": n,
+                    "oldest": oldest.to_rfc3339(),
+                    "behind_secs": (now - oldest).num_seconds(),
+                }));
+                e
+            })
+            .collect()
+    }
+
+    fn told(&self, notices: &[Event], now: DateTime<Utc>) {
+        let mut told = self.told.lock().expect("late events lock");
+        if told.len() >= MAX_LATE_HOSTS {
+            told.clear();
+        }
+        for n in notices {
+            told.insert(n.device_hostname.clone().unwrap_or_default(), now);
+        }
+    }
 }
 
 impl EventSink {
     pub fn new(wal: Wal) -> Self {
-        Self { wal, metrics: None }
+        Self {
+            wal,
+            metrics: None,
+            late: None,
+        }
+    }
+
+    /// The same sink for a source that hears of things as they happen. Such
+    /// events carry the time of their arrival, give or take a delay. One
+    /// that is days behind (a host clock set back, a sender that makes its
+    /// times up) is stored as it is, but no rule would ever look at it, so a
+    /// notice goes in beside it, at the time of arrival.
+    pub fn watching_late(&self, source: &str) -> Self {
+        Self {
+            late: Some(Arc::new(LateWatch {
+                source: source.to_string(),
+                told: Mutex::default(),
+            })),
+            ..self.clone()
+        }
     }
 
     /// The same sink, counting into `metrics`.
     pub fn with_metrics(&self, metrics: Arc<SourceMetrics>) -> Self {
         Self {
-            wal: self.wal.clone(),
             metrics: Some(metrics),
+            ..self.clone()
         }
     }
 
@@ -65,7 +151,7 @@ impl EventSink {
         }
         let now = Utc::now();
         let mut newest = i64::MIN;
-        let payloads = events
+        let mut payloads: Vec<Vec<u8>> = events
             .iter_mut()
             .map(|e| {
                 e.received_time = now;
@@ -74,7 +160,15 @@ impl EventSink {
                 encode_event(e)
             })
             .collect();
+        let notices = match &self.late {
+            Some(l) => l.notices(events, now),
+            None => Vec::new(),
+        };
+        payloads.extend(notices.iter().map(encode_event));
         self.wal.append_async(payloads).await?;
+        if let Some(l) = self.late.as_ref().filter(|_| !notices.is_empty()) {
+            l.told(&notices, now);
+        }
         if let Some(m) = &self.metrics {
             m.events.fetch_add(events.len() as u64, Ordering::Relaxed);
             m.last_event_time_ms.fetch_max(newest, Ordering::Relaxed);
@@ -330,6 +424,56 @@ mod tests {
             assert_eq!(e.time, e.received_time);
         }
         assert!(ctx.metrics.last_event_time_ms.load(Ordering::Relaxed) <= after.timestamp_millis());
+    }
+
+    /// Events days behind their arrival are stored as they are, with one
+    /// notice per host and hour that rules can see.
+    #[tokio::test]
+    async fn events_far_behind_get_a_notice_beside_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = Wal::open(dir.path(), Default::default()).unwrap();
+        let ctx = SourceContext::for_test("sys", wal.clone());
+        let ev = |host: &str, days: i64| {
+            let mut e = Event::new(Utc::now() - chrono::TimeDelta::days(days), "sys", "syslog");
+            e.device_hostname = Some(host.into());
+            e
+        };
+        let mut reader = wal.reader();
+        let mut stored = || -> Vec<Event> {
+            reader
+                .next_batch(100)
+                .unwrap()
+                .iter()
+                .map(|(_, p)| soc_schema::decode_event(p).unwrap())
+                .collect()
+        };
+        // A bucket or a cloud API reads old logs on purpose: no notice.
+        ctx.out.send(vec![ev("old", 30)]).await.unwrap();
+        assert_eq!(stored().len(), 1);
+
+        let live = ctx.out.watching_late("sys");
+        live.send(vec![
+            ev("web1", 0),
+            ev("web2", 30),
+            ev("web2", 400),
+            ev("web3", 5),
+        ])
+        .await
+        .unwrap();
+        let got = stored();
+        assert_eq!(got.len(), 5);
+        assert!(Utc::now() - got[2].time > chrono::TimeDelta::days(399));
+        let n = &got[4];
+        assert_eq!(n.source_type, LATE_EVENTS_TYPE);
+        assert_eq!(n.device_hostname.as_deref(), Some("web2"));
+        assert_eq!(n.time, n.received_time);
+        assert_eq!(n.unmapped.as_ref().unwrap()["events"], 2);
+        assert!(n.message.as_ref().unwrap().contains("400 days"), "{n:?}");
+        // Told once; another host is news.
+        live.send(vec![ev("web2", 30)]).await.unwrap();
+        assert_eq!(stored().len(), 1);
+        live.send(vec![ev("web9", 30)]).await.unwrap();
+        assert_eq!(stored().len(), 2);
     }
 
     #[test]

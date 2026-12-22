@@ -14,7 +14,7 @@
 use serde_json::Value;
 use soc_schema::Event;
 use vrl::compiler::state::RuntimeState;
-use vrl::compiler::{Context, ExpressionError, Program, TargetValue, TimeZone};
+use vrl::compiler::{Context, ExpressionError, Program, TargetValue};
 use vrl::value::{Secrets, Value as VrlValue};
 
 use super::{ParseError, Parser, fields_to_event};
@@ -78,7 +78,7 @@ impl VrlParser {
             secrets: Secrets::default(),
         };
         let mut state = RuntimeState::default();
-        let tz = TimeZone::default();
+        let tz = super::zone::for_vrl().unwrap_or_default();
         let mut ctx = Context::new(&mut target, &mut state, &tz);
         match self.program.resolve(&mut ctx) {
             // `return` ends the program early with `.` as it stands.
