@@ -423,6 +423,11 @@ pub struct Agent {
     audit_host: Option<String>,
     /// See [`ORIGIN_HEADER`].
     agent_id: String,
+    /// Inputs whose batches the server found too large (413), with the
+    /// bytes per request that they get now. Kept until the agent restarts.
+    byte_limits: HashMap<usize, usize>,
+    /// The last poll stopped at a byte limit: more is waiting.
+    more: bool,
     pub stats: Stats,
 }
 
@@ -433,7 +438,22 @@ struct SendError {
     /// stop this poll and back off. Otherwise (other 4xx) only this input
     /// is paused.
     transient: bool,
+    /// The request was larger than the server, or a proxy before it, takes
+    /// (413): the same lines go again in smaller batches.
+    too_large: bool,
     message: String,
+}
+
+/// Batches are not made smaller than this after a 413.
+const MIN_BATCH_BYTES: usize = 4096;
+
+/// A line's text: invalid UTF-8 replaced, at most `max` bytes. The limit is
+/// on the text, since a replacement character is three times as long as the
+/// byte it stands for.
+fn line_text(raw: &[u8], max: usize) -> String {
+    let mut s = String::from_utf8_lossy(&raw[..raw.len().min(max)]).into_owned();
+    s.truncate(s.floor_char_boundary(max));
+    s
 }
 
 /// First and longest pause for an input the server refuses.
@@ -492,6 +512,8 @@ impl Agent {
             first_start,
             opened: 0,
             paused: HashMap::new(),
+            byte_limits: HashMap::new(),
+            more: false,
             stats: Stats::default(),
         })
     }
@@ -536,6 +558,7 @@ impl Agent {
         }
         let resp = req.send().await.map_err(|e| SendError {
             transient: true,
+            too_large: false,
             message: format!("cannot reach the server: {e}"),
         })?;
         let status = resp.status();
@@ -545,6 +568,7 @@ impl Agent {
         let text = resp.text().await.unwrap_or_default();
         Err(SendError {
             transient: status.is_server_error() || status.as_u16() == 429,
+            too_large: status == reqwest::StatusCode::PAYLOAD_TOO_LARGE,
             message: format!(
                 "server answered {status}: {}",
                 text.chars().take(300).collect::<String>()
@@ -643,8 +667,8 @@ impl Agent {
     /// limits. Positions do not move until the batch is stored.
     fn collect(&mut self) -> BTreeMap<usize, Batch> {
         let mut batches: BTreeMap<usize, Batch> = BTreeMap::new();
-        let max_line = self.cfg.max_line_bytes.max(1);
-        let (max_lines, max_bytes) = (self.cfg.max_lines.max(1), self.cfg.max_bytes.max(1024));
+        let max_lines = self.cfg.max_lines.max(1);
+        let mut more = false;
         let now = std::time::Instant::now();
         let mut ids: Vec<(bool, std::time::SystemTime, u64, FileId)> = self
             .files
@@ -670,6 +694,17 @@ impl Agent {
         for (_, _, _, id) in ids {
             let t = self.files.get_mut(&id).expect("tracked");
             let b = batches.entry(t.input).or_default();
+            let max_bytes = self
+                .byte_limits
+                .get(&t.input)
+                .copied()
+                .unwrap_or(self.cfg.max_bytes.max(1024));
+            let max_line = self.cfg.max_line_bytes.clamp(1, max_bytes);
+            // What each audit record grows by when it gets its `node=`.
+            let extra = match (self.cfg.inputs[t.input].format, &self.audit_host) {
+                (Format::Auditd, Some(h)) => "node= ".len() + h.len(),
+                _ => 0,
+            };
             if b.lines.len() >= max_lines || b.bytes >= max_bytes {
                 continue;
             }
@@ -711,42 +746,58 @@ impl Agent {
                     None => consumed = n,
                 }
             }
+            // The next line does not fit into this batch any more.
+            let mut full = false;
             while let Some(nl) = buf[consumed..].iter().position(|c| *c == b'\n') {
                 if b.lines.len() >= max_lines {
                     break;
                 }
                 let raw = &buf[consumed..consumed + nl];
-                consumed += nl + 1;
                 let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
-                let mut line =
-                    String::from_utf8_lossy(&raw[..raw.len().min(max_line)]).into_owned();
+                let line = line_text(raw, max_line);
                 if line.trim().is_empty() {
+                    consumed += nl + 1;
                     continue;
                 }
-                line.retain(|c| c != '\n');
-                b.bytes += line.len() + 1;
+                let bytes = line.len() + 1 + extra;
+                if !b.lines.is_empty() && b.bytes + bytes > max_bytes {
+                    full = true;
+                    break;
+                }
+                consumed += nl + 1;
+                b.bytes += bytes;
                 b.lines.push(line);
             }
             // A line longer than the whole read buffer: send its start and
             // skip the rest up to its newline.
-            if consumed == 0 && n == room && room >= max_line && !t.skipping {
-                let line = String::from_utf8_lossy(&buf[..max_line.min(n)]).into_owned();
-                b.bytes += line.len() + 1;
+            if consumed == 0 && !full && n == room && room >= max_line && !t.skipping {
+                let line = line_text(&buf, max_line);
+                b.bytes += line.len() + 1 + extra;
                 b.lines.push(line);
                 consumed = n;
                 t.skipping = true;
             }
             // A rotated file is not written to any more: its last line may
             // have no newline.
-            if t.detached && consumed < n && t.read + n as u64 == len && b.lines.len() < max_lines {
-                let rest = &buf[consumed..n];
-                let line = String::from_utf8_lossy(&rest[..rest.len().min(max_line)]).into_owned();
-                if !line.trim().is_empty() {
-                    b.bytes += line.len() + 1;
+            if t.detached
+                && !full
+                && consumed < n
+                && t.read + n as u64 == len
+                && b.lines.len() < max_lines
+            {
+                let line = line_text(&buf[consumed..n], max_line);
+                let bytes = line.len() + 1 + extra;
+                if line.trim().is_empty() {
+                    consumed = n;
+                } else if b.lines.is_empty() || b.bytes + bytes <= max_bytes {
+                    b.bytes += bytes;
                     b.lines.push(line);
+                    consumed = n;
+                } else {
+                    full = true;
                 }
-                consumed = n;
             }
+            more |= full || n == room && room < (len - t.read) as usize;
             if consumed > 0 {
                 let keep = consumed.min(MARK);
                 if keep < MARK {
@@ -766,6 +817,7 @@ impl Agent {
             }
         }
         batches.retain(|_, b| !b.upto.is_empty());
+        self.more = more;
         batches
     }
 
@@ -811,6 +863,7 @@ impl Agent {
             let result = if down {
                 Err(SendError {
                     transient: true,
+                    too_large: false,
                     message: "the server is not reachable".into(),
                 })
             } else {
@@ -839,6 +892,12 @@ impl Agent {
                             self.stats.send_errors += 1;
                         }
                         down = true;
+                    } else if e.too_large && body.len() > MIN_BATCH_BYTES {
+                        let limit = (body.len() / 2).max(MIN_BATCH_BYTES);
+                        tracing::warn!(%source, bytes = body.len(), limit, error = %e.message,
+                            "the server refused a batch as too large; sending smaller ones");
+                        self.byte_limits.insert(input, limit);
+                        self.stats.send_errors += 1;
                     } else {
                         let wait = self
                             .paused
@@ -949,7 +1008,7 @@ impl Agent {
                 Ok(n) => {
                     backoff = poll;
                     // More may be waiting when a batch was full.
-                    if n >= self.cfg.max_lines {
+                    if n >= self.cfg.max_lines || (n > 0 && self.more) {
                         Duration::ZERO
                     } else {
                         poll
