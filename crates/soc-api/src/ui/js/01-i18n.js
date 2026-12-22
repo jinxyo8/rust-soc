@@ -156,6 +156,7 @@ const SPEC_META = {
   hunter: { label: "Threat hunter / 威脅獵捕", cls: "hunt" },
 };
 const ENTITY_KIND_LABELS = {
+  agent: "AI agent / AI 代理",
   host: "Host / 主機",
   user: "User / 使用者",
   session: "Session / 工作階段",

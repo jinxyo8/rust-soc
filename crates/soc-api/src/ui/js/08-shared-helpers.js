@@ -119,7 +119,7 @@ function openEntityInDiscover(entityStr) {
   const idx = String(entityStr || "").indexOf(":");
   const kind = idx > 0 ? entityStr.slice(0, idx) : "subject";
   const val = idx > 0 ? entityStr.slice(idx + 1) : String(entityStr || "");
-  const colMap = { host: "device_hostname", user: "actor_user_name", ip: "src_endpoint_ip" };
+  const colMap = { agent: "agent_id", host: "device_hostname", user: "actor_user_name", ip: "src_endpoint_ip" };
   if (colMap[kind] && val) {
     dfilters = [{ field: colMap[kind], value: val, negate: false, disabled: false }];
     $("dquery").value = "";
