@@ -769,6 +769,14 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
                     "source {name} {why}; restart the server once it is fixed"
                 ));
             }
+            for (name, _) in source_metrics
+                .iter()
+                .filter(|(_, m)| m.stalled.load(Ordering::Relaxed))
+            {
+                problems.push(format!(
+                    "source {name} cannot write to the WAL and holds its events (is the disk full?)"
+                ));
+            }
             let detections_now = detections.lock().map(|d| d.clone()).unwrap_or_default();
             if let Some(e) = detections_now["error"].as_str() {
                 problems.push(format!("Sigma detections not loaded: {e}"));

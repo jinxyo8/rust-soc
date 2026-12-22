@@ -133,6 +133,15 @@ name = "syslog_udp"
 type = "syslog"
 listen = "0.0.0.0:5514"
 protocol = "udp"
+# With protocol = "tcp" (one message per line) these limits apply; the values
+# are the defaults. A longer line is cut and marked `truncated` in unmapped; a
+# connection beyond the limit is closed; one with no data for this long is
+# closed (0: never).
+# protocol = "tcp"（每行一則訊息）時適用下列限制，所示為預設值。過長的行會被截斷，並在
+# unmapped 標記 `truncated`；超過上限的連線會被關閉；這麼久沒有資料的連線會被關閉（0 表示不關閉）。
+# max_line_bytes = 262144
+# max_connections = 1024
+# idle_timeout_secs = 3600
 
 [[sources]]
 name = "http_json"
