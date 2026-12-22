@@ -2579,6 +2579,7 @@
           {
             "name": "kind",
             "in": "path",
+            "description": "One of `host`, `user`, `ip`, `session` and `agent`",
             "required": true,
             "schema": {
               "type": "string"
@@ -2587,6 +2588,7 @@
           {
             "name": "value",
             "in": "path",
+            "description": "The host name, user, address, session id or AI agent id (`claude:alice@web01`)",
             "required": true,
             "schema": {
               "type": "string"

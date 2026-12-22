@@ -5,7 +5,10 @@
 //! an agent that prints it may be under someone else's control. The
 //! tagger finds keys by their published prefixes, records the provider and
 //! a fingerprint in `unmapped.secret`, and replaces the key in the stored
-//! text, so rust-soc does not become one more place the key sits.
+//! text, so rust-soc does not become one more place the key sits. That
+//! covers the copies a record keeps of a key it names: auditd writes an
+//! argument with a space (`-H 'x-api-key: sk-ant-...'`) as hex, next to the
+//! command line the parser decoded, and cuts the process title short.
 
 use std::sync::LazyLock;
 
@@ -81,12 +84,43 @@ fn found(provider: &'static str, key: &str) -> FoundKey {
     }
 }
 
-/// The keys in `text` (at most 10), and the text with them masked.
+/// How much of a key a copy must hold to be masked as one.
+const COPY_LEN: usize = 20;
+
+/// Masks what is left of `key` in `text`: copies written as hex, and copies
+/// cut short, which the key's own format no longer matches.
+fn mask_copies(text: &mut String, key: &str, masked: &str) {
+    let forms = [
+        (key.to_string(), masked.to_string(), 1),
+        (hex::encode_upper(key), hex::encode_upper(masked), 2),
+        (hex::encode(key), hex::encode(masked), 2),
+    ];
+    for (whole, mask, width) in &forms {
+        // Keys are ASCII, so every index below is a character boundary.
+        let start = &whole[..(COPY_LEN * width).min(whole.len())];
+        let mut from = 0;
+        while let Some(at) = text[from..].find(start).map(|i| from + i) {
+            let len = text.as_bytes()[at..]
+                .iter()
+                .zip(whole.as_bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            // Hex digits go in pairs.
+            let end = at + len / width * width;
+            text.replace_range(at..end, mask);
+            from = at + mask.len();
+        }
+    }
+}
+
+/// The keys in `text` (at most 10), and the text with them masked, hex and
+/// cut copies included.
 pub fn scan(text: &str) -> (Vec<FoundKey>, Option<String>) {
     if !may_hold(text) {
         return (Vec::new(), None);
     }
     let mut keys = Vec::new();
+    let mut whole: Vec<(&str, String)> = Vec::new();
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
     for c in PATTERN.captures_iter(text) {
@@ -99,6 +133,9 @@ pub fn scan(text: &str) -> (Vec<FoundKey>, Option<String>) {
         out.push_str(&text[last..m.start()]);
         out.push_str(&f.masked);
         last = m.end();
+        if !whole.iter().any(|(k, _)| *k == m.as_str()) {
+            whole.push((m.as_str(), f.masked.clone()));
+        }
         if !keys
             .iter()
             .any(|k: &FoundKey| k.fingerprint == f.fingerprint)
@@ -111,6 +148,9 @@ pub fn scan(text: &str) -> (Vec<FoundKey>, Option<String>) {
         return (keys, None);
     }
     out.push_str(&text[last..]);
+    for (key, masked) in &whole {
+        mask_copies(&mut out, key, masked);
+    }
     (keys, Some(out))
 }
 
@@ -148,6 +188,39 @@ mod tests {
             "AIzaShort",
         ] {
             assert_eq!(scan(t), (Vec::new(), None), "{t}");
+        }
+    }
+
+    /// An auditd record keeps the key three ways: decoded in the command
+    /// line, as hex in the EXECVE argument, and cut at 128 bytes in the
+    /// process title.
+    #[test]
+    fn hex_and_cut_copies_of_a_key_are_masked() {
+        let key = format!("sk-ant-api03-{}", "Ab1_".repeat(24));
+        let header = format!("x-api-key: {key}");
+        for hex_of in [hex::encode_upper::<&[u8]>, hex::encode::<&[u8]>] {
+            let record = serde_json::json!({
+                "CommandLine": format!("curl -H {header}"),
+                "raw": format!(
+                    "a2={} proctitle={}",
+                    hex_of(header.as_bytes()),
+                    hex_of(&header.as_bytes()[..70])
+                ),
+                "proctitle": &header[..70],
+            })
+            .to_string();
+            let (keys, masked) = scan(&record);
+            assert_eq!(keys.len(), 1, "copies are the same key");
+            let masked = masked.unwrap();
+            let start = &key[..COPY_LEN];
+            assert!(!masked.contains(start), "{masked}");
+            assert!(!masked.contains(&hex_of(start.as_bytes())), "{masked}");
+            // Still JSON, and the hex still reads as text.
+            let v: serde_json::Value = serde_json::from_str(&masked).unwrap();
+            let raw = v["raw"].as_str().unwrap();
+            let arg = raw.split(' ').next().unwrap().trim_start_matches("a2=");
+            let text = String::from_utf8(hex::decode(arg).unwrap()).unwrap();
+            assert_eq!(text, "x-api-key: sk-ant-...Ab1_[redacted]");
         }
     }
 }

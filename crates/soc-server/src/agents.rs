@@ -19,10 +19,7 @@ use tokio_util::sync::CancellationToken;
 pub const ORIGIN_PREFIX: &str = "agent:";
 const UNDECLARED: &str = "agent:undeclared";
 
-/// Reads a text field of the `agent` object the tagger adds.
-pub fn field(name: &str) -> String {
-    format!("json_get_string(parse_json(unmapped), 'agent.{name}')")
-}
+pub use soc_agentmon::sql::field;
 
 /// The columns every agent rule returns.
 fn columns() -> String {
@@ -262,7 +259,8 @@ pub fn rules(cfg: &AgentsConfig, default_channels: &[String]) -> Vec<ManagedRule
         ),
     ));
 
-    // 7: far more calls than usual.
+    // 7: far more calls than usual. `uid` is one of the calls counted, so
+    // the alert has an event to open.
     let calls = format!("{} IN ('tool_call', 'model_call')", field("action"));
     let mut runaway = rule(
         RUNAWAY,
@@ -277,7 +275,8 @@ pub fn rules(cfg: &AgentsConfig, default_channels: &[String]) -> Vec<ManagedRule
          次）：可能是迴圈、金鑰被盜或代理被劫持，正在耗費金錢或衝擊服務。",
         format!(
             "WITH recent AS (\
-               SELECT agent_id, MIN(time) AS first_time, MAX(time) AS time, COUNT(*) AS calls \
+               SELECT agent_id, MIN(time) AS first_time, MAX(time) AS time, COUNT(*) AS calls, \
+               MAX(uid) AS uid \
                FROM events WHERE time > now() - INTERVAL '8 days' \
                AND time >= CAST($window_start AS TIMESTAMP) - INTERVAL '1 day' \
                AND received_time >= $window_start AND received_time < $window_end \
@@ -291,7 +290,7 @@ pub fn rules(cfg: &AgentsConfig, default_channels: &[String]) -> Vec<ManagedRule
                GROUP BY agent_id, date_bin(INTERVAL '5 minutes', time)), \
              baseline AS (SELECT agent_id, median(n) AS median_calls FROM history GROUP BY agent_id) \
              SELECT r.time, r.first_time, r.agent_id, r.calls, \
-               COALESCE(b.median_calls, 0) AS median_calls \
+               COALESCE(b.median_calls, 0) AS median_calls, r.uid \
              FROM recent r LEFT JOIN baseline b ON r.agent_id = b.agent_id \
              WHERE r.calls >= {min} AND r.calls > {factor} * COALESCE(b.median_calls, 0)",
             min = cfg.runaway_min_calls.max(1),
@@ -812,6 +811,11 @@ mod tests {
             .write(soc_schema::to_record_batch(&events).unwrap())
             .await
             .unwrap();
+        let calls: std::collections::HashSet<String> = events
+            .iter()
+            .filter(|e| e.agent_id.as_deref() == Some("mcp:looper"))
+            .map(|e| e.uid.clone())
+            .collect();
         let engine = QueryEngine::new(store.clone(), QueryLimits::default());
         let alerts = AlertService::in_memory(
             engine,
@@ -849,6 +853,10 @@ mod tests {
             assert_eq!(a.len(), 1, "{origin}: {a:?}");
             assert_eq!(a[0].entity.as_deref(), Some(entity), "{origin}");
         }
+        // An alert that counts calls still names one of them.
+        let runaway = of(RUNAWAY)[0];
+        let uid = runaway.columns.iter().position(|c| c == "uid").unwrap();
+        assert!(calls.contains(runaway.rows[0][uid].as_str().unwrap()));
         let leak = of(KEY_LEAK);
         assert_eq!(leak.len(), 1, "{leak:?}");
         let row = serde_json::to_string(&leak[0].rows).unwrap();
@@ -863,6 +871,32 @@ mod tests {
             .find(|v| v.rule.origin.as_deref() == Some(UNDECLARED))
             .unwrap();
         assert_eq!(undeclared_rule.rule.mode, soc_detect::RuleMode::Test);
+        // The entity page reads the same fields (ADR 0035, ADR 0047).
+        let engine = QueryEngine::new(store.clone(), QueryLimits::default());
+        let seen = async |id: &str| {
+            soc_api::entities::activity(&engine, "agent", id)
+                .await
+                .unwrap()
+        };
+        let a = seen("reviewer").await;
+        assert_eq!(a["events_24h"], 5, "{a}");
+        assert_eq!(a["related"][0]["values"][0]["value"], "ci01", "{a}");
+        let actions = a["actions_24h"].as_array().unwrap();
+        assert!(
+            actions.contains(&json!({"action": "cred_read", "count": 1})),
+            "{a}"
+        );
+        assert_eq!(
+            a["egress_24h"],
+            json!([{"destination": "drop.example", "egress": "off_list", "count": 1}])
+        );
+        assert_eq!(a["tools_24h"], json!([]));
+        let a = seen("triage-bot").await;
+        let tools = a["tools_24h"].as_array().unwrap();
+        assert_eq!(tools.len(), 2, "{a}");
+        assert!(
+            tools.contains(&json!({"tool": "add_case_comment", "tool_allowed": "no", "count": 1}))
+        );
         // Rule 8 only with a model-provider flag.
         let off = rules(&AgentsConfig::default(), &[]);
         assert!(off.iter().all(|r| r.origin != NEW_PLACE));

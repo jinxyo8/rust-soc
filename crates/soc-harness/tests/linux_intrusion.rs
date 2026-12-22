@@ -54,6 +54,8 @@ async fn every_step_is_detected_and_everyday_work_raises_one_known_alert() {
         title: "Common Linux intrusion steps replay: scorecard / 常見 Linux 入侵步驟重播評分",
         test: "linux_intrusion",
         exceptions: &ci,
+        agents: None,
+        history_before_period: false,
     };
     let out = run(&replay).await;
     let card = score_output(&out, &out.campaign);

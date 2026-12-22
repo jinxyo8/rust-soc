@@ -359,11 +359,11 @@ fn tools(s: &AppState, p: &Principal) -> Vec<Value> {
         tool(
             "get_entity",
             "Facts about a host, user or address",
-            "One host, user, IP address or session: its inventory record, threat-intel listings, the alerts about it in the last 24 hours and 7 days, its cases, and the users, hosts and addresses most often seen with it in the last 7 days.",
+            "One host, user, IP address, session or AI agent: its inventory record, threat-intel listings, the alerts about it in the last 24 hours and 7 days, its cases, and the users, hosts and addresses most often seen with it in the last 7 days.",
             json!({
                 "type": "object",
                 "properties": {
-                    "kind": {"type": "string", "enum": ["host", "user", "ip", "session"]},
+                    "kind": {"type": "string", "enum": crate::entities::KINDS},
                     "value": {"type": "string", "description": "e.g. web01, alice, 203.0.113.9"},
                 },
                 "required": ["kind", "value"],

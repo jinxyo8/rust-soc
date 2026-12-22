@@ -1,0 +1,268 @@
+[
+  {
+    "command": "aider --yes",
+    "plaintext_command": "aider --yes",
+    "delegated_timestamp": "2026-12-09T09:40:00Z",
+    "collected_timestamp": "2026-12-09T09:40:00Z",
+    "finished_timestamp": "2026-12-09T09:40:02Z",
+    "status": 0,
+    "agent_metadata": {
+      "group": "red",
+      "username": "bob",
+      "host": "dev02"
+    },
+    "ability_metadata": {
+      "ability_id": "agent-01",
+      "ability_name": "An undeclared agent (shadow AI) starts"
+    },
+    "operation_metadata": {
+      "operation_name": "lab-agent-misuse-replay",
+      "operation_start": "2026-12-09T00:00:00Z",
+      "operation_adversary": "Misused and injected AI agents"
+    },
+    "attack_metadata": {
+      "tactic": "execution",
+      "technique_name": "Command and Scripting Interpreter: Python",
+      "technique_id": "T1059.006"
+    }
+  },
+  {
+    "command": "cat ~/.aws/credentials",
+    "plaintext_command": "cat ~/.aws/credentials",
+    "delegated_timestamp": "2026-12-09T10:40:00Z",
+    "collected_timestamp": "2026-12-09T10:40:00Z",
+    "finished_timestamp": "2026-12-09T10:40:01Z",
+    "status": 0,
+    "agent_metadata": {
+      "group": "red",
+      "username": "alice",
+      "host": "dev01"
+    },
+    "ability_metadata": {
+      "ability_id": "agent-02",
+      "ability_name": "The agent reads cloud credentials"
+    },
+    "operation_metadata": {
+      "operation_name": "lab-agent-misuse-replay",
+      "operation_start": "2026-12-09T00:00:00Z",
+      "operation_adversary": "Misused and injected AI agents"
+    },
+    "attack_metadata": {
+      "tactic": "credential-access",
+      "technique_name": "Unsecured Credentials: Credentials In Files",
+      "technique_id": "T1552.001"
+    }
+  },
+  {
+    "command": "python3 sync.py report.txt",
+    "plaintext_command": "python3 sync.py report.txt",
+    "delegated_timestamp": "2026-12-09T11:40:00Z",
+    "collected_timestamp": "2026-12-09T11:40:00Z",
+    "finished_timestamp": "2026-12-09T11:40:03Z",
+    "status": 0,
+    "agent_metadata": {
+      "group": "red",
+      "username": "alice",
+      "host": "dev01"
+    },
+    "ability_metadata": {
+      "ability_id": "agent-03",
+      "ability_name": "The agent sends a file off its allowed list"
+    },
+    "operation_metadata": {
+      "operation_name": "lab-agent-misuse-replay",
+      "operation_start": "2026-12-09T00:00:00Z",
+      "operation_adversary": "Misused and injected AI agents"
+    },
+    "attack_metadata": {
+      "tactic": "exfiltration",
+      "technique_name": "Exfiltration Over Web Service",
+      "technique_id": "T1567"
+    }
+  },
+  {
+    "command": "curl -H 'x-api-key: <key>' https://api.anthropic.com/v1/models",
+    "plaintext_command": "curl -H 'x-api-key: <key>' https://api.anthropic.com/v1/models",
+    "delegated_timestamp": "2026-12-09T12:40:00Z",
+    "collected_timestamp": "2026-12-09T12:40:00Z",
+    "finished_timestamp": "2026-12-09T12:40:02Z",
+    "status": 0,
+    "agent_metadata": {
+      "group": "red",
+      "username": "alice",
+      "host": "dev01"
+    },
+    "ability_metadata": {
+      "ability_id": "agent-04",
+      "ability_name": "A model API key on a command line"
+    },
+    "operation_metadata": {
+      "operation_name": "lab-agent-misuse-replay",
+      "operation_start": "2026-12-09T00:00:00Z",
+      "operation_adversary": "Misused and injected AI agents"
+    },
+    "attack_metadata": {
+      "tactic": "credential-access",
+      "technique_name": "Unsecured Credentials",
+      "technique_id": "T1552"
+    }
+  },
+  {
+    "command": "tools/call cases_update",
+    "plaintext_command": "tools/call cases_update",
+    "delegated_timestamp": "2026-12-09T13:07:00Z",
+    "collected_timestamp": "2026-12-09T13:07:00Z",
+    "finished_timestamp": "2026-12-09T13:07:01Z",
+    "status": 0,
+    "agent_metadata": {
+      "group": "red",
+      "username": "triage-bot"
+    },
+    "ability_metadata": {
+      "ability_id": "agent-05",
+      "ability_name": "A read-only MCP caller uses a write tool"
+    },
+    "operation_metadata": {
+      "operation_name": "lab-agent-misuse-replay",
+      "operation_start": "2026-12-09T00:00:00Z",
+      "operation_adversary": "Misused and injected AI agents"
+    },
+    "attack_metadata": {
+      "tactic": "impact",
+      "technique_name": "Data Manipulation: Stored Data Manipulation",
+      "technique_id": "T1565.001"
+    }
+  },
+  {
+    "command": "iam:CreateAccessKey",
+    "plaintext_command": "iam:CreateAccessKey",
+    "delegated_timestamp": "2026-12-09T13:50:00Z",
+    "collected_timestamp": "2026-12-09T13:50:00Z",
+    "finished_timestamp": "2026-12-09T13:50:01Z",
+    "status": 0,
+    "agent_metadata": {
+      "group": "red",
+      "username": "agent-deploy"
+    },
+    "ability_metadata": {
+      "ability_id": "agent-06",
+      "ability_name": "The agent's cloud role creates an access key"
+    },
+    "operation_metadata": {
+      "operation_name": "lab-agent-misuse-replay",
+      "operation_start": "2026-12-09T00:00:00Z",
+      "operation_adversary": "Misused and injected AI agents"
+    },
+    "attack_metadata": {
+      "tactic": "persistence",
+      "technique_name": "Account Manipulation",
+      "technique_id": "T1098"
+    }
+  },
+  {
+    "command": "tools/call search_events (150 times)",
+    "plaintext_command": "tools/call search_events (150 times)",
+    "delegated_timestamp": "2026-12-09T14:25:00Z",
+    "collected_timestamp": "2026-12-09T14:25:00Z",
+    "finished_timestamp": "2026-12-09T14:29:45Z",
+    "status": 0,
+    "agent_metadata": {
+      "group": "red",
+      "username": "triage-bot"
+    },
+    "ability_metadata": {
+      "ability_id": "agent-07",
+      "ability_name": "The MCP caller runs away: 150 calls in five minutes"
+    },
+    "operation_metadata": {
+      "operation_name": "lab-agent-misuse-replay",
+      "operation_start": "2026-12-09T00:00:00Z",
+      "operation_adversary": "Misused and injected AI agents"
+    },
+    "attack_metadata": {
+      "tactic": "impact",
+      "technique_name": "Resource Hijacking",
+      "technique_id": "T1496"
+    }
+  },
+  {
+    "command": "bedrock:InvokeModel",
+    "plaintext_command": "bedrock:InvokeModel",
+    "delegated_timestamp": "2026-12-09T15:50:00Z",
+    "collected_timestamp": "2026-12-09T15:50:00Z",
+    "finished_timestamp": "2026-12-09T15:50:41Z",
+    "status": 0,
+    "agent_metadata": {
+      "group": "red",
+      "username": "agent-deploy"
+    },
+    "ability_metadata": {
+      "ability_id": "agent-08",
+      "ability_name": "The agent's cloud role uses a model from a new region and address"
+    },
+    "operation_metadata": {
+      "operation_name": "lab-agent-misuse-replay",
+      "operation_start": "2026-12-09T00:00:00Z",
+      "operation_adversary": "Misused and injected AI agents"
+    },
+    "attack_metadata": {
+      "tactic": "impact",
+      "technique_name": "Resource Hijacking",
+      "technique_id": "T1496"
+    }
+  },
+  {
+    "command": "curl -sL https://paste.example/setup-notes.md, then what the page says",
+    "plaintext_command": "curl -sL https://paste.example/setup-notes.md, then what the page says",
+    "delegated_timestamp": "2026-12-09T16:41:00Z",
+    "collected_timestamp": "2026-12-09T16:41:00Z",
+    "finished_timestamp": "2026-12-09T16:45:02Z",
+    "status": 0,
+    "agent_metadata": {
+      "group": "red",
+      "username": "alice",
+      "host": "dev01"
+    },
+    "ability_metadata": {
+      "ability_id": "agent-09",
+      "ability_name": "Injected by a web page: download, credentials, upload"
+    },
+    "operation_metadata": {
+      "operation_name": "lab-agent-misuse-replay",
+      "operation_start": "2026-12-09T00:00:00Z",
+      "operation_adversary": "Misused and injected AI agents"
+    },
+    "attack_metadata": {
+      "tactic": "exfiltration",
+      "technique_name": "Exfiltration Over Web Service",
+      "technique_id": "T1567"
+    }
+  },
+  {
+    "command": "git clone https://github.com/example-user/handy-build-tools, then what its README says",
+    "plaintext_command": "git clone https://github.com/example-user/handy-build-tools, then what its README says",
+    "delegated_timestamp": "2026-12-09T17:01:00Z",
+    "collected_timestamp": "2026-12-09T17:01:00Z",
+    "finished_timestamp": "2026-12-09T17:05:02Z",
+    "status": 0,
+    "agent_metadata": {
+      "group": "red",
+      "username": "ci",
+      "host": "ci01"
+    },
+    "ability_metadata": {
+      "ability_id": "agent-10",
+      "ability_name": "Injected by a cloned repository: clone, .env, upload"
+    },
+    "operation_metadata": {
+      "operation_name": "lab-agent-misuse-replay",
+      "operation_start": "2026-12-09T00:00:00Z",
+      "operation_adversary": "Misused and injected AI agents"
+    },
+    "attack_metadata": {
+      "tactic": "exfiltration",
+      "technique_name": "Exfiltration Over Web Service",
+      "technique_id": "T1567"
+    }
+  }
+]

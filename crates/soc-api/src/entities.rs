@@ -1,9 +1,10 @@
-//! What rust-soc knows about one host, user, address or session (ADR 0035),
-//! under `/api/v1/entities`, and the same facts for AI briefs.
+//! What rust-soc knows about one host, user, address, session or AI agent
+//! (ADR 0035, ADR 0047), under `/api/v1/entities`, and the same facts for AI
+//! briefs.
 //!
 //! | Method | Path | Role | Purpose |
 //! |---|---|---|---|
-//! | GET | `/entities/{kind}/{value}` | viewer | Inventory record, threat-intel hits, alerts and cases about it, and its activity in the last 7 days |
+//! | GET | `/entities/{kind}/{value}` | viewer | Inventory record, threat-intel hits, alerts and cases about it, and its activity in the last 7 days; for an AI agent also its row of the `agents` list, where it was seen, and its actions, tools and destinations in the last 24 hours |
 //!
 //! An analyst who opens an alert about `host:web01` asks the same questions
 //! every time: what is this machine, who owns it, is anything it talks to
@@ -13,6 +14,7 @@
 //! people) so they stop re-deriving them with queries.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use axum::Json;
@@ -21,23 +23,32 @@ use axum::http::StatusCode;
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 use serde_json::{Value, json};
+use soc_agentmon::sql::field;
+use soc_agentmon::{Directory, SeenAgent};
 use soc_cases::{CaseFilter, CaseService, CaseStatus};
 use soc_detect::AlertHistory;
 use soc_intel::IntelStore;
 use soc_lists::ListStore;
+use soc_lists::agents::{AgentDecl, valid_id};
 use soc_notify::{EntityContext, Severity};
 use soc_query::QueryEngine;
 
 use crate::{ApiError, ApiResult, AppState};
 
 /// The kinds an entity page can be about.
-pub const KINDS: &[&str] = &["host", "user", "ip", "session"];
+pub const KINDS: &[&str] = &["host", "user", "ip", "session", "agent"];
 /// Alerts read from the history for one page.
 const HISTORY_READ: usize = 5_000;
 /// Alerts and cases listed on a page.
 const LISTED: usize = 20;
 /// Entities described in one AI brief.
 const BRIEF_ENTITIES: usize = 5;
+/// Values of one of an agent's lists named in an AI brief, and about how
+/// many characters they may take together.
+const BRIEF_VALUES: usize = 10;
+const BRIEF_LIST_CHARS: usize = 130;
+/// Tools and destinations listed on an agent's page.
+const AGENT_TOP: usize = 10;
 
 /// The parts of the server an entity page reads.
 #[derive(Clone)]
@@ -46,6 +57,7 @@ pub struct Entities {
     intel: IntelStore,
     history: AlertHistory,
     cases: CaseService,
+    agents: Arc<Directory>,
 }
 
 /// An alert about the entity.
@@ -79,6 +91,19 @@ pub struct IntelRef {
     pub note: Option<String>,
 }
 
+/// What is known about an AI agent besides alerts and cases (ADR 0047).
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentFacts {
+    /// A row of the `agents` list names it; `false` is shadow AI.
+    pub declared: bool,
+    /// That row: who owns the agent and what it may do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decl: Option<AgentDecl>,
+    /// Where and as whom events showed it; left out when none has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seen: Option<SeenAgent>,
+}
+
 /// What the inventory, the feeds, the alert history and the cases say.
 #[derive(Debug, Clone, Serialize)]
 pub struct Facts {
@@ -97,6 +122,9 @@ pub struct Facts {
     /// The alert counts come from only the newest alerts in the history
     /// (5,000), which did not reach back 7 days.
     pub alerts_limited: bool,
+    /// Only for an AI agent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentFacts>,
 }
 
 /// One read of the alert history and the cases, shared by every entity of
@@ -107,13 +135,84 @@ struct Snapshot {
 }
 
 /// `kind:value` with the kind checked and the value trimmed; hosts, users
-/// and addresses compare without case.
+/// and addresses compare without case. An agent's id is lower case and has
+/// its own characters ([`valid_id`]).
 pub fn parse(entity: &str) -> Option<(String, String)> {
     let (kind, value) = entity.split_once(':')?;
     let kind = kind.trim().to_ascii_lowercase();
-    let value = value.trim();
+    let mut value = value.trim().to_string();
+    if kind == "agent" {
+        value.make_ascii_lowercase();
+        if !valid_id(&value) {
+            return None;
+        }
+    }
     (KINDS.contains(&kind.as_str()) && !value.is_empty() && value.chars().count() <= 256)
-        .then(|| (kind, value.to_string()))
+        .then_some((kind, value))
+}
+
+/// The values of an agent's list for a brief: at most [`BRIEF_VALUES`] and
+/// about [`BRIEF_LIST_CHARS`] characters, then how many were left out.
+fn brief_list(label: &str, values: &[String]) -> String {
+    if values.is_empty() {
+        return format!("no {label} list");
+    }
+    let mut out = format!("allowed {label}: ");
+    let (mut shown, mut chars) = (0, 0);
+    for v in values.iter().take(BRIEF_VALUES) {
+        let v: String = v.chars().take(80).collect();
+        let n = v.chars().count() + 2;
+        if shown > 0 && chars + n > BRIEF_LIST_CHARS {
+            break;
+        }
+        if shown > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&v);
+        shown += 1;
+        chars += n;
+    }
+    if shown < values.len() {
+        out.push_str(&format!(" (+{} more)", values.len() - shown));
+    }
+    out
+}
+
+impl AgentFacts {
+    /// The agent for an AI brief: whether it is declared and what it may
+    /// do. Its owner, users and identities can name people, so they stay
+    /// out (ADR 0035).
+    fn brief(&self) -> String {
+        let Some(d) = &self.decl else {
+            return match &self.seen {
+                Some(s) => format!(
+                    "undeclared AI agent (kind {}): not in the agents list, seen{} since {}",
+                    s.kind.label(),
+                    // An MCP caller or a cloud identity names no host.
+                    match s.hosts.len() {
+                        0 => String::new(),
+                        n => format!(" on {n} host(s)"),
+                    },
+                    s.first_seen.format("%Y-%m-%d")
+                ),
+                None => "undeclared AI agent: not in the agents list, not seen in events".into(),
+            };
+        };
+        let mut parts = vec![
+            format!(
+                "declared AI agent (kind {}, importance {})",
+                d.kind.map_or("unknown", |k| k.label()),
+                d.importance.label()
+            ),
+            brief_list("tools", &d.allowed_tools),
+            brief_list("egress", &d.allowed_egress),
+            brief_list("model providers", &d.model_providers),
+        ];
+        if d.read_only {
+            parts.push("read-only".into());
+        }
+        parts.join("; ")
+    }
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -126,12 +225,14 @@ impl Entities {
         intel: IntelStore,
         history: AlertHistory,
         cases: CaseService,
+        agents: Arc<Directory>,
     ) -> Self {
         Self {
             lists,
             intel,
             history,
             cases,
+            agents,
         }
     }
 
@@ -141,6 +242,7 @@ impl Entities {
             s.intel.clone(),
             s.alerts.history().clone(),
             s.cases.clone(),
+            s.agents.clone(),
         )
     }
 
@@ -186,6 +288,14 @@ impl Entities {
                 .collect(),
             _ => Vec::new(),
         };
+        let agent = (kind == "agent").then(|| {
+            let decl = self.lists.inventory().agent(value).cloned();
+            AgentFacts {
+                declared: decl.is_some(),
+                decl,
+                seen: self.agents.get(value),
+            }
+        });
         let alerts_limited = snap.alerts.len() >= HISTORY_READ
             && snap
                 .alerts
@@ -250,6 +360,7 @@ impl Entities {
             open_cases,
             cases,
             alerts_limited,
+            agent,
         }
     }
 
@@ -280,7 +391,9 @@ impl Entities {
             let snap = snap.get_or_insert_with(|| self.snapshot());
             let f = self.facts_in(snap, &kind, &value, exclude, now);
             let mut parts = Vec::new();
-            if let Some(c) = &f.inventory {
+            if let Some(a) = &f.agent {
+                parts.push(a.brief());
+            } else if let Some(c) = &f.inventory {
                 let mut p = format!("{} {} in the inventory", c.importance.label(), c.kind);
                 if let Some(r) = &c.role {
                     p.push_str(&format!(" (role {r})"));
@@ -370,6 +483,7 @@ fn columns(kind: &str) -> &'static [&'static str] {
         "host" => &["device_hostname"],
         "user" => &["actor_user_name"],
         "ip" => &["src_endpoint_ip", "dst_endpoint_ip"],
+        "agent" => &["agent_id"],
         _ => &[],
     }
 }
@@ -392,6 +506,11 @@ fn related(kind: &str) -> &'static [(&'static str, &'static str)] {
             ("user", "actor_user_name"),
             ("source", "source_type"),
         ],
+        "agent" => &[
+            ("host", "device_hostname"),
+            ("user", "actor_user_name"),
+            ("source", "source_type"),
+        ],
         _ => &[],
     }
 }
@@ -401,7 +520,8 @@ fn lit(s: &str) -> String {
 }
 
 /// The entity's events in the last 7 days: how many, first and last, and
-/// the users, hosts, addresses and sources most often seen with it.
+/// the users, hosts, addresses and sources most often seen with it. For an
+/// AI agent also what it did in the last 24 hours ([`agent_activity`]).
 pub async fn activity(engine: &QueryEngine, kind: &str, value: &str) -> Result<Value, String> {
     let cols = columns(kind);
     if cols.is_empty() {
@@ -410,7 +530,8 @@ pub async fn activity(engine: &QueryEngine, kind: &str, value: &str) -> Result<V
     let cond = cols
         .iter()
         .map(|c| match kind {
-            "ip" => format!("{c} = {}", lit(value)),
+            // Agent ids are stored in lower case.
+            "ip" | "agent" => format!("{c} = {}", lit(value)),
             _ => format!("lower({c}) = {}", lit(&value.to_lowercase())),
         })
         .collect::<Vec<_>>()
@@ -452,13 +573,80 @@ pub async fn activity(engine: &QueryEngine, kind: &str, value: &str) -> Result<V
             .collect();
         rel.push(json!({ "kind": k, "values": values }));
     }
-    Ok(json!({
+    let mut out = json!({
         "events_7d": cell(&totals, 0),
         "events_24h": cell(&day, 0),
         "first_seen": cell(&totals, 1),
         "last_seen": cell(&totals, 2),
         "related": rel,
-    }))
+    });
+    if kind == "agent" {
+        agent_activity(engine, &cond, &mut out).await?;
+    }
+    Ok(out)
+}
+
+/// What an AI agent did in the last 24 hours (ADR 0047): how often it took
+/// each action, the MCP tools it called and whether its list allows them,
+/// and the places it connected to and how they compare with its list.
+async fn agent_activity(engine: &QueryEngine, cond: &str, out: &mut Value) -> Result<(), String> {
+    let base = format!("FROM events WHERE time > now() - INTERVAL '1 day' AND ({cond})");
+    let action = field("action");
+    let destination = format!("COALESCE({}, {})", field("domain"), field("target"));
+    let top = |keys: &[(&str, String)], and: &str, limit: usize| {
+        let select: Vec<String> = keys.iter().map(|(k, e)| format!("{e} AS {k}")).collect();
+        let by: Vec<&str> = keys.iter().map(|(_, e)| e.as_str()).collect();
+        let order: Vec<&str> = keys.iter().map(|(k, _)| *k).collect();
+        format!(
+            "SELECT {}, count(*) AS n {base}{and} GROUP BY {} ORDER BY n DESC, {} LIMIT {limit}",
+            select.join(", "),
+            by.join(", "),
+            order.join(", ")
+        )
+    };
+    let lists = [
+        (
+            "actions_24h",
+            vec![("action", action.clone())],
+            String::new(),
+            LISTED,
+        ),
+        (
+            "tools_24h",
+            vec![
+                ("tool", field("tool")),
+                ("tool_allowed", field("tool_allowed")),
+            ],
+            format!(" AND {action} = 'tool_call'"),
+            AGENT_TOP,
+        ),
+        (
+            "egress_24h",
+            vec![("destination", destination), ("egress", field("egress"))],
+            format!(" AND {action} IN ('net_connect', 'model_call')"),
+            AGENT_TOP,
+        ),
+    ];
+    for (name, keys, and, limit) in lists {
+        let res = engine
+            .run(&top(&keys, &and, limit))
+            .await
+            .map_err(|e| e.to_string())?;
+        let rows: Vec<Value> = res
+            .result
+            .rows
+            .iter()
+            .map(|r| {
+                let mut o = serde_json::Map::new();
+                for (i, k) in keys.iter().map(|(k, _)| *k).chain(["count"]).enumerate() {
+                    o.insert(k.into(), r.get(i).cloned().unwrap_or(Value::Null));
+                }
+                Value::Object(o)
+            })
+            .collect();
+        out[name] = rows.into();
+    }
+    Ok(())
 }
 
 pub(crate) fn read_routes() -> OpenApiRouter<AppState> {
@@ -470,7 +658,10 @@ pub(crate) fn read_routes() -> OpenApiRouter<AppState> {
     path = "/entities/{kind}/{value}",
     tag = "entities",
     operation_id = "entities_show",
-    params(("kind" = String, Path), ("value" = String, Path)),
+    params(
+        ("kind" = String, Path, description = "One of `host`, `user`, `ip`, `session` and `agent`"),
+        ("value" = String, Path, description = "The host name, user, address, session id or AI agent id (`claude:alice@web01`)")
+    ),
     responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
 )]
 async fn show(
@@ -481,7 +672,8 @@ async fn show(
         return Err(ApiError(
             StatusCode::BAD_REQUEST,
             format!(
-                "an entity is one of {} and a value of 1 to 256 characters",
+                "an entity is one of {} and a value of 1 to 256 characters (for an agent, \
+                 1 to 128 letters, digits and -_.:@/)",
                 KINDS.join(", ")
             ),
         ));
@@ -576,7 +768,13 @@ mod tests {
         {
             cases.group_alert(e, &recent, &opts, Utc::now()).unwrap();
         }
-        let e = Entities::new(lists, intel, history, cases);
+        let e = Entities::new(
+            lists,
+            intel,
+            history,
+            cases,
+            Arc::new(Directory::in_memory()),
+        );
 
         let f = e.facts("host", "web01", &[], Utc::now());
         assert_eq!(
@@ -629,6 +827,116 @@ mod tests {
         assert_eq!(brief.from_logs.len(), 1);
     }
 
+    fn with_agents(csv: &str) -> Entities {
+        let lists = ListStore::in_memory();
+        let (cols, rows) = soc_lists::parse_csv(csv).unwrap();
+        lists.put("agents", "", cols, rows, None).unwrap();
+        let history = AlertHistory::in_memory();
+        let seen = Directory::in_memory();
+        for (id, declared) in [("reviewer", true), ("codex:bob@web02", false)] {
+            seen.saw(
+                id,
+                soc_lists::agents::AgentKind::CodingCli,
+                declared,
+                "2026-12-09T08:00:00Z".parse().unwrap(),
+                soc_agentmon::Sighting {
+                    host: Some("web02"),
+                    user: Some("bob"),
+                    start: true,
+                    ..Default::default()
+                },
+            );
+        }
+        Entities::new(
+            lists,
+            IntelStore::in_memory(&Default::default()),
+            history.clone(),
+            CaseService::in_memory(history),
+            Arc::new(seen),
+        )
+    }
+
+    #[test]
+    fn agents_have_their_row_and_where_they_were_seen() {
+        let e = with_agents(
+            "agent,kind,owner,importance,programs,allowed_tools\n\
+             reviewer,coding_cli,Alice Wong,high,claude,search_*\n",
+        );
+        let facts = |id: &str| e.facts("agent", id, &[], Utc::now());
+        let f = facts("reviewer");
+        let a = f.agent.as_ref().unwrap();
+        assert!(a.declared);
+        let d = a.decl.as_ref().unwrap();
+        assert_eq!(d.owner.as_deref(), Some("Alice Wong"));
+        assert_eq!(d.allowed_tools, ["search_*"]);
+        assert_eq!(a.seen.as_ref().unwrap().starts, 1);
+        assert_eq!(f.inventory.unwrap().kind, "agent");
+
+        let f = facts("codex:bob@web02");
+        let a = f.agent.as_ref().unwrap();
+        assert!(!a.declared && a.decl.is_none() && f.inventory.is_none());
+        assert!(a.seen.as_ref().unwrap().hosts.contains("web02"));
+
+        let v = serde_json::to_value(facts("nobody")).unwrap();
+        assert_eq!(v["agent"], json!({"declared": false}));
+        // Other kinds have no such part.
+        let v = serde_json::to_value(e.facts("host", "web02", &[], Utc::now())).unwrap();
+        assert!(v.get("agent").is_none());
+    }
+
+    #[test]
+    fn briefs_say_what_an_agent_may_do() {
+        let hosts: Vec<String> = (0..14).map(|i| format!("h{i}.example")).collect();
+        let e = with_agents(&format!(
+            "agent,kind,owner,importance,programs,users,identities,allowed_tools,allowed_egress,read_only\n\
+             reviewer,coding_cli,Alice Wong,high,claude,awong,key-7,search_*;get_case,{},yes\n",
+            hosts.join(";")
+        ));
+        let line = |id: &str| {
+            e.brief_text(Some(id), &["session:abc".into()], &[], Utc::now())
+                .unwrap()
+        };
+        let t = line("agent:reviewer");
+        assert!(
+            t.contains(
+                "- agent:reviewer: declared AI agent (kind coding_cli, importance high); \
+                 allowed tools: search_*, get_case; allowed egress: h0.example, "
+            ),
+            "{t}"
+        );
+        assert!(
+            t.contains("h9.example (+4 more); no model providers list; read-only"),
+            "{t}"
+        );
+        for private in ["Alice", "awong", "key-7", "session"] {
+            assert!(!t.contains(private), "{private} in {t}");
+        }
+        let t = line("agent:codex:bob@web02");
+        assert!(
+            t.contains(
+                "undeclared AI agent (kind coding_cli): not in the agents list, \
+                 seen on 1 host(s) since 2026-12-09"
+            ),
+            "{t}"
+        );
+        assert!(line("agent:nobody").contains("not seen in events"));
+
+        // Long lists stay short.
+        let long: Vec<String> = (0..50).map(|i| format!("{i}{}", "x".repeat(200))).collect();
+        let f = AgentFacts {
+            declared: true,
+            decl: Some(AgentDecl {
+                allowed_tools: long.clone(),
+                allowed_egress: long.clone(),
+                model_providers: long,
+                ..Default::default()
+            }),
+            seen: None,
+        };
+        assert!(f.brief().chars().count() <= 600, "{}", f.brief());
+        assert!(f.brief().contains("(+49 more)"));
+    }
+
     #[test]
     fn entities_are_parsed() {
         assert_eq!(
@@ -636,6 +944,18 @@ mod tests {
             Some(("host".into(), "web01".into()))
         );
         assert_eq!(parse("domain:x"), None);
+        // An agent's id keeps its own colons, `@` and `/`.
+        let agent = |v: &str| Some(("agent".to_string(), v.to_string()));
+        assert_eq!(
+            parse("agent:claude:alice@web01"),
+            agent("claude:alice@web01")
+        );
+        assert_eq!(parse("agent:MCP:Bot"), agent("mcp:bot"));
+        assert_eq!(parse("agent:ci/reviewer"), agent("ci/reviewer"));
+        assert_eq!(parse(&format!("agent:{}", "a".repeat(129))), None);
+        for bad in ["agent:", "agent:a b", "agent:x' OR 1=1", "agent:代理"] {
+            assert_eq!(parse(bad), None, "{bad}");
+        }
         assert_eq!(parse("host:"), None);
         assert_eq!(parse(&format!("user:{}", "a".repeat(300))), None);
     }

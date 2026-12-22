@@ -4400,6 +4400,142 @@ async fn entity_pages_show_alerts_intel_and_activity() {
     assert_eq!(s, StatusCode::BAD_REQUEST);
 }
 
+/// An agent's page: its row and sightings, and what it did (ADR 0047).
+#[tokio::test]
+async fn entity_pages_show_ai_agents() {
+    let f = fixture(Some("svc-token")).await;
+    let svc = Some("svc-token");
+    let (s, v) = call(
+        &f.app,
+        Method::PUT,
+        "/api/v1/lists/agents",
+        Some(json!({"text": "agent,kind,owner,programs,allowed_tools,allowed_egress\nreviewer,coding_cli,platform,claude,search_*,github.com\n"})),
+        svc,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let now = chrono::Utc::now();
+    let act = |mins: i64, agent: &str, what: Value| {
+        let mut e = soc_schema::Event::new(
+            now - chrono::Duration::minutes(mins),
+            "audit",
+            "linux:auditd",
+        );
+        e.agent_id = Some(agent.into());
+        e.device_hostname = Some("web01".into());
+        e.actor_user_name = Some("alice".into());
+        e.unmapped = Some(json!({ "agent": what }));
+        e
+    };
+    let shadow = "claude:alice@web01";
+    let events = vec![
+        act(1, shadow, json!({"action": "process_spawn"})),
+        act(
+            2,
+            shadow,
+            json!({"action": "cred_read", "target": "/home/alice/.aws/credentials"}),
+        ),
+        act(
+            3,
+            shadow,
+            json!({"action": "net_connect", "target": "198.51.100.7:443", "domain": "drop.example", "egress": "off_list"}),
+        ),
+        act(
+            4,
+            shadow,
+            json!({"action": "net_connect", "target": "198.51.100.7:443", "domain": "drop.example", "egress": "off_list"}),
+        ),
+        act(
+            5,
+            shadow,
+            json!({"action": "net_connect", "target": "203.0.113.9:22", "egress": "unknown"}),
+        ),
+        act(
+            6,
+            shadow,
+            json!({"action": "tool_call", "tool": "x'<b>", "tool_allowed": "no"}),
+        ),
+        // Older than a day: in the week's count only.
+        act(60 * 30, shadow, json!({"action": "cred_read"})),
+        act(1, "reviewer", json!({"action": "process_spawn"})),
+    ];
+    f.store
+        .write(soc_schema::to_record_batch(&events).unwrap())
+        .await
+        .unwrap();
+    f.state.agents.saw(
+        shadow,
+        soc_lists::agents::AgentKind::CodingCli,
+        false,
+        now,
+        soc_agentmon::Sighting {
+            host: Some("web01"),
+            user: Some("alice"),
+            start: true,
+            ..Default::default()
+        },
+    );
+    let mut a = fired("about-agent", soc_notify::Severity::High);
+    a.alert.entity = Some(format!("agent:{shadow}"));
+    f.history.append(&a).unwrap();
+
+    // As the alert's chip opens it, with the id escaped.
+    let get = async |id: &str| {
+        let path = format!("/api/v1/entities/agent/{id}");
+        call(&f.app, Method::GET, &path, None, svc).await
+    };
+    let (s, v) = get("claude%3AAlice%40web01").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["entity"], "agent:claude:alice@web01");
+    assert_eq!(v["agent"]["declared"], false);
+    assert_eq!(v["agent"]["seen"]["hosts"], json!(["web01"]));
+    assert_eq!(v["alerts"][0]["id"], "about-agent");
+    let act = &v["activity"];
+    assert_eq!(
+        (&act["events_24h"], &act["events_7d"]),
+        (&json!(6), &json!(7)),
+        "{v}"
+    );
+    assert_eq!(act["related"][0]["kind"], "host");
+    assert_eq!(
+        act["actions_24h"],
+        json!([
+            {"action": "net_connect", "count": 3},
+            {"action": "cred_read", "count": 1},
+            {"action": "process_spawn", "count": 1},
+            {"action": "tool_call", "count": 1},
+        ])
+    );
+    assert_eq!(
+        act["tools_24h"],
+        json!([{"tool": "x'<b>", "tool_allowed": "no", "count": 1}])
+    );
+    assert_eq!(
+        act["egress_24h"],
+        json!([
+            {"destination": "drop.example", "egress": "off_list", "count": 2},
+            {"destination": "203.0.113.9:22", "egress": "unknown", "count": 1},
+        ])
+    );
+
+    let (s, v) = get("reviewer").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["agent"]["declared"], true);
+    assert_eq!(v["agent"]["decl"]["owner"], "platform");
+    assert_eq!(v["agent"]["decl"]["allowed_egress"], json!(["github.com"]));
+    assert!(v["agent"].get("seen").is_none());
+
+    // Never seen and not declared is an answer too, as for a host.
+    let (s, v) = get("ci%2Fnobody").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["agent"], json!({"declared": false}));
+    assert_eq!(v["activity"]["events_7d"], 0);
+
+    let (s, v) = get("not%20an%20id").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("agent"), "{v}");
+}
+
 #[tokio::test]
 async fn personal_api_keys_act_as_their_owner_and_no_more() {
     let f = fixture(None).await;

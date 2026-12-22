@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
 use serde_json::Value;
+use soc_agentmon::{AgentTagger, AgentsConfig, Directory};
 use soc_cases::grouping::GroupOptions;
 use soc_cases::{CaseFilter, CaseService};
 use soc_detect::{AlertHistory, AlertService, DetectOptions, HistoryEntry};
@@ -25,10 +26,11 @@ use soc_harness::{
 };
 use soc_ingest::parsers::ParserRegistry;
 use soc_notify::{Alert, Channels, Notifier, RetryPolicy, Severity};
+use soc_pipeline::Transform;
 use soc_query::{QueryEngine, QueryLimits};
 use soc_schema::Event;
 use soc_server::config::DetectionsConfig;
-use soc_server::detections;
+use soc_server::{agents, detections};
 use soc_sigma::correlation::evaluate;
 use soc_store::Store;
 use soc_store::local::LocalStore;
@@ -83,6 +85,22 @@ pub struct Replay<'a> {
     pub test: &'a str,
     /// Rule exceptions, as a deployment would configure them.
     pub exceptions: &'a [soc_sigma::exceptions::Exception],
+    /// AI agent monitoring (ADR 0047), for a replay about agents; `None`
+    /// replays without it.
+    pub agents: Option<AgentsReplay>,
+    /// Start the scheduler at the campaign's period instead of at the first
+    /// event: events before the period are history only, which rules that
+    /// compare with the past (first-seen, an agent's usual pace) read.
+    pub history_before_period: bool,
+}
+
+/// AI agent monitoring in a replay: the `agents` list and `[agents]`, as a
+/// deployment would have them.
+#[derive(Clone)]
+pub struct AgentsReplay {
+    /// The list, as a CSV file in the replay's folder.
+    pub list_csv: &'static str,
+    pub config: AgentsConfig,
 }
 
 /// What a replay raised, before it is scored.
@@ -92,6 +110,8 @@ pub struct Output {
     pub alerts: Vec<Alert>,
     pub detections: Vec<Detection>,
     pub events: Vec<Event>,
+    /// The log line each event came from (`<file>:<line>`) and its uid.
+    pub records: Vec<(String, String)>,
     pub lines: usize,
     /// Per rule, from raw matches to notifications.
     pub pipeline: Vec<RuleStats>,
@@ -195,11 +215,16 @@ pub struct RuleStats {
 /// scheduler runs every rule each `interval_secs` with its usual settle
 /// delay, windows, correlation burst suppression and throttle. The alerts
 /// are what the alert history holds afterwards.
+///
+/// With [`Replay::agents`] every event also goes through the agent tagger,
+/// in time order, before it is stored, and the agent rules run next to the
+/// Sigma rules, as they do in the server.
 pub async fn run(r: &Replay<'_>) -> Output {
     let Replay {
         dir,
         logs,
         exceptions,
+        history_before_period,
         ..
     } = *r;
     let campaign = campaign(dir);
@@ -209,23 +234,41 @@ pub async fn run(r: &Replay<'_>) -> Output {
     );
     let parsers = ParserRegistry::with_builtins();
     let mut events = Vec::new();
+    let mut records = Vec::new();
     let mut lines = 0;
     for (source, parser, file) in logs {
         let text = std::fs::read_to_string(format!("{dir}logs/{file}")).unwrap();
-        for line in text.lines().filter(|l| !l.is_empty()) {
+        for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.is_empty()) {
             lines += 1;
-            events.extend(
-                parsers
-                    .get(parser)
-                    .unwrap()
-                    .parse(source, line)
-                    .unwrap_or_else(|e| panic!("{file}: {e}: {line}")),
+            let parsed = parsers
+                .get(parser)
+                .unwrap()
+                .parse(source, line)
+                .unwrap_or_else(|e| panic!("{file}: {e}: {line}"));
+            records.extend(
+                parsed
+                    .iter()
+                    .map(|e| (format!("{file}:{}", n + 1), e.uid.clone())),
             );
+            events.extend(parsed);
         }
     }
     assert_eq!(events.len(), lines, "one event per line");
     for e in &mut events {
         e.received_time = e.time;
+    }
+    if let Some(a) = &r.agents {
+        let lists = soc_lists::ListStore::in_memory();
+        let csv = std::fs::read_to_string(format!("{dir}{}", a.list_csv)).unwrap();
+        let (columns, rows) = soc_lists::parse_csv(&csv).unwrap();
+        lists.put("agents", "", columns, rows, None).unwrap();
+        let tagger = AgentTagger::new(a.config.clone(), lists, Arc::new(Directory::in_memory()));
+        // The tagger follows processes and learns names as time passes, so
+        // the logs are merged into one stream first.
+        events.sort_by_key(|e| e.time);
+        for e in &mut events {
+            tagger.apply(e);
+        }
     }
     let tmp = tempfile::tempdir().unwrap();
     let store = Arc::new(LocalStore::new(tmp.path().join("store")));
@@ -249,8 +292,16 @@ pub async fn run(r: &Replay<'_>) -> Output {
         channels: vec![CHANNEL.into()],
         ..Default::default()
     };
-    let (rules, failed) = detections::load(&cfg).unwrap();
+    let (mut rules, failed) = detections::load(&cfg).unwrap();
     assert!(failed.is_empty(), "{failed:?}");
+    if let Some(a) = &r.agents {
+        rules.extend(agents::rules(&a.config, &cfg.channels));
+    }
+    // The first event whose alerts the replay is about.
+    let start = match campaign.period {
+        Some((from, _)) if history_before_period => from,
+        _ => first,
+    };
     let step = Duration::seconds(cfg.interval_secs as i64);
     let settle = Duration::seconds(SETTLE_SECS);
 
@@ -264,7 +315,7 @@ pub async fn run(r: &Replay<'_>) -> Output {
             .map(|m| {
                 (
                     m.origin.clone(),
-                    soc_detect::fill_window(&m.sql, first, last + Duration::milliseconds(1)),
+                    soc_detect::fill_window(&m.sql, start, last + Duration::milliseconds(1)),
                     m.correlation.is_some(),
                 )
             })
@@ -300,12 +351,19 @@ pub async fn run(r: &Replay<'_>) -> Output {
             ..Default::default()
         };
         let service = AlertService::in_memory(engine.clone(), channels, opts);
-        let mine: Vec<_> = live.iter().skip(i).step_by(cpus).cloned().collect();
-        let sync = service
-            .sync_managed(detections::ORIGIN_PREFIX, mine)
-            .await
-            .unwrap();
-        assert!(sync.failed.is_empty(), "{:?}", sync.failed);
+        let (about_agents, sigma): (Vec<_>, Vec<_>) = live
+            .iter()
+            .skip(i)
+            .step_by(cpus)
+            .cloned()
+            .partition(|m| m.origin.starts_with(agents::ORIGIN_PREFIX));
+        for (prefix, mine) in [
+            (detections::ORIGIN_PREFIX, sigma),
+            (agents::ORIGIN_PREFIX, about_agents),
+        ] {
+            let sync = service.sync_managed(prefix, mine).await.unwrap();
+            assert!(sync.failed.is_empty(), "{:?}", sync.failed);
+        }
         shards.push(service);
     }
 
@@ -315,7 +373,7 @@ pub async fn run(r: &Replay<'_>) -> Output {
     // starts where the last real one ended, so the alerts are the same, and
     // a replay with hours of quiet in it takes seconds, not minutes.
     let received: Vec<DateTime<Utc>> = events.iter().map(|e| e.received_time).collect();
-    let mut now = first - Duration::seconds(first.timestamp() % step.num_seconds()) + step + settle;
+    let mut now = start - Duration::seconds(start.timestamp() % step.num_seconds()) + step + settle;
     while now - settle - step <= last {
         let (a, b) = (now - settle - step, now - settle);
         if received.iter().any(|t| *t >= a && *t < b) {
@@ -399,6 +457,7 @@ pub async fn run(r: &Replay<'_>) -> Output {
         alerts,
         detections,
         events,
+        records,
         lines,
         pipeline,
     }
@@ -432,9 +491,13 @@ pub fn process_event(e: &Event) -> Option<ProcessEvent> {
     })
 }
 
-/// Labels by process lineage for the campaign's operations that ask for it.
-pub fn labels(campaign: &Campaign, events: &[Event], opts: &Options) -> Labels {
-    let procs: Vec<ProcessEvent> = events.iter().filter_map(process_event).collect();
+/// The campaign's labels: the ones its replay lists, else by process
+/// lineage for the operations that ask for it.
+pub fn labels(campaign: &Campaign, out: &Output, opts: &Options) -> Labels {
+    if !campaign.listed.is_empty() {
+        return Labels::from_listed(campaign, &out.records).unwrap();
+    }
+    let procs: Vec<ProcessEvent> = out.events.iter().filter_map(process_event).collect();
     Labels::from_lineage(campaign, &procs, opts.skew)
 }
 
@@ -470,6 +533,8 @@ pub fn cases(alerts: &[Alert]) -> Vec<CaseRecord> {
             CaseRecord {
                 // The grouper picks a host when an alert names one, so a case
                 // about an address or a user is about evidence that names none.
+                // A case about an AI agent is counted there too: it is about
+                // the agent, on whichever hosts it ran.
                 entity: if subject.starts_with("host:") {
                     subject.to_ascii_lowercase()
                 } else {
@@ -486,7 +551,7 @@ pub fn cases(alerts: &[Alert]) -> Vec<CaseRecord> {
 pub fn score_output(out: &Output, campaign: &Campaign) -> Scorecard {
     let opts = Options::default();
     let ctx = Context {
-        labels: labels(campaign, &out.events, &opts),
+        labels: labels(campaign, out, &opts),
         cases: cases(&out.alerts),
     };
     score(campaign, out.detections.clone(), &opts, &ctx)
@@ -500,12 +565,22 @@ pub async fn build_report(r: &Replay<'_>) -> String {
 /// The scorecard of what a replay raised, as Markdown.
 pub fn report(r: &Replay<'_>, out: &Output) -> String {
     let card = score_output(out, &out.campaign);
-    let ctx = labels(&out.campaign, &out.events, &Options::default());
+    let ctx = labels(&out.campaign, out, &Options::default());
     let lines = out.lines;
     let (known, labelled) = (ctx.known(), ctx.labelled());
     // A replay with no operation has no steps to label events for.
     let (en_labels, zh_labels) = if out.campaign.operations.is_empty() {
         (String::new(), String::new())
+    } else if !out.campaign.listed.is_empty() {
+        (
+            format!(
+                " Events are labelled by the replay's own list of log lines: {labelled} of {known} \
+                 events belong to a step."
+            ),
+            format!(
+                "事件以重播自己的記錄行清單標註：{known} 個事件中有 {labelled} 個屬於某個步驟。"
+            ),
+        )
     } else {
         (
             format!(
@@ -514,6 +589,29 @@ pub fn report(r: &Replay<'_>, out: &Output) -> String {
             ),
             format!("事件以程序譜系標註：{known} 個程序事件中有 {labelled} 個屬於某個步驟。"),
         )
+    };
+    let (en_agents, zh_agents) = match &r.agents {
+        None => (String::new(), String::new()),
+        Some(a) => (
+            format!(
+                " Before that, every event goes through the AI agent tagger with the declared \
+                 agents of `{}`, and the managed AI agent rules run with the Sigma rules (ADR 0047).",
+                a.list_csv
+            ),
+            format!(
+                "在此之前，每個事件都先經過 AI 代理標記器（已登記的代理見 `{}`），受管的 AI 代理\
+                 規則與 Sigma 規則一起執行（ADR 0047）。",
+                a.list_csv
+            ),
+        ),
+    };
+    let (en_history, zh_history) = if r.history_before_period {
+        (
+            " The scheduler starts at the period; events before it are history only.",
+            "排程器從評分期間開始執行，之前的事件只作為歷史資料。",
+        )
+    } else {
+        ("", "")
     };
     let mut report = String::new();
     report.push_str(&format!("# {}\n\n", r.title));
@@ -532,11 +630,11 @@ pub fn report(r: &Replay<'_>, out: &Output) -> String {
              every rule runs each 5 minutes over the events received since its last run, with \
              the usual settle delay, burst suppression and 20-row alert samples. The alerts are \
              what the alert history holds. Cases are opened by rust-soc's own \
-             grouper.{en_labels} / `logs/` 的 {lines} 行記錄經過 rust-soc 的解析器與它自己的\
+             grouper.{en_agents}{en_history}{en_labels} / `logs/` 的 {lines} 行記錄經過 rust-soc 的解析器與它自己的\
              告警排程器，在重播時鐘上執行：Sigma 規則的載入方式與伺服器相同（不含建構用規則），\
              每個事件視為在發生時收到，每條規則每 5 分鐘處理上次執行後收到的事件，並套用一般的\
              等待延遲、突發抑制與每則告警 20 列的樣本。告警即告警歷史中的內容。案件由 rust-soc \
-             自己的歸組器開啟。{zh_labels}"
+             自己的歸組器開啟。{zh_agents}{zh_history}{zh_labels}"
         )),
     ));
     report.push_str(&pipeline_table(&out.pipeline));
