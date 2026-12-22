@@ -185,7 +185,7 @@ At every start the rules are brought in step with the files: new ones are added,
 
 **Threat-intel feeds** (ADR 0034). `[[intel.feeds]]` reads lists of bad addresses, domains, URLs and file hashes from a URL (with a key) or a file, as plain text, CSV, STIX 2.1 or MISP, and keeps them fresh. Each new window of events is checked against them, and a host that met an indicator gets one "Threat intel match" alert whose `intel` column names the indicator and the feed; newly added indicators are also looked for in the week before they arrived. Settings shows each feed and checks a value; the health page names feeds that fail or expire. No feed data ships with rust-soc: each feed has its own licence.
 
-**Entity pages** (ADR 0035). Click a host, user or address on an alert or case to see what rust-soc knows about it on one page: its inventory record, the threat-intel feeds that list it, its alerts and cases, how many events it sent in the last day and week, and the users, hosts, addresses and log sources most often seen with it (each a link to its own page). `GET /api/v1/entities/host/web01` returns the same. AI investigations and automatic triage get these facts too (without owners), so the model knows an alert is about a critical server with an open case before it runs a query.
+**Entity pages** (ADR 0035). Click a host, user, address or AI agent on an alert or case to see what rust-soc knows about it on one page: its inventory record, the threat-intel feeds that list it, its alerts and cases, how many events it sent in the last day and week, and the users, hosts, addresses and log sources most often seen with it (each a link to its own page). `GET /api/v1/entities/host/web01` returns the same. An AI agent's page also shows its row of the `agents` list, where it was seen, and its actions, tools and destinations in the last 24 hours, with the ones outside its list marked (ADR 0047). AI investigations and automatic triage get these facts too (without owners), so the model knows an alert is about a critical server with an open case before it runs a query.
 
 **ATT&CK coverage** (ADR 0036). Each rule carries the MITRE ATT&CK techniques and tactics it looks for (`attack`): a Sigma rule's come from its `attack.t1098.004` and `attack.persistence` tags (an id MITRE revoked becomes its replacement), a correlation adds its base rules', and a custom rule sets `attack` (and `source_types`, the log types it reads) through the API. Alerts, cases and notifications show them. The Coverage page draws the ATT&CK Enterprise matrix with each technique coloured by what the rules can actually see: **covered** (an enabled rule whose log source sent events in the last 7 days), **blind** (a rule exists, but it is off or its log source is silent) or **no rule**, with the rules, alerts and true positives behind each cell; a technique a Caldera replay detected is marked "R". `GET /api/v1/coverage?days=30` returns the same, and `GET /api/v1/coverage/navigator` an [ATT&CK Navigator](https://mitre-attack.github.io/attack-navigator/) layer (scores 2, 1, 0). The matrix (ATT&CK v20.1) is pinned in `content/attack/`, made by `scripts/attack/gen_attack_matrix.py` from MITRE's STIX data; ATT&CK® is © The MITRE Corporation, used under its terms of use.
 
@@ -500,7 +500,7 @@ claude mcp add --transport http rust-soc https://soc.example.com/mcp \
   --header "Authorization: Bearer socak_..."
 ```
 
-Tools: `catalog` (columns and sources), `search` (SQL or a pipe search, with the search page's checks: a time range is required, rows and run time are capped, at most `max_rows` rows back), `get_entity` (what fired about a host, user or address, its inventory record and intel), `list_alerts`, `get_alert`, `list_cases`, `get_case`, `list_rules`, `alert_volume` and `coverage` (ATT&CK coverage: covered and blind techniques, or one `level`). All say `readOnlyHint: true`. Each call runs as the key's user with the key's role, through the REST API's own checks, and is audited (`mcp.call`, plus the query itself). Results are redacted for credentials, put between random-tag markers like the AI investigators' evidence, and scanned for text written to instruct an AI: hits are named outside the markers. `add_case_comment` is offered only with `[mcp_server] allow_writes = true` and an analyst or admin key. Only personal keys are taken (not sessions or the API token), a request from another site's page (`Origin`) is refused (`Origin`, when sent, must name the same host as `Host`: behind a reverse proxy, pass the original `Host` through, or browser-based MCP clients are refused; command-line agents send no `Origin`), and answers come as plain JSON (no sessions, no event stream). It speaks MCP `2026-07-28` and the older `2025-11-25`, `2025-06-18` and `2025-03-26`. See ADR 0040.
+Tools: `catalog` (columns and sources), `search` (SQL or a pipe search, with the search page's checks: a time range is required, rows and run time are capped, at most `max_rows` rows back), `get_entity` (what fired about a host, user, address or AI agent, its inventory record and intel), `list_alerts`, `get_alert`, `list_cases`, `get_case`, `list_rules`, `alert_volume` and `coverage` (ATT&CK coverage: covered and blind techniques, or one `level`). All say `readOnlyHint: true`. Each call runs as the key's user with the key's role, through the REST API's own checks, and is audited (`mcp.call`, plus the query itself). Results are redacted for credentials, put between random-tag markers like the AI investigators' evidence, and scanned for text written to instruct an AI: hits are named outside the markers. `add_case_comment` is offered only with `[mcp_server] allow_writes = true` and an analyst or admin key. Only personal keys are taken (not sessions or the API token), a request from another site's page (`Origin`) is refused (`Origin`, when sent, must name the same host as `Host`: behind a reverse proxy, pass the original `Host` through, or browser-based MCP clients are refused; command-line agents send no `Origin`), and answers come as plain JSON (no sessions, no event stream). It speaks MCP `2026-07-28` and the older `2025-11-25`, `2025-06-18` and `2025-03-26`. See ADR 0040.
 
 #### API document and rules as code
 
@@ -532,7 +532,9 @@ other 3 possible (web-log alerts name no host), against one on 2026-12-03.
 A Caldera Discovery operation with everyday activity around it
 (`caldera-discovery/`): 16 of 16, and the Jenkins build's 2 false-positive
 alerts. A period with no operation (`benign-interval/`): the 4 alerts the
-rules raise on everyday work, all benign.
+rules raise on everyday work, all benign. Misused and injected AI agents with
+three days of normal agent work around them (`agent-misuse/`, ADR 0047): 10
+of 10, and nothing else.
 
 ### Add-ons: Lua scripts
 
@@ -757,7 +759,7 @@ cargo run -p soc-server -- --config config/soc.example.toml
 
 **威脅情資來源**（ADR 0034）。`[[intel.feeds]]` 從 URL（可帶金鑰）或檔案讀取惡意位址、網域、URL 與檔案雜湊清單，格式可為純文字、CSV、STIX 2.1 或 MISP，並定期更新。每個新的事件時間窗都會與它們比對，碰到指標的主機會得到一則「Threat intel match」告警，`intel` 欄位標明指標與來源；新加入的指標也會回溯比對它加入前一週的事件。設定頁顯示每個來源並可查詢某個值；健康頁面列出失敗或過期的來源。rust-soc 不附帶任何來源資料：每個來源有自己的授權條款。
 
-**實體頁面**（ADR 0035）。點選告警或案件上的主機、使用者或位址，即可在一個頁面看到系統對它所知的一切：清冊記錄、列出它的威脅情資來源、相關告警與案件、最近一天與一週送出的事件數，以及最常一同出現的使用者、主機、位址與日誌來源（各自連到自己的頁面）。`GET /api/v1/entities/host/web01` 回傳相同內容。AI 調查與自動研判也會得到這些事實（不含負責人），因此模型在執行查詢前就知道告警關於一台有未結案件的關鍵伺服器。
+**實體頁面**（ADR 0035）。點選告警或案件上的主機、使用者、位址或 AI 代理，即可在一個頁面看到系統對它所知的一切：清冊記錄、列出它的威脅情資來源、相關告警與案件、最近一天與一週送出的事件數，以及最常一同出現的使用者、主機、位址與日誌來源（各自連到自己的頁面）。`GET /api/v1/entities/host/web01` 回傳相同內容。AI 代理的頁面還會顯示它在 `agents` 清單中的登記列、出現之處，以及最近 24 小時的動作、工具與目的地，並標示清單外的項目（ADR 0047）。AI 調查與自動研判也會得到這些事實（不含負責人），因此模型在執行查詢前就知道告警關於一台有未結案件的關鍵伺服器。
 
 **ATT&CK 覆蓋**（ADR 0036）。每條規則都帶有它要偵測的 MITRE ATT&CK 技術與戰術（`attack`）：Sigma 規則取自 `attack.t1098.004`、`attack.persistence` 等標籤（MITRE 已撤銷的編號會換成取代它的編號），關聯規則再加上其基礎規則的標籤，自訂規則則透過 API 設定 `attack`（以及它讀取的日誌類型 `source_types`）。告警、案件與通知都會顯示它們。「覆蓋」頁面畫出 ATT&CK Enterprise 矩陣，依規則實際看得到的程度為每個技術上色：**已覆蓋**（有啟用的規則，且其日誌來源最近 7 天有事件）、**盲點**（有規則，但已停用或其日誌來源沒有事件）或**無規則**，並列出每格背後的規則、告警與真陽性；Caldera 重播中偵測到的技術標上「R」。`GET /api/v1/coverage?days=30` 回傳相同內容，`GET /api/v1/coverage/navigator` 回傳 [ATT&CK Navigator](https://mitre-attack.github.io/attack-navigator/) 圖層（分數 2、1、0）。矩陣（ATT&CK v20.1）固定在 `content/attack/`，由 `scripts/attack/gen_attack_matrix.py` 從 MITRE 的 STIX 資料產生；ATT&CK® 版權屬於 The MITRE Corporation，依其使用條款使用。
 
@@ -936,7 +938,8 @@ CyberStrike 類入侵（`cyberstrike/`）：14 個步驟偵測到 11 個，其�
 （網站記錄告警沒有主機名稱），2026-12-03 時只有 1 個。周圍有日常活動的 Caldera
 Discovery 演練（`caldera-discovery/`）：16 個全部偵測到，另有 Jenkins 建置的 2 個
 誤報。沒有任何演練的期間（`benign-interval/`）：規則對日常工作發出的 4 個告警，
-全部是正常活動。
+全部是正常活動。遭濫用與遭注入的 AI 代理，周圍有三天的正常代理工作
+（`agent-misuse/`，ADR 0047）：10 個全部偵測到，沒有其他告警。
 
 ### 附加组件：Lua 脚本
 

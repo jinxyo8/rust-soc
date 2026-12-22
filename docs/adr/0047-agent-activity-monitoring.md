@@ -1,6 +1,6 @@
 # ADR 0047: AI agent activity monitoring / AI 代理活動監控
 
-Status: accepted, 2026-12-20 (agent activity monitoring, parts 1 to 3 of 4: the agent entity and inventory; what agents do; the agent rules)
+Status: accepted, 2026-12-20 (agent activity monitoring, parts 1 to 4 of 4: the agent entity and inventory; what agents do; the agent rules; the replay, the entity page and the AI brief)
 
 ## English
 
@@ -57,6 +57,16 @@ The work comes in four parts, one pull request each: (1) the agent entity and in
 
 **Not included in part 3.** The replay with a stub agent, the entity page's Agent section and the AI brief (part 4).
 
+**What (part 4): the replay, the entity page and the AI brief.**
+
+- **`agent` is a kind of entity page** (ADR 0035). `GET /api/v1/entities/agent/{id}` answers for any valid id, as for a host: `agent.declared`, `agent.decl` (its row of the `agents` list) and `agent.seen` (from the seen agents), next to its alerts and cases. Its activity adds, for the last 24 hours, `actions_24h`, `tools_24h` (with `tool_allowed`) and `egress_24h` (the name of the destination, else its address, with `egress`). An id outside the allowed characters is refused with 400. The MCP server's `get_entity` takes the kind too. Before this, the entity on an agent's alert opened a page that said 400.
+- **The page's Agent section** shows whether the agent is declared, its kind, importance and owner, where it may run next to where it was seen (values its row does not list are marked), its identities, what it may do and when it was seen. An empty list reads "No list, not judged", because nothing is compared with it. Three tables show what it did in 24 hours; tools and destinations outside its list are marked.
+- **AI briefs name what an agent may do.** The line for an agent says whether it is declared, its kind and importance, and its allowed tools, egress and model providers (each list cut at 10 values or about 130 characters, then `(+N more)`), or that it is not in the list and since when it is seen. Owners, users and identities stay out, since they can name people. The text is scanned as log data like the rest (ADR 0018).
+- **A replay scores the rules** (ADR 0026). `content/harness/agent-misuse/`: two days of normal agent work, then a day with the same work and ten misuses, one for each of rules 1 to 8 and two injected chains, from auditd, Zeek, the MCP call log and CloudTrail. All ten are detected by their own events, with no other alert. The replay harness can now run with AI agent monitoring (`agents`: the list and `[agents]`), start its scheduler at the scored period so that earlier events are history for first-seen rules and an agent's usual pace, and take its labels from a list of log lines (`labels: listed` with a `label_file`), because cloud, MCP and network records name no process.
+- **Two gaps the replay found, fixed.** (1) auditd writes an argument with a space in it as hex, so a key in `-H 'x-api-key: ...'` was masked in the command line and still readable in the original record; copies of a found key in hex, or cut short (the process title is cut at 128 bytes), are now masked as well. (2) "Runaway AI agent" named no event: its row now has the `uid` of one of the calls it counted, so there is one to open and cite.
+
+**Not included in part 4.** An agents list page, risk scores per agent, and masking of a key that a record holds only cut short: nothing then says it is a key.
+
 ## 繁體中文
 
 **為什麼。** 程式碼代理（Claude Code、Codex、Gemini CLI、Aider）與它們啟動的 MCP 伺服器，如今在開發者機器與建置主機上以啟動者的權限執行：讀取檔案、執行命令、對外連線並呼叫雲端 API。當代理遭到濫用，不論是被其擁有者，還是被它讀到的文字（提示注入），日誌只會顯示一般帳號下的一串一般命令，沒有任何資訊說明這些是代理做的。企業代理的治理正成為獨立的資安領域。rust-soc 已經收集了相關資料（auditd 與 HIDS 的程式啟動、檔案監看、網路與雲端日誌、自己的 MCP 伺服器呼叫），缺少的是「代理」這個概念：哪些代理在哪裡、替誰執行，每個代理碰了什麼，以及何時做了擁有者沒有預期的事。
@@ -111,3 +121,13 @@ The work comes in four parts, one pull request each: (1) the agent entity and in
 - **規則 8** 只在開啟 `[agents] bedrock` 或 `vertex_ai` 時存在。
 
 **第 3 部分不包含。** 以模擬代理執行的重播、實體頁面的代理區塊與 AI 簡報（第 4 部分）。
+
+**內容（第 4 部分）：重播、實體頁面與 AI 簡報。**
+
+- **`agent` 成為實體頁面的一種**（ADR 0035）。`GET /api/v1/entities/agent/{id}` 與主機相同，對任何有效的 id 都會回應：`agent.declared`、`agent.decl`（`agents` 清單中的登記列）與 `agent.seen`（來自見過的代理），以及相關告警與案件。活動部分另有最近 24 小時的 `actions_24h`、`tools_24h`（含 `tool_allowed`）與 `egress_24h`（目的地名稱，沒有名稱時為位址，並附 `egress`）。含有不允許字元的 id 回傳 400。MCP 伺服器的 `get_entity` 也接受這個種類。在此之前，點選代理告警上的實體只會得到 400。
+- **頁面的代理區塊**顯示代理是否已登記、種類、重要性與負責人、允許執行之處與實際出現之處（標示登記列未包含的值）、身分、權限，以及出現時間。空白的清單顯示「未設定清單，不判斷」，因為沒有東西可供比較。三張表格顯示它在 24 小時內的動作，並標示清單外的工具與目的地。
+- **AI 簡報說明代理可以做什麼。** 代理那一行寫明是否已登記、種類與重要性，以及允許的工具、連線與模型提供者（每個清單最多 10 個值或約 130 個字元，其餘以 `(+N more)` 表示），或說明它不在清單中以及何時開始出現。負責人、使用者與身分可能指向個人，因此不會放入。這段文字與其他部分一樣以日誌資料掃描（ADR 0018）。
+- **以重播為規則評分**（ADR 0026）。`content/harness/agent-misuse/`：兩天的正常代理工作，接著一天包含同樣的工作與十次濫用，規則 1 至 8 各一次，另有兩條注入行為鏈，資料來自 auditd、Zeek、MCP 呼叫記錄與 CloudTrail。十次全部由其自身的事件偵測到，沒有其他告警。重播框架現在可以連同 AI 代理監控一起執行（`agents`：清單與 `[agents]`）、讓排程器從評分期間開始執行（較早的事件成為首次出現規則與代理平常頻率的歷史資料），並從記錄行清單取得標註（`labels: listed` 與 `label_file`），因為雲端、MCP 與網路記錄沒有程序可循。
+- **重播找到並已修正的兩個缺口。** (1) auditd 會把含空格的參數寫成十六進位，因此 `-H 'x-api-key: ...'` 中的金鑰雖在命令列中被遮蔽，在原始記錄中仍可讀出；現在已找到的金鑰，其十六進位副本與被截短的副本（程序標題截至 128 位元組）也會被遮蔽。(2)「AI 代理失控」沒有指出任何事件：其結果列現在帶有所計入的其中一次呼叫的 `uid`，因此有事件可以開啟與引用。
+
+**第 4 部分不包含。** 代理列表頁面、各代理的風險分數，以及遮蔽記錄中只以截短形式出現的金鑰：此時沒有任何資訊說明它是金鑰。
