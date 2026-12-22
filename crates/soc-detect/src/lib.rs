@@ -368,7 +368,28 @@ pub struct AlertService {
     /// When this service was made, by the engine's clock: a rule is not
     /// called behind before it had three intervals to catch up.
     started: DateTime<Utc>,
+    outbox: Outbox,
 }
+
+/// Alerts on their way to their channels, sent by a task of their own while
+/// [`AlertService::run`] runs, so a channel that does not answer holds up no
+/// rule. They are in the history as "delivering" before they come here.
+#[derive(Clone, Default)]
+struct Outbox {
+    queue: Arc<std::sync::OnceLock<Queue>>,
+    /// Alerts queued or being sent: a run that is repeated must not send
+    /// them a second time.
+    ids: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+}
+
+type Queue = tokio::sync::mpsc::Sender<Vec<Pending>>;
+
+/// Runs whose alerts wait to be sent at most; past it the rules wait.
+const MAX_QUEUED: usize = 1000;
+/// Runs whose alerts are sent at a time.
+const MAX_SENDING: usize = 32;
+/// Time to finish sending at a stop. The rest goes out at the next start.
+const SEND_AT_STOP: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 10_000 });
 
 impl AlertService {
     /// Rules, state and history live in `dir`.
@@ -387,6 +408,7 @@ impl AlertService {
             terms: TermStore::open(dir.join("first_seen.jsonl"))?,
             opts,
             started: engine.now(),
+            outbox: Outbox::default(),
             engine,
         };
         s.baseline_versions()?;
@@ -423,6 +445,7 @@ impl AlertService {
             terms: TermStore::in_memory(),
             opts,
             started: engine.now(),
+            outbox: Outbox::default(),
             engine,
         }
     }
@@ -1837,15 +1860,7 @@ impl AlertService {
             }
             // Into the history before delivering: triage and the responder
             // read it, and should not wait for slow channels and their retries.
-            let pending: Vec<Delivery> = channels
-                .iter()
-                .map(|c| Delivery {
-                    channel: c.clone(),
-                    ok: false,
-                    attempts: 0,
-                    error: Some(DELIVERING.into()),
-                })
-                .collect();
+            let pending: Vec<Delivery> = channels.iter().map(|c| delivering(c)).collect();
             if let Err(e) = self.history.append(&HistoryEntry {
                 alert: alert.clone(),
                 deliveries: pending,
@@ -1890,7 +1905,19 @@ impl AlertService {
                 }
             }
         }
-        let mut fired = self.deliver_batch(batch).await;
+        let mut fired = match self.outbox.queue.get() {
+            Some(queue) => {
+                let waiting = (batch.iter())
+                    .map(|p| {
+                        let wait = p.waiting.iter().map(|c| delivering(c));
+                        (p.alert.id.clone(), wait.collect())
+                    })
+                    .collect();
+                self.enqueue(queue, batch).await;
+                waiting
+            }
+            None => self.deliver_batch(batch).await,
+        };
         for (id, d) in &fired {
             tracing::info!(rule = %rule.name, alert = %id, channels = d.len(), "alert fired");
         }
@@ -1934,12 +1961,21 @@ impl AlertService {
     /// alerts of one run go out together, as a digest where there are
     /// several. Returns how many alerts it delivered.
     pub async fn resume_deliveries(&self, max_age: chrono::Duration) -> usize {
+        let mut done = 0;
+        for batch in self.undelivered(max_age) {
+            done += self.deliver_batch(batch).await.len();
+        }
+        done
+    }
+
+    /// The alerts of the last `max_age` with channels still waiting, by run.
+    fn undelivered(&self, max_age: chrono::Duration) -> Vec<Vec<Pending>> {
         let since = self.engine.now() - max_age;
         let entries = match self.history.recent(usize::MAX, None) {
             Ok(e) => e,
             Err(e) => {
                 tracing::error!(error = %e, "reading alert history to resume deliveries");
-                return 0;
+                return Vec::new();
             }
         };
         // By run: rule and window.
@@ -1959,13 +1995,68 @@ impl AlertService {
             );
             runs.entry(key).or_default().push(p);
         }
-        let mut done = 0;
-        for (_, batch) in runs {
-            let ids: Vec<String> = batch.iter().map(|p| p.alert.id.clone()).collect();
-            done += self.deliver_batch(batch).await.len();
-            tracing::info!(alerts = ?ids, "delivered alerts a stop had cut short");
+        for batch in runs.values() {
+            let ids: Vec<&str> = batch.iter().map(|p| p.alert.id.as_str()).collect();
+            tracing::info!(alerts = ?ids, "delivering alerts a stop had cut short");
         }
-        done
+        runs.into_values().collect()
+    }
+
+    /// Hands a run's alerts to the sending task.
+    async fn enqueue(&self, queue: &Queue, mut batch: Vec<Pending>) {
+        batch.retain(|p| !p.waiting.is_empty());
+        {
+            let mut ids = self.outbox.ids.lock().expect("outbox lock");
+            batch.retain(|p| ids.insert(p.alert.id.clone()));
+        }
+        // An error means the server is stopping; the history still has them.
+        if !batch.is_empty() {
+            let _ = queue.send(batch).await;
+        }
+    }
+
+    /// Sends what is queued, several runs' alerts at a time, until `stop`.
+    async fn send_queued(
+        self,
+        mut queue: tokio::sync::mpsc::Receiver<Vec<Pending>>,
+        stop: CancellationToken,
+    ) {
+        let send = |sending: &mut JoinSet<()>, batch: Vec<Pending>| {
+            let me = self.clone();
+            sending.spawn(async move {
+                for (id, _) in me.deliver_batch(batch).await {
+                    me.outbox.ids.lock().expect("outbox lock").remove(&id);
+                }
+            });
+        };
+        let mut sending = JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = stop.cancelled() => break,
+                Some(_) = sending.join_next() => {}
+                b = queue.recv(), if sending.len() < MAX_SENDING => match b {
+                    Some(b) => send(&mut sending, b),
+                    None => break,
+                },
+            }
+        }
+        let finish = async {
+            loop {
+                while sending.len() < MAX_SENDING
+                    && let Ok(b) = queue.try_recv()
+                {
+                    send(&mut sending, b);
+                }
+                if sending.join_next().await.is_none() {
+                    return;
+                }
+            }
+        };
+        if tokio::time::timeout(SEND_AT_STOP, finish).await.is_err() {
+            tracing::warn!(
+                "stopped before every alert was sent; the rest goes out at the next start"
+            );
+        }
     }
 
     /// Sends a run's alerts to the channels each is waiting for, and
@@ -2085,13 +2176,29 @@ impl AlertService {
     /// The scheduler loop. Stops when `shutdown` is cancelled.
     pub async fn run(self, shutdown: CancellationToken) {
         tracing::info!(rules = self.rules.get().len(), "alert scheduler started");
-        self.resume_deliveries(chrono::Duration::hours(24)).await;
-        loop {
+        let (tx, rx) = tokio::sync::mpsc::channel(MAX_QUEUED);
+        let stop = CancellationToken::new();
+        let sender = self
+            .outbox
+            .queue
+            .set(tx)
+            .is_ok()
+            .then(|| tokio::spawn(self.clone().send_queued(rx, stop.clone())));
+        if let Some(queue) = self.outbox.queue.get() {
+            for batch in self.undelivered(chrono::Duration::hours(24)) {
+                self.enqueue(queue, batch).await;
+            }
+        }
+        while !shutdown.is_cancelled() {
             self.run_due(self.engine.now()).await;
             tokio::select! {
                 _ = tokio::time::sleep(self.opts.tick) => {}
-                _ = shutdown.cancelled() => return,
+                _ = shutdown.cancelled() => {}
             }
+        }
+        stop.cancel();
+        if let Some(sender) = sender {
+            let _ = sender.await;
         }
     }
 }
@@ -2260,6 +2367,16 @@ struct Pending {
     done: Vec<Delivery>,
     /// Channels still to send to.
     waiting: Vec<String>,
+}
+
+/// A channel an alert is still to be sent to.
+fn delivering(channel: &str) -> Delivery {
+    Delivery {
+        channel: channel.into(),
+        ok: false,
+        attempts: 0,
+        error: Some(DELIVERING.into()),
+    }
 }
 
 impl Pending {

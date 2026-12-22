@@ -122,6 +122,67 @@ fn t(s: &str) -> DateTime<Utc> {
     s.parse().unwrap()
 }
 
+/// A channel that never answers.
+struct Dead;
+
+#[async_trait]
+impl Notifier for Dead {
+    fn name(&self) -> &str {
+        "dead"
+    }
+    fn kind(&self) -> &'static str {
+        "test"
+    }
+    async fn send(&self, _: &Alert) -> std::result::Result<(), NotifyError> {
+        std::future::pending().await
+    }
+}
+
+/// The scheduler goes on while a channel does not answer; alerts still go
+/// out, once each, and what a stop cuts short stays marked for the next
+/// start.
+#[tokio::test]
+async fn a_channel_that_does_not_answer_holds_up_no_rule() {
+    let store = Arc::new(FakeStore::default());
+    *store.rows.lock().unwrap() = 1;
+    let rec = Arc::new(Recorder::default());
+    let mut ch = Channels::default();
+    ch.insert(rec.clone());
+    ch.insert(Arc::new(Dead));
+    let svc = AlertService::in_memory(
+        QueryEngine::new(store, QueryLimits::default()),
+        ch,
+        DetectOptions::default(),
+    );
+    let mut first = input(WINDOWED);
+    first.channels = vec!["dead".into()];
+    let first = svc.create(first).await.unwrap();
+    let mut second = input(WINDOWED);
+    second.name = "Second".into();
+    svc.create(second).await.unwrap();
+
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(svc.clone().run(stop.clone()));
+    for _ in 0..100 {
+        if !rec.got.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(rec.got.lock().unwrap().len(), 1, "the second rule alerted");
+    stop.cancel();
+    task.await.unwrap();
+    let h = svc.history().recent(10, None).unwrap();
+    assert_eq!(h.len(), 2);
+    for e in h {
+        assert_eq!(e.deliveries[0].ok, e.alert.rule_id != first.id, "{e:?}");
+        assert_eq!(e.deliveries.len(), 1);
+    }
+    let left = svc.undelivered(chrono::Duration::hours(1));
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0][0].alert.rule_id, first.id);
+}
+
 #[tokio::test]
 async fn validation() {
     let s = setup();
