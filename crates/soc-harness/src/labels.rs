@@ -9,6 +9,11 @@
 //! process events the hosts sent, by process id and parent process id, on
 //! the step's host and within its time.
 //!
+//! Cloud, MCP and network records have no process to follow. A replay that
+//! holds them lists its labels instead: which line of which log belongs to
+//! which step ([`Labels::from_listed`]), written by the generator that made
+//! the logs.
+//!
 //! The labels are the scorer's, never the detectors': nothing here is read
 //! when rules run, so a rule cannot be tuned to the labels by accident.
 //!
@@ -96,6 +101,36 @@ impl Labels {
             None if self.known.contains(uid) => Owner::Nobody,
             None => Owner::Unknown,
         }
+    }
+
+    /// Labels a replay wrote down, for the operations a campaign marks
+    /// `listed`. `records` are the replayed events: the log line each came
+    /// from (`<file>:<line>`) and its uid, which is random for most sources
+    /// and so cannot be listed itself. A line listed but not replayed is an
+    /// error, since the logs and the list have come apart.
+    ///
+    /// A line two operations claim goes to the one listed first.
+    pub fn from_listed(campaign: &Campaign, records: &[(String, String)]) -> Result<Self, String> {
+        let mut labels = Labels::default();
+        if campaign.listed.is_empty() {
+            return Ok(labels);
+        }
+        let uids: BTreeMap<&str, &str> = records
+            .iter()
+            .map(|(line, uid)| (line.as_str(), uid.as_str()))
+            .collect();
+        labels
+            .known
+            .extend(records.iter().map(|(_, uid)| uid.clone()));
+        for (oi, lines) in &campaign.listed {
+            for (line, n) in lines {
+                let uid = uids
+                    .get(line.as_str())
+                    .ok_or_else(|| format!("{line} is labelled but is not in the logs"))?;
+                labels.owner.entry(uid.to_string()).or_insert((*oi, *n));
+            }
+        }
+        Ok(labels)
     }
 
     /// Labels by process lineage for the operations a campaign marks
@@ -238,6 +273,40 @@ mod tests {
         }
         assert_eq!(l.owner("never seen"), Owner::Unknown);
         assert_eq!((l.known(), l.labelled()), (7, 4));
+    }
+
+    #[test]
+    fn listed_lines_label_their_events() {
+        let mut c = campaign(
+            vec![
+                step(1, "web01", None, "03:00:00", "03:00:05", 0),
+                step(2, "web01", None, "03:01:00", "03:01:05", 0),
+            ],
+            LabelMethod::Listed,
+        );
+        let line = |s: &str, uid: &str| (s.to_string(), uid.to_string());
+        let records = [
+            line("mcp.log:1", "u1"),
+            line("mcp.log:2", "u2"),
+            line("trail.log:1", "u3"),
+        ];
+        c.listed.insert(
+            0,
+            [("mcp.log:2".to_string(), 1), ("trail.log:1".to_string(), 2)].into(),
+        );
+        let l = Labels::from_listed(&c, &records).unwrap();
+        assert_eq!(l.owner("u1"), Owner::Nobody);
+        assert_eq!(l.owner("u2"), Owner::Step((0, 1)));
+        assert_eq!(l.owner("u3"), Owner::Step((0, 2)));
+        assert_eq!(l.owner("u4"), Owner::Unknown);
+        assert_eq!((l.known(), l.labelled()), (3, 2));
+        // A line that is not in the logs: the list is out of date.
+        c.listed.get_mut(&0).unwrap().insert("mcp.log:9".into(), 1);
+        let e = Labels::from_listed(&c, &records).unwrap_err();
+        assert!(e.contains("mcp.log:9"), "{e}");
+        // No listed operation: no labels.
+        c.listed.clear();
+        assert!(Labels::from_listed(&c, &records).unwrap().is_empty());
     }
 
     #[test]

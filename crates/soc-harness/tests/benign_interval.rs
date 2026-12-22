@@ -30,6 +30,8 @@ const REPLAY: Replay = Replay {
     title: "Benign-only interval replay: exposure / 只有正常活動的區間重播：曝險",
     test: "benign_interval",
     exceptions: &[],
+    agents: None,
+    history_before_period: false,
 };
 
 /// A period with no operation counts everything it raised as benign, nothing

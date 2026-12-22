@@ -119,7 +119,11 @@ ran, together with the cases rust-soc opened for them; an empty
 (`content/harness/benign-interval/`). `labels: process-lineage` labels the
 events of the step's process, its descendants, and the lines it wrote
 (auditd `pid` and `ppid`, a syslog line's process id) on the step's host
-during the step. Only the scorer reads the manifest; detection never does.
+during the step. Records that name no process (cloud, MCP and network logs)
+can be listed instead: `"labels": "listed", "label_file": "labels.json"`, a
+JSON object from a log line (`"cloudtrail.log:12"`) to its step's number, as
+in `content/harness/agent-misuse/`. Only the scorer reads the manifest;
+detection never does.
 
 ### Limits
 
@@ -236,7 +240,10 @@ soc-server harness caldera ops-event-logs.json --config /etc/soc/soc.toml > scor
 為空清單時，量的是規則在日常工作上發出的告警（`content/harness/benign-interval/`）。
 `labels: process-lineage` 會標註步驟期間、該步驟所在主機上，由步驟的程序、其
 子程序，以及它寫下的記錄行所產生的事件（auditd 的 `pid` 與 `ppid`，或 syslog 行的
-程序 ID）。只有評分器讀取這份清單，偵測從不讀取。
+程序 ID）。沒有程序資訊的記錄（雲端、MCP 與網路日誌）可改為逐行列出：
+`"labels": "listed", "label_file": "labels.json"`，內容是從記錄行
+（`"cloudtrail.log:12"`）到步驟編號的 JSON 物件，例如
+`content/harness/agent-misuse/`。只有評分器讀取這份清單，偵測從不讀取。
 
 ### 限制
 

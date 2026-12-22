@@ -16,12 +16,16 @@
 //! the stretch of time whose alerts are all counted, whether or not an
 //! operation ran in it, and a campaign may have no operation at all (a
 //! benign-only interval). `labels` says how events are tied to steps:
-//! `process-lineage` (see [`crate::labels`]) or, left out, `off`.
+//! `process-lineage` (see [`crate::labels`]), `listed` (written down in the
+//! file `label_file` names, for records with no process, such as cloud and
+//! MCP call logs) or, left out, `off`.
 //!
 //! The manifest is for scoring only. Detection never reads it.
 //!
 //! 戰役清單：哪些演練組成一個被評分的戰役、評分的期間，以及如何標註事件。
 //! 只用於評分，偵測從不讀取。
+
+use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -37,6 +41,8 @@ pub enum LabelMethod {
     Off,
     /// Processes the step started, and what they wrote.
     ProcessLineage,
+    /// The log lines the operation's `label_file` gives to the step.
+    Listed,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -66,6 +72,11 @@ pub struct ManifestOperation {
     pub event_log: String,
     #[serde(default)]
     pub labels: LabelMethod,
+    /// For `listed`: a JSON object from a log line (`"<file>:<line>"`, the
+    /// first line is 1) to the number of the step it belongs to. A path
+    /// relative to the manifest.
+    #[serde(default)]
+    pub label_file: Option<String>,
 }
 
 /// A stretch of time: from (included) to (excluded).
@@ -82,6 +93,9 @@ pub struct Campaign {
     pub operations: Vec<Operation>,
     /// For each operation, how its events are labelled.
     pub labels: Vec<LabelMethod>,
+    /// For each operation labelled `listed`, the step of each log line
+    /// (`<file>:<line>`), by the operation's position.
+    pub listed: BTreeMap<usize, BTreeMap<String, usize>>,
 }
 
 impl Campaign {
@@ -138,6 +152,27 @@ impl Manifest {
                     op.event_log, op.id
                 ));
             }
+            match (&op.label_file, op.labels) {
+                (Some(f), LabelMethod::Listed) if !valid_path(f) => {
+                    return Err(format!(
+                        "label_file {f:?} of operation {}: use a path inside the manifest's folder",
+                        op.id
+                    ));
+                }
+                (None, LabelMethod::Listed) => {
+                    return Err(format!(
+                        "operation {} has listed labels and needs a label_file",
+                        op.id
+                    ));
+                }
+                (Some(_), m) if m != LabelMethod::Listed => {
+                    return Err(format!(
+                        "operation {} has a label_file, which only listed labels read",
+                        op.id
+                    ));
+                }
+                _ => {}
+            }
         }
         m.period()?;
         Ok(m)
@@ -169,11 +204,25 @@ impl Manifest {
             period: self.period()?,
             ..Default::default()
         };
-        for m in &self.operations {
+        for (i, m) in self.operations.iter().enumerate() {
             let text = read(&m.event_log)?;
             let mut op = Operation::from_event_logs(&text)
                 .map_err(|e| format!("{} ({}): {e}", m.event_log, m.id))?;
             op.id = m.id.clone();
+            if let Some(f) = &m.label_file {
+                let lines: BTreeMap<String, usize> =
+                    serde_json::from_str(&read(f)?).map_err(|e| format!("{f} ({}): {e}", m.id))?;
+                if let Some((line, n)) = lines
+                    .iter()
+                    .find(|(_, n)| !op.steps.iter().any(|s| s.n == **n))
+                {
+                    return Err(format!(
+                        "{f} ({}): {line} names step {n}, which is not in {}",
+                        m.id, m.event_log
+                    ));
+                }
+                c.listed.insert(i, lines);
+            }
             c.operations.push(op);
             c.labels.push(m.labels);
         }
@@ -216,6 +265,31 @@ mod tests {
     }
 
     #[test]
+    fn listed_labels_come_from_their_file() {
+        let m = Manifest::parse(
+            r#"{"campaign": "c", "operations": [
+                {"id": "a", "event_log": "a.json", "labels": "listed", "label_file": "labels.json"}]}"#,
+        )
+        .unwrap();
+        let read = |labels: &'static str| {
+            move |p: &str| {
+                Ok(match p {
+                    "labels.json" => labels.to_string(),
+                    _ => r#"[{"command": "x", "delegated_timestamp": "2026-12-03T06:00:00Z"}]"#
+                        .to_string(),
+                })
+            }
+        };
+        let c = m.campaign(read(r#"{"mcp.log:3": 1}"#)).unwrap();
+        assert_eq!(c.labels, [LabelMethod::Listed]);
+        assert_eq!(c.listed[&0]["mcp.log:3"], 1);
+        // A step the operation does not have is a mistake in the file.
+        let e = m.campaign(read(r#"{"mcp.log:3": 2}"#)).unwrap_err();
+        assert!(e.contains("step 2"), "{e}");
+        assert!(m.campaign(read("[]")).is_err());
+    }
+
+    #[test]
     fn a_campaign_may_have_no_operation() {
         let m = Manifest::parse(
             r#"{"campaign": "quiet", "period": {"from": "2026-12-03T09:00:00Z", "to": "2026-12-03T11:00:00Z"}}"#,
@@ -255,6 +329,16 @@ mod tests {
         .contains("end after"));
         assert!(bad(r#"{"campaign": "c", "operations": [{"id": "a", "event_log": "x", "labels": "magic"}]}"#)
             .contains("not valid"));
+        for (op, why) in [
+            (r#""labels": "listed""#, "needs a label_file"),
+            (r#""labels": "listed", "label_file": "../l.json""#, "inside"),
+            (r#""label_file": "l.json""#, "only listed labels"),
+        ] {
+            let text = format!(
+                r#"{{"campaign": "c", "operations": [{{"id": "a", "event_log": "x", {op}}}]}}"#
+            );
+            assert!(bad(&text).contains(why), "{op}");
+        }
         let m =
             Manifest::parse(r#"{"campaign": "c", "operations": [{"id": "a", "event_log": "x"}]}"#)
                 .unwrap();

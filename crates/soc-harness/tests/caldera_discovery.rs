@@ -32,6 +32,8 @@ const REPLAY: Replay = Replay {
     title: "Caldera Discovery replay: scorecard / Caldera 偵察重播評分",
     test: "caldera_discovery",
     exceptions: &[],
+    agents: None,
+    history_before_period: false,
 };
 
 /// The scorer keeps no state and the replay has no clock or randomness that
@@ -96,6 +98,8 @@ async fn a_ci_exception_removes_the_false_positive_and_keeps_the_detections() {
     let report = build_report(&Replay {
         title: "with a CI exception",
         exceptions: &[ci],
+        agents: None,
+        history_before_period: false,
         ..REPLAY
     })
     .await;

@@ -31,6 +31,8 @@ const REPLAY: Replay = Replay {
     title: "CyberStrike-like replay: scorecard / CyberStrike 類重播評分",
     test: "cyberstrike",
     exceptions: &[],
+    agents: None,
+    history_before_period: false,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
