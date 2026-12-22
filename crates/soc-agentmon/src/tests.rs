@@ -287,6 +287,19 @@ fn connections_are_judged_against_the_agent_lists() {
     t.apply(&mut e);
     assert_eq!(agent(&e)["egress"], "allowed");
     assert_eq!(agent(&e)["action"], "net_connect");
+    assert_eq!(
+        agent(&e)["domain_source"],
+        "client",
+        "its own word, and marked so"
+    );
+    // Once DNS says whose address it is, that word no longer helps.
+    t.apply(&mut dns("drop.example", "140.82.112.3"));
+    t.apply(&mut tls);
+    let mut e = connect("ci01", "100", "140.82.112.3");
+    t.apply(&mut e);
+    assert_eq!(agent(&e)["egress"], "off_list");
+    assert_eq!(agent(&e)["domain"], "drop.example");
+    assert_eq!(agent(&e)["domain_source"], "dns");
 
     // An address range on its list; an unnamed address; loopback; elsewhere.
     for (ip, egress) in [
