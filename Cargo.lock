@@ -5141,8 +5141,11 @@ name = "soc-agentmon"
 version = "0.6.0"
 dependencies = [
  "chrono",
+ "hex",
+ "regex",
  "serde",
  "serde_json",
+ "sha2 0.11.2",
  "soc-lists",
  "soc-notify",
  "soc-pipeline",
