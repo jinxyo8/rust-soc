@@ -25,6 +25,7 @@ soc-api = { path = "crates/soc-api" }
 soc-notify = { path = "crates/soc-notify" }
 soc-detect = { path = "crates/soc-detect" }
 soc-auth = { path = "crates/soc-auth" }
+soc-files = { path = "crates/soc-files" }
 soc-secrets = { path = "crates/soc-secrets" }
 soc-lists = { path = "crates/soc-lists" }
 soc-agentmon = { path = "crates/soc-agentmon" }

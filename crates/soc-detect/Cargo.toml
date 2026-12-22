@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+soc-files.workspace = true
 async-trait.workspace = true
 soc-notify.workspace = true
 soc-query.workspace = true

@@ -165,18 +165,12 @@ impl Versions {
         }
         let mut g = self.by_rule.lock().expect("versions lock");
         if let Some(path) = &self.path {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
             let mut buf = Vec::new();
             for v in &versions {
                 serde_json::to_writer(&mut buf, v).map_err(std::io::Error::other)?;
                 buf.push(b'\n');
             }
-            let mut f = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)?;
+            let mut f = soc_files::append(path)?;
             f.write_all(&buf)?;
             f.sync_data()?;
         }

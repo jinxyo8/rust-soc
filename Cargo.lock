@@ -5146,6 +5146,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.2",
+ "soc-files",
  "soc-lists",
  "soc-notify",
  "soc-pipeline",
@@ -5192,6 +5193,7 @@ dependencies = [
  "soc-cases",
  "soc-coverage",
  "soc-detect",
+ "soc-files",
  "soc-ingest",
  "soc-intel",
  "soc-investigate",
@@ -5276,6 +5278,7 @@ dependencies = [
  "serde",
  "serde_json",
  "soc-detect",
+ "soc-files",
  "soc-notify",
  "tempfile",
  "thiserror 2.0.21",
@@ -5309,6 +5312,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "soc-files",
 ]
 
 [[package]]
@@ -5322,6 +5326,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.2",
  "soc-coverage",
+ "soc-files",
  "soc-notify",
  "soc-query",
  "soc-schema",
@@ -5334,6 +5339,13 @@ dependencies = [
  "tracing",
  "utoipa",
  "uuid",
+]
+
+[[package]]
+name = "soc-files"
+version = "0.6.0"
+dependencies = [
+ "tempfile",
 ]
 
 [[package]]
@@ -5378,6 +5390,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.2",
+ "soc-files",
  "soc-mcp",
  "soc-schema",
  "soc-secrets",
@@ -5401,6 +5414,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "soc-files",
  "soc-notify",
  "soc-schema",
  "tempfile",
@@ -5439,6 +5453,7 @@ dependencies = [
  "csv",
  "serde",
  "serde_json",
+ "soc-files",
  "soc-notify",
  "soc-schema",
  "tempfile",
@@ -5554,6 +5569,7 @@ dependencies = [
  "serde_json",
  "soc-cases",
  "soc-detect",
+ "soc-files",
  "soc-notify",
  "tempfile",
  "thiserror 2.0.21",
@@ -5629,6 +5645,7 @@ dependencies = [
  "soc-content",
  "soc-coverage",
  "soc-detect",
+ "soc-files",
  "soc-harness",
  "soc-ingest",
  "soc-intel",

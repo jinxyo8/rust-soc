@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+soc-files.workspace = true
 soc-schema.workspace = true
 soc-wal.workspace = true
 soc-secrets.workspace = true

@@ -12,13 +12,20 @@ use soc_ai::{AiAudit, AiAuditEntry};
 pub struct AuditLog {
     path: Option<PathBuf>,
     lock: Arc<Mutex<()>>,
+    max_bytes: u64,
 }
+
+/// The audit log moves to `audit.jsonl.1` at this size, that one to `.2` and
+/// so on. Together about 1 GB: years of use, and still an end to it.
+const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const KEEP_FILES: u32 = 15;
 
 impl AuditLog {
     pub fn new(path: impl AsRef<Path>) -> Self {
         Self {
             path: Some(path.as_ref().to_path_buf()),
             lock: Arc::default(),
+            max_bytes: MAX_FILE_BYTES,
         }
     }
 
@@ -27,6 +34,7 @@ impl AuditLog {
         Self {
             path: None,
             lock: Arc::default(),
+            max_bytes: MAX_FILE_BYTES,
         }
     }
 
@@ -45,13 +53,8 @@ impl AuditLog {
         };
         let _g = self.lock.lock().expect("audit lock");
         let res = (|| {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            let mut f = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)?;
+            soc_files::rotate(path, self.max_bytes, KEEP_FILES)?;
+            let mut f = soc_files::append(path)?;
             let mut line = entry.to_string().into_bytes();
             line.push(b'\n');
             f.write_all(&line)
@@ -76,5 +79,26 @@ impl AiAudit for AuditLog {
                 "error": e.error,
             },
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_audit_log_moves_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = AuditLog {
+            max_bytes: 200,
+            ..AuditLog::new(dir.path().join("audit.jsonl"))
+        };
+        for n in 0..80 {
+            log.record("test", Some("ann"), json!({ "n": n }));
+        }
+        let files = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(files, KEEP_FILES as usize + 1);
+        let last = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();
+        assert!(last.contains("\"n\":79"), "{last}");
     }
 }

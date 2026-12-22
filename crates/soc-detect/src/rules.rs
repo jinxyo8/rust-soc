@@ -421,15 +421,10 @@ impl<T: Serialize + DeserializeOwned + Default + Clone> JsonFile<T> {
         let mut next = g.clone();
         let r = f(&mut next);
         if let Some(path) = &self.path {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            let tmp = path.with_extension("tmp");
-            std::fs::write(
-                &tmp,
-                serde_json::to_vec_pretty(&next).map_err(std::io::Error::other)?,
+            soc_files::replace(
+                path,
+                &serde_json::to_vec_pretty(&next).map_err(std::io::Error::other)?,
             )?;
-            std::fs::rename(tmp, path)?;
         }
         *g = next;
         Ok(r)

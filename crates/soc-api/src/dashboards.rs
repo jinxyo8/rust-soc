@@ -150,15 +150,8 @@ impl Dashboards {
         let r = f(&mut next)?;
         if let Some(path) = &self.path {
             let write = || -> std::io::Result<()> {
-                if let Some(dir) = path.parent() {
-                    std::fs::create_dir_all(dir)?;
-                }
-                let tmp = path.with_extension("tmp");
-                std::fs::write(
-                    &tmp,
-                    serde_json::to_vec_pretty(&next).map_err(std::io::Error::other)?,
-                )?;
-                std::fs::rename(&tmp, path)
+                let b = serde_json::to_vec_pretty(&next).map_err(std::io::Error::other)?;
+                soc_files::replace(path, &b)
             };
             write().map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         }

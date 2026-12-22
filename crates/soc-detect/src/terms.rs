@@ -245,10 +245,7 @@ impl TermStore {
             serde_json::to_writer(&mut buf, l).map_err(std::io::Error::other)?;
             buf.push(b'\n');
         }
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
+        let mut f = soc_files::append(path)?;
         f.write_all(&buf)?;
         self.inner.lock().expect("term store lock").lines += lines.len();
         Ok(())
@@ -288,9 +285,7 @@ impl TermStore {
                 n += 1;
             }
         }
-        let tmp = path.with_extension("jsonl.tmp");
-        std::fs::write(&tmp, &buf)?;
-        std::fs::rename(&tmp, path)?;
+        soc_files::replace(path, &buf)?;
         g.lines = n;
         Ok(())
     }

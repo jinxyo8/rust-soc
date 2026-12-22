@@ -477,7 +477,7 @@ async fn approval_and_finish_are_both_audited_even_if_storing_fails() {
     let mut channels = Channels::default();
     // The temp file's path becomes a directory, so the write fails.
     channels.insert(Arc::new(BreaksStorage {
-        blocker: dir.path().join("responses.tmp"),
+        blocker: dir.path().join("responses.json.tmp"),
         rec: rec.clone(),
     }));
     let log = Arc::new(Mutex::new(Vec::<String>::new()));

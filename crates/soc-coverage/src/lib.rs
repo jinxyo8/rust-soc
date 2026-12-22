@@ -287,15 +287,10 @@ pub fn record_replays(
             },
         );
     }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(
-        &tmp,
-        serde_json::to_vec_pretty(&all).map_err(std::io::Error::other)?,
+    soc_files::replace(
+        path,
+        &serde_json::to_vec_pretty(&all).map_err(std::io::Error::other)?,
     )?;
-    std::fs::rename(tmp, path)?;
     Ok(all)
 }
 
