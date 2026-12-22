@@ -53,6 +53,9 @@ impl EventSink {
         }
     }
 
+    /// Hands events to the WAL, on their way from every source. One whose own
+    /// time cannot be right gets the arrival time ([`Event::bound_time`]).
+    ///
     /// Stores events durably. Sets `received_time` to now. Returns only after
     /// the WAL has synced them; ack your input after this, never before.
     pub async fn send(&self, mut events: Vec<Event>) -> Result<()> {
@@ -65,6 +68,7 @@ impl EventSink {
             .iter_mut()
             .map(|e| {
                 e.received_time = now;
+                e.bound_time();
                 newest = newest.max(e.time.timestamp_millis());
                 encode_event(e)
             })
@@ -271,6 +275,46 @@ impl SourceContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression: a sender's impossible time went into the WAL as it was,
+    /// and into the newest event time the health page's lag is made from.
+    #[tokio::test]
+    async fn an_impossible_event_time_becomes_the_arrival_time() {
+        use crate::parsers::ParserRegistry;
+        let dir = tempfile::tempdir().unwrap();
+        let wal = Wal::open(dir.path(), Default::default()).unwrap();
+        let ctx = SourceContext::for_test("sys", wal.clone());
+        let parsers = ParserRegistry::with_builtins();
+        let mut events = Vec::new();
+        for (parser, record) in [
+            (
+                "syslog",
+                "<13>1 9999-12-31T23:59:59Z web1 app - - - far future",
+            ),
+            (
+                "syslog",
+                "<13>1 0001-01-01T00:00:00+14:00 web1 app - - - far past",
+            ),
+            ("json", r#"{"time":8210266876799,"msg":"epoch, year 2230"}"#),
+            (
+                "json",
+                r#"{"time":8210266876799999,"msg":"epoch, out of range"}"#,
+            ),
+        ] {
+            events.extend(parsers.get(parser).unwrap().parse("sys", record).unwrap());
+        }
+        let before = Utc::now();
+        ctx.out.send(events).await.unwrap();
+        let after = Utc::now();
+        let stored = wal.reader().next_batch(10).unwrap();
+        assert_eq!(stored.len(), 4);
+        for (_, payload) in stored {
+            let e = soc_schema::decode_event(&payload).unwrap();
+            assert!(e.time >= before && e.time <= after, "{e:?}");
+            assert_eq!(e.time, e.received_time);
+        }
+        assert!(ctx.metrics.last_event_time_ms.load(Ordering::Relaxed) <= after.timestamp_millis());
+    }
 
     #[test]
     fn checkpoints_survive_reopen() {

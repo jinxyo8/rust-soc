@@ -32,6 +32,19 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// Name of the table that holds all events.
 pub const EVENTS_TABLE: &str = "events";
 
+/// Oldest event time that is kept, in days before the event was received
+/// (ten years). See [`Event::bound_time`].
+pub const MAX_EVENT_AGE_DAYS: i64 = 3653;
+
+/// Newest event time that is kept, in days after the event was received: room
+/// for a log that gives local time without a zone, and for a clock that is
+/// somewhat ahead. See [`Event::bound_time`].
+pub const MAX_EVENT_AHEAD_DAYS: i64 = 1;
+
+/// Key in `unmapped` that holds the time an event claimed when
+/// [`Event::bound_time`] replaced it.
+pub const ORIGINAL_TIME_KEY: &str = "event_time_original";
+
 /// Errors raised while converting events.
 #[derive(Debug, thiserror::Error)]
 pub enum SchemaError {
@@ -150,6 +163,41 @@ impl Event {
         self.activity_id = activity_id;
         self.type_uid = class_uid * 100 + activity_id.max(0) as u32;
         self
+    }
+
+    /// Replaces an event time that cannot be right with `received_time`, and
+    /// keeps the claimed one in `unmapped` under [`ORIGINAL_TIME_KEY`].
+    /// Returns whether it did.
+    ///
+    /// Senders choose the event time, some of them without signing in. A time
+    /// centuries away is outside what the storage backends can compare
+    /// (nanoseconds end in the year 2262), and the pipeline holds a batch it
+    /// cannot check or write, so one such event would hold up all others. The
+    /// arrival time keeps the event where rules and searches look for it.
+    ///
+    /// The result depends only on the event, so a record replayed from the
+    /// WAL gets the same time again.
+    pub fn bound_time(&mut self) -> bool {
+        let day = chrono::TimeDelta::days;
+        let oldest = self
+            .received_time
+            .checked_sub_signed(day(MAX_EVENT_AGE_DAYS))
+            .unwrap_or(DateTime::<Utc>::MIN_UTC);
+        let newest = self
+            .received_time
+            .checked_add_signed(day(MAX_EVENT_AHEAD_DAYS))
+            .unwrap_or(DateTime::<Utc>::MAX_UTC);
+        if (oldest..=newest).contains(&self.time) {
+            return false;
+        }
+        let claimed = std::mem::replace(&mut self.time, self.received_time).to_rfc3339();
+        if let serde_json::Value::Object(extra) = self
+            .unmapped
+            .get_or_insert_with(|| serde_json::Value::Object(Default::default()))
+        {
+            extra.insert(ORIGINAL_TIME_KEY.into(), claimed.into());
+        }
+        true
     }
 }
 
@@ -438,6 +486,48 @@ mod tests {
         assert_eq!(e, back);
         assert_eq!(decode_event(&encode_event(&e)).unwrap(), e);
         assert!(decode_event(b"not json").is_err());
+    }
+
+    #[test]
+    fn impossible_times_become_the_arrival_time() {
+        let days = chrono::TimeDelta::days;
+        let at = |s: &str| s.parse::<DateTime<Utc>>().unwrap();
+        for claimed in [
+            at("9999-12-31T23:59:59Z"),
+            at("2300-01-01T00:00:00Z"),
+            at("1970-01-01T00:00:00Z"),
+            at("0001-01-01T00:00:00Z"),
+            DateTime::<Utc>::MAX_UTC,
+            DateTime::<Utc>::MIN_UTC,
+            Utc::now() + days(MAX_EVENT_AHEAD_DAYS) + chrono::TimeDelta::minutes(1),
+        ] {
+            let mut e = sample();
+            e.time = claimed;
+            assert!(e.bound_time(), "{claimed}");
+            assert_eq!(e.time, e.received_time);
+            let extra = e.unmapped.as_ref().unwrap();
+            assert_eq!(extra[ORIGINAL_TIME_KEY], claimed.to_rfc3339());
+            assert_eq!(extra["a"], 1, "other attributes stay");
+            // Again (a replay) changes nothing.
+            let once = e.clone();
+            assert!(!e.bound_time());
+            assert_eq!(e, once);
+        }
+        // Without other attributes the claimed time is still kept.
+        let mut e = Event::new(at("9999-12-31T23:59:59Z"), "t", "syslog");
+        assert!(e.bound_time());
+        assert!(e.unmapped.unwrap().get(ORIGINAL_TIME_KEY).is_some());
+    }
+
+    #[test]
+    fn late_and_slightly_early_events_keep_their_time() {
+        for off in [-3650, -400, -1, 0, MAX_EVENT_AHEAD_DAYS] {
+            let mut e = sample();
+            e.time = e.received_time + chrono::TimeDelta::days(off);
+            let before = e.clone();
+            assert!(!e.bound_time(), "{off} days");
+            assert_eq!(e, before);
+        }
     }
 
     #[test]
