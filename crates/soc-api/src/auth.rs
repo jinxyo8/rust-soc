@@ -8,11 +8,11 @@
 //! | POST | `/auth/logout` | signed in | Ends the session |
 //! | POST | `/auth/mfa/setup` | signed in | Starts MFA setup: secret and `otpauth://` link |
 //! | POST | `/auth/mfa/confirm` | signed in | `{code}` → recovery codes (shown once) |
-//! | POST | `/auth/password` | signed in | `{current, new}` |
+//! | POST | `/auth/password` | signed in | `{current, new, revoke_keys}`; answers with the API keys that still work |
 //! | GET/POST | `/users` | admin | List or create users |
 //! | GET/PATCH/DELETE | `/users/{id}` | admin | Read, change (role, name, disabled) or delete |
-//! | POST | `/users/{id}/password` | admin | Set a new password |
-//! | POST | `/users/{id}/reset-mfa` | admin | Clear MFA (lost phone) |
+//! | POST | `/users/{id}/password` | admin | Set a new password; ends sessions, revokes API keys |
+//! | POST | `/users/{id}/reset-mfa` | admin | Clear MFA (lost phone); ends sessions, revokes API keys |
 //! | GET | `/auth/oidc` | anyone | Whether single sign-on and password sign-in are on, and the button text |
 //! | GET | `/auth/oidc/login` | anyone | Redirects to the identity provider |
 //! | GET | `/auth/oidc/callback` | anyone | The provider's answer → session cookie |
@@ -31,15 +31,20 @@
 //! The `SOC_API_TOKEN` bearer token still works as a service credential with
 //! the admin role, for scripts and integrations.
 
-use axum::extract::{Path, Request, State};
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+
+use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use soc_auth::{AuthError, LoginOutcome, NewSession, Principal, Role, User};
+use tokio::sync::Semaphore;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{ApiError, ApiResult, AppState, bearer, ct_eq};
@@ -60,6 +65,126 @@ impl From<AuthError> for ApiError {
             AuthError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         ApiError(status, e.to_string())
+    }
+}
+
+/// Failed tries per address, and since when they are counted.
+type Tries = HashMap<IpAddr, (DateTime<Utc>, u32)>;
+
+/// Limits how password checks run. Each takes tens of milliseconds of one
+/// core and 19 MiB on purpose, so they run on blocking threads, a few at a
+/// time: requests to sign in, which anyone can send, then cannot take the
+/// workers that ingest and searches need. One address gets a limited number
+/// of failed tries in a while.
+#[derive(Clone)]
+pub struct SignInGate {
+    checks: Arc<Semaphore>,
+    tries: Arc<Mutex<Tries>>,
+}
+
+/// Failed sign-ins one address may make within [`TRIES_WINDOW_MINUTES`].
+pub const MAX_TRIES: u32 = 30;
+const TRIES_WINDOW_MINUTES: i64 = 5;
+/// Addresses remembered at most.
+const MAX_ADDRESSES: usize = 10_000;
+/// How long a password check waits for its turn.
+const CHECK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl Default for SignInGate {
+    fn default() -> Self {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        Self {
+            checks: Arc::new(Semaphore::new((cores / 2).clamp(1, 4))),
+            tries: Arc::default(),
+        }
+    }
+}
+
+impl SignInGate {
+    /// Runs `f`, which hashes a password, when it is its turn.
+    async fn check<T: Send + 'static>(
+        &self,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, ApiError> {
+        let busy = || {
+            ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "too many sign-ins at once; try again in a moment".into(),
+            )
+        };
+        let turn = tokio::time::timeout(CHECK_WAIT, self.checks.clone().acquire_owned())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or_else(busy)?;
+        tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            f()
+        })
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    }
+
+    /// Counts a try from `from`; refuses it past the limit. A try counts
+    /// from its start, so many at once do not slip through.
+    fn begin(&self, from: IpAddr, now: DateTime<Utc>) -> Result<(), ApiError> {
+        let window = chrono::Duration::minutes(TRIES_WINDOW_MINUTES);
+        let mut t = self.tries.lock().expect("sign-in lock");
+        if t.len() >= MAX_ADDRESSES {
+            t.retain(|_, (since, _)| now - *since < window);
+            // Still full: many addresses at once, which this cannot limit.
+            if t.len() >= MAX_ADDRESSES {
+                t.clear();
+            }
+        }
+        let e = t.entry(from).or_insert((now, 0));
+        if now - e.0 >= window {
+            *e = (now, 0);
+        }
+        if e.1 >= MAX_TRIES {
+            return Err(ApiError(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!(
+                    "too many failed sign-ins from this address; try again in {TRIES_WINDOW_MINUTES} minutes"
+                ),
+            ));
+        }
+        e.1 += 1;
+        Ok(())
+    }
+
+    /// The try was not a failed one.
+    fn succeeded(&self, from: IpAddr) {
+        if let Some(e) = self.tries.lock().expect("sign-in lock").get_mut(&from) {
+            e.1 = e.1.saturating_sub(1);
+        }
+    }
+}
+
+/// The address a sign-in comes from, for counting its failed tries: the
+/// connection's, or, when a proxy on this host or a private network passes
+/// the request on, the client the proxy names last in `X-Forwarded-For`. An
+/// IPv6 client counts as its /64, which one machine has to itself.
+fn client_address(peer: IpAddr, headers: &HeaderMap) -> IpAddr {
+    let near = match peer.to_canonical() {
+        IpAddr::V4(a) => a.is_loopback() || a.is_private(),
+        IpAddr::V6(a) => a.is_loopback() || a.is_unique_local(),
+    };
+    let named = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .next_back()
+        .filter(|_| near)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.rsplit(',').next())
+        .and_then(|v| v.trim().parse::<IpAddr>().ok());
+    match named.unwrap_or(peer).to_canonical() {
+        IpAddr::V6(a) => {
+            let mut o = a.octets();
+            o[8..].fill(0);
+            IpAddr::V6(o.into())
+        }
+        v4 => v4,
     }
 }
 
@@ -135,6 +260,20 @@ fn allowed_before_mfa(path: &str) -> bool {
         || path.ends_with("/auth/mfa/setup")
         || path.ends_with("/auth/mfa/confirm")
         || path.ends_with("/auth/password")
+}
+
+/// Whether an open route was called by someone signed in (a session past
+/// its MFA setup, a key, the API token, or anyone in open mode).
+pub(crate) fn is_known(s: &AppState, headers: &HeaderMap) -> bool {
+    match credential(headers) {
+        Some((t, Via::Bearer)) if s.api_token.as_deref().is_some_and(|k| ct_eq(&t, k)) => true,
+        Some((t, Via::Cookie)) if t.starts_with(soc_auth::KEY_PREFIX) => false,
+        Some((t, _)) => s
+            .auth
+            .authenticate(&t, Utc::now())
+            .is_some_and(|p| p.mfa_ok),
+        None => s.api_token.is_none() && !s.auth.has_users(),
+    }
 }
 
 /// Works out who is calling and puts the [`Principal`] in the request.
@@ -272,9 +411,26 @@ struct LoginBody {
     responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody)),
     security(())
 )]
-async fn login(State(s): State<AppState>, Json(b): Json<LoginBody>) -> Result<Response, ApiError> {
+async fn login(
+    State(s): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Json(b): Json<LoginBody>,
+) -> Result<Response, ApiError> {
     let name = b.username.trim().to_lowercase();
-    match s.auth.login(&b.username, &b.password, Utc::now()) {
+    let from = peer.map(|p| client_address(p.0.0.ip(), &headers));
+    if let Some(from) = from {
+        s.sign_ins.begin(from, Utc::now())?;
+    }
+    let auth = s.auth.clone();
+    let out = s
+        .sign_ins
+        .check(move || auth.login(&b.username, &b.password, Utc::now()))
+        .await?;
+    if let (Some(from), Ok(_)) = (from, &out) {
+        s.sign_ins.succeeded(from);
+    }
+    match out {
         Ok(LoginOutcome::Session(n)) => {
             s.audit.record(
                 "auth.login",
@@ -300,7 +456,14 @@ async fn login(State(s): State<AppState>, Json(b): Json<LoginBody>) -> Result<Re
                 Some(&name),
                 json!({ "ok": false, "reason": e.to_string() }),
             );
-            Err(e.into())
+            // The audit log says that the account is locked; the caller
+            // gets the answer for a wrong password, or it would tell which
+            // accounts exist.
+            Err(match e {
+                AuthError::Locked(_) => AuthError::InvalidCredentials,
+                e => e,
+            }
+            .into())
         }
     }
 }
@@ -444,6 +607,9 @@ async fn mfa_confirm(
 struct PasswordChange {
     current: String,
     new: String,
+    /// Revoke your personal API keys too.
+    #[serde(default)]
+    revoke_keys: bool,
 }
 
 #[utoipa::path(
@@ -459,12 +625,21 @@ async fn change_password(
     Extension(p): Extension<Principal>,
     headers: HeaderMap,
     Json(b): Json<PasswordChange>,
-) -> Result<StatusCode, ApiError> {
-    s.auth
-        .change_password(&own_token(&headers, &p)?, &b.current, &b.new)?;
-    s.audit
-        .record("auth.password_change", Some(&p.username), json!({}));
-    Ok(StatusCode::NO_CONTENT)
+) -> ApiResult<Value> {
+    let token = own_token(&headers, &p)?;
+    let auth = s.auth.clone();
+    let revoked = s
+        .sign_ins
+        .check(move || auth.change_password(&token, &b.current, &b.new, b.revoke_keys))
+        .await??;
+    s.audit.record(
+        "auth.password_change",
+        Some(&p.username),
+        json!({ "keys_revoked": revoked }),
+    );
+    // The keys that still work, so none is forgotten.
+    let left = s.auth.list_keys(Some(&p.user_id), Utc::now());
+    Ok(Json(json!({ "keys_revoked": revoked, "keys": left })))
 }
 
 #[utoipa::path(
@@ -513,9 +688,11 @@ async fn create_user(
     Extension(p): Extension<Principal>,
     Json(b): Json<NewUser>,
 ) -> Result<(StatusCode, Json<User>), ApiError> {
+    let auth = s.auth.clone();
     let u = s
-        .auth
-        .create_user(&b.username, b.display_name, b.role, &b.password)?;
+        .sign_ins
+        .check(move || auth.create_user(&b.username, b.display_name, b.role, &b.password))
+        .await??;
     s.audit.record(
         "user.create",
         Some(&p.username),
@@ -606,11 +783,18 @@ async fn set_password(
     Extension(p): Extension<Principal>,
     Path(id): Path<String>,
     Json(b): Json<NewPassword>,
-) -> Result<StatusCode, ApiError> {
-    s.auth.set_password(&id, &b.password)?;
-    s.audit
-        .record("user.set_password", Some(&p.username), json!({ "id": id }));
-    Ok(StatusCode::NO_CONTENT)
+) -> ApiResult<Value> {
+    let (auth, user) = (s.auth.clone(), id.clone());
+    let revoked = s
+        .sign_ins
+        .check(move || auth.set_password(&user, &b.password))
+        .await??;
+    s.audit.record(
+        "user.set_password",
+        Some(&p.username),
+        json!({ "id": id, "keys_revoked": revoked }),
+    );
+    Ok(Json(json!({ "keys_revoked": revoked })))
 }
 
 #[utoipa::path(
@@ -625,11 +809,14 @@ async fn reset_mfa(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
     Path(id): Path<String>,
-) -> Result<StatusCode, ApiError> {
-    s.auth.reset_mfa(&id)?;
-    s.audit
-        .record("user.reset_mfa", Some(&p.username), json!({ "id": id }));
-    Ok(StatusCode::NO_CONTENT)
+) -> ApiResult<Value> {
+    let revoked = s.auth.reset_mfa(&id)?;
+    s.audit.record(
+        "user.reset_mfa",
+        Some(&p.username),
+        json!({ "id": id, "keys_revoked": revoked }),
+    );
+    Ok(Json(json!({ "keys_revoked": revoked })))
 }
 
 // ---- single sign-on (ADR 0039) ----

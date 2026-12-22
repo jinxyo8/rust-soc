@@ -205,6 +205,7 @@ async fn fixture_with(
         api_token: token.map(str::to_string),
         ingest_takes_api_token: true,
         auth: auth.clone(),
+        sign_ins: Default::default(),
         cookie_secure: false,
         oidc: None,
         secrets,
@@ -1055,7 +1056,7 @@ async fn wrong_passwords_lock_the_account() {
         None,
     )
     .await;
-    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{v}");
+    let locked = (s, v["error"].clone());
     let (s, v) = call(
         &f.app,
         Method::POST,
@@ -1071,6 +1072,9 @@ async fn wrong_passwords_lock_the_account() {
             json!("wrong username or password")
         )
     );
+    // The right password does not work, and the answer is no other than for
+    // a user that does not exist.
+    assert_eq!(locked, (s, v["error"].clone()));
 }
 
 #[tokio::test]
@@ -5532,4 +5536,109 @@ async fn agents_inventory_merges_rows_and_sightings() {
     assert!(v["agents"][1].get("seen").is_none());
     assert_eq!(v["undeclared"], 1, "only programs that started");
     assert_eq!(v["unknown_identities"], 1);
+}
+
+/// One sign-in from `peer`, with the headers a proxy would add.
+async fn sign_in_from(
+    f: &Fixture,
+    peer: &str,
+    forwarded: Option<&str>,
+    password: &str,
+) -> (StatusCode, Value) {
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/auth/login")
+        .header("content-type", "application/json");
+    if let Some(x) = forwarded {
+        req = req.header("x-forwarded-for", x);
+    }
+    let mut req = req
+        .body(Body::from(
+            json!({"username": "root", "password": password}).to_string(),
+        ))
+        .unwrap();
+    let peer: std::net::SocketAddr = format!("{peer}:4711").parse().unwrap();
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(peer));
+    let r = f.app.clone().oneshot(req).await.unwrap();
+    let status = r.status();
+    let b = to_bytes(r.into_body(), 1 << 20).await.unwrap();
+    (status, serde_json::from_slice(&b).unwrap_or(Value::Null))
+}
+
+/// Failed sign-ins are limited by address, also behind a proxy, and a
+/// locked account looks like a wrong password.
+#[tokio::test]
+async fn failed_sign_ins_are_limited_by_address_and_tell_nothing() {
+    let f = fixture(None).await;
+    f.auth
+        .create_user("root", None, soc_auth::Role::Admin, PW)
+        .unwrap();
+    let mut answers = Vec::new();
+    for i in 0..auth::MAX_TRIES {
+        // An address the client made up comes first; the proxy's is last.
+        let made_up = format!("10.0.0.{i}, 198.51.100.7");
+        answers.push(sign_in_from(&f, "127.0.0.1", Some(&made_up), "wrong password").await);
+    }
+    // The account locked after five; no answer gives that away.
+    assert!(f.auth.list_users()[0].locked_until.is_some());
+    assert_eq!(answers[0].0, StatusCode::UNAUTHORIZED);
+    assert!(answers.iter().all(|a| *a == answers[0]), "{answers:?}");
+    let (s, v) = sign_in_from(&f, "127.0.0.1", Some("198.51.100.7"), "wrong").await;
+    assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "{v}");
+    // Others behind the same proxy, and direct connections, go on.
+    let id = f.auth.list_users()[0].id.clone();
+    f.auth.set_password(&id, PW).unwrap();
+    let (s, v) = sign_in_from(&f, "127.0.0.1", Some("198.51.100.8"), PW).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    // From the internet the header is the client's own word: not used.
+    let (s, _) = sign_in_from(&f, "203.0.113.5", Some("198.51.100.7"), PW).await;
+    assert_eq!(s, StatusCode::OK);
+    // One that worked is no failed try.
+    for _ in 0..auth::MAX_TRIES + 5 {
+        let (s, _) = sign_in_from(&f, "203.0.113.6", None, PW).await;
+        assert_eq!(s, StatusCode::OK);
+    }
+}
+
+/// Many sign-ins at once leave the runtime's only worker free: other
+/// requests are answered meanwhile.
+#[tokio::test]
+async fn sign_ins_do_not_hold_up_other_requests() {
+    let f = fixture(None).await;
+    f.auth
+        .create_user("root", None, soc_auth::Role::Admin, PW)
+        .unwrap();
+    let mut many = tokio::task::JoinSet::new();
+    for _ in 0..24 {
+        let app = f.app.clone();
+        many.spawn(async move {
+            call(
+                &app,
+                Method::POST,
+                "/api/v1/auth/login",
+                Some(json!({"username": "nobody", "password": "wrong password"})),
+                None,
+            )
+            .await
+            .0
+        });
+    }
+    // Let every one of them start.
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    let (s, _) = call(&f.app, Method::GET, "/api/v1/health", None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    let left = many.len()
+        - std::iter::from_fn(|| many.try_join_next())
+            .collect::<Vec<_>>()
+            .len();
+    assert!(
+        left > 0,
+        "health was answered before the sign-ins were done"
+    );
+    while let Some(s) = many.join_next().await {
+        assert_eq!(s.unwrap(), StatusCode::UNAUTHORIZED);
+    }
 }

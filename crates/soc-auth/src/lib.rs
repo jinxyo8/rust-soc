@@ -339,6 +339,13 @@ pub(crate) fn new_token() -> String {
     hex::encode(random_bytes::<32>())
 }
 
+/// Revokes every API key of a user; returns how many there were.
+fn drop_keys(s: &mut Stored, user_id: &str) -> usize {
+    let before = s.keys.len();
+    s.keys.retain(|k| k.user_id != user_id);
+    before - s.keys.len()
+}
+
 fn hash_password(pw: &str) -> Result<String> {
     Argon2::default()
         .hash_password_with_salt(pw.as_bytes(), &random_bytes::<16>())
@@ -586,8 +593,10 @@ impl AuthService {
         })
     }
 
-    /// Admin reset: new password, sessions ended, lockout cleared.
-    pub fn set_password(&self, id: &str, new_password: &str) -> Result<()> {
+    /// Admin reset: new password, sessions ended, API keys revoked, lockout
+    /// cleared. Returns how many keys were revoked: someone who got into
+    /// the account may have made one, and a key outlives the password.
+    pub fn set_password(&self, id: &str, new_password: &str) -> Result<usize> {
         self.check_password_policy(new_password)?;
         let hash = hash_password(new_password)?;
         self.update(|s| {
@@ -605,12 +614,13 @@ impl AuthService {
             u.failed_attempts = 0;
             u.locked_until = None;
             s.sessions.retain(|_, x| x.user_id != id);
-            Ok(())
+            Ok(drop_keys(s, id))
         })
     }
 
-    /// Admin reset of MFA (lost phone): the user sets it up again at next sign-in.
-    pub fn reset_mfa(&self, id: &str) -> Result<()> {
+    /// Admin reset of MFA (lost phone): the user sets it up again at next
+    /// sign-in. Sessions end and API keys are revoked; returns how many.
+    pub fn reset_mfa(&self, id: &str) -> Result<usize> {
         self.update(|s| {
             let u = s
                 .users
@@ -622,12 +632,19 @@ impl AuthService {
             u.totp_last_step = None;
             u.recovery_codes.clear();
             s.sessions.retain(|_, x| x.user_id != id);
-            Ok(())
+            Ok(drop_keys(s, id))
         })
     }
 
     /// A user's own change; other sessions of the user end, this one stays.
-    pub fn change_password(&self, token: &str, current: &str, new_password: &str) -> Result<()> {
+    /// With `revoke_keys` their API keys are revoked too; returns how many.
+    pub fn change_password(
+        &self,
+        token: &str,
+        current: &str,
+        new_password: &str,
+        revoke_keys: bool,
+    ) -> Result<usize> {
         let p = self
             .authenticate(token, Utc::now())
             // A session, not an API key: keys cannot change their owner's sign-in.
@@ -659,12 +676,21 @@ impl AuthService {
             u.password_hash = hash;
             s.sessions
                 .retain(|k, x| x.user_id != p.user_id || *k == keep);
-            Ok(())
+            Ok(if revoke_keys {
+                drop_keys(s, &p.user_id)
+            } else {
+                0
+            })
         })
     }
 
     // ---- sign-in ----
 
+    /// First step: the password. Checking it takes a good part of a second
+    /// of one core on purpose, so call this on a blocking thread and limit
+    /// how many run at once. [`AuthError::Locked`] is for the audit log:
+    /// tell the caller what a wrong password would get, or the answer says
+    /// that the account exists.
     pub fn login(
         &self,
         username: &str,
@@ -680,6 +706,8 @@ impl AuthService {
         if let Some(until) = u.locked_until
             && now < until
         {
+            // As long as any other refusal, so the time does not tell.
+            let _ = password_ok(password, &self.dummy_hash);
             return Err(AuthError::Locked(until));
         }
         if !password_ok(password, &u.password_hash) {

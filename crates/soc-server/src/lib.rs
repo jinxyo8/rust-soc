@@ -1039,6 +1039,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         // forwarder credential: pushes need the source's own token.
         ingest_takes_api_token: !(exposed && cfg.api.profile == config::Profile::Production),
         auth,
+        sign_ins: Default::default(),
         cookie_secure: cfg.auth.cookie_secure,
         oidc,
         secrets: secrets.as_ref().clone(),
@@ -1079,7 +1080,8 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         .await
         .with_context(|| format!("binding {}", cfg.api.listen))?;
     let addr = listener.local_addr()?;
-    let app = soc_api::router(state);
+    // With the caller's address, for limiting failed sign-ins.
+    let app = soc_api::router(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
     {
         let stop = shutdown.clone();
         tasks.spawn(async move {

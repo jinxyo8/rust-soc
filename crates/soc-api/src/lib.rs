@@ -99,6 +99,8 @@ pub struct AppState {
     /// forwarders never hold a credential that can query events.
     pub ingest_takes_api_token: bool,
     pub auth: AuthService,
+    /// Limits password checks (sign-ins above all).
+    pub sign_ins: auth::SignInGate,
     /// Mark the session cookie `Secure` (serve over HTTPS).
     pub cookie_secure: bool,
     /// Single sign-on through an OpenID Connect provider (ADR 0039).

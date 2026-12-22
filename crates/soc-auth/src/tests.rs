@@ -270,10 +270,15 @@ fn password_change_keeps_this_session_and_ends_others() {
     let s1 = session(a.login("fay", PW, now).unwrap());
     let s2 = session(a.login("fay", PW, now).unwrap());
     assert_eq!(
-        a.change_password(&s1.token, "wrong current pw", "a brand new passphrase"),
+        a.change_password(
+            &s1.token,
+            "wrong current pw",
+            "a brand new passphrase",
+            false
+        ),
         Err(AuthError::InvalidCredentials)
     );
-    a.change_password(&s1.token, PW, "a brand new passphrase")
+    a.change_password(&s1.token, PW, "a brand new passphrase", false)
         .unwrap();
     assert!(a.authenticate(&s1.token, now).is_some());
     assert!(a.authenticate(&s2.token, now).is_none());
@@ -288,6 +293,40 @@ fn admin_mfa_reset_requires_setup_again() {
     a.reset_mfa(&id).unwrap();
     let s = session(a.login("alice", PW, Utc::now()).unwrap());
     assert!(s.mfa_setup_required);
+}
+
+/// A key made on a stolen session does not outlive the reset that is meant
+/// to end it; other users' keys are left alone.
+#[test]
+fn resets_revoke_the_users_api_keys() {
+    let a = AuthService::in_memory(AuthOptions {
+        require_mfa: false,
+        ..Default::default()
+    });
+    let now = Utc::now();
+    let ann = a.create_user("ann", None, Role::Analyst, PW).unwrap();
+    let vic = a.create_user("vic", None, Role::Viewer, PW).unwrap();
+    let key = |u: &User| a.create_key(&u.id, "k", Role::Viewer, 90, now).unwrap().key;
+    let vics = key(&vic);
+
+    let (k1, k2) = (key(&ann), key(&ann));
+    assert_eq!(a.set_password(&ann.id, "a brand new passphrase"), Ok(2));
+    assert!(a.authenticate(&k1, now).is_none());
+    assert!(a.authenticate(&k2, now).is_none());
+
+    let k = key(&ann);
+    assert_eq!(a.reset_mfa(&ann.id), Ok(1));
+    assert!(a.authenticate(&k, now).is_none());
+
+    // A user's own change keeps them unless they ask.
+    let s = session(a.login("ann", "a brand new passphrase", now).unwrap());
+    let k = key(&ann);
+    let change = |old: &str, new: &str, revoke| a.change_password(&s.token, old, new, revoke);
+    assert_eq!(change("a brand new passphrase", PW, false), Ok(0));
+    assert!(a.authenticate(&k, now).is_some());
+    assert_eq!(change(PW, "yet another passphrase", true), Ok(1));
+    assert!(a.authenticate(&k, now).is_none());
+    assert!(a.authenticate(&vics, now).is_some());
 }
 
 #[test]
@@ -434,7 +473,7 @@ fn keys_act_as_their_owner_with_no_more_than_the_owners_role() {
 
     // Keys cannot change their owner's sign-in.
     assert!(
-        a.change_password(&full.key, PW, "another long password")
+        a.change_password(&full.key, PW, "another long password", false)
             .is_err()
     );
     assert!(a.mfa_setup(&full.key).is_err());

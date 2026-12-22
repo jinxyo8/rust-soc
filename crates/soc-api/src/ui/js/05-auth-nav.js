@@ -157,6 +157,8 @@ $("chpwbtn").onclick = () => {
     const nw = h("input", { type: "password", autocomplete: "new-password", required: true, minlength: 12 }, l2);
     const l3 = h("label", { class: "f" }, form, "Confirm new password / 確認新密碼");
     const cf = h("input", { type: "password", autocomplete: "new-password", required: true }, l3);
+    const l4 = h("label", { class: "f" }, form, "Also revoke my API keys / 同時撤銷我的 API 金鑰");
+    const rk = h("input", { type: "checkbox" }, l4);
     const msg = h("div", { class: "err", style: "margin-top:8px" }, form);
     const row = h("div", { class: "row" }, form);
     const sub = h("button", {}, row, "Update / 更新");
@@ -167,9 +169,10 @@ $("chpwbtn").onclick = () => {
       if (nw.value !== cf.value) { msg.textContent = "Passwords do not match / 兩次輸入的新密碼不一致"; return; }
       sub.disabled = true;
       try {
-        await api("POST", "/auth/password", { current: cur.value, new: nw.value });
+        const r = await api("POST", "/auth/password", { current: cur.value, new: nw.value, revoke_keys: rk.checked });
         close();
-        toast("Password updated / 密碼已更新", "ok");
+        toast(r.keys.length ? "Password updated. API keys that still work / 密碼已更新。仍有效的 API 金鑰" : "Password updated / 密碼已更新", "ok");
+        if (r.keys.length) $("keysbtn").onclick();
       } catch (err) {
         msg.textContent = err.message;
         sub.disabled = false;
