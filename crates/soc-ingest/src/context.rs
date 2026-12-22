@@ -120,11 +120,17 @@ struct CheckpointsInner {
 }
 
 impl Checkpoints {
-    /// Opens (or creates) the checkpoint file.
+    /// Opens (or creates) the checkpoint file. A damaged one is an error:
+    /// taken as empty, every bucket would be read again from the start.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let map = match std::fs::read(&path) {
-            Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
+            Ok(b) => serde_json::from_slice(&b).map_err(|e| {
+                crate::IngestError::Other(format!(
+                    "{} is damaged ({e}): restore it from a backup, or move it away to read every bucket again from the start",
+                    path.display()
+                ))
+            })?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
             Err(e) => return Err(e.into()),
         };
@@ -324,6 +330,16 @@ mod tests {
             assert_eq!(e.time, e.received_time);
         }
         assert!(ctx.metrics.last_event_time_ms.load(Ordering::Relaxed) <= after.timestamp_millis());
+    }
+
+    #[test]
+    fn a_damaged_checkpoint_file_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("cp.json");
+        std::fs::write(&p, "{\"s3/file-a\": \"et").unwrap();
+        let e = Checkpoints::open(&p).err().unwrap().to_string();
+        assert!(e.contains("cp.json is damaged"), "{e}");
+        assert!(p.exists(), "left for whoever looks");
     }
 
     #[test]

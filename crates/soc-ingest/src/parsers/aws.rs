@@ -3,7 +3,7 @@
 use serde_json::Value;
 use soc_schema::{Event, ocsf};
 
-use super::{ParseError, Parser, int_at, parse_json, path, str_at, time_from, unmapped};
+use super::{ParseError, Parsed, Parser, int_at, parse_json, path, str_at, time_from, unmapped};
 
 /// CloudTrail. Accepts one record, or a file object `{"Records": [...]}` as
 /// CloudTrail writes it to S3.
@@ -86,6 +86,24 @@ impl Parser for CloudTrailParser {
                 .collect(),
             None => Ok(vec![self.record(source_name, &v)?]),
         }
+    }
+
+    /// A file holds many records: a bad one is set aside on its own.
+    fn parse_each(&self, source_name: &str, record: &str) -> Result<Parsed, ParseError> {
+        let v = parse_json(record)?;
+        let mut out = Parsed::default();
+        match v.get("Records").and_then(Value::as_array) {
+            Some(records) => {
+                for r in records {
+                    match self.record(source_name, r) {
+                        Ok(e) => out.events.push(e),
+                        Err(e) => out.failed.push((e, r.to_string())),
+                    }
+                }
+            }
+            None => out.events.push(self.record(source_name, &v)?),
+        }
+        Ok(out)
     }
 }
 

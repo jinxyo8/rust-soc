@@ -56,6 +56,24 @@ pub trait Parser: Send + Sync {
     fn source_type(&self) -> &'static str;
 
     fn parse(&self, source_name: &str, record: &str) -> Result<Vec<Event>, ParseError>;
+
+    /// Like [`parse`](Self::parse), but a bad part of a record that holds
+    /// several does not take the good ones with it. An error means that
+    /// nothing in the record could be read.
+    fn parse_each(&self, source_name: &str, record: &str) -> Result<Parsed, ParseError> {
+        self.parse(source_name, record).map(|events| Parsed {
+            events,
+            failed: Vec::new(),
+        })
+    }
+}
+
+/// What [`Parser::parse_each`] made of one record.
+#[derive(Debug, Default)]
+pub struct Parsed {
+    pub events: Vec<Event>,
+    /// The parts that could not be read: why, and their text.
+    pub failed: Vec<(ParseError, String)>,
 }
 
 /// Changes or drops events after a parser made them (add-on scripts).
@@ -86,19 +104,44 @@ impl Parser for TransformedParser {
 
     fn parse(&self, source_name: &str, record: &str) -> Result<Vec<Event>, ParseError> {
         let mut out = Vec::new();
-        'events: for mut e in self.base.parse(source_name, record)? {
-            for t in &self.transforms {
-                match t
-                    .transform(e)
-                    .map_err(|err| ParseError::new(format!("transform {}: {}", t.name(), err.0)))?
-                {
-                    Some(next) => e = next,
-                    None => continue 'events,
-                }
-            }
-            out.push(e);
+        for e in self.base.parse(source_name, record)? {
+            out.extend(self.transformed(e)?);
         }
         Ok(out)
+    }
+
+    fn parse_each(&self, source_name: &str, record: &str) -> Result<Parsed, ParseError> {
+        let base = self.base.parse_each(source_name, record)?;
+        let mut out = Parsed {
+            events: Vec::with_capacity(base.events.len()),
+            failed: base.failed,
+        };
+        for e in base.events {
+            let text = e.raw_data.clone();
+            match self.transformed(e) {
+                Ok(e) => out.events.extend(e),
+                Err(err) => out
+                    .failed
+                    .push((err, text.unwrap_or_else(|| record.to_string()))),
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl TransformedParser {
+    /// An event after every transform; `None` when one dropped it.
+    fn transformed(&self, mut e: Event) -> Result<Option<Event>, ParseError> {
+        for t in &self.transforms {
+            match t
+                .transform(e)
+                .map_err(|err| ParseError::new(format!("transform {}: {}", t.name(), err.0)))?
+            {
+                Some(next) => e = next,
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(e))
     }
 }
 

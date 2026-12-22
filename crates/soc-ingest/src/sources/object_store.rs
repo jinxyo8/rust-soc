@@ -20,11 +20,17 @@
 //! middle of a file re-reads that file. Event ids are derived from the file
 //! version and record position, so a re-read produces the same ids and can
 //! be de-duplicated downstream.
+//!
+//! A file that cannot be downloaded is tried again after a minute, then after
+//! twice as long each time, up to an hour, and always after the files that
+//! have not failed: a folder of unreadable ones does not hold up the rest. A
+//! file with a damaged part keeps the records before it.
 
-use std::io::Read;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::io::{self, BufRead, Read};
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -33,7 +39,7 @@ use object_store::path::Path as ObjPath;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use serde::Deserialize;
 
-use crate::parsers::Parser;
+use crate::parsers::{Parsed, Parser};
 use crate::registry::{BuildEnv, SourceConfig};
 use crate::sources::bucket_events::{
     EventQueue, ObjectRef, PubSubQueue, QueueMessage, SqsQueue, region_from_queue_url,
@@ -91,6 +97,10 @@ struct Options {
     /// Most files processed per poll, as a simple rate limit.
     #[serde(default = "default_max_files")]
     max_files_per_poll: usize,
+    /// Most bytes read from one file, unpacked. The rest of a larger one is
+    /// skipped, with a note in the dead letters.
+    #[serde(default = "default_max_file_bytes")]
+    max_file_bytes: u64,
     /// Only keys ending with this suffix, e.g. ".json.gz".
     #[serde(default)]
     suffix: Option<String>,
@@ -126,6 +136,17 @@ fn default_interval() -> u64 {
 fn default_max_files() -> usize {
     100
 }
+fn default_max_file_bytes() -> u64 {
+    512 * 1024 * 1024
+}
+
+/// Longest line of a `json_lines` file. A longer one goes to the dead
+/// letters.
+const MAX_LINE: usize = 16 * 1024 * 1024;
+
+/// Wait before a file that failed is tried again: this long, doubling.
+const RETRY_FIRST: Duration = Duration::from_secs(60);
+const RETRY_MAX: Duration = Duration::from_secs(3600);
 
 /// Events per WAL write while reading a large file.
 const CHUNK: usize = 5000;
@@ -140,6 +161,8 @@ pub struct ObjectStoreSource {
     parser: Arc<dyn Parser>,
     opts: Options,
     queue: Option<Arc<dyn EventQueue>>,
+    /// Files that could not be downloaded: how often, and when to try again.
+    failing: Mutex<HashMap<String, (u32, Instant)>>,
 }
 
 /// Opens the bucket named by a URL (`s3://`, `gs://`, `file://`).
@@ -251,6 +274,7 @@ impl ObjectStoreSource {
             parser,
             opts,
             queue,
+            failing: Mutex::default(),
         })
     }
 
@@ -268,8 +292,51 @@ fn version_of(meta: &ObjectMeta) -> String {
         .unwrap_or_else(|| format!("{}-{}", meta.last_modified.timestamp_millis(), meta.size))
 }
 
+/// One line of a file, or why there is none to parse.
+enum Line {
+    Text(Vec<u8>),
+    /// Longer than [`MAX_LINE`]; its first bytes.
+    TooLong(Vec<u8>),
+}
+
+/// The next line without its end; `None` at the end of the file.
+fn next_line(r: &mut dyn BufRead) -> io::Result<Option<Line>> {
+    let mut line = Vec::new();
+    let mut long = false;
+    let mut read = false;
+    loop {
+        let buf = r.fill_buf()?;
+        if buf.is_empty() {
+            break;
+        }
+        read = true;
+        let end = buf.iter().position(|b| *b == b'\n');
+        let part = &buf[..end.unwrap_or(buf.len())];
+        let room = MAX_LINE - line.len();
+        long |= part.len() > room;
+        line.extend_from_slice(&part[..part.len().min(room)]);
+        let used = end.map_or(buf.len(), |e| e + 1);
+        r.consume(used);
+        if end.is_some() {
+            break;
+        }
+    }
+    if !read {
+        return Ok(None);
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    Ok(Some(if long {
+        Line::TooLong(line)
+    } else {
+        Line::Text(line)
+    }))
+}
+
 impl ObjectStoreSource {
-    /// Lists files that still need processing, oldest key first.
+    /// Lists files that still need processing: those that have not failed
+    /// first, then oldest key first.
     async fn pending(&self, ctx: &SourceContext) -> Result<Vec<ObjectMeta>> {
         let prefix = (!self.prefix.as_ref().is_empty()).then_some(&self.prefix);
         let mut all: Vec<ObjectMeta> = self.store.list(prefix).try_collect().await?;
@@ -283,16 +350,53 @@ impl ObjectStoreSource {
                 && self.opts.until.is_none_or(|t| m.last_modified <= t)
                 && ctx.checkpoints.get(&self.name, key).as_deref() != Some(version_of(m).as_str())
         });
-        all.sort_by(|a, b| a.location.cmp(&b.location));
+        let mut failing = self.failing.lock().expect("failing files lock");
+        if !failing.is_empty() {
+            let listed: std::collections::HashSet<&str> =
+                all.iter().map(|m| m.location.as_ref()).collect();
+            failing.retain(|key, _| listed.contains(key.as_str()));
+            let now = Instant::now();
+            all.retain(|m| {
+                failing
+                    .get(m.location.as_ref())
+                    .is_none_or(|(_, next)| *next <= now)
+            });
+        }
+        all.sort_by(|a, b| {
+            let failed = |m: &ObjectMeta| failing.contains_key(m.location.as_ref());
+            (failed(a), &a.location).cmp(&(failed(b), &b.location))
+        });
         all.truncate(self.opts.max_files_per_poll);
         Ok(all)
+    }
+
+    /// Notes a failed download; returns the wait before the next try.
+    fn failed(&self, key: &str) -> Duration {
+        let mut failing = self.failing.lock().expect("failing files lock");
+        let f = failing
+            .entry(key.to_string())
+            .or_insert((0, Instant::now()));
+        let wait = RETRY_FIRST.saturating_mul(1 << f.0.min(10)).min(RETRY_MAX);
+        *f = (f.0 + 1, Instant::now() + wait);
+        wait
     }
 
     /// Reads, parses and stores one file, then checkpoints it.
     pub async fn process(&self, ctx: &SourceContext, meta: &ObjectMeta) -> Result<usize> {
         let key = meta.location.to_string();
         let version = version_of(meta);
-        let bytes = self.store.get(&meta.location).await?.bytes().await?;
+        // One byte past the limit tells a file of exactly that size from a
+        // larger one.
+        let limit = self.opts.max_file_bytes.saturating_add(1);
+        let bytes = if meta.size > limit {
+            self.store.get_range(&meta.location, 0..limit).await?
+        } else {
+            self.store.get(&meta.location).await?.bytes().await?
+        };
+        self.failing
+            .lock()
+            .expect("failing files lock")
+            .remove(&key);
         ctx.metrics
             .bytes
             .fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -301,30 +405,66 @@ impl ObjectStoreSource {
             Compression::None => false,
             Compression::Auto => key.ends_with(".gz"),
         };
-        let text = if gz {
-            let mut s = String::new();
-            if let Err(e) = flate2::read::MultiGzDecoder::new(&bytes[..]).read_to_string(&mut s) {
-                ctx.parse_failed(&key, &format!("gzip: {e}"), "");
-                ctx.checkpoints.set(&self.name, &key, &version)?;
-                return Ok(0);
-            }
-            s
+        // Unpacked as it is parsed, so that a small file that unpacks to a
+        // huge one does not fill the memory.
+        let bytes = io::Cursor::new(bytes);
+        let data: Box<dyn Read + Send> = if gz {
+            Box::new(flate2::read::MultiGzDecoder::new(bytes))
         } else {
-            String::from_utf8_lossy(&bytes).into_owned()
+            Box::new(bytes)
         };
+        let mut data = io::BufReader::with_capacity(64 * 1024, data.take(limit));
 
-        let records: Vec<&str> = match self.opts.framing {
-            Framing::JsonLines => text.lines().collect(),
-            Framing::Document => vec![text.as_str()],
-        };
         let mut sent = 0;
         let mut buf = Vec::new();
-        for (i, rec) in records.iter().enumerate() {
+        for i in 0.. {
+            let rec = match self.opts.framing {
+                Framing::JsonLines => next_line(&mut data),
+                Framing::Document if i > 0 => break,
+                Framing::Document => {
+                    let mut all = Vec::new();
+                    data.read_to_end(&mut all).map(|_| Some(Line::Text(all)))
+                }
+            };
+            // The limit of `take` is used up: the file went on.
+            let too_large = data.get_ref().limit() == 0 && data.buffer().is_empty();
+            let rec = match rec {
+                Ok(_) if too_large => {
+                    ctx.metrics.errors.fetch_add(1, Ordering::Relaxed);
+                    let why = format!(
+                        "larger than max_file_bytes ({}); read up to line {i}",
+                        self.opts.max_file_bytes
+                    );
+                    tracing::warn!(source = %self.name, file = %key, "{why}");
+                    ctx.parse_failed(&key, &why, "");
+                    break;
+                }
+                Ok(None) => break,
+                Ok(Some(Line::Text(rec))) => rec,
+                Ok(Some(Line::TooLong(start))) => {
+                    ctx.parse_failed(
+                        &format!("{key}:{}", i + 1),
+                        &format!("line longer than {MAX_LINE} bytes"),
+                        &String::from_utf8_lossy(&start[..start.len().min(4096)]),
+                    );
+                    continue;
+                }
+                // The file will not get better: keep what came before.
+                Err(e) => {
+                    let what = if gz { "gzip: " } else { "" };
+                    ctx.parse_failed(&key, &format!("{what}{e}; read up to line {i}"), "");
+                    break;
+                }
+            };
+            let rec = String::from_utf8_lossy(&rec);
             if rec.trim().is_empty() {
                 continue;
             }
-            match self.parser.parse(&self.name, rec) {
-                Ok(events) => {
+            match self.parser.parse_each(&self.name, &rec) {
+                Ok(Parsed { events, failed }) => {
+                    for (err, text) in failed {
+                        ctx.parse_failed(&format!("{key}:{}", i + 1), &err.0, &text);
+                    }
                     for (j, mut e) in events.into_iter().enumerate() {
                         let id = format!("{}/{key}@{version}#{i}.{j}", self.name);
                         e.uid = uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_URL, id.as_bytes())
@@ -332,7 +472,7 @@ impl ObjectStoreSource {
                         buf.push(e);
                     }
                 }
-                Err(err) => ctx.parse_failed(&format!("{key}:{}", i + 1), &err.0, rec),
+                Err(err) => ctx.parse_failed(&format!("{key}:{}", i + 1), &err.0, &rec),
             }
             if buf.len() >= CHUNK {
                 sent += buf.len();
@@ -419,10 +559,14 @@ impl ObjectStoreSource {
             }
             match self.process(ctx, &meta).await {
                 Ok(n) => total += n,
-                Err(e) => {
+                Err(IngestError::ObjectStore(e)) => {
                     ctx.metrics.errors.fetch_add(1, Ordering::Relaxed);
-                    tracing::warn!(source = %self.name, file = %meta.location, error = %e, "file failed; will retry");
+                    let wait = self.failed(meta.location.as_ref());
+                    tracing::warn!(source = %self.name, file = %meta.location, error = %e, retry_secs = wait.as_secs(), "file failed; will retry");
                 }
+                // The WAL or the checkpoints cannot be written: no fault of
+                // the file, and the next one would fail as well.
+                Err(e) => return Err(e),
             }
         }
         Ok(total)
@@ -486,7 +630,7 @@ impl Source for ObjectStoreSource {
         loop {
             if let Err(e) = self.poll_once(&ctx).await {
                 ctx.metrics.errors.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(source = %self.name, error = %e, "bucket listing failed");
+                tracing::warn!(source = %self.name, error = %e, "reading the bucket failed; will retry");
             }
             tokio::select! {
                 _ = tokio::time::sleep(every) => {}
@@ -562,6 +706,152 @@ mod tests {
         // Duplicate input: the same file is not read twice.
         assert_eq!(src.poll_once(&ctx).await.unwrap(), 0);
         assert_eq!(wal.last_seq(), 2);
+    }
+
+    /// A store whose keys containing `locked` can be listed but not read.
+    #[derive(Debug)]
+    struct Locked(object_store::memory::InMemory);
+
+    impl std::fmt::Display for Locked {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("locked")
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for Locked {
+        async fn put_opts(
+            &self,
+            p: &ObjPath,
+            v: object_store::PutPayload,
+            o: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.0.put_opts(p, v, o).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            p: &ObjPath,
+            o: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.0.put_multipart_opts(p, o).await
+        }
+        async fn get_opts(
+            &self,
+            p: &ObjPath,
+            o: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            if p.as_ref().contains("locked") {
+                return Err(object_store::Error::Generic {
+                    store: "locked",
+                    source: "no access to the key".into(),
+                });
+            }
+            self.0.get_opts(p, o).await
+        }
+        fn delete_stream(
+            &self,
+            l: futures::stream::BoxStream<'static, object_store::Result<ObjPath>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjPath>> {
+            self.0.delete_stream(l)
+        }
+        fn list(
+            &self,
+            p: Option<&ObjPath>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.0.list(p)
+        }
+        async fn list_with_delimiter(
+            &self,
+            p: Option<&ObjPath>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.0.list_with_delimiter(p).await
+        }
+        async fn copy_opts(
+            &self,
+            a: &ObjPath,
+            b: &ObjPath,
+            o: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.0.copy_opts(a, b, o).await
+        }
+    }
+
+    /// Files that cannot be read wait their turn behind the others.
+    #[tokio::test]
+    async fn unreadable_files_do_not_hold_up_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut src = source(dir.path(), "json", "json_lines");
+        let store = Locked(object_store::memory::InMemory::new());
+        for i in 0..150 {
+            let p = ObjPath::from(format!("a/locked-{i:03}.json"));
+            store.put(&p, "{}".into()).await.unwrap();
+        }
+        let good = ObjPath::from("z/good.json");
+        store.put(&good, "{\"msg\":\"a\"}\n".into()).await.unwrap();
+        src.store = Arc::new(store);
+        let ctx = SourceContext::for_test("bucket", wal());
+        // The first hundred fail, then the rest are reached.
+        assert_eq!(src.poll_once(&ctx).await.unwrap(), 0);
+        assert_eq!(src.poll_once(&ctx).await.unwrap(), 1);
+        assert_eq!(ctx.metrics.errors.load(Ordering::Relaxed), 150);
+        // Nothing is tried again before its time.
+        assert_eq!(src.poll_once(&ctx).await.unwrap(), 0);
+        assert_eq!(ctx.metrics.errors.load(Ordering::Relaxed), 150);
+        let waits: Vec<u64> = (0..8).map(|_| src.failed("x").as_secs()).collect();
+        assert_eq!(waits, [60, 120, 240, 480, 960, 1920, 3600, 3600]);
+    }
+
+    #[tokio::test]
+    async fn a_damaged_gzip_keeps_what_came_before() {
+        let bucket = tempfile::tempdir().unwrap();
+        let lines: String = (0..20_000)
+            .map(|i| format!("{{\"msg\":\"m{}\"}}\n", i * 7919))
+            .collect();
+        let mut packed = gz(&lines);
+        let n = packed.len();
+        packed.truncate(n / 2);
+        std::fs::write(bucket.path().join("a.json.gz"), packed).unwrap();
+        // One byte that is not UTF-8 costs its character, not the file.
+        let mut latin = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+        latin.write_all(b"{\"msg\":\"caf\xe9\"}\n").unwrap();
+        std::fs::write(bucket.path().join("b.json.gz"), latin.finish().unwrap()).unwrap();
+        let src = source(bucket.path(), "json", "json_lines");
+        let ctx = SourceContext::for_test("bucket", wal());
+        let n = src.poll_once(&ctx).await.unwrap();
+        assert!((5_000..19_000).contains(&n), "{n}");
+        assert_eq!(ctx.dead_letter.count(), 1);
+        assert_eq!(src.poll_once(&ctx).await.unwrap(), 0, "marked as read");
+    }
+
+    #[tokio::test]
+    async fn a_file_is_read_up_to_the_limit() {
+        let bucket = tempfile::tempdir().unwrap();
+        let line = "{\"msg\":\"0123456789\"}\n";
+        std::fs::write(bucket.path().join("a.json.gz"), gz(&line.repeat(100_000))).unwrap();
+        std::fs::write(bucket.path().join("b.json"), line.repeat(100_000)).unwrap();
+        std::fs::write(bucket.path().join("c.json"), line.repeat(10)).unwrap();
+        let mut src = source(bucket.path(), "json", "json_lines");
+        src.opts.max_file_bytes = 10 * line.len() as u64;
+        let ctx = SourceContext::for_test("bucket", wal());
+        assert_eq!(src.poll_once(&ctx).await.unwrap(), 30);
+        assert_eq!(ctx.dead_letter.count(), 2, "a and b, not c");
+    }
+
+    /// One bad record in a CloudTrail file is set aside alone.
+    #[tokio::test]
+    async fn a_bad_cloudtrail_record_leaves_the_others() {
+        let bucket = tempfile::tempdir().unwrap();
+        let mut ct: serde_json::Value =
+            serde_json::from_str(include_str!("../../testdata/cloudtrail.json")).unwrap();
+        ct["Records"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("eventTime");
+        std::fs::write(bucket.path().join("ct.json"), ct.to_string()).unwrap();
+        let src = source(bucket.path(), "cloudtrail", "document");
+        let ctx = SourceContext::for_test("bucket", wal());
+        assert_eq!(src.poll_once(&ctx).await.unwrap(), 2);
+        assert_eq!(ctx.dead_letter.count(), 1);
     }
 
     #[tokio::test]
