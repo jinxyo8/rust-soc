@@ -620,7 +620,10 @@ fn count_windows(plan: &Plan, rows: &[Row], span: chrono::Duration) -> Vec<(usiz
     out
 }
 
-/// temporal / temporal_ordered: every base rule within one timespan.
+/// temporal / temporal_ordered: every base rule within one timespan. The
+/// first event of each rule from a start on (in order: from the step before
+/// it on) only moves forward as the start does, so one pointer per rule
+/// reads the group once, however many events a flood puts into it.
 fn temporal(
     plan: &Plan,
     rows: &[Row],
@@ -629,41 +632,35 @@ fn temporal(
     ordered: bool,
 ) -> Option<(Vec<usize>, Option<usize>)> {
     let n = plan.rules.len();
-    let all: u64 = if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
+    // Per rule: the row that stands for it, from the current start.
+    let mut at = vec![0usize; n];
     for start in 0..rows.len() {
         if ordered && !rows[start].has(0) {
             continue;
         }
-        let mut idx = Vec::new();
-        let mut seen = 0u64;
-        let mut next = 0; // for ordered: the rule wanted next
-        for (j, r) in rows.iter().enumerate().skip(start) {
-            if r.time - rows[start].time > span {
-                break;
+        let mut from = start;
+        for (rule, p) in at.iter_mut().enumerate() {
+            *p = (*p).max(from);
+            while *p < rows.len() && !rows[*p].has(rule) {
+                *p += 1;
             }
+            if *p == rows.len() {
+                // No event of this rule is left for a later start either.
+                return None;
+            }
+            // An event may stand for several consecutive steps.
             if ordered {
-                // An event may stand for several consecutive steps.
-                let before = next;
-                while next < n && r.has(next) {
-                    next += 1;
-                }
-                if next > before {
-                    idx.push(j);
-                }
-            } else if r.rules & !seen != 0 {
-                seen |= r.rules;
-                idx.push(j);
-            }
-            if (ordered && next == n) || (!ordered && seen & all == all) {
-                break;
+                from = *p;
             }
         }
-        let complete = if ordered {
-            next == n
-        } else {
-            seen & all == all
-        };
-        if complete && is_new(rows, &idx, new_since) {
+        let last = at.iter().copied().max().unwrap_or(start);
+        if rows[last].time - rows[start].time > span {
+            continue;
+        }
+        let mut idx = at.clone();
+        idx.sort_unstable();
+        idx.dedup();
+        if is_new(rows, &idx, new_since) {
             return Some((idx, None));
         }
     }
@@ -742,6 +739,117 @@ mod tests {
                 ]
             })
             .collect()
+    }
+
+    /// [`temporal`] as it was first written: from each start, look at every
+    /// later event of the timespan.
+    fn temporal_plain(
+        n: usize,
+        rows: &[Row],
+        span: chrono::Duration,
+        new_since: Option<DateTime<Utc>>,
+        ordered: bool,
+    ) -> Option<Vec<usize>> {
+        let all = (1u64 << n) - 1;
+        for start in 0..rows.len() {
+            if ordered && !rows[start].has(0) {
+                continue;
+            }
+            let (mut idx, mut seen, mut next) = (Vec::new(), 0u64, 0);
+            for (j, r) in rows.iter().enumerate().skip(start) {
+                if r.time - rows[start].time > span || seen == all || next == n {
+                    break;
+                }
+                let before = next;
+                while ordered && next < n && r.has(next) {
+                    next += 1;
+                }
+                if next > before || (!ordered && r.rules & !seen != 0) {
+                    idx.push(j);
+                }
+                if !ordered {
+                    seen |= r.rules;
+                }
+            }
+            if (seen == all || next == n) && is_new(rows, &idx, new_since) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// The one-pass search finds the same events as looking at every pair.
+    #[test]
+    fn temporal_finds_what_a_plain_search_finds() {
+        let base = DateTime::from_timestamp(1_796_000_000, 0).unwrap();
+        // A small generator, so a failure repeats.
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let mut found = 0;
+        for _ in 0..20_000 {
+            let n = 2 + rnd(3) as usize;
+            let mut at = 0;
+            let rows: Vec<Row> = (0..rnd(12))
+                .map(|i| {
+                    at += rnd(5) as i64;
+                    Row {
+                        time: base + chrono::Duration::seconds(at),
+                        received: base + chrono::Duration::seconds(rnd(40) as i64),
+                        uid: i.to_string(),
+                        rules: 1 + rnd((1 << n) - 1),
+                        value: None,
+                    }
+                })
+                .collect();
+            let span = chrono::Duration::seconds(rnd(12) as i64);
+            let since = (rnd(2) == 0).then(|| base + chrono::Duration::seconds(20));
+            for ordered in [false, true] {
+                let p = plan(
+                    if ordered {
+                        Kind::TemporalOrdered
+                    } else {
+                        Kind::Temporal
+                    },
+                    n,
+                    1,
+                    vec![],
+                );
+                let got = temporal(&p, &rows, span, since, ordered).map(|(i, _)| i);
+                assert_eq!(got, temporal_plain(n, &rows, span, since, ordered));
+                found += usize::from(got.is_some());
+            }
+        }
+        assert!(found > 1000, "the cases must include matches: {found}");
+    }
+
+    /// A flood of one step in one group, which never completes, is read
+    /// once and not once per event.
+    #[test]
+    fn a_flood_in_one_group_does_not_take_quadratic_time() {
+        let base = DateTime::from_timestamp(1_796_000_000, 0).unwrap();
+        let rows: Vec<Row> = (0..200_000)
+            .map(|i| Row {
+                time: base + chrono::Duration::milliseconds(i),
+                received: base,
+                uid: String::new(),
+                // The second step came only before the first.
+                rules: if i == 0 { 2 } else { 1 },
+                value: None,
+            })
+            .collect();
+        let span = chrono::Duration::hours(1);
+        let started = std::time::Instant::now();
+        let p = plan(Kind::TemporalOrdered, 2, 3600, vec![]);
+        assert!(temporal(&p, &rows, span, None, true).is_none());
+        let p = plan(Kind::Temporal, 3, 3600, vec![]);
+        assert!(temporal(&p, &rows, span, None, false).is_none());
+        // Every pair is 2 * 10^10 steps: minutes even when optimized.
+        assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
     }
 
     /// An event stored twice (same id) counts once.
