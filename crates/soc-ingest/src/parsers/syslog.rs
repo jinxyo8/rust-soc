@@ -222,8 +222,8 @@ impl Parser for SyslogParser {
         {
             e = e.with_class(ocsf::class::AUTHENTICATION, ocsf::activity::LOGON);
             e.status = Some(status.into());
-            e.actor_user_name = Some(user);
-            e.src_endpoint_ip = Some(ip);
+            e.actor_user_name = user;
+            e.src_endpoint_ip = ip;
         }
         // sudo: "alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/bin/ls"
         // names the user who ran it.
@@ -256,8 +256,20 @@ fn sudo_user(msg: &str) -> Option<String> {
 }
 
 /// "Accepted password for bob from 10.0.0.1 port 22 ssh2" and
-/// "Failed password for invalid user bob from 10.0.0.1 port 22 ssh2".
-fn sshd_login(msg: &str) -> Option<(&'static str, String, String)> {
+/// "Failed password for invalid user bob from 10.0.0.1 port 22 ssh2":
+/// status, user and source address.
+///
+/// The user name is whatever the client sent, so it can hold a copy of the
+/// text around it (`x from 8.8.8.8 port 1 ssh2`). A line that ends in
+/// `from <address> port <number> ssh2` ends in sshd's own words, so the last
+/// such place counts. With a key, sshd adds its details behind that, and in a
+/// certificate they hold an id the client chose. If the address then stands
+/// in more than one place, nothing tells which one sshd wrote: the login is
+/// kept without user and address, rather than with someone else's.
+fn sshd_login(msg: &str) -> Option<(&'static str, Option<String>, Option<String>)> {
+    let msg = msg.trim_end();
+    // Added at the very end to lines of the process before the login.
+    let msg = msg.strip_suffix(" [preauth]").unwrap_or(msg);
     let (status, rest) = if let Some(r) = msg.strip_prefix("Accepted ") {
         ("Success", r)
     } else {
@@ -265,9 +277,48 @@ fn sshd_login(msg: &str) -> Option<(&'static str, String, String)> {
     };
     let (_, after_for) = rest.split_once(" for ")?;
     let after_for = after_for.strip_prefix("invalid user ").unwrap_or(after_for);
-    let (user, after_user) = after_for.split_once(" from ")?;
-    let ip = after_user.split_whitespace().next()?;
-    Some((status, user.to_string(), ip.to_string()))
+    // Without the space behind it, so that `x from from 10.0.0.1` has both.
+    let mut sources = after_for.match_indices(" from").filter_map(|(at, from)| {
+        let (addr, end) = ssh_source(after_for[at + from.len()..].strip_prefix(' ')?)?;
+        Some((&after_for[..at], addr, end))
+    });
+    let mut last = sources.next()?;
+    let mut places = 1;
+    for s in sources {
+        last = s;
+        places += 1;
+    }
+    let (user, addr, at_end) = last;
+    if places > 1 && !at_end {
+        return Some((status, None, None));
+    }
+    // sshd writes UNKNOWN when the connection has no address.
+    let ip = is_address(addr).then(|| addr.to_string());
+    Some((status, Some(user.to_string()), ip))
+}
+
+/// Reads `<address> port <number> ssh2` at the start of `s`, followed by the
+/// end of the line or by the details of a key (`: ED25519 SHA256:...`).
+/// Returns the address and whether the line ends there.
+fn ssh_source(s: &str) -> Option<(&str, bool)> {
+    let (addr, rest) = s.split_once(" port ")?;
+    let (port, rest) = rest.split_once(" ssh2")?;
+    port.parse::<u16>().ok()?;
+    let known = is_address(addr) || addr == "UNKNOWN";
+    (known && (rest.is_empty() || rest.starts_with(": "))).then_some((addr, rest.is_empty()))
+}
+
+/// An IP address, as sshd logs it: IPv6 link-local ones carry a zone
+/// (`fe80::1%eth0`).
+fn is_address(s: &str) -> bool {
+    match s.split_once('%') {
+        Some((ip, zone)) => {
+            ip.parse::<std::net::Ipv6Addr>().is_ok()
+                && !zone.is_empty()
+                && !zone.contains(char::is_whitespace)
+        }
+        None => s.parse::<std::net::IpAddr>().is_ok(),
+    }
 }
 
 #[cfg(test)]
@@ -322,6 +373,74 @@ mod tests {
         let now = Utc.with_ymd_and_hms(2027, 1, 1, 0, 5, 0).unwrap();
         let m = parse_line("<13>Dec 31 23:59:00 h app: hi", now).unwrap();
         assert_eq!(m.time.unwrap().year(), 2026);
+    }
+
+    /// Regression: the address was read after the first ` from `, which can
+    /// be part of the user name, so a client without an account chose the
+    /// address on its failed logins.
+    #[test]
+    fn a_user_name_cannot_forge_the_source_address() {
+        let login = |msg: &str| {
+            let (status, user, ip) = sshd_login(msg).expect(msg);
+            (status, user.unwrap_or_default(), ip.unwrap_or_default())
+        };
+        let real = "from 203.0.113.5 port 4242 ssh2";
+        for name in [
+            "x from 8.8.8.8",
+            "x from 8.8.8.8 port 1",
+            "x from 8.8.8.8 port 1 ssh2",
+            "x from 8.8.8.8 port 1 ssh2: ED25519 SHA256:aaaa",
+            "root from 8.8.8.8 port 1 ssh2 [preauth]",
+            "x from",
+            "x from from",
+            "x from 8.8.8.8 port 1 ssh2: from",
+            "",
+        ] {
+            for end in ["", " [preauth]"] {
+                assert_eq!(
+                    login(&format!(
+                        "Failed password for invalid user {name} {real}{end}"
+                    )),
+                    ("Failure", name.to_string(), "203.0.113.5".to_string()),
+                );
+            }
+        }
+        // Key details follow the address. One place: it is sshd's.
+        let key = "ED25519 SHA256:aaaa";
+        assert_eq!(
+            login(&format!("Accepted publickey for bob {real}: {key}")),
+            ("Success", "bob".into(), "203.0.113.5".into())
+        );
+        // A name or a certificate id that copies it: no address is better
+        // than the client's choice.
+        for msg in [
+            format!(
+                "Failed publickey for invalid user x from 8.8.8.8 port 1 ssh2: k {real}: {key}"
+            ),
+            format!(
+                "Failed publickey for root {real}: {key} ID x from 8.8.8.8 port 1 ssh2: (serial 0) CA {key}"
+            ),
+        ] {
+            assert_eq!(login(&msg), ("Failure", String::new(), String::new()));
+        }
+    }
+
+    #[test]
+    fn ssh_source_addresses_are_addresses() {
+        let ip = |addr: &str| {
+            sshd_login(&format!("Failed password for bob from {addr} port 22 ssh2"))
+                .map(|(_, user, ip)| (user.unwrap(), ip))
+        };
+        for a in ["10.0.0.1", "2001:db8::7", "::ffff:10.0.0.1", "fe80::1%eth0"] {
+            assert_eq!(ip(a), Some(("bob".into(), Some(a.into()))), "{a}");
+        }
+        assert_eq!(ip("UNKNOWN"), Some(("bob".into(), None)));
+        assert_eq!(ip("attacker.example"), None);
+        assert_eq!(sshd_login("Failed to open key file for bob"), None);
+        assert_eq!(
+            sshd_login("Failed password for bob from 10.0.0.1 port 99999 ssh2"),
+            None
+        );
     }
 
     #[test]
