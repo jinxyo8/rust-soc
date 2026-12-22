@@ -5642,3 +5642,36 @@ async fn sign_ins_do_not_hold_up_other_requests() {
         assert_eq!(s.unwrap(), StatusCode::UNAUTHORIZED);
     }
 }
+
+/// Without a sign-in, health says only whether all is well.
+#[tokio::test]
+async fn health_details_need_a_sign_in() {
+    let mut f = fixture(None).await;
+    f.state.health = Arc::new(
+        || json!({"status": "degraded", "problems": ["source app stopped"], "decoys": {"rules": 2}}),
+    );
+    let app = router(f.state.clone());
+    let health = |token: Option<String>| {
+        let app = app.clone();
+        async move {
+            call(&app, Method::GET, "/api/v1/health", None, token.as_deref())
+                .await
+                .1
+        }
+    };
+    // Open mode: no users and no API token.
+    assert_eq!(health(None).await["decoys"]["rules"], 2);
+    let ann = f
+        .auth
+        .create_user("ann", None, soc_auth::Role::Viewer, PW)
+        .unwrap();
+    let key = f
+        .auth
+        .create_key(&ann.id, "k", soc_auth::Role::Viewer, 1, chrono::Utc::now())
+        .unwrap()
+        .key;
+    let only_status = json!({"status": "degraded"});
+    assert_eq!(health(None).await, only_status);
+    assert_eq!(health(Some("not-a-token".into())).await, only_status);
+    assert_eq!(health(Some(key)).await["decoys"]["rules"], 2);
+}

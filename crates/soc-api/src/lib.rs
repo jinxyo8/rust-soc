@@ -3,7 +3,7 @@
 //! | Method | Path | Purpose |
 //! |---|---|---|
 //! | GET | `/` | Search page (ask, SQL editor, results, saved searches) |
-//! | GET | `/api/v1/health` | Store, WAL, pipeline and source status |
+//! | GET | `/api/v1/health` | Store, WAL, pipeline and source status; only `status` without a sign-in |
 //! | GET | `/api/v1/catalog` | Tables, fields and backend functions |
 //! | POST | `/api/v1/query` | Check and run SQL `{ "sql": ... }` |
 //! | POST | `/api/v1/query/check` | Check SQL without running it |
@@ -398,8 +398,16 @@ async fn index() -> impl IntoResponse {
     responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody)),
     security(())
 )]
-async fn health(State(s): State<AppState>) -> Json<Value> {
-    Json((s.health)())
+async fn health(State(s): State<AppState>, headers: HeaderMap) -> Json<Value> {
+    let full = (s.health)();
+    // Load balancers and uptime checks need the status only. The rest
+    // names sources, silent hosts, failing rules and decoys, which would
+    // tell an intruder where nobody looks.
+    Json(if auth::is_known(&s, &headers) {
+        full
+    } else {
+        json!({ "status": full["status"] })
+    })
 }
 
 #[utoipa::path(
