@@ -67,6 +67,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 - **The time range check cannot be passed without limiting the scan**, which let any viewer or AI query read all of the history. / **時間範圍檢查不再能在未限制掃描的情況下通過**；原本任何檢視者或 AI 查詢都能藉此讀取全部歷史。
 - **A query can no longer exhaust the server's memory while it is checked.** Constant expressions are worked out during the check, with no timeout: one request with `repeat('x', 1000000000)` took 3 GB. / **查詢不再能在檢查階段耗盡伺服器記憶體。** 常數運算式會在檢查時計算且沒有逾時：一個含 `repeat('x', 1000000000)` 的請求就會占用 3 GB。
 - **Sign-in attempts cannot starve the server.** Password checks ran on the threads that serve every request; they now run apart, a few at a time. A locked account answers like a wrong password, so the answer no longer shows that the account exists. / **登入嘗試不再能癱瘓伺服器。** 密碼檢查原本在處理所有請求的執行緒上進行；現在獨立執行，且同時只有少數幾個。被鎖定的帳號與密碼錯誤的回應相同，不再透露帳號是否存在。
+- **A content pack pre-release comes before its release.** `1.0.0-rc1` counted as newer than `1.0.0`, so updating to the release was refused as a step back. / **內容包的預發布版本排在正式版之前。** `1.0.0-rc1` 原本被視為比 `1.0.0` 新，因此更新到正式版會被當成降版而拒絕。
+- **An approved playbook runs the steps that were shown.** If the config changed after a response was proposed, approving it ran the new steps. It now shows the new steps and asks again. / **核准的劇本會執行當時顯示的步驟。** 若回應提出後設定有變更，核准時會執行新的步驟。現在會顯示新步驟並再次請求核准。
+- **An AI agent cannot name its own destination.** The name of an address comes from DNS answers first; one that only the connecting program gave (TLS server name, HTTP host) is used when DNS gave none, and marked `domain_source: client`. / **AI 代理不能自行替目的地命名。** 位址的名稱優先取自 DNS 回應；只由連線程式提供的名稱（TLS 伺服器名稱、HTTP 主機）僅在 DNS 沒有名稱時採用，並標記 `domain_source: client`。
+- **The alert queue does not read the whole alert history for every view.** / **告警佇列不再於每次檢視時讀取全部告警歷史。**
 
 ## [0.6.0] - 2026-12-15
 
