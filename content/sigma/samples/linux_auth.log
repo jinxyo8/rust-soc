@@ -4,6 +4,7 @@
 <86>1 2026-11-26T09:03:00Z web01 sudo - - - alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/bin/apt update
 <86>1 2026-11-26T09:04:00Z web01 CRON 1004 - - pam_unix(cron:session): session opened for user root(uid=0) by (uid=0)
 <38>1 2026-11-26T10:00:05Z web01 sshd 1005 - - Accepted publickey for root from 203.0.113.9 port 51030 ssh2: ED25519 SHA256:bbbb
+<38>1 2026-11-26T10:00:10Z web01 sshd-session 1008 - - Accepted publickey for bob from 198.51.100.7 port 40100 ssh2: ED25519 SHA256:cccc
 <86>1 2026-11-26T10:01:00Z web01 sudo - - - bob : 3 incorrect password attempts ; TTY=pts/1 ; PWD=/home/bob ; USER=root ; COMMAND=/bin/bash
 <86>1 2026-11-26T10:02:00Z web01 sudo - - - alice : TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/bin/cat /etc/shadow
 <86>1 2026-11-26T10:03:00Z web01 useradd 1006 - - new user: name=backdoor, UID=1002, GID=1002, home=/home/backdoor, shell=/bin/bash, from=/dev/pts/0

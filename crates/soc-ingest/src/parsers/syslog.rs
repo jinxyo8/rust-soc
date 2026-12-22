@@ -217,7 +217,7 @@ impl Parser for SyslogParser {
             extra.insert("proc_id".into(), p.into());
         }
         // Linux auth logs: classify sshd logins as OCSF Authentication.
-        if m.app_name.as_deref() == Some("sshd")
+        if m.app_name.as_deref().is_some_and(is_sshd)
             && let Some((status, user, ip)) = e.message.as_deref().and_then(sshd_login)
         {
             e = e.with_class(ocsf::class::AUTHENTICATION, ocsf::activity::LOGON);
@@ -236,6 +236,14 @@ impl Parser for SyslogParser {
         e.raw_data = Some(record.to_string());
         Ok(vec![e])
     }
+}
+
+/// Programs that log OpenSSH logins: `sshd` up to version 9.7. Later versions
+/// split it up, and the login lines come from the process that handles the
+/// connection: `sshd-session` since 9.8, with `sshd-auth` beside it since
+/// 10.0.
+fn is_sshd(app: &str) -> bool {
+    matches!(app, "sshd" | "sshd-session" | "sshd-auth")
 }
 
 /// The user of a sudo log line that ran (or tried to run) a command.
@@ -326,6 +334,35 @@ mod tests {
         assert_eq!(e.status.as_deref(), Some("Failure"));
         assert_eq!(e.actor_user_name.as_deref(), Some("admin"));
         assert_eq!(e.src_endpoint_ip.as_deref(), Some("203.0.113.5"));
+    }
+
+    /// Regression: OpenSSH 9.8 and later log logins as `sshd-session`, and
+    /// those events had no user, address or status.
+    #[test]
+    fn logins_of_newer_openssh_become_authentication() {
+        for app in ["sshd", "sshd-session", "sshd-auth"] {
+            for line in [
+                format!(
+                    "<38>Nov 26 10:01:02 web1 {app}[123]: Accepted publickey for bob from 2001:db8::7 port 4242 ssh2: ED25519 SHA256:aaaa"
+                ),
+                format!(
+                    "<38>1 2026-11-26T10:01:02Z web1 {app} 123 - - Accepted publickey for bob from 2001:db8::7 port 4242 ssh2: ED25519 SHA256:aaaa"
+                ),
+            ] {
+                let e = SyslogParser.parse("syslog", &line).unwrap().remove(0);
+                assert_eq!(e.class_uid, ocsf::class::AUTHENTICATION, "{line}");
+                assert_eq!(e.status.as_deref(), Some("Success"));
+                assert_eq!(e.actor_user_name.as_deref(), Some("bob"));
+                assert_eq!(e.src_endpoint_ip.as_deref(), Some("2001:db8::7"));
+                assert_eq!(e.product_name.as_deref(), Some(app));
+            }
+        }
+        // Another program that prints the same words is not a login.
+        let e = SyslogParser
+            .parse("syslog", "<38>Nov 26 10:01:02 web1 sshd-lookalike[1]: Accepted password for bob from 10.0.0.9 port 1 ssh2")
+            .unwrap()
+            .remove(0);
+        assert_eq!(e.class_uid, ocsf::class::BASE_EVENT);
     }
 
     #[test]
