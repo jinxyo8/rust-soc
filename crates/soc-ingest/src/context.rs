@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
@@ -55,7 +55,8 @@ impl EventSink {
 
     /// Stores events durably. Sets `received_time` to now. Returns only after
     /// the WAL has synced them; ack your input after this, never before.
-    pub async fn send(&self, mut events: Vec<Event>) -> Result<()> {
+    /// On an error the events are still the caller's, to send again.
+    pub async fn send_batch(&self, events: &mut [Event]) -> Result<()> {
         if events.is_empty() {
             return Ok(());
         }
@@ -78,6 +79,12 @@ impl EventSink {
         }
         Ok(())
     }
+
+    /// [`send_batch`](Self::send_batch) for a source that reads its input
+    /// again when this fails.
+    pub async fn send(&self, mut events: Vec<Event>) -> Result<()> {
+        self.send_batch(&mut events).await
+    }
 }
 
 /// Counters for one source.
@@ -87,6 +94,9 @@ pub struct SourceMetrics {
     pub bytes: AtomicU64,
     pub parse_errors: AtomicU64,
     pub errors: AtomicU64,
+    /// The WAL refused the last write, and the source holds its events until
+    /// it takes them.
+    pub stalled: AtomicBool,
     /// Newest event time seen (ms since epoch); lag = received - this.
     pub last_event_time_ms: AtomicI64,
     pub last_received_ms: AtomicI64,
