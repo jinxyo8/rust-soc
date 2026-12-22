@@ -526,6 +526,10 @@ allow_local_login = true  # password sign-in; turn off once everyone uses SSO / 
 # admin_groups = ["soc-admins"]
 # analyst_groups = ["soc-analysts"]
 # default_role = "viewer"         # or "none" to refuse everyone else / 或 "none" 拒绝其他人
+# Set this with a provider that anyone can have an account with (Google): without it, users
+# in no group are refused there unless default_role says otherwise.
+# 使用任何人都能注册账号的提供者（Google）时请设置：未设置时，不在任何群组的用户会被拒绝，除非 default_role 另有指定。
+# allowed_domains = ["example.com"]
 # require_mfa_claim = false       # true: the ID token's amr must contain "mfa" / 为 true 时 ID 令牌的 amr 须含 "mfa"
 # label = "Sign in with Entra ID"
 

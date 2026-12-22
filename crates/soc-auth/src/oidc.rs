@@ -55,9 +55,16 @@ pub struct OidcConfig {
     /// Claim values that make a user an analyst.
     #[serde(default)]
     pub analyst_groups: Vec<String>,
-    /// The role of everyone else: `viewer`, or `none` to refuse them.
+    /// The role of everyone else: `viewer`, or `none` to refuse them. Left
+    /// out, it is `viewer`, except at a provider that anyone can have an
+    /// account with ([`shared_issuer`]) and no `allowed_domains`: `none`.
     #[serde(default)]
-    pub default_role: DefaultRole,
+    pub default_role: Option<DefaultRole>,
+    /// Only users of these organizations may sign in: the ID token's `hd`
+    /// claim (Google Workspace), or without one the domain of an email
+    /// address that the provider confirmed. Empty: any user of the provider.
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
     /// Refuse sign-ins whose ID token does not say the provider did a
     /// multi-factor step (`amr` contains `mfa`).
     #[serde(default)]
@@ -67,12 +74,40 @@ pub struct OidcConfig {
     pub label: String,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DefaultRole {
-    #[default]
     Viewer,
     None,
+}
+
+/// Whether people of many organizations, or anyone at all, sign in with
+/// this issuer, so an account there says nothing about who someone works
+/// for. Providers that give each organization an issuer of its own (Okta,
+/// Keycloak, an Entra ID tenant) are not listed.
+pub fn shared_issuer(issuer: &str) -> bool {
+    let i = issuer.trim().to_ascii_lowercase();
+    let rest = i.split_once("://").map_or(i.as_str(), |(_, r)| r);
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    match host.split(':').next().unwrap_or(host) {
+        "accounts.google.com"
+        | "appleid.apple.com"
+        | "gitlab.com"
+        | "slack.com"
+        | "login.salesforce.com"
+        | "www.linkedin.com"
+        | "www.facebook.com"
+        | "login.yahoo.com"
+        | "api.login.yahoo.com"
+        | "id.twitch.tv" => true,
+        // The tenant for personal accounts, and the addresses for any tenant.
+        "login.microsoftonline.com" | "sts.windows.net" => matches!(
+            path.split('/').next().unwrap_or(""),
+            "common" | "organizations" | "consumers" | "9188040d-6c67-4c5b-b112-36a304b66dad"
+        ),
+        "login.live.com" => true,
+        _ => false,
+    }
 }
 
 fn default_scopes() -> Vec<String> {
@@ -98,7 +133,52 @@ impl OidcConfig {
         if self.role_claim.trim().is_empty() {
             return Err("role_claim is empty".into());
         }
+        if let Some(d) = self
+            .allowed_domains
+            .iter()
+            .find(|d| d.trim().is_empty() || d.contains(['@', '/', '*', ' ']))
+        {
+            return Err(format!(
+                "allowed_domains: `{d}` must be a domain like example.com"
+            ));
+        }
         Ok(())
+    }
+
+    /// The role of a user in no group, `default_role` left out included.
+    pub fn everyone_else(&self) -> DefaultRole {
+        self.default_role.unwrap_or(
+            if shared_issuer(&self.issuer) && self.allowed_domains.is_empty() {
+                DefaultRole::None
+            } else {
+                DefaultRole::Viewer
+            },
+        )
+    }
+
+    /// The settings let anyone with an account at a shared provider in:
+    /// they would read every log.
+    pub fn open_to_anyone(&self) -> bool {
+        shared_issuer(&self.issuer)
+            && self.allowed_domains.is_empty()
+            && self.everyone_else() == DefaultRole::Viewer
+    }
+
+    /// Whether a user is of an allowed organization: `hd` is the ID token's
+    /// claim, `email` an address that the provider confirmed.
+    fn domain_allowed(&self, hd: Option<&str>, email: Option<&str>) -> bool {
+        if self.allowed_domains.is_empty() {
+            return true;
+        }
+        let domain = match hd {
+            Some(d) => Some(d),
+            None => email.and_then(|e| e.rsplit_once('@')).map(|(_, d)| d),
+        };
+        domain.is_some_and(|d| {
+            self.allowed_domains
+                .iter()
+                .any(|a| a.trim().eq_ignore_ascii_case(d.trim()))
+        })
     }
 
     /// The issuer is plain `http://`, which only a test provider should be.
@@ -118,7 +198,7 @@ impl OidcConfig {
         } else if has(&self.analyst_groups) {
             Some(Role::Analyst)
         } else {
-            match self.default_role {
+            match self.everyone_else() {
                 DefaultRole::Viewer => Some(Role::Viewer),
                 DefaultRole::None => None,
             }
@@ -387,6 +467,15 @@ impl Oidc {
                     "the provider did not report a multi-factor sign-in (amr has no mfa)".into(),
                 ));
             }
+        }
+        let confirmed = claims
+            .email()
+            .filter(|_| claims.email_verified() == Some(true))
+            .map(|e| e.as_str());
+        if !self.cfg.domain_allowed(payload["hd"].as_str(), confirmed) {
+            return Err(OidcError::Refused(
+                "the user is of no domain in allowed_domains".into(),
+            ));
         }
         let email = claims
             .email()

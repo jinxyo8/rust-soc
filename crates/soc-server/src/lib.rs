@@ -1004,6 +1004,19 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
     }
     let oidc = match &cfg.auth.oidc {
         Some(o) => {
+            if o.open_to_anyone() {
+                tracing::warn!(
+                    issuer = %o.issuer,
+                    "single sign-on lets anyone with an account at this provider in as a viewer, who can search all logs, unless the provider's own client settings limit it; set [auth.oidc] allowed_domains"
+                );
+            } else if o.default_role.is_none()
+                && o.everyone_else() == soc_auth::oidc::DefaultRole::None
+            {
+                tracing::warn!(
+                    issuer = %o.issuer,
+                    "single sign-on refuses users in no admin or analyst group: people of any organization can have an account at this provider; set [auth.oidc] allowed_domains to let yours in as viewers"
+                );
+            }
             let secret = match &o.client_secret_env {
                 Some(name) => Some(
                     secrets
