@@ -1,0 +1,9 @@
+{
+  "campaign": "agent-misuse-replay",
+  "title": "Misused and injected AI agents with normal agent work / 遭濫用與注入的 AI 代理（含正常代理工作）",
+  "period": {"from": "2026-12-09T00:00:00Z", "to": "2026-12-10T00:00:00Z"},
+  "operations": [
+    {"id": "lab-agent-misuse-replay", "event_log": "event-logs.json",
+     "labels": "listed", "label_file": "labels.json"}
+  ]
+}

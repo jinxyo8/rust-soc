@@ -1,0 +1,5 @@
+agent,kind,owner,importance,programs,hosts,users,identities,allowed_tools,allowed_egress,model_providers,read_only
+reviewer,coding_cli,platform team,high,claude,dev01,alice,,,github.com;index.crates.io;registry.npmjs.org,anthropic,
+builder,coding_cli,build team,medium,codex,ci01,ci,,,github.com;registry.npmjs.org,openai,
+triage-bot,mcp_server,soc team,medium,,,,key-7,search_*,,,yes
+deployer,cloud_identity,platform team,high,,,,arn:aws:sts::111122223333:assumed-role/agent-deploy/*,,,,
