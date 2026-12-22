@@ -17,6 +17,11 @@
 //! scanned and a torn or corrupt tail (from a crash during a write) is
 //! truncated, so the log always ends on a whole record. The committed
 //! sequence number lives in a `COMMITTED` file that is replaced atomically.
+//!
+//! The same holds while the log is open: when a write or a sync fails (a
+//! full disk), the segment is cut back to its last whole record before
+//! anything else is written, and appends are refused until that works.
+//! Nothing is ever acknowledged behind a torn record.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
@@ -73,7 +78,11 @@ struct Inner {
     opts: WalOptions,
     segments: Vec<Segment>,
     active: File,
+    /// Length of the whole, acknowledged records in the active segment.
     active_len: u64,
+    /// A write or sync failed, so the active segment may hold bytes past
+    /// `active_len`. They must go before the next record is written.
+    dirty_tail: bool,
     next_seq: u64,
     committed: u64,
 }
@@ -84,6 +93,10 @@ pub struct Wal {
     inner: Arc<Mutex<Inner>>,
     /// Highest sequence number that is durable and readable.
     durable: Arc<AtomicU64>,
+    /// Counts the times a failed append was cut off the active segment. A
+    /// reader that opened the segment before a cut may have buffered bytes
+    /// that are no longer in it, and must open it again.
+    cuts: Arc<AtomicU64>,
     notify: Arc<Notify>,
 }
 
@@ -262,16 +275,22 @@ impl Wal {
                 segments,
                 active,
                 active_len,
+                dirty_tail: false,
                 next_seq,
                 committed,
             })),
             durable: Arc::new(AtomicU64::new(durable)),
+            cuts: Arc::default(),
             notify: Arc::new(Notify::new()),
         })
     }
 
     /// Appends records and syncs them. Returns the sequence number of the
     /// first and last record. Once this returns, the records survive a crash.
+    ///
+    /// On an error none of the records are in the log, and the caller may
+    /// send them again. If the failed write cannot be undone either, every
+    /// append is refused until it can.
     pub fn append(&self, payloads: &[Vec<u8>]) -> Result<(u64, u64)> {
         if payloads.is_empty() {
             let d = self.durable.load(Ordering::Acquire);
@@ -283,6 +302,9 @@ impl Wal {
             }
         }
         let mut g = self.inner.lock().expect("wal lock poisoned");
+        if g.dirty_tail {
+            self.cut_tail(&mut g)?;
+        }
         if g.active_len >= g.opts.segment_bytes {
             g.rotate()?;
         }
@@ -291,9 +313,18 @@ impl Wal {
         for (i, p) in payloads.iter().enumerate() {
             encode(first + i as u64, p, &mut buf);
         }
-        g.active.write_all(&buf)?;
-        if g.opts.sync {
-            g.active.sync_data()?;
+        if let Err(e) = g.write(&buf) {
+            // Part of the batch may be on disk, or all of it but not synced.
+            // Take it out now, while the caller is told it failed; if that
+            // fails too, the next append tries again before it writes.
+            g.dirty_tail = true;
+            if let Err(cut) = self.cut_tail(&mut g) {
+                tracing::error!(
+                    error = %cut,
+                    "could not undo a failed WAL write; appends are refused until this works"
+                );
+            }
+            return Err(e.into());
         }
         g.active_len += buf.len() as u64;
         g.next_seq += payloads.len() as u64;
@@ -304,6 +335,20 @@ impl Wal {
         drop(g);
         self.notify.notify_waiters();
         Ok((first, last))
+    }
+
+    /// Cuts the active segment back to its last acknowledged record.
+    fn cut_tail(&self, g: &mut Inner) -> io::Result<()> {
+        g.active.set_len(g.active_len)?;
+        // After the bytes are gone and before new ones can take their place,
+        // so a reader that sees the new count cannot buffer the old bytes.
+        self.cuts.fetch_add(1, Ordering::AcqRel);
+        g.active.seek(SeekFrom::Start(g.active_len))?;
+        if g.opts.sync {
+            g.active.sync_all()?;
+        }
+        g.dirty_tail = false;
+        Ok(())
     }
 
     /// Async wrapper around [`Wal::append`] that runs it off the runtime.
@@ -391,6 +436,14 @@ impl Wal {
 }
 
 impl Inner {
+    fn write(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.active.write_all(buf)?;
+        if self.opts.sync {
+            self.active.sync_data()?;
+        }
+        Ok(())
+    }
+
     fn rotate(&mut self) -> io::Result<()> {
         let seg = Segment {
             first_seq: self.next_seq,
@@ -413,6 +466,8 @@ impl Inner {
 
 struct ReadPos {
     seg_first: u64,
+    /// [`Wal::cuts`] when the segment was opened.
+    cuts: u64,
     reader: BufReader<File>,
 }
 
@@ -430,13 +485,23 @@ impl WalReader {
     }
 
     /// Returns up to `max` records as `(seq, payload)`. Empty when caught up.
+    ///
+    /// A record that cannot be read in an older segment (one damaged before
+    /// failed appends were undone, or on disk) ends that segment: the reader
+    /// logs which records are missing and goes on with the next segment.
     pub fn next_batch(&mut self, max: usize) -> Result<Vec<(u64, Vec<u8>)>> {
         let mut out = Vec::new();
         let durable = self.wal.last_seq();
+        // Read after `durable`: a cut that made room for a record up to
+        // `durable` is counted before that record is published.
+        let cuts = self.wal.cuts.load(Ordering::Acquire);
+        if self.pos.as_ref().is_some_and(|p| p.cuts != cuts) {
+            self.pos = None;
+        }
         let mut reopened = false;
         while out.len() < max && self.next <= durable {
             if self.pos.is_none() {
-                self.open_at(self.next)?;
+                self.open_at(self.next, cuts)?;
             }
             let pos = self.pos.as_mut().expect("position set");
             match read_record(&mut pos.reader)? {
@@ -449,8 +514,11 @@ impl WalReader {
                 Some(_) | None => {
                     // End of this segment: move to the segment holding `next`.
                     let segs = self.wal.segments();
-                    let has_later = segs.iter().any(|s| s.first_seq > pos.seg_first);
-                    if !has_later {
+                    let later = segs
+                        .iter()
+                        .find(|s| s.first_seq > pos.seg_first)
+                        .map(|s| s.first_seq);
+                    let Some(later) = later else {
                         // Data is durable but this handle has not seen it.
                         self.pos = None;
                         if out.is_empty() && !reopened {
@@ -465,15 +533,34 @@ impl WalReader {
                             });
                         }
                         break;
-                    }
+                    };
+                    let segment = pos.seg_first;
                     self.pos = None;
+                    if later > self.next {
+                        // The segment ends before the next one starts. Look
+                        // once more from the start of the segment; what is
+                        // still missing then cannot be read, and waiting for
+                        // it would hold up everything behind it.
+                        if !reopened {
+                            reopened = true;
+                            continue;
+                        }
+                        tracing::error!(
+                            segment = %segment_name(segment),
+                            from = self.next,
+                            to = later - 1,
+                            "WAL segment is damaged; these records cannot be read and are skipped"
+                        );
+                        self.next = later;
+                    }
+                    reopened = false;
                 }
             }
         }
         Ok(out)
     }
 
-    fn open_at(&mut self, seq: u64) -> Result<()> {
+    fn open_at(&mut self, seq: u64, cuts: u64) -> Result<()> {
         let segs = self.wal.segments();
         let seg = segs
             .iter()
@@ -500,6 +587,7 @@ impl WalReader {
         }
         self.pos = Some(ReadPos {
             seg_first: seg.first_seq,
+            cuts,
             reader,
         });
         Ok(())
@@ -719,5 +807,140 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    /// Makes the next writes and truncations of the active segment fail, as
+    /// a full or failing disk does, until the returned file is put back.
+    fn break_disk(wal: &Wal) -> File {
+        let mut g = wal.inner.lock().unwrap();
+        let read_only = File::open(&g.segments.last().unwrap().path).unwrap();
+        std::mem::replace(&mut g.active, read_only)
+    }
+
+    fn repair_disk(wal: &Wal, file: File) {
+        wal.inner.lock().unwrap().active = file;
+    }
+
+    /// Bytes a failed append left at the end of the last segment.
+    fn leave_behind(dir: &Path, bytes: &[u8]) {
+        let seg = list_segments(dir).unwrap().pop().unwrap();
+        let mut f = OpenOptions::new().append(true).open(&seg.path).unwrap();
+        f.write_all(bytes).unwrap();
+    }
+
+    fn torn(seq: u64, payload: &[u8]) -> Vec<u8> {
+        let mut b = Vec::new();
+        encode(seq, payload, &mut b);
+        b.truncate(b.len() - 3);
+        b
+    }
+
+    /// Reads everything after the committed position; gives up when the
+    /// reader does not return, as it did on a damaged older segment.
+    fn read_all(wal: &Wal) -> Vec<(u64, Vec<u8>)> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut r = wal.reader();
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            loop {
+                let b = r.next_batch(2).unwrap();
+                if b.is_empty() {
+                    break;
+                }
+                out.extend(b);
+            }
+            let _ = tx.send(out);
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the reader does not return")
+    }
+
+    /// Regression: a write that failed part way (a full disk) left its torn
+    /// bytes in the segment, and later records were written and acknowledged
+    /// behind them, where no reader and no restart could reach them.
+    #[test]
+    fn records_after_a_failed_append_survive_a_restart() {
+        // A new segment and one opened again are written through different
+        // kinds of file handle.
+        for (sync, reopen) in [(false, false), (true, false), (true, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let o = || WalOptions {
+                segment_bytes: 1 << 20,
+                sync,
+            };
+            let mut wal = Wal::open(dir.path(), o()).unwrap();
+            wal.append(&[rec(1), rec(2), rec(3)]).unwrap();
+            if reopen {
+                drop(wal);
+                wal = Wal::open(dir.path(), o()).unwrap();
+            }
+            let file = break_disk(&wal);
+            leave_behind(dir.path(), &torn(4, b"lost"));
+            assert!(wal.append(&[b"lost".to_vec()]).is_err());
+            // The torn bytes cannot be removed yet: nothing is acknowledged.
+            assert!(wal.append(&[b"lost".to_vec()]).is_err());
+            assert_eq!(wal.last_seq(), 3);
+            repair_disk(&wal, file);
+
+            assert_eq!(
+                wal.append(&[rec(4), rec(5), rec(6)]).unwrap(),
+                (4, 6),
+                "a failed append uses no sequence number"
+            );
+            let want: Vec<_> = (1..=6).map(|i| (i, rec(i))).collect();
+            assert_eq!(read_all(&wal), want);
+            drop(wal);
+            let wal = Wal::open(dir.path(), o()).unwrap();
+            assert_eq!(wal.last_seq(), 6);
+            assert_eq!(read_all(&wal), want);
+        }
+    }
+
+    /// A reader buffers more than the record it returns. Bytes of a failed
+    /// append that it buffered must not be taken for the record that was
+    /// later acknowledged in their place.
+    #[test]
+    fn a_reader_does_not_return_a_record_that_was_cut_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = Wal::open(dir.path(), opts(1 << 20)).unwrap();
+        wal.append(&[rec(1)]).unwrap();
+        let mut r = wal.reader();
+        // A batch whose first record was written whole before the error.
+        let file = break_disk(&wal);
+        let mut batch = Vec::new();
+        encode(2, b"refused", &mut batch);
+        batch.extend(torn(3, b"refused"));
+        leave_behind(dir.path(), &batch);
+        assert!(wal.append(&[b"refused".to_vec()]).is_err());
+        assert_eq!(r.next_batch(10).unwrap(), [(1, rec(1))]);
+        repair_disk(&wal, file);
+        wal.append(&[rec(2)]).unwrap();
+        assert_eq!(r.next_batch(10).unwrap(), [(2, rec(2))]);
+    }
+
+    /// Regression: on a segment that a failed append damaged before the log
+    /// moved on to the next one, the reader looped forever, also after a
+    /// restart. It now skips to the next segment.
+    #[test]
+    fn a_damaged_older_segment_does_not_stop_the_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        // Records 1 and 2, then a torn record where 3 and 4 were.
+        let mut first = Vec::new();
+        encode(1, &rec(1), &mut first);
+        encode(2, &rec(2), &mut first);
+        first.extend(torn(3, b"lost"));
+        encode(3, &rec(3), &mut first);
+        encode(4, &rec(4), &mut first);
+        fs::write(dir.path().join(segment_name(1)), first).unwrap();
+        let mut second = Vec::new();
+        encode(5, &rec(5), &mut second);
+        fs::write(dir.path().join(segment_name(5)), second).unwrap();
+
+        let wal = Wal::open(dir.path(), opts(1 << 20)).unwrap();
+        let got = read_all(&wal);
+        assert_eq!(got, [(1, rec(1)), (2, rec(2)), (5, rec(5))]);
+        // The skipped records do not hold back the commit.
+        wal.commit(5).unwrap();
+        assert_eq!(wal.stats().segments, 1);
     }
 }
