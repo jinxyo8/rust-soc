@@ -333,6 +333,14 @@ pub struct RuleState {
     /// key memory covers everything before (ADR 0038). Unset until then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terms_from: Option<DateTime<Utc>>,
+    /// The longest window the rule reads at a time, in seconds, while there
+    /// are more events than it can read in a whole one. Unset otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub piece_secs: Option<i64>,
+    /// The last run read only the first part of its window: the rule goes on
+    /// with the rest without waiting for its interval.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub behind: bool,
 }
 
 /// Whether a managed rule comes from `[decoys]`. Such a rule can be removed

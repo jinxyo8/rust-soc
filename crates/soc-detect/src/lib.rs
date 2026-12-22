@@ -96,10 +96,13 @@ pub struct DetectOptions {
     pub stored_through: Option<StoredThrough>,
     /// The most events a correlation rule reads in one run. Its query is
     /// read in pages of the query row limit until every event is in; with
-    /// more than this, the run is not evaluated: it fails, its window does
-    /// not move, and the rule shows the error. A partial input could miss
-    /// groups without anyone knowing.
+    /// more than this, it reads its window in shorter parts. A partial input
+    /// could miss groups without anyone knowing, so a part of ten seconds
+    /// that still has more is not evaluated, and an alert says so.
     pub max_correlation_events: usize,
+    /// The most rows one run of another rule reads. Past it the run's
+    /// alerts are marked truncated.
+    pub max_rule_rows: usize,
     /// The most alerts one run of a single-event rule raises, one per
     /// entity; past it the other entities share one summary alert
     /// (ADR 0031). 0 means no limit.
@@ -184,6 +187,41 @@ impl std::fmt::Debug for EntityLookup {
 /// The default [`DetectOptions::max_correlation_events`].
 pub const MAX_CORRELATION_EVENTS: usize = 250_000;
 
+/// The default [`DetectOptions::max_rule_rows`].
+pub const MAX_RULE_ROWS: usize = 100_000;
+
+/// A window with too many events to read is halved until it fits, down to
+/// this length.
+const MIN_PIECE: chrono::Duration = chrono::Duration::seconds(10);
+
+/// How many parts of a window one rule reads before the other due rules
+/// have their turn.
+const PIECES_PER_TURN: usize = 8;
+
+/// Stands for "this rule was not evaluated" among a rule's entities.
+const NOT_EVALUATED: &str = "\u{1f}not-evaluated";
+
+/// Whether a rule looks at a window that can be read in parts.
+fn splits_window(rule: &AlertRule) -> bool {
+    rule.sql.contains(WINDOW_START) && rule.sql.contains(WINDOW_END)
+}
+
+/// What [`AlertService::fire`] needs to know of a run, should it fail.
+struct Run {
+    /// The rule's state before it.
+    before: RuleState,
+    now: DateTime<Utc>,
+    from: DateTime<Utc>,
+    uses_window: bool,
+}
+
+/// How a run's query is to be answered.
+enum Read {
+    Rows(QueryOutput),
+    /// More than one run can read: only a shorter window helps.
+    TooMany,
+}
+
 impl Default for DetectOptions {
     fn default() -> Self {
         Self {
@@ -193,6 +231,7 @@ impl Default for DetectOptions {
             retry: RetryPolicy::default(),
             stored_through: None,
             max_correlation_events: MAX_CORRELATION_EVENTS,
+            max_rule_rows: MAX_RULE_ROWS,
             max_entity_alerts: MAX_ENTITY_ALERTS,
             digest: true,
             context: None,
@@ -1073,22 +1112,82 @@ impl AlertService {
     }
 
     /// Runs a rule's query. A correlation reads every event of its window
-    /// (in pages), or fails: it groups the events itself, so a cut input
-    /// would miss groups without saying so.
-    async fn query(&self, rule: &AlertRule, sql: &str) -> Result<QueryOutput> {
-        if rule.correlation.is_none() {
-            return Ok(self.engine.run(sql).await?);
+    /// (in pages), or none: it groups the events itself, so a cut input
+    /// would miss groups without saying so. Another rule's rows are read
+    /// whole too, or the ones past the limit would never be looked at. With
+    /// `can_split`, a rule that gives a row per event gets a shorter window
+    /// instead of a longer read.
+    async fn query(&self, rule: &AlertRule, sql: &str, can_split: bool) -> Result<Read> {
+        if rule.correlation.is_some() {
+            let max = self.opts.max_correlation_events;
+            let out = self.engine.run_paged(sql, max).await?;
+            return Ok(if out.result.truncated {
+                Read::TooMany
+            } else {
+                Read::Rows(out)
+            });
         }
-        let max = self.opts.max_correlation_events;
-        let out = self.engine.run_paged(sql, max).await?;
-        if out.result.truncated {
-            return Err(DetectError::Incomplete(format!(
-                "correlation not evaluated: more than {max} matching events in this run's \
-                 window; the window is kept and retried. Narrow the rule, add exceptions, or \
-                 raise [alerts] max_correlation_events"
-            )));
+        if can_split && rule.threshold == 0 && soc_query::one_row_per_event(sql) {
+            let out = self.engine.run(sql).await?;
+            return Ok(if out.result.truncated {
+                Read::TooMany
+            } else {
+                Read::Rows(out)
+            });
         }
-        Ok(out)
+        let max = self.opts.max_rule_rows;
+        Ok(Read::Rows(self.engine.run_whole(sql, max).await?))
+    }
+
+    /// Reads a run's window, or as much of its start as fits. Returns where
+    /// the part it read ends. A correlation with too many events even in the
+    /// shortest part gets [`Read::TooMany`] for that part.
+    async fn read_window(
+        &self,
+        rule: &AlertRule,
+        state: &mut RuleState,
+        from: DateTime<Utc>,
+        mut to: DateTime<Utc>,
+        token: &mut Option<u64>,
+    ) -> Result<(DateTime<Utc>, Read)> {
+        let splits = splits_window(rule);
+        let whole = to;
+        if splits && let Some(s) = state.piece_secs {
+            to = to.min(from + chrono::Duration::seconds(s));
+        }
+        loop {
+            let shorter = ((to - from) / 2).max(MIN_PIECE);
+            let can_split = splits && shorter < to - from;
+            let (sql, t) = self
+                .expand(rule, fill_window(&rule.sql, from, to), from, to)
+                .await
+                .map_err(DetectError::Incomplete)?;
+            *token = t;
+            let read = match self.query(rule, &sql, can_split).await {
+                Ok(r) => r,
+                Err(e) => {
+                    // The next try reads less.
+                    if can_split && matches!(e, DetectError::Query(QueryError::Timeout(_))) {
+                        state.piece_secs = Some(shorter.num_seconds());
+                    }
+                    return Err(e);
+                }
+            };
+            if matches!(read, Read::TooMany) && can_split {
+                to = from + shorter;
+                state.piece_secs = Some(shorter.num_seconds());
+                continue;
+            }
+            // It fits: try twice as much next time, until whole windows do.
+            if matches!(read, Read::Rows(_))
+                && let Some(s) = state.piece_secs
+            {
+                let next = s.saturating_mul(2);
+                state.piece_secs = (next < rule.interval_secs as i64).then_some(next);
+            }
+            state.behind = to < whole;
+            return Ok((to, read));
+        }
     }
 
     /// Runs a rule once without notifying or changing its state.
@@ -1146,20 +1245,31 @@ impl AlertService {
 
     fn is_due(rule: &AlertRule, state: &RuleState, now: DateTime<Utc>) -> bool {
         rule.enabled
-            && state
-                .last_run
-                .is_none_or(|t| now >= t + chrono::Duration::seconds(rule.interval_secs as i64))
+            && (state.behind
+                || state.last_run.is_none_or(|t| {
+                    now >= t + chrono::Duration::seconds(rule.interval_secs as i64)
+                }))
     }
 
     /// Runs every due rule, one at a time so rules never pile up on the store.
+    /// A rule that reads its window in parts runs several times, with an
+    /// outcome each.
     pub async fn run_due(&self, now: DateTime<Utc>) -> Vec<(String, Outcome)> {
         let states = self.states.get();
         let mut out = Vec::new();
         for rule in self.rules.get() {
-            let state = states.get(&rule.id).cloned().unwrap_or_default();
-            if Self::is_due(&rule, &state, now) {
+            let mut state = states.get(&rule.id).cloned().unwrap_or_default();
+            for _ in 0..PIECES_PER_TURN {
+                if !Self::is_due(&rule, &state, now) {
+                    break;
+                }
                 let o = self.evaluate(&rule, state, now).await;
+                let stop = matches!(o, Outcome::Error(_) | Outcome::Waiting);
                 out.push((rule.id.clone(), o));
+                if stop {
+                    break;
+                }
+                state = self.states.get().get(&rule.id).cloned().unwrap_or_default();
             }
         }
         out
@@ -1286,7 +1396,6 @@ impl AlertService {
             // last_run stays, so the rule is due again on the next tick.
             None => return Outcome::Waiting,
         };
-        let sql = fill_window(&rule.sql, from, to);
         // As it was before this run: saved with the error if the alerts
         // cannot be written, so the window is tried again.
         let before = state.clone();
@@ -1302,17 +1411,13 @@ impl AlertService {
         };
         let output = match warm {
             Err(e) => Err(e),
-            Ok(()) => match self.expand(rule, sql, from, to).await {
-                Ok((sql, t)) => {
-                    *token = t;
-                    self.query(rule, &sql).await
-                }
-                Err(e) => Err(DetectError::Incomplete(e)),
-            },
+            Ok(()) => self.read_window(rule, &mut state, from, to, token).await,
         };
-        let output = match output {
+        let (to, output) = match output {
             Ok(o) => o,
             Err(e) => {
+                // Wait for the interval before the next try.
+                state.behind = false;
                 // The window does not move, so the next run retries these events.
                 // On a first run, pin where the window starts so none are skipped.
                 if uses_window && state.last_window_end.is_none() {
@@ -1330,6 +1435,20 @@ impl AlertService {
         if uses_window {
             state.last_window_end = Some(to);
         }
+        let output = match output {
+            Read::Rows(o) => o,
+            Read::TooMany if splits_window(rule) => {
+                return self.not_evaluated(rule, state, before, now, from, to).await;
+            }
+            // A rule without a window has nothing to move past.
+            Read::TooMany => {
+                let e = self.too_many(from, to);
+                state.last_error = Some(e.clone());
+                state.consecutive_errors += 1;
+                self.save_state(&rule.id, state);
+                return Outcome::Error(e);
+            }
+        };
         // A correlation's query returns its base rules' events; the plan
         // turns them into one row per group that met it, counting only
         // groups this window's events completed.
@@ -1572,6 +1691,119 @@ impl AlertService {
                 rule_version: (rule.version > 0).then_some(rule.version),
             })
             .collect();
+        let run = Run {
+            before,
+            now,
+            from,
+            uses_window,
+        };
+        self.fire(rule, state, run, alerts).await
+    }
+
+    /// Why a correlation's window could not be evaluated.
+    fn too_many(&self, from: DateTime<Utc>, to: DateTime<Utc>) -> String {
+        format!(
+            "correlation not evaluated from {} to {}: more than {} matching events. Narrow the \
+             rule, add exceptions, or raise [alerts] max_correlation_events",
+            from.format("%Y-%m-%d %H:%M:%S"),
+            to.format("%Y-%m-%d %H:%M:%S UTC"),
+            self.opts.max_correlation_events
+        )
+    }
+
+    /// Even the shortest part of the window holds more events than a
+    /// correlation can read. Waiting would only make the window longer, so
+    /// the rule moves past this part, and says so in an alert of its own:
+    /// a flood is also a way to hide from the rule.
+    async fn not_evaluated(
+        &self,
+        rule: &AlertRule,
+        mut state: RuleState,
+        before: RuleState,
+        now: DateTime<Utc>,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> Outcome {
+        let why = self.too_many(from, to);
+        tracing::warn!(rule = %rule.name, "{why}");
+        state.last_error = Some(why.clone());
+        state.consecutive_errors += 1;
+        let row: Row = vec![
+            from.to_rfc3339().into(),
+            to.to_rfc3339().into(),
+            self.opts.max_correlation_events.into(),
+        ];
+        let quiet = chrono::Duration::seconds((rule.interval_secs * 2) as i64).max(ENTITY_QUIET);
+        let planned = plan_entities(
+            vec![(NOT_EVALUATED.to_string(), vec![row])],
+            &mut state,
+            now,
+            quiet,
+            chrono::Duration::zero(),
+            0,
+            |key| alert_id(&rule.id, from, to, key),
+        );
+        for (id, rows) in planned.continued {
+            if let Err(e) = self.history.add_evidence(&id, rows, 1, to) {
+                tracing::error!(error = %e, "writing alert evidence");
+            }
+        }
+        let alerts: Vec<Alert> = (planned.fresh.into_iter())
+            .map(|(_, id, rows)| Alert {
+                id,
+                rule_id: rule.id.clone(),
+                rule_name: rule.name.clone(),
+                severity: rule.severity,
+                description: Some(format!(
+                    "This rule could not be evaluated: {why}. Anything it would have found in \
+                     that time is missing. Look at what sends so many events: a flood can be \
+                     meant to hide something.\n\
+                     此規則無法評估：符合的事件超過上限（[alerts] max_correlation_events = {}）。\
+                     該時段內本應發現的活動可能遺漏。請查看是什麼送出這麼多事件：大量事件可能是\
+                     為了掩蓋某些行為。",
+                    self.opts.max_correlation_events
+                )),
+                fired_at: now,
+                window_from: from,
+                window_to: to,
+                row_count: rows.len(),
+                truncated: true,
+                columns: ["not_evaluated_from", "not_evaluated_to", "max_events"]
+                    .map(String::from)
+                    .to_vec(),
+                rows,
+                sql: rule.sql.clone(),
+                context: None,
+                entity: None,
+                summary_of: None,
+                digest_of: Vec::new(),
+                attack: rule.attack.clone(),
+                test: rule.mode == RuleMode::Test,
+                rule_version: (rule.version > 0).then_some(rule.version),
+            })
+            .collect();
+        if alerts.is_empty() {
+            self.save_state(&rule.id, state);
+            return Outcome::Suppressed { rows: 1 };
+        }
+        let run = Run {
+            before,
+            now,
+            from,
+            uses_window: true,
+        };
+        self.fire(rule, state, run, alerts).await
+    }
+
+    /// Writes a run's alerts and state, and sends the alerts out.
+    async fn fire(
+        &self,
+        rule: &AlertRule,
+        mut state: RuleState,
+        run: Run,
+        alerts: Vec<Alert>,
+    ) -> Outcome {
+        let now = run.now;
         // A rule in test mode keeps its alerts and notifies no one
         // (ADR 0037).
         let channels: &[String] = if rule.mode == RuleMode::Test {
@@ -1592,7 +1824,16 @@ impl AlertService {
             match self.history.contains(&alert.id) {
                 Ok(true) => continue,
                 Ok(false) => {}
-                Err(e) => return self.history_failed(rule, before, now, from, uses_window, e),
+                Err(e) => {
+                    return self.history_failed(
+                        rule,
+                        run.before,
+                        now,
+                        run.from,
+                        run.uses_window,
+                        e,
+                    );
+                }
             }
             // Into the history before delivering: triage and the responder
             // read it, and should not wait for slow channels and their retries.
@@ -1609,7 +1850,7 @@ impl AlertService {
                 alert: alert.clone(),
                 deliveries: pending,
             }) {
-                return self.history_failed(rule, before, now, from, uses_window, e);
+                return self.history_failed(rule, run.before, now, run.from, run.uses_window, e);
             }
             new_ids.insert(alert.id.clone());
         }

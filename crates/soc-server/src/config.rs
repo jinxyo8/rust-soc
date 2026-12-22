@@ -283,10 +283,14 @@ pub struct AlertsConfig {
     #[serde(default = "default_catch_up")]
     pub max_catch_up_hours: u64,
     /// The most events one correlation run reads, in pages of
-    /// `[query] max_rows`. Past it the run fails and retries its window,
-    /// rather than evaluate a cut input.
+    /// `[query] max_rows`. Past it the run reads its window in shorter
+    /// parts, and raises an alert when a part still has more.
     #[serde(default = "default_correlation_events")]
     pub max_correlation_events: usize,
+    /// The most rows one run of another rule reads, in pages; past it the
+    /// run's alerts are marked truncated.
+    #[serde(default = "default_rule_rows")]
+    pub max_rule_rows: usize,
     /// The most alerts one run of a single-event rule raises (one per host,
     /// session, user or source address); past it the rest share one summary
     /// alert. 0 means no limit. See ADR 0031.
@@ -306,6 +310,7 @@ impl Default for AlertsConfig {
             settle_secs: default_settle(),
             max_catch_up_hours: default_catch_up(),
             max_correlation_events: default_correlation_events(),
+            max_rule_rows: default_rule_rows(),
             max_entity_alerts: default_entity_alerts(),
             digest: true,
         }
@@ -430,6 +435,9 @@ fn default_settle() -> u64 {
 }
 fn default_catch_up() -> u64 {
     24
+}
+fn default_rule_rows() -> usize {
+    soc_detect::MAX_RULE_ROWS
 }
 fn default_correlation_events() -> usize {
     soc_detect::MAX_CORRELATION_EVENTS
