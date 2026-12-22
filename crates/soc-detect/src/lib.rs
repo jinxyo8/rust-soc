@@ -673,8 +673,14 @@ impl AlertService {
     }
 
     /// Puts a rule in test or live mode. For a managed rule the choice is
-    /// kept across syncs (promoting an experimental Sigma rule).
+    /// kept across syncs (promoting an experimental Sigma rule). A decoy
+    /// stays live: test mode would silence it as switching it off would.
     pub fn set_mode(&self, id: &str, mode: RuleMode, by: &str) -> Result<AlertRule> {
+        if mode == RuleMode::Test && self.is_decoy(id) {
+            return Err(DetectError::Invalid(
+                "a decoy cannot be put in test mode; remove it from [decoys] in the config".into(),
+            ));
+        }
         let (r, bumped) = self
             .rules
             .update(|v| {
@@ -808,13 +814,7 @@ impl AlertService {
     /// switched off here: a decoy is removed from the config, where the
     /// change is reviewed, not silenced through the API.
     pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<AlertRule> {
-        if !enabled
-            && self
-                .rules
-                .get()
-                .iter()
-                .any(|r| r.id == id && r.origin.as_deref().is_some_and(|o| o.starts_with("decoy:")))
-        {
+        if !enabled && self.is_decoy(id) {
             return Err(DetectError::Invalid(
                 "a decoy cannot be switched off here; remove it from [decoys] in the config".into(),
             ));
@@ -827,6 +827,13 @@ impl AlertService {
                 Some(r.clone())
             })?
             .ok_or_else(|| DetectError::NotFound(id.into()))
+    }
+
+    fn is_decoy(&self, id: &str) -> bool {
+        self.rules
+            .get()
+            .iter()
+            .any(|r| r.id == id && r.origin.as_deref().is_some_and(rules::is_decoy_origin))
     }
 
     pub fn delete(&self, id: &str) -> Result<()> {
@@ -920,6 +927,10 @@ impl AlertService {
             for m in &good {
                 match v.iter_mut().find(|r| r.id == m.id) {
                     Some(r) => {
+                        // An earlier version let a decoy be put in test mode.
+                        if rules::is_decoy_origin(&m.origin) {
+                            r.mode_override = None;
+                        }
                         let old = versions::Definition::of(r);
                         let changed = r.sql != m.sql
                             || r.name != m.name

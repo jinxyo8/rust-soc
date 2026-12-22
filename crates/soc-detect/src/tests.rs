@@ -1944,6 +1944,33 @@ mod lifecycle {
         assert!(s.svc.restore("exp", 1, "alice").await.is_err());
     }
 
+    /// Test mode notifies no one and opens no case, so a decoy cannot be put
+    /// in it, and one that an earlier version let in comes out.
+    #[tokio::test]
+    async fn a_decoy_stays_live() {
+        let s = setup();
+        let mut m = managed("d1", WINDOWED);
+        m.origin = "decoy:key".into();
+        s.svc.sync_managed("decoy:", vec![m.clone()]).await.unwrap();
+        for r in [
+            s.svc.set_mode("d1", RuleMode::Test, "mallory").map(|_| ()),
+            s.svc.set_enabled("d1", false).map(|_| ()),
+        ] {
+            assert!(r.unwrap_err().to_string().contains("[decoys]"));
+        }
+        assert_eq!(s.svc.get("d1").unwrap().rule.mode, RuleMode::Live);
+        s.svc
+            .rules
+            .update(|v| {
+                v[0].mode = RuleMode::Test;
+                v[0].mode_override = Some(RuleMode::Test);
+            })
+            .unwrap();
+        s.svc.sync_managed("decoy:", vec![m]).await.unwrap();
+        let r = s.svc.get("d1").unwrap().rule;
+        assert_eq!((r.mode, r.mode_override), (RuleMode::Live, None));
+    }
+
     #[tokio::test]
     async fn health_names_rules_more_than_three_intervals_behind() {
         let s = setup();

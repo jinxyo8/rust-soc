@@ -335,6 +335,12 @@ pub struct RuleState {
     pub terms_from: Option<DateTime<Utc>>,
 }
 
+/// Whether a managed rule comes from `[decoys]`. Such a rule can be removed
+/// in the config only, never silenced through the API.
+pub(crate) fn is_decoy_origin(origin: &str) -> bool {
+    origin.starts_with("decoy:")
+}
+
 /// An entity a single-event rule alerted on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EntitySeen {
