@@ -1,0 +1,15 @@
+# Base images and actions are pinned, so something has to propose newer ones.
+# One pull request a month for each group; Rust crates are updated by hand.
+# 基底映像與 action 皆已固定版本，需要有機制提議更新。每組每月一個 pull request；Rust crate 由人工更新。
+version: 2
+updates:
+  - package-ecosystem: docker
+    directory: /
+    schedule: { interval: monthly }
+    groups:
+      base-images: { patterns: ["*"] }
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: monthly }
+    groups:
+      actions: { patterns: ["*"] }

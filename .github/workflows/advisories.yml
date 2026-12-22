@@ -1,0 +1,26 @@
+# Checks the dependencies against known security advisories (RustSec): each
+# day, and when they change. Apart from CI, because an advisory published
+# today is no fault of a pull request opened today and must not block it.
+# 每日以及相依套件變更時，比對已知安全公告（RustSec）。與 CI 分開：今天才發布的公告不是
+# 今天開啟的 pull request 的錯，不應阻擋它。
+name: Advisories
+on:
+  schedule:
+    - cron: "41 4 * * *"
+  push:
+    branches: [main]
+    paths: [Cargo.lock, deny.toml, .github/workflows/advisories.yml]
+  pull_request:
+    paths: [Cargo.lock, deny.toml, .github/workflows/advisories.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  advisories:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-deny
+      - run: cargo deny check advisories

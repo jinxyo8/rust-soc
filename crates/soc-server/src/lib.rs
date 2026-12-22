@@ -265,6 +265,9 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
             }
         }
     }
+    for w in exposure::warnings(&cfg) {
+        tracing::warn!(listen = %cfg.api.listen, "other machines can reach the API: {w}");
+    }
     // Parsers next, so a VRL program that does not compile stops startup early.
     let mut registry = build_registry(&cfg)?;
     // MCP servers: started on first use, by a source or an investigator.

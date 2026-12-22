@@ -22,7 +22,12 @@ services:
       # Master key for the secret store; keep it outside the data volume (openssl rand -hex 32).
       SOC_MASTER_KEY: ${SOC_MASTER_KEY:-}
     ports:
-      - "8080:8080"
+      # Plain HTTP, so on this machine only: put a reverse proxy with TLS in
+      # front, or set SOC_HTTP_BIND=0.0.0.0 to publish it as it is. Docker's
+      # published ports go past ufw and similar firewalls.
+      # 未加密的 HTTP，因此僅限本機：請在前面放置具 TLS 的反向代理，或設定
+      # SOC_HTTP_BIND=0.0.0.0 直接公開。Docker 公開的連接埠會繞過 ufw 等防火牆。
+      - "${SOC_HTTP_BIND:-127.0.0.1}:8080:8080"
       - "5514:5514/udp"
     volumes:
       - soc-data:/var/lib/soc
