@@ -151,7 +151,8 @@ impl CaseService {
             .map(|i| first + Duration::days(i))
             .collect();
         let kept = self.history.kept()?;
-        let triage = self.db.get().triage;
+        let db = self.db.get();
+        let triage = &db.triage;
 
         let mut acc: BTreeMap<String, Acc> = BTreeMap::new();
         for a in &kept.alerts {

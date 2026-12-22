@@ -163,7 +163,16 @@ pub struct AlertHistory {
     rotate_bytes: u64,
     /// Ids of the alerts kept, read from the files on first use.
     ids: Arc<Mutex<Option<std::collections::HashSet<String>>>>,
+    /// The files as last read, with what they looked like then: a page of
+    /// the alert queue does not read them again when nothing was added.
+    read: Arc<Mutex<Option<(FilesSeen, Entries)>>>,
 }
+
+/// Every alert kept, oldest first.
+type Entries = Arc<Vec<HistoryEntry>>;
+
+/// Rotations, and the size and time of the current and the rotated file.
+type FilesSeen = (u64, [Option<(u64, std::time::SystemTime)>; 2]);
 
 impl AlertHistory {
     /// Opens the history at `path`. Share this value (it is cheap to clone)
@@ -178,6 +187,7 @@ impl AlertHistory {
             rotations: Arc::default(),
             rotate_bytes: ROTATE_BYTES,
             ids: Arc::default(),
+            read: Arc::default(),
         }
     }
 
@@ -189,6 +199,7 @@ impl AlertHistory {
             rotations: Arc::default(),
             rotate_bytes: ROTATE_BYTES,
             ids: Arc::default(),
+            read: Arc::default(),
         }
     }
 
@@ -443,10 +454,8 @@ impl AlertHistory {
 
     /// The alert with this id, if it is still in the history file.
     pub fn find(&self, alert_id: &str) -> std::io::Result<Option<HistoryEntry>> {
-        Ok(self
-            .recent(usize::MAX, None)?
-            .into_iter()
-            .find(|e| e.alert.id == alert_id))
+        let all = self.all()?;
+        Ok(all.iter().rev().find(|e| e.alert.id == alert_id).cloned())
     }
 
     /// Newest first, optionally for one rule. Reads the rotated file and the
@@ -458,44 +467,70 @@ impl AlertHistory {
         limit: usize,
         rule_id: Option<&str>,
     ) -> std::io::Result<Vec<HistoryEntry>> {
-        let all: Vec<HistoryEntry> = match &self.path {
-            None => self.memory.lock().expect("history lock").clone(),
-            Some(path) => {
-                // The current file first, as in `kept`: a rotation between
-                // the two reads then shows lines twice, never hides them.
-                let mut newer = Lines::default();
-                newer.read(path)?;
-                let mut all = Lines::default();
-                all.read(&path.with_extension("jsonl.1"))?;
-                if newer
-                    .entries
-                    .first()
-                    .is_some_and(|n| all.entries.iter().any(|o| o.alert.id == n.alert.id))
-                {
-                    newer = Lines::default();
-                }
-                all.entries.extend(newer.entries);
-                all.deliveries.extend(newer.deliveries);
-                for (id, mut u) in newer.evidence {
-                    all.evidence.entry(id).or_default().append(&mut u);
-                }
-                for e in &mut all.entries {
-                    if let Some(d) = all.deliveries.remove(&e.alert.id) {
-                        e.deliveries = d;
-                    }
-                    if let Some(u) = all.evidence.remove(&e.alert.id) {
-                        apply_evidence(&mut e.alert, &u);
-                    }
-                }
-                all.entries
-            }
-        };
-        Ok(all
-            .into_iter()
+        Ok(self
+            .all()?
+            .iter()
             .rev()
             .filter(|e| rule_id.is_none_or(|r| e.alert.rule_id == r))
             .take(limit)
+            .cloned()
             .collect())
+    }
+
+    /// Every alert kept, oldest first. Shared: a caller that shows a few
+    /// picks them out without copying the rest.
+    pub fn all(&self) -> std::io::Result<Entries> {
+        let Some(path) = &self.path else {
+            return Ok(Arc::new(self.memory.lock().expect("history lock").clone()));
+        };
+        let mut read = self.read.lock().expect("history cache lock");
+        // Looked at before reading: what is added meanwhile is read next time.
+        let look = |p: &Path| {
+            let m = std::fs::metadata(p).ok()?;
+            Some((m.len(), m.modified().ok()?))
+        };
+        let seen = (
+            self.rotations.load(Ordering::SeqCst),
+            [look(path), look(&path.with_extension("jsonl.1"))],
+        );
+        if let Some((s, all)) = read.as_ref()
+            && *s == seen
+        {
+            return Ok(all.clone());
+        }
+        let all = Arc::new(self.read_files(path)?);
+        *read = Some((seen, all.clone()));
+        Ok(all)
+    }
+
+    fn read_files(&self, path: &Path) -> std::io::Result<Vec<HistoryEntry>> {
+        // The current file first, as in `kept`: a rotation between
+        // the two reads then shows lines twice, never hides them.
+        let mut newer = Lines::default();
+        newer.read(path)?;
+        let mut all = Lines::default();
+        all.read(&path.with_extension("jsonl.1"))?;
+        if newer
+            .entries
+            .first()
+            .is_some_and(|n| all.entries.iter().any(|o| o.alert.id == n.alert.id))
+        {
+            newer = Lines::default();
+        }
+        all.entries.extend(newer.entries);
+        all.deliveries.extend(newer.deliveries);
+        for (id, mut u) in newer.evidence {
+            all.evidence.entry(id).or_default().append(&mut u);
+        }
+        for e in &mut all.entries {
+            if let Some(d) = all.deliveries.remove(&e.alert.id) {
+                e.deliveries = d;
+            }
+            if let Some(u) = all.evidence.remove(&e.alert.id) {
+                apply_evidence(&mut e.alert, &u);
+            }
+        }
+        Ok(all.entries)
     }
 }
 
@@ -594,6 +629,30 @@ fn read_lines(path: &Path, from: u64, out: &mut NewLines) -> std::io::Result<u64
 mod read_tests {
     use super::*;
     use chrono::Utc;
+
+    /// The files are read again only after something was added to them.
+    #[test]
+    fn an_unchanged_history_is_read_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = AlertHistory::open(dir.path().join("h.jsonl"));
+        h.append(&entry("a")).unwrap();
+        let first = h.all().unwrap();
+        assert!(Arc::ptr_eq(&first, &h.all().unwrap()));
+        assert_eq!(h.find("a").unwrap().unwrap().deliveries.len(), 0);
+        let d = Delivery {
+            channel: "c".into(),
+            ok: true,
+            attempts: 1,
+            error: None,
+        };
+        h.update_deliveries("a", &[d]).unwrap();
+        assert_eq!(h.find("a").unwrap().unwrap().deliveries.len(), 1);
+        h.append(&entry("b")).unwrap();
+        let ids =
+            |v: Vec<HistoryEntry>| -> Vec<String> { v.into_iter().map(|e| e.alert.id).collect() };
+        assert_eq!(ids(h.recent(10, None).unwrap()), ["b", "a"]);
+        assert!(!Arc::ptr_eq(&first, &h.all().unwrap()));
+    }
 
     fn entry(id: &str) -> HistoryEntry {
         let now = Utc::now();
