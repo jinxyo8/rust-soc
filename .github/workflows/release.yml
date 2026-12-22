@@ -26,7 +26,58 @@ on:
 permissions:
   contents: read
 jobs:
+  # A pushed tag is not enough to ship: the commit must be on main and have
+  # passed CI there, and the changelog must have its section. Anyone who can
+  # push can push a tag; see "Releasing" in the README for the settings that
+  # limit who can.
+  # 僅推送標籤不足以發布：該提交必須在 main 上並已在那裡通過 CI，且變更日誌須有對應段落。
+  # 任何能推送的人都能推送標籤；限制權限的設定見 README「發布」。
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+    env:
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    steps:
+      - name: Check the tag
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "not a version tag: $TAG"; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          fetch-depth: 0
+      - name: The commit is on main
+        run: |
+          git fetch -q origin main
+          git merge-base --is-ancestor HEAD origin/main \
+            || { echo "$TAG points at $(git rev-parse HEAD), which is not on main"; exit 1; }
+      - name: The changelog has its section
+        run: |
+          v="${TAG#v}"
+          awk -v v="$v" '$0 ~ "^## \\[" v "\\]" {p=1; next} /^## \[/ {p=0} p' CHANGELOG.md | grep -q . \
+            || { echo "CHANGELOG.md has no section '## [$v]'"; exit 1; }
+      # A tag pushed right after a merge waits for main's run.
+      - name: CI passed on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=$(git rev-parse HEAD)
+          for i in $(seq 1 160); do
+            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$sha&branch=main&event=push&per_page=1" \
+              --jq '.workflow_runs[0] | "\(.status) \(.conclusion)"')
+            case "$run" in
+              "completed success") echo "CI passed on $sha"; exit 0 ;;
+              "completed "*) echo "CI on $sha: $run"; exit 1 ;;
+              "null null") [ "$i" -lt 10 ] || { echo "no CI run on main for $sha"; exit 1; } ;;
+            esac
+            sleep 30
+          done
+          echo "CI on $sha did not finish in time"; exit 1
+
   build:
+    needs: verify
     if: github.event_name == 'push'
     strategy:
       fail-fast: true
@@ -65,8 +116,21 @@ jobs:
           name: ${{ matrix.target }}
           path: dist/*.tar.gz
 
+  # Nothing is published before this. Give the environment "release" required
+  # reviewers in the repository settings, and a release waits for them here.
+  # 在此之前不會發布任何東西。在儲存庫設定中為環境 "release" 指定必要審核者後，發布會在此等待核准。
+  approve:
+    needs: [verify, build]
+    if: ${{ !cancelled() && needs.verify.result == 'success' && (needs.build.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.build.result == 'skipped')) }}
+    runs-on: ubuntu-latest
+    environment: release
+    permissions: {}
+    steps:
+      - run: echo "approved"
+
   release:
-    needs: build
+    needs: approve
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -96,8 +160,8 @@ jobs:
   # digest; `manifest` then joins them under the version tag (and `latest`).
   # 每个平台一个镜像，各自在本平台的运行器上原生构建并按摘要推送；随后 `manifest` 把它们合并到版本标签（以及 `latest`）下。
   image:
-    needs: build
-    if: ${{ !cancelled() && (needs.build.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.build.result == 'skipped')) }}
+    needs: approve
+    if: ${{ !cancelled() && needs.approve.result == 'success' }}
     strategy:
       fail-fast: true
       matrix:
@@ -152,8 +216,10 @@ jobs:
           if-no-files-found: error
 
   manifest:
-    needs: image
-    if: ${{ !cancelled() && needs.image.result == 'success' }}
+    needs: [image, release]
+    # `latest` moves only once the GitHub release exists.
+    # 只有在 GitHub 發布已存在時才移動 `latest`。
+    if: ${{ !cancelled() && needs.image.result == 'success' && (needs.release.result == 'success' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
