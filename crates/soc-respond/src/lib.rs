@@ -236,6 +236,10 @@ pub struct Run {
     pub proposed: DateTime<Utc>,
     /// What will run, for the analyst deciding.
     pub plan: Vec<String>,
+    /// The playbook's steps as they were when `plan` was made, so an
+    /// approval of these steps does not run others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -553,6 +557,51 @@ impl Responder {
             .count()
     }
 
+    /// A playbook's steps with the programs they start, to tell whether they
+    /// changed. Not the filled-in text: an alert that goes on changes that.
+    fn definition(&self, p: &Playbook) -> serde_json::Value {
+        let programs: Vec<String> = (p.steps.iter())
+            .filter_map(|ps| match &ps.step {
+                Step::Run { name, .. } => self.actions.get(name).map(|x| x.shown()),
+                _ => None,
+            })
+            .collect();
+        serde_json::json!({ "steps": p.steps, "programs": programs })
+    }
+
+    /// Puts the current steps on a pending run whose playbook has changed
+    /// since it was proposed, and says so instead of running them.
+    fn check_steps(&self, id: &str) -> Result<()> {
+        let run = self.run(id)?;
+        let Some(p) = (self.playbooks.iter()).find(|p| p.name == run.playbook) else {
+            return Err(RespondError::Conflict(format!(
+                "playbook `{}` is no longer in the config; reject this response",
+                run.playbook
+            )));
+        };
+        let now = self.definition(p);
+        if run.status != RunStatus::Pending || run.steps.as_ref() == Some(&now) {
+            return Ok(());
+        }
+        let plan = self.plan(p, &self.find_alert(&run.alert_id)?.alert);
+        // Proposed by a version that did not keep the steps.
+        if run.steps.is_none() && run.plan == plan {
+            return Ok(());
+        }
+        self.db.update(|db| {
+            if let Some(r) = db.runs.iter_mut().find(|r| r.id == id) {
+                r.plan = plan;
+                r.steps = Some(now);
+            }
+            Ok::<_, RespondError>(())
+        })??;
+        Err(RespondError::Conflict(format!(
+            "playbook `{}` has changed since this response was proposed; it now shows the new \
+             steps. Check them and approve again",
+            run.playbook
+        )))
+    }
+
     fn plan(&self, p: &Playbook, a: &Alert) -> Vec<String> {
         p.steps
             .iter()
@@ -608,6 +657,7 @@ impl Responder {
             proposed_by: by.to_string(),
             proposed: Utc::now(),
             plan: self.plan(p, a),
+            steps: Some(self.definition(p)),
             decided_by: None,
             decided: None,
             reason: None,
@@ -759,6 +809,7 @@ impl Responder {
     /// finished run, or the run as `Running` when the steps take longer than
     /// the approve wait (they still finish and are recorded).
     pub async fn approve(&self, id: &str, by: &str) -> Result<Run> {
+        self.check_steps(id)?;
         // Pending to running under the lock, so a run is never run twice.
         let run = self.db.update(|db| {
             let r = db
