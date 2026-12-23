@@ -78,6 +78,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 - **An AI agent cannot name its own destination.** The name of an address comes from DNS answers first; one that only the connecting program gave (TLS server name, HTTP host) is used when DNS gave none, and marked `domain_source: client`. / **AI 代理不能自行替目的地命名。** 位址的名稱優先取自 DNS 回應；只由連線程式提供的名稱（TLS 伺服器名稱、HTTP 主機）僅在 DNS 沒有名稱時採用，並標記 `domain_source: client`。
 - **The alert queue does not read the whole alert history for every view.** / **告警佇列不再於每次檢視時讀取全部告警歷史。**
 - **Rule, case and similar files are on the disk before they replace the old ones**, so a power cut cannot leave an empty file. Dead letters (64 MiB per source, one old file) and the audit log (64 MiB, 15 old files) no longer grow without end. / **規則、案件等檔案會先寫入磁碟再取代舊檔**，斷電不會留下空檔案。死信（每個來源 64 MiB，保留一個舊檔）與稽核日誌（64 MiB，保留 15 個舊檔）不再無限增長。
+- **One crafted log message can no longer stop the server.** The JSON library ran out of stack on input nested in a way that its depth limit missed. `serde_json` is updated to 1.0.157, and the mail library `lettre` to 0.11.26 for its own advisories. Found by the new advisory check. / **一則特製的日誌訊息不再能讓伺服器停止。** JSON 函式庫的深度限制未涵蓋某種巢狀輸入，會耗盡堆疊。`serde_json` 已更新至 1.0.157，郵件函式庫 `lettre` 也因其公告更新至 0.11.26。由新的公告檢查發現。
 
 ## [0.6.0] - 2026-12-15
 
