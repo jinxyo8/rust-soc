@@ -32,6 +32,8 @@ Scheduled hunts run one per minute check, the one that waited longest first, und
 
 *Left, with reasons.* Multi-line pgaudit statements need multi-line framing in the agent (documented). Records forwarded one by one through syslog cannot be joined into one audit event (documented: use the agent). A lead's dedupe memory is the last 200 leads of the hunt. A notice can still be sent twice if the process stops between the send and the save; the notice id (`<alert>:escalated`) is stable, so receivers can drop repeats. Netfilter flags, finer OCSF activities for database writes, and keeping a lead's report if the note write fails are smaller follow-ups.
 
+*Update (2026-12-22):* a decoy cannot be put in test mode either (test mode notifies no one and opens no case), and one that an earlier version put there goes back to live at the next start.
+
 ## 繁體中文
 
 **為什麼。** 規則只能抓到有人想到要寫規則的東西。看見其餘部分有兩種低成本方法：誘餌，正常使用者不會碰，所以任何觸碰都是高訊號、幾乎沒有誤報；以及狩獵，由調查代理在有人寫出規則之前，就依白話描述的活動去搜尋。
@@ -61,3 +63,5 @@ Scheduled hunts run one per minute check, the one that waited longest first, und
 - *匯入與規則：* 以 `[` 開頭但不是 JSON 陣列的 HTTP 內容改按行讀取（原本 UFW 記錄會進死信）；auditd 事件以 `names` 帶出所有 PATH 名稱，金鑰檔規則比對其中任一個、只比對確切檔名、只看成功的呼叫，並排除 chmod/chown/xattr；authorized_keys 指令規則要求該檔是寫入的目的地；VPC 掃描依帳號與來源分組；對應可要求記錄欄位（`where`），讓 Zeek 服務以 `_path` 區分；pgaudit 只讀取以 `AUDIT: ` 開頭的 `LOG` 訊息、要求數字 ID，且不把時區名稱當成 UTC；結案檢查失敗時通知會重試而不是被放棄。
 
 *保留項目與原因。* 跨行的 pgaudit 語句需要代理支援多行框架（已記錄於文件）。經 syslog 逐筆轉送的記錄無法合成一個稽核事件（已記錄：請用代理）。線索去重只記得該狩獵最近 200 條線索。若程序在送出與儲存之間停止，通知仍可能送兩次；通知 ID（`<告警>:escalated`）是固定的，接收端可以去重。Netfilter 旗標、資料庫寫入的更細 OCSF 活動，以及備註寫入失敗時保留線索報告，屬於較小的後續工作。
+
+*更新（2026-12-22）：* 誘餌也不能改為測試模式（測試模式不會通知任何人，也不會建立案件）；先前版本改為測試模式的誘餌，會在下次啟動時恢復為正式模式。

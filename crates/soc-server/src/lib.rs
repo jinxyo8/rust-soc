@@ -558,6 +558,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
             settle: Duration::from_secs(cfg.alerts.settle_secs),
             max_catch_up: Duration::from_secs(cfg.alerts.max_catch_up_hours.max(1) * 3600),
             max_correlation_events: cfg.alerts.max_correlation_events.max(1),
+            max_rule_rows: cfg.alerts.max_rule_rows,
             max_entity_alerts: cfg.alerts.max_entity_alerts,
             digest: cfg.alerts.digest,
             // Alerts name what the inventory says about their entity.

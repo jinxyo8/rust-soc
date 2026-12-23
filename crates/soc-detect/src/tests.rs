@@ -122,6 +122,67 @@ fn t(s: &str) -> DateTime<Utc> {
     s.parse().unwrap()
 }
 
+/// A channel that never answers.
+struct Dead;
+
+#[async_trait]
+impl Notifier for Dead {
+    fn name(&self) -> &str {
+        "dead"
+    }
+    fn kind(&self) -> &'static str {
+        "test"
+    }
+    async fn send(&self, _: &Alert) -> std::result::Result<(), NotifyError> {
+        std::future::pending().await
+    }
+}
+
+/// The scheduler goes on while a channel does not answer; alerts still go
+/// out, once each, and what a stop cuts short stays marked for the next
+/// start.
+#[tokio::test]
+async fn a_channel_that_does_not_answer_holds_up_no_rule() {
+    let store = Arc::new(FakeStore::default());
+    *store.rows.lock().unwrap() = 1;
+    let rec = Arc::new(Recorder::default());
+    let mut ch = Channels::default();
+    ch.insert(rec.clone());
+    ch.insert(Arc::new(Dead));
+    let svc = AlertService::in_memory(
+        QueryEngine::new(store, QueryLimits::default()),
+        ch,
+        DetectOptions::default(),
+    );
+    let mut first = input(WINDOWED);
+    first.channels = vec!["dead".into()];
+    let first = svc.create(first).await.unwrap();
+    let mut second = input(WINDOWED);
+    second.name = "Second".into();
+    svc.create(second).await.unwrap();
+
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(svc.clone().run(stop.clone()));
+    for _ in 0..100 {
+        if !rec.got.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(rec.got.lock().unwrap().len(), 1, "the second rule alerted");
+    stop.cancel();
+    task.await.unwrap();
+    let h = svc.history().recent(10, None).unwrap();
+    assert_eq!(h.len(), 2);
+    for e in h {
+        assert_eq!(e.deliveries[0].ok, e.alert.rule_id != first.id, "{e:?}");
+        assert_eq!(e.deliveries.len(), 1);
+    }
+    let left = svc.undelivered(chrono::Duration::hours(1));
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0][0].alert.rule_id, first.id);
+}
+
 #[tokio::test]
 async fn validation() {
     let s = setup();
@@ -1181,47 +1242,113 @@ mod correlation_scale {
         assert_eq!(sent[0].digest_of.len(), want.len());
     }
 
+    /// The groups that alerted, as rows, and the ends of the windows read.
+    fn alerted(svc: &AlertService) -> Vec<serde_json::Value> {
+        let mut v: Vec<_> = (svc.history().recent(1000, None).unwrap().iter())
+            .map(|e| serde_json::json!(e.alert.rows[0][0]))
+            .collect();
+        v.sort_by_key(|x| x.to_string());
+        v
+    }
+
+    /// A window with more events than a correlation reads is read in parts,
+    /// and finds the same groups.
     #[tokio::test]
-    async fn too_many_events_fail_the_run_and_keep_its_window() {
+    async fn a_window_with_too_many_events_is_read_in_parts() {
         let f = fixture().await;
         let from = f.run - chrono::Duration::seconds(360);
+        let to = f.run - chrono::Duration::seconds(60);
         let dir = tempfile::tempdir().unwrap();
-        {
-            let (svc, rec) = service(&f, dir.path(), 20_000);
-            svc.sync_managed("sigma:", vec![rule()]).await.unwrap();
-            let out = svc.run_due(f.run).await;
-            let Outcome::Error(e) = &out[0].1 else {
-                panic!("{out:?}")
-            };
-            assert!(e.contains("more than 20000"), "{e}");
-            let v = &svc.list()[0];
-            assert_eq!(
-                v.state.last_window_end,
-                Some(from),
-                "the window did not move"
-            );
-            assert_eq!(v.state.consecutive_errors, 1);
-            assert!(
-                v.state
-                    .last_error
-                    .as_deref()
-                    .is_some_and(|e| e.contains("not evaluated"))
-            );
-            let health = svc.health();
-            assert_eq!(health["failing"], serde_json::json!(["Rule scale"]));
-            assert!(svc.history().recent(10, None).unwrap().is_empty());
-            assert!(rec.got.lock().unwrap().is_empty());
-        }
-        // With a limit that fits, the next run covers the kept window.
-        let (svc, _rec) = service(&f, dir.path(), MAX_CORRELATION_EVENTS);
+        let (whole, _) = service(&f, dir.path(), MAX_CORRELATION_EVENTS);
+        whole.sync_managed("sigma:", vec![rule()]).await.unwrap();
+        whole.run_due(f.run).await;
+        let want = alerted(&whole);
+        assert_eq!(want.len(), HOSTS / 2);
+
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _rec) = service(&f, dir.path(), 20_000);
         svc.sync_managed("sigma:", vec![rule()]).await.unwrap();
-        let later = f.run + chrono::Duration::seconds(300);
-        let out = svc.run_due(later).await;
-        assert!(matches!(out[0].1, Outcome::Fired { .. }), "{out:?}");
-        let alerts = svc.history().recent(1000, None).unwrap();
-        assert_eq!(alerts.len(), HOSTS / 2);
-        assert!(alerts.iter().all(|e| e.alert.window_from == from));
-        assert!(svc.list()[0].state.last_error.is_none());
+        let out = svc.run_due(f.run).await;
+        assert!(out.len() > 1, "{out:?}");
+        assert!(
+            out.iter().all(|(_, o)| !matches!(o, Outcome::Error(_))),
+            "{out:?}"
+        );
+        assert_eq!(alerted(&svc), want);
+        let st = &svc.list()[0].state;
+        assert_eq!((st.last_window_end, st.behind), (Some(to), false));
+        assert!(st.last_error.is_none());
+        let first = (svc.history().recent(1000, None).unwrap().iter())
+            .map(|e| e.alert.window_from)
+            .min();
+        assert_eq!(first, Some(from));
+        // Back to whole windows once they fit.
+        svc.run_due(f.run + chrono::Duration::seconds(300)).await;
+        assert_eq!(svc.list()[0].state.piece_secs, None);
+    }
+
+    /// When not even a short part fits, the rule says so and goes on: it
+    /// used to repeat a window that only grew, until a day had passed.
+    #[tokio::test]
+    async fn a_flood_raises_an_alert_and_the_rule_goes_on() {
+        let f = fixture().await;
+        let to = f.run - chrono::Duration::seconds(60);
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, rec) = service(&f, dir.path(), 200);
+        svc.sync_managed("sigma:", vec![rule()]).await.unwrap();
+        for _ in 0..10 {
+            svc.run_due(f.run).await;
+        }
+        let st = &svc.list()[0].state;
+        assert_eq!((st.last_window_end, st.behind), (Some(to), false));
+        let h = svc.history().recent(1000, None).unwrap();
+        let said: Vec<_> = (h.iter())
+            .filter(|e| e.alert.columns[0] == "not_evaluated_from")
+            .collect();
+        assert_eq!(said.len(), 1, "one alert for the whole flood");
+        let a = &said[0].alert;
+        assert!(a.row_count > 1 && a.truncated && a.entity.is_none());
+        assert!(
+            (a.description.as_deref().unwrap()).contains("more than 200 matching events"),
+            "{a:?}"
+        );
+        assert!(!rec.got.lock().unwrap().is_empty());
+        assert_eq!(svc.health()["failing"], serde_json::json!(["Rule scale"]));
+    }
+
+    /// Every row of a noisy single-event rule is looked at, though one query
+    /// returns 10,000 of these 30,000.
+    #[tokio::test]
+    async fn a_noisy_rule_does_not_hide_a_row() {
+        let f = fixture().await;
+        let window = "FROM events WHERE time > now() - INTERVAL '7 days' \
+                      AND received_time >= $window_start AND received_time < $window_end";
+        for sql in [
+            format!("SELECT device_hostname, message {window}"),
+            // Rows that are groups cannot be read in parts of the window.
+            format!(
+                "SELECT device_hostname, uid, count(*) AS n {window} GROUP BY device_hostname, uid"
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut svc, _rec) = service(&f, dir.path(), MAX_CORRELATION_EVENTS);
+            svc.opts.max_entity_alerts = 0;
+            let mut r = rule();
+            r.correlation = None;
+            r.sql = sql;
+            svc.sync_managed("sigma:", vec![r]).await.unwrap();
+            svc.run_due(f.run).await;
+            let h = svc.history().recent(1000, None).unwrap();
+            let hosts: std::collections::HashSet<_> =
+                h.iter().filter_map(|e| e.alert.entity.clone()).collect();
+            assert_eq!(hosts.len(), HOSTS);
+            assert!(h.iter().all(|e| !e.alert.truncated));
+            let st = &svc.list()[0].state;
+            assert_eq!(
+                (st.last_window_end, st.behind),
+                (Some(f.run - chrono::Duration::seconds(60)), false)
+            );
+        }
     }
 }
 
@@ -1942,6 +2069,33 @@ mod lifecycle {
         );
         // Managed rules change through their file, not by restoring.
         assert!(s.svc.restore("exp", 1, "alice").await.is_err());
+    }
+
+    /// Test mode notifies no one and opens no case, so a decoy cannot be put
+    /// in it, and one that an earlier version let in comes out.
+    #[tokio::test]
+    async fn a_decoy_stays_live() {
+        let s = setup();
+        let mut m = managed("d1", WINDOWED);
+        m.origin = "decoy:key".into();
+        s.svc.sync_managed("decoy:", vec![m.clone()]).await.unwrap();
+        for r in [
+            s.svc.set_mode("d1", RuleMode::Test, "mallory").map(|_| ()),
+            s.svc.set_enabled("d1", false).map(|_| ()),
+        ] {
+            assert!(r.unwrap_err().to_string().contains("[decoys]"));
+        }
+        assert_eq!(s.svc.get("d1").unwrap().rule.mode, RuleMode::Live);
+        s.svc
+            .rules
+            .update(|v| {
+                v[0].mode = RuleMode::Test;
+                v[0].mode_override = Some(RuleMode::Test);
+            })
+            .unwrap();
+        s.svc.sync_managed("decoy:", vec![m]).await.unwrap();
+        let r = s.svc.get("d1").unwrap().rule;
+        assert_eq!((r.mode, r.mode_override), (RuleMode::Live, None));
     }
 
     #[tokio::test]

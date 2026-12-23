@@ -301,11 +301,18 @@ pub async fn hunt(
     while now < to && !cancel.is_cancelled() {
         now = (now + step).min(to);
         *clock.lock().unwrap() = now;
-        let state = svc.states.get().get(&rule.id).cloned().unwrap_or_default();
-        if let Outcome::Error(e) = svc.evaluate(&rule, state, now).await {
-            return Err(DetectError::Incomplete(format!(
-                "the window ending {now} failed: {e}"
-            )));
+        // A window with too many events is read in parts.
+        loop {
+            let state = svc.states.get().get(&rule.id).cloned().unwrap_or_default();
+            if let Outcome::Error(e) = svc.evaluate(&rule, state, now).await {
+                return Err(DetectError::Incomplete(format!(
+                    "the window ending {now} failed: {e}"
+                )));
+            }
+            let behind = svc.states.get().get(&rule.id).is_some_and(|s| s.behind);
+            if !behind || cancel.is_cancelled() {
+                break;
+            }
         }
         done += 1;
         progress(done);

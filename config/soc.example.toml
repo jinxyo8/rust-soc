@@ -206,9 +206,14 @@ tick_secs = 10           # how often to look for due rules / 检查到期规则�
 settle_secs = 60         # $window_end lags now by this much / $window_end 比当前时间晚多少
 max_catch_up_hours = 24  # longest backlog a rule catches up on / 规则最多补跑多长时间
 # A correlation run reads every matching event, in pages of [query] max_rows. With
-# more than this it fails and retries its window instead of missing groups.
-# 关联规则每次运行读取全部匹配事件（按 [query] max_rows 分页）；超过此数则本次失败并重试同一窗口，而不是漏掉分组。
+# more than this it reads its window in shorter parts; if ten seconds still hold
+# more, the rule raises an alert that it could not evaluate that time.
+# 關聯規則每次執行會讀取全部相符事件（依 [query] max_rows 分頁）；超過此數時將視窗切成較短的
+# 部分讀取；若十秒內仍超過，規則會發出告警說明該時段無法評估。
 max_correlation_events = 250000
+# The most rows one run of another rule reads, in pages; past it the alerts are
+# marked truncated. / 其他規則每次執行最多讀取的列數（分頁）；超過時告警標記為已截斷。
+max_rule_rows = 100000
 # A single-event rule raises one alert per host, session, user or source IP in a
 # run; activity that goes on adds to the open alert. Past this many alerts in one
 # run the rest share one summary alert (0 = no limit). With digest, a run that

@@ -15,6 +15,11 @@
 //!   `time`, and the range may not exceed [`QueryLimits::max_range`].
 //! - **Budget.** Results are capped at [`QueryLimits::max_rows`] and queries
 //!   time out after [`QueryLimits::timeout`].
+//! - **Growth.** Functions that make long values out of short ones
+//!   (`repeat`, `range`, `replace`, ...) may not add up to more than
+//!   [`MAX_VALUE_BYTES`] for one value. The planner evaluates constant
+//!   calls in this process, so `repeat('x', 1000000000)` took gigabytes of
+//!   the server's memory before the query ever ran.
 //! - **Size.** SQL longer than [`MAX_SQL_LEN`], or with expressions nested
 //!   deeper than [`MAX_EXPR_DEPTH`], is refused before it is planned. The
 //!   planner walks expressions recursively: a chain of a few hundred
@@ -22,6 +27,8 @@
 //!
 //! Saved searches, dashboards and detection rules store the checked SQL,
 //! never the natural-language question, so results are repeatable.
+
+mod growth;
 
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -51,6 +58,10 @@ use sqlparser::parser::Parser;
 /// Big enough for generated correlation SQL, which repeats each base
 /// rule's condition; depth, not length, is what overflowed the stack.
 pub const MAX_SQL_LEN: usize = 1024 * 1024;
+
+/// A query whose functions could build one value longer than this (in
+/// bytes, by estimate) is refused.
+pub const MAX_VALUE_BYTES: u64 = 256 * 1024;
 
 /// Expressions nested deeper than this are refused before planning. Long
 /// lists belong in `IN (...)`; the pipe and Sigma compilers nest theirs in
@@ -335,6 +346,8 @@ impl QueryEngine {
                 backend: self.store.name().to_string(),
             });
         }
+        // Before the optimizer, which evaluates constant calls.
+        growth::check(&plan)?;
         // Constant folding turns `now() - INTERVAL '1 day'` into a literal.
         let optimized = state
             .optimize(&plan)
@@ -355,6 +368,23 @@ impl QueryEngine {
     pub async fn run(&self, sql: &str) -> Result<QueryOutput> {
         let checked = self.check(sql).await?;
         self.execute(checked).await
+    }
+
+    /// [`run`](Self::run), but a result larger than [`QueryLimits::max_rows`]
+    /// is read whole, in pages, up to `max_total` rows. For a caller that
+    /// must see every row of a query it did not write, such as a scheduled
+    /// rule. The pages are kept apart by sorting on every column: rows that
+    /// are still tied are the same, so none is lost or repeated. A query
+    /// with its own `LIMIT` is run as it is.
+    pub async fn run_whole(&self, sql: &str, max_total: usize) -> Result<QueryOutput> {
+        let out = self.run(sql).await?;
+        if !out.result.truncated || max_total <= self.limits.max_rows {
+            return Ok(out);
+        }
+        match with_total_order(&out.query.sql, out.result.columns.len())? {
+            Some(ordered) => self.run_paged(&ordered, max_total).await,
+            None => Ok(out),
+        }
     }
 
     /// Runs input through a frontend, then executes it.
@@ -466,6 +496,79 @@ fn pin_now(sql: &str, now: DateTime<Utc>) -> Result<String> {
         .map(|s| s.to_string())
         .collect::<Vec<_>>()
         .join("; "))
+}
+
+/// Whether `sql` gives a row per event, whichever others it reads with it: a
+/// plain `SELECT … FROM events WHERE …`. Such a query over a time window
+/// finds the same rows as the same query over the window's parts.
+pub fn one_row_per_event(sql: &str) -> bool {
+    use sqlparser::ast::{GroupByExpr, SetExpr, TableFactor};
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    let Ok(tokens) = Tokenizer::new(&GenericDialect {}, sql).tokenize() else {
+        return false;
+    };
+    let words = |w: &str| {
+        tokens
+            .iter()
+            .filter(|t| matches!(t, Token::Word(x) if x.quote_style.is_none() && x.value.eq_ignore_ascii_case(w)))
+            .count()
+    };
+    // One SELECT (no subquery or CTE), and no window function.
+    if words("SELECT") != 1 || words("OVER") != 0 {
+        return false;
+    }
+    let Ok(stmts) = Parser::parse_sql(&GenericDialect {}, sql) else {
+        return false;
+    };
+    let [Statement::Query(q)] = stmts.as_slice() else {
+        return false;
+    };
+    let SetExpr::Select(s) = q.body.as_ref() else {
+        return false;
+    };
+    q.limit_clause.is_none()
+        && q.fetch.is_none()
+        && s.distinct.is_none()
+        && s.top.is_none()
+        && s.having.is_none()
+        && matches!(&s.group_by, GroupByExpr::Expressions(e, m) if e.is_empty() && m.is_empty())
+        && matches!(s.from.as_slice(), [t] if t.joins.is_empty() && matches!(t.relation, TableFactor::Table { .. }))
+}
+
+/// `sql` ordered by its own `ORDER BY`, if any, and then by each of its
+/// `columns`; `None` when it has a `LIMIT` of its own.
+fn with_total_order(sql: &str, columns: usize) -> Result<Option<String>> {
+    use sqlparser::ast::{Expr as SqlExpr, OrderBy, OrderByExpr, OrderByKind, Value};
+    let mut stmts = Parser::parse_sql(&GenericDialect {}, sql)
+        .map_err(|e| QueryError::Syntax(e.to_string()))?;
+    let Some(Statement::Query(q)) = stmts.first_mut() else {
+        return Err(QueryError::NotReadOnly);
+    };
+    if q.limit_clause.is_some() || q.fetch.is_some() || columns == 0 {
+        return Ok(None);
+    }
+    let mut by = match q.order_by.take() {
+        None => Vec::new(),
+        Some(OrderBy {
+            kind: OrderByKind::Expressions(e),
+            ..
+        }) => e,
+        // `ORDER BY ALL` is a total order already.
+        all => {
+            q.order_by = all;
+            return Ok(Some(q.to_string()));
+        }
+    };
+    by.extend((1..=columns).map(|n| OrderByExpr {
+        expr: SqlExpr::value(Value::Number(n.to_string(), false)),
+        options: Default::default(),
+        with_fill: None,
+    }));
+    q.order_by = Some(OrderBy {
+        kind: OrderByKind::Expressions(by),
+        interpolate: None,
+    });
+    Ok(Some(q.to_string()))
 }
 
 /// `sql` with `LIMIT limit OFFSET offset`. Refuses a query without an
@@ -646,6 +749,11 @@ fn collect_scans(plan: &LogicalPlan, mut bounds: Bounds, out: &mut Vec<Bounds>) 
     match plan {
         LogicalPlan::TableScan(scan) => {
             if scan.table_name.table() == EVENTS_TABLE {
+                // A scan that stops after some rows does so before the
+                // filters above it.
+                if scan.fetch.is_some() {
+                    bounds = Bounds::default();
+                }
                 for f in &scan.filters {
                     add_bounds(f, &mut bounds);
                 }
@@ -656,18 +764,19 @@ fn collect_scans(plan: &LogicalPlan, mut bounds: Bounds, out: &mut Vec<Bounds>) 
             add_bounds(&f.predicate, &mut bounds);
             collect_scans(&f.input, bounds, out);
         }
-        // Bounds only pass through nodes that keep rows one-to-one.
-        LogicalPlan::Projection(_)
-        | LogicalPlan::SubqueryAlias(_)
-        | LogicalPlan::Sort(_)
-        | LogicalPlan::Limit(_)
-        | LogicalPlan::Aggregate(_)
-        | LogicalPlan::Distinct(_)
-        | LogicalPlan::Window(_) => {
+        // A filter bounds the scan below only when it could as well stand
+        // on the scan: through nodes that keep each row, and only while
+        // `time` is still the table's column. The optimizer has already
+        // moved such filters down through joins, unions and group keys, so
+        // one that is left above a LIMIT, a window or an aggregate limits
+        // what comes out, not what is read.
+        LogicalPlan::SubqueryAlias(_) => {
             for i in plan.inputs() {
                 collect_scans(i, bounds, out);
             }
         }
+        LogicalPlan::Sort(s) if s.fetch.is_none() => collect_scans(&s.input, bounds, out),
+        LogicalPlan::Projection(p) if keeps_time(p) => collect_scans(&p.input, bounds, out),
         _ => {
             for i in plan.inputs() {
                 collect_scans(i, Bounds::default(), out);
@@ -686,6 +795,16 @@ fn collect_scans(plan: &LogicalPlan, mut bounds: Bounds, out: &mut Vec<Bounds>) 
             Ok(TreeNodeRecursion::Continue)
         });
     }
+}
+
+/// True when every column that `p` names `time` is its input's `time`.
+fn keeps_time(p: &datafusion::logical_expr::Projection) -> bool {
+    p.schema
+        .fields()
+        .iter()
+        .zip(&p.expr)
+        .filter(|(f, _)| f.name() == "time")
+        .all(|(_, e)| is_time_col(e))
 }
 
 fn add_bounds(predicate: &Expr, b: &mut Bounds) {
@@ -929,6 +1048,179 @@ mod tests {
                 matches!(e.run_paged(bad, 10).await, Err(QueryError::Plan(_))),
                 "{bad}"
             );
+        }
+    }
+
+    #[test]
+    fn a_plain_select_gives_a_row_per_event() {
+        let w = "FROM events WHERE time > now() - INTERVAL '7 days' AND received_time >= '2026-12-22T00:00:00Z'";
+        for (sql, yes) in [
+            (format!("SELECT time, uid {w}"), true),
+            (format!("SELECT * {w} ORDER BY time DESC"), true),
+            (format!("SELECT lower(message) AS \"select\" {w}"), true),
+            (format!("SELECT uid, count(*) {w} GROUP BY uid"), false),
+            (format!("SELECT DISTINCT uid {w}"), false),
+            (format!("SELECT uid {w} LIMIT 5"), false),
+            (
+                format!("SELECT uid, row_number() OVER (ORDER BY time) {w}"),
+                false,
+            ),
+            (format!("SELECT uid {w} AND uid IN (SELECT uid {w})"), false),
+            ("SELECT a.uid FROM events a, events b".to_string(), false),
+            (format!("SELECT uid {w} UNION SELECT uid {w}"), false),
+            ("nonsense".to_string(), false),
+        ] {
+            assert_eq!(one_row_per_event(&sql), yes, "{sql}");
+        }
+    }
+
+    /// A result over the row limit is read whole, whatever the query's own
+    /// order; rows tied on every column are kept as often as they occur.
+    #[tokio::test]
+    async fn run_whole_reads_past_the_row_limit() {
+        let (e, _d) = engine().await;
+        let day = "time >= now() - INTERVAL '1 day'";
+        let users = |o: &QueryOutput| -> Vec<String> {
+            o.result
+                .rows
+                .iter()
+                .map(|r| r[0].as_str().unwrap().to_string())
+                .collect()
+        };
+        let out = e
+            .run_whole(
+                &format!("SELECT actor_user_name FROM events WHERE {day}"),
+                100,
+            )
+            .await
+            .unwrap();
+        assert!(!out.result.truncated);
+        assert_eq!(users(&out), ["alice", "alice", "bob"]);
+        // Its own order comes first.
+        let out = e
+            .run_whole(
+                &format!("SELECT actor_user_name, uid FROM events WHERE {day} ORDER BY 1 DESC"),
+                100,
+            )
+            .await
+            .unwrap();
+        assert_eq!(users(&out), ["bob", "alice", "alice"]);
+        // Groups, not only rows.
+        let out = e
+            .run_whole(
+                &format!("SELECT uid, count(*) AS n FROM events WHERE {day} GROUP BY uid"),
+                100,
+            )
+            .await
+            .unwrap();
+        assert_eq!((out.result.rows.len(), out.result.truncated), (3, false));
+        // Past the total it says so, and a LIMIT of its own is kept.
+        let sql = format!("SELECT uid FROM events WHERE {day}");
+        let small = QueryEngine::new(
+            e.store.clone(),
+            QueryLimits {
+                max_rows: 1,
+                ..Default::default()
+            },
+        );
+        let out = small.run_whole(&sql, 2).await.unwrap();
+        assert_eq!((out.result.rows.len(), out.result.truncated), (2, true));
+        let out = small
+            .run_whole(&format!("{sql} LIMIT 1"), 100)
+            .await
+            .unwrap();
+        assert_eq!((out.result.rows.len(), out.result.truncated), (1, false));
+    }
+
+    /// A bound that does not limit what is read does not count.
+    #[tokio::test]
+    async fn a_time_filter_above_a_limit_window_or_other_column_is_no_range() {
+        let (e, _d) = engine().await;
+        for sql in [
+            "SELECT count(*) FROM (SELECT * FROM events LIMIT 1000000000) t WHERE time > now() - INTERVAL '1 day'",
+            "SELECT * FROM (SELECT * FROM events ORDER BY time LIMIT 5) t WHERE time > now() - INTERVAL '1 day'",
+            "SELECT * FROM (SELECT time, row_number() OVER (ORDER BY uid) AS n FROM events) t WHERE time > now() - INTERVAL '1 day'",
+            "SELECT * FROM (SELECT max(time) AS time, uid FROM events GROUP BY uid) t WHERE time > now() - INTERVAL '1 day'",
+            "SELECT * FROM (SELECT DISTINCT ON (uid) uid, time FROM events ORDER BY uid) t WHERE time > now() - INTERVAL '1 day'",
+            "SELECT * FROM (SELECT now() AS time, uid FROM events) t WHERE time > now() - INTERVAL '1 day'",
+            "SELECT * FROM (SELECT received_time AS time, uid FROM events) t WHERE time > now() - INTERVAL '1 day'",
+            "SELECT * FROM (SELECT received_time AS time, uid FROM (SELECT * FROM events LIMIT 9) x) t WHERE time > now() - INTERVAL '1 day'",
+            "WITH x AS (SELECT * FROM events) SELECT count(*) FROM x WHERE uid IN (SELECT uid FROM x WHERE time > now() - INTERVAL '1 day')",
+        ] {
+            assert_eq!(
+                e.check(sql).await.map(|_| ()),
+                Err(QueryError::MissingTimeRange),
+                "{sql}"
+            );
+        }
+        // The same shapes with a bound that does reach the table.
+        for sql in [
+            "SELECT count(*) FROM (SELECT * FROM events WHERE time > now() - INTERVAL '1 day' LIMIT 1000) t",
+            "SELECT * FROM (SELECT time AS at, uid FROM events) t WHERE at > now() - INTERVAL '1 day'",
+            "SELECT * FROM (SELECT time, uid FROM events ORDER BY uid) t WHERE time > now() - INTERVAL '1 day' LIMIT 5",
+            "SELECT * FROM (SELECT time, count(*) AS n FROM events GROUP BY time) t WHERE time > now() - INTERVAL '1 day'",
+            "SELECT * FROM (SELECT time, uid FROM events UNION ALL SELECT time, uid FROM events) t WHERE time > now() - INTERVAL '1 day'",
+            "SELECT a.uid FROM events a JOIN events b ON a.uid = b.uid WHERE a.time > now() - INTERVAL '1 day' AND b.time > now() - INTERVAL '1 day'",
+            "SELECT * FROM (SELECT time, row_number() OVER (ORDER BY uid) AS n FROM events WHERE time > now() - INTERVAL '1 day') t WHERE n < 5",
+        ] {
+            e.check(sql)
+                .await
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+        }
+    }
+
+    /// Calls that would build a huge value are refused before the optimizer
+    /// runs them.
+    #[tokio::test]
+    async fn functions_that_build_huge_values_are_refused() {
+        let (e, _d) = engine().await;
+        let from = "FROM events WHERE time > now() - INTERVAL '1 day'";
+        // Doubled 12 times over, one subquery at a time.
+        let mut doubled = format!("SELECT message AS a {from}");
+        for i in 0..12 {
+            doubled = format!("SELECT concat(a, a) AS a FROM ({doubled}) t{i}");
+        }
+        for sql in [
+            "SELECT repeat('x', 1000000000)".to_string(),
+            "SELECT range(0, 1000000000)".into(),
+            "SELECT generate_series(1, 1000000000, 2)".into(),
+            "SELECT length(lpad('x', 2000000000, 'y'))".into(),
+            "SELECT array_repeat(1, 1000000000)".into(),
+            "SELECT array_resize([1], 1000000000, 0)".into(),
+            "SELECT repeat('x', 1000 * 1000 * 1000)".into(),
+            "SELECT repeat(repeat(repeat('x', 1000), 1000), 1000)".into(),
+            format!("SELECT repeat(message, 1000000) {from}"),
+            format!("SELECT repeat('x', severity_id * 1000000000) {from}"),
+            format!("SELECT uid {from} AND length(repeat('x', 1000000000)) > 1"),
+            format!("SELECT uid {from} AND uid IN (SELECT repeat('x', 1000000000))"),
+            format!("SELECT count(*) {from} GROUP BY repeat('x', 1000000000)"),
+            // A count below zero does not make room for another part.
+            "SELECT concat(repeat('x', -1000000), repeat('x', 1000000))".into(),
+            "SELECT replace(replace(replace('aaaaaaaa', 'a', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), 'a', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), 'a', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')".into(),
+            doubled,
+            "WITH RECURSIVE t AS (SELECT 'x' AS a UNION ALL SELECT concat(a, a) FROM t) SELECT count(*) FROM t".into(),
+        ] {
+            let started = Instant::now();
+            assert!(
+                matches!(e.check(&sql).await, Err(QueryError::TooComplex(_))),
+                "{}",
+                &sql[..sql.len().min(120)]
+            );
+            assert!(started.elapsed().as_secs() < 5);
+        }
+        // Ordinary uses pass.
+        for sql in [
+            format!("SELECT lpad(CAST(severity_id AS VARCHAR), 4, '0') {from}"),
+            format!("SELECT repeat('#', 40), range(0, 24) {from}"),
+            format!(
+                "SELECT regexp_replace(regexp_replace(message, '[0-9]+', '<n>', 'g'), '[a-f0-9]{{8,}}', '<hex>', 'g') AS pattern, count(*) {from} GROUP BY 1"
+            ),
+            format!("SELECT concat_ws(' ', actor_user_name, device_hostname, message) {from}"),
+            format!("SELECT split_part(lower(message), ' ', 2) || '-' || uid {from}"),
+        ] {
+            e.check(&sql)
+                .await
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
         }
     }
 
