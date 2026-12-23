@@ -19,6 +19,7 @@ on:
       - docker-compose.yml
       - config/soc.docker.toml
       - scripts/smoke.sh
+      - scripts/docker-entrypoint.sh
       - .github/workflows/smoke.yml
   pull_request:
     paths:
@@ -27,6 +28,7 @@ on:
       - docker-compose.yml
       - config/soc.docker.toml
       - scripts/smoke.sh
+      - scripts/docker-entrypoint.sh
       - .github/workflows/smoke.yml
   schedule:
     - cron: "17 3 * * 1"   # Mondays 03:17 UTC
@@ -60,6 +62,15 @@ jobs:
         run: docker compose run --rm -e SOC_ADMIN_PASSWORD soc create-admin admin
       - name: Start
         run: docker compose up -d --no-build
+      # The server runs as "soc" and owns its data, files an older image left
+      # as root included.
+      # 伺服器以 "soc" 執行並擁有其資料，包括舊映像以 root 留下的檔案。
+      - name: Not root
+        run: |
+          docker compose exec -T soc sh -c 'grep "^Uid:" /proc/1/status' | grep -w 10001
+          docker compose exec -T soc touch /var/lib/soc/left-by-root
+          docker compose restart soc
+          test "$(docker compose exec -T soc stat -c %U /var/lib/soc/left-by-root)" = soc
       - name: Smoke test
         env:
           SOC_URL: http://127.0.0.1:8080

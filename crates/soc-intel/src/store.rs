@@ -121,9 +121,7 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
 }
 
 fn write_json<T: Serialize>(path: &Path, v: &T) -> std::io::Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec(v)?)?;
-    std::fs::rename(&tmp, path)
+    soc_files::replace(path, &serde_json::to_vec(v)?)
 }
 
 impl IntelStore {

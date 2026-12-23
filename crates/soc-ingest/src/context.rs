@@ -272,17 +272,8 @@ impl CheckpointsInner {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("tmp");
-        {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&serde_json::to_vec(&self.map).expect("map serializes"))?;
-            f.sync_all()?;
-        }
-        std::fs::rename(tmp, path)?;
-        Ok(())
+        let map = serde_json::to_vec(&self.map).expect("map serializes");
+        Ok(soc_files::replace(path, &map)?)
     }
 }
 
@@ -296,7 +287,14 @@ pub struct DeadLetter {
     dir: Option<PathBuf>,
     lock: Arc<Mutex<()>>,
     count: Arc<AtomicU64>,
+    max_bytes: u64,
 }
+
+/// A source's dead letters move to a second file at this size, and what was
+/// there goes: a sender of rubbish must not fill the disk.
+const MAX_DEAD_FILE: u64 = 64 * 1024 * 1024;
+/// Most of one input kept, in bytes.
+const MAX_DEAD_INPUT: usize = 1024 * 1024;
 
 #[derive(Serialize)]
 struct DeadLetterEntry<'a> {
@@ -305,6 +303,9 @@ struct DeadLetterEntry<'a> {
     origin: &'a str,
     reason: &'a str,
     input: &'a str,
+    /// The input's whole length, when only its start is kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_bytes: Option<usize>,
 }
 
 impl DeadLetter {
@@ -313,6 +314,7 @@ impl DeadLetter {
             dir: Some(dir.as_ref().to_path_buf()),
             lock: Arc::default(),
             count: Arc::default(),
+            max_bytes: MAX_DEAD_FILE,
         }
     }
 
@@ -322,6 +324,7 @@ impl DeadLetter {
             dir: None,
             lock: Arc::default(),
             count: Arc::default(),
+            max_bytes: MAX_DEAD_FILE,
         }
     }
 
@@ -332,19 +335,20 @@ impl DeadLetter {
         let Some(dir) = &self.dir else {
             return;
         };
+        // Enough to see what it was; a whole file can be one record.
+        let end = input.floor_char_boundary(MAX_DEAD_INPUT);
         let entry = DeadLetterEntry {
             time: Utc::now().to_rfc3339(),
             source,
             origin,
             reason,
-            input,
+            input: &input[..end],
+            input_bytes: (end < input.len()).then_some(input.len()),
         };
         let _g = self.lock.lock().expect("dead letter lock");
-        let res = std::fs::create_dir_all(dir).and_then(|_| {
-            let mut f = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(dir.join(format!("{source}.jsonl")))?;
+        let path = dir.join(format!("{source}.jsonl"));
+        let res = soc_files::rotate(&path, self.max_bytes, 1).and_then(|_| {
+            let mut f = soc_files::append(&path)?;
             let mut line = serde_json::to_vec(&entry).expect("entry serializes");
             line.push(b'\n');
             f.write_all(&line)
@@ -474,6 +478,28 @@ mod tests {
         assert_eq!(stored().len(), 1);
         live.send(vec![ev("web9", 30)]).await.unwrap();
         assert_eq!(stored().len(), 2);
+    }
+
+    #[test]
+    fn dead_letters_stop_growing() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = DeadLetter {
+            max_bytes: 3 * MAX_DEAD_INPUT as u64,
+            ..DeadLetter::new(dir.path())
+        };
+        // Two bytes a character: cut between characters.
+        let long = "é".repeat(MAX_DEAD_INPUT);
+        for _ in 0..12 {
+            d.record("web", "peer", "bad", &long);
+        }
+        let size = |n: &str| std::fs::metadata(dir.path().join(n)).unwrap().len();
+        assert!(size("web.jsonl") + size("web.jsonl.1") < 9 * MAX_DEAD_INPUT as u64);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        let text = std::fs::read_to_string(dir.path().join("web.jsonl")).unwrap();
+        let e: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        assert_eq!(e["input"].as_str().unwrap().len(), MAX_DEAD_INPUT);
+        assert_eq!(e["input_bytes"], 2 * MAX_DEAD_INPUT);
+        assert_eq!(d.count(), 12);
     }
 
     #[test]

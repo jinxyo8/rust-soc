@@ -186,12 +186,10 @@ impl Directory {
             v.sort_by(|a, b| a.agent_id.cmp(&b.agent_id));
             v
         };
-        let tmp = path.with_extension("json.tmp");
-        let r = std::fs::write(
-            &tmp,
-            serde_json::to_vec_pretty(&list).expect("agents serialize"),
-        )
-        .and_then(|()| std::fs::rename(&tmp, path));
+        let r = soc_files::replace(
+            path,
+            &serde_json::to_vec_pretty(&list).expect("agents serialize"),
+        );
         if r.is_err() {
             self.inner.lock().expect("agents lock").dirty = true;
         }

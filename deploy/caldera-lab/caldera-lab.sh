@@ -181,6 +181,9 @@ type = "http"
 parser = "syslog"
 token_secret = "SOC_AUTH_TOKEN"
 EOF
+  # The server does not run as root in its container. The file holds no secrets.
+  # 伺服器在容器中不以 root 執行；此檔案不含機密。
+  chmod 644 "$LAB_DIR/soc/soc.toml"
 }
 
 local_secrets() {

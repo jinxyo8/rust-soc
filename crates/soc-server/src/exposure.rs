@@ -101,6 +101,30 @@ pub fn problems(
     out
 }
 
+/// Settings that weaken sign-in on a reachable server. Whether they matter
+/// depends on what stands in front of it, which cannot be seen from here, so
+/// they are logged and stop nothing.
+pub fn warnings(cfg: &Config) -> Vec<&'static str> {
+    if is_loopback(&cfg.api.listen) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if !cfg.auth.cookie_secure {
+        out.push(
+            "the API speaks plain HTTP and session cookies are not marked Secure. Put a reverse \
+             proxy with TLS in front of it, let only the proxy reach this port, and set [auth] \
+             cookie_secure = true",
+        );
+    }
+    if !cfg.auth.require_mfa {
+        out.push(
+            "multi-factor sign-in is optional ([auth] require_mfa = false), so a stolen password \
+             is enough to sign in",
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -130,6 +154,17 @@ mod tests {
         .unwrap();
         let p = problems(&cfg, Some(LONG), true, &Map(HashMap::new()));
         assert!(p.iter().any(|m| m.contains("plain http")), "{p:?}");
+    }
+
+    #[test]
+    fn weak_sign_in_settings_are_named_when_exposed() {
+        let w = |s: &str| warnings(&toml::from_str(s).unwrap()).join("; ");
+        let open = "[api]\nlisten = \"0.0.0.0:8080\"\n[auth]\n";
+        let all = w(&format!("{open}require_mfa = false"));
+        assert!(all.contains("cookie_secure") && all.contains("require_mfa"));
+        assert!(w(open).contains("cookie_secure") && !w(open).contains("require_mfa"));
+        assert_eq!(w(&format!("{open}cookie_secure = true")), "");
+        assert_eq!(w("[auth]\nrequire_mfa = false"), "", "loopback by default");
     }
 
     #[test]

@@ -27,3 +27,12 @@ confidence-threshold = 0.9
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+
+# Known security advisories (RustSec), checked by .github/workflows/advisories.yml.
+# To accept one, add its id with the reason:
+#   { id = "RUSTSEC-0000-0000", reason = "not reachable: ..." }
+# 已知安全公告（RustSec），由 .github/workflows/advisories.yml 檢查。要接受某則公告，請加上其編號與理由。
+[advisories]
+ignore = []
+unmaintained = "workspace"
+yanked = "warn"

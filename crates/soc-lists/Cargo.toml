@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+soc-files.workspace = true
 chrono.workspace = true
 csv.workspace = true
 serde.workspace = true

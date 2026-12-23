@@ -64,7 +64,15 @@ docker compose up -d
 open http://localhost:8080          # sign in, then set up multi-factor sign-in
 ```
 
+The compose file publishes port 8080 on this machine only, because it is plain HTTP. For other machines, put a reverse proxy with TLS (Caddy, nginx) in front and set `[auth] cookie_secure = true`; or publish it as it is with `SOC_HTTP_BIND=0.0.0.0`. A proxy on the machine itself reaches `127.0.0.1:8080`. One that runs in a container does not: put it on this compose project's network and send it to `soc:8080`. In the container the server runs as the user `soc` (uid 10001), not root, and takes over a data volume that an older image wrote as root; files you mount, such as a config or rule folder, must be readable by that user (`chmod o+r`), or set `SOC_RUN_AS_ROOT=1`.
+
 To check that an installation works end to end, run `scripts/smoke.sh` against it (it needs `curl`, `jq` and `python3`; the variables are at its top). It sends syslog and HTTP events, searches them with SQL, pipes and Discover, waits for an alert rule to fire, and opens and closes a case. CI runs it on every change against a freshly built server, and runs this Docker quick start the same way when the Docker files change and once a week.
+
+**Releasing.** A tag `v*` ships a release only when its commit is on `main`, CI passed there and `CHANGELOG.md` has its section; the image and `latest` move only after that. These checks live in a file that anyone who can push workflows can change, so limit who can release in the repository settings as well:
+
+1. Settings, Rules, Rulesets, **New tag ruleset**: target `v*`, restrict creations, updates and deletions, with only yourself on the bypass list.
+2. Settings, Environments, `release`: add yourself as required reviewer, and allow deployments from tags `v*` (and `main`, for rebuilding an image) only. The release then waits for your approval before anything is published.
+3. Settings, Rules, Rulesets, a branch ruleset for `main`: require a pull request and the CI checks.
 
 Release builds: each [release](https://github.com/jinxyo8/rust-soc/releases) has archives of `soc-server` and `soc-agent` for Linux (x86_64, arm64), `soc-agent` for macOS (arm64), and a `SHA256SUMS` file. The container image is `ghcr.io/jinxyo8/rust-soc`, for Linux on x86_64 and arm64 (such as AWS Graviton or Oracle Ampere A1); Docker picks the right one. Changes between versions are in [CHANGELOG.md](CHANGELOG.md).
 
@@ -680,7 +688,15 @@ docker compose up -d
 open http://localhost:8080          # 登录后设置多因素登录
 ```
 
+compose 檔只在本機公開 8080 連接埠，因為它是未加密的 HTTP。若要讓其他機器連線，請在前面放置具 TLS 的反向代理（Caddy、nginx）並設定 `[auth] cookie_secure = true`；或以 `SOC_HTTP_BIND=0.0.0.0` 直接公開。直接在本機執行的代理可連到 `127.0.0.1:8080`；在容器中執行的代理則不行：請將它加入此 compose 專案的網路，並轉送到 `soc:8080`。容器中的伺服器以使用者 `soc`（uid 10001）而非 root 執行，並會接管舊映像以 root 寫入的資料磁碟區；您掛載的檔案（如設定檔或規則資料夾）必須讓該使用者可讀（`chmod o+r`），或設定 `SOC_RUN_AS_ROOT=1`。
+
 要检查一个部署能否端到端运行，可对其运行 `scripts/smoke.sh`（需要 `curl`、`jq` 和 `python3`；变量见脚本开头）。它会发送 syslog 和 HTTP 事件，用 SQL、管道和浏览页面搜索，等待告警规则触发，并创建和关闭一个案件。CI 在每次修改时都会对新构建的服务端运行它；Docker 相关文件变化时以及每周一次，还会以同样方式运行本 Docker 快速开始流程。
+
+**發布。** 只有當 `v*` 標籤的提交位於 `main`、CI 已在那裡通過，且 `CHANGELOG.md` 有對應段落時才會發布；映像與 `latest` 也在此之後才更新。這些檢查寫在工作流程檔中，任何能推送工作流程的人都能修改，因此請同時在儲存庫設定中限制誰能發布：
+
+1. Settings、Rules、Rulesets、**New tag ruleset**：目標 `v*`，限制建立、更新與刪除，略過清單只放您自己。
+2. Settings、Environments、`release`：將自己加為必要審核者，並只允許來自 `v*` 標籤（以及重建映像用的 `main`）的部署。發布會先等待您核准，才公開任何內容。
+3. Settings、Rules、Rulesets，為 `main` 建立分支規則集：要求 pull request 與 CI 檢查。
 
 发布版本：每个[发布](https://github.com/jinxyo8/rust-soc/releases)都包含 Linux（x86_64、arm64）的 `soc-server` 和 `soc-agent`、macOS（arm64）的 `soc-agent`，以及 `SHA256SUMS` 文件。容器镜像为 `ghcr.io/jinxyo8/rust-soc`，支持 x86_64 和 arm64 的 Linux（如 AWS Graviton 或 Oracle Ampere A1），Docker 会自动选择合适的版本。各版本的变化见 [CHANGELOG.md](CHANGELOG.md)。
 

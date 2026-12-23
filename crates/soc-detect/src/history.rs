@@ -324,9 +324,6 @@ impl AlertHistory {
     fn append_line(&self, mut line: Vec<u8>) -> std::io::Result<()> {
         let path = self.path.as_ref().expect("file history");
         let _g = self.memory.lock().expect("history lock");
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
         if std::fs::metadata(path)
             .map(|m| m.len() > self.rotate_bytes)
             .unwrap_or(false)
@@ -334,10 +331,7 @@ impl AlertHistory {
             std::fs::rename(path, path.with_extension("jsonl.1"))?;
             self.rotations.fetch_add(1, Ordering::SeqCst);
         }
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)?;
+        let mut f = soc_files::append(path)?;
         line.push(b'\n');
         f.write_all(&line)
     }

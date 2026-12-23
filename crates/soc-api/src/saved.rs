@@ -81,15 +81,10 @@ impl SavedSearches {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("tmp");
-        std::fs::write(
-            &tmp,
-            serde_json::to_vec_pretty(items).map_err(std::io::Error::other)?,
-        )?;
-        std::fs::rename(tmp, path)
+        soc_files::replace(
+            path,
+            &serde_json::to_vec_pretty(items).map_err(std::io::Error::other)?,
+        )
     }
 }
 

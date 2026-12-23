@@ -232,8 +232,13 @@ pub fn open_accounts(cfg: &Config, secrets: &SecretStore) -> anyhow::Result<soc_
 
 /// Starts every module and returns once the API is listening.
 pub async fn start(cfg: Config) -> anyhow::Result<Server> {
-    std::fs::create_dir_all(&cfg.data_dir)
-        .with_context(|| format!("creating {}", cfg.data_dir.display()))?;
+    // Logs, events and accounts are for the server's user and group only.
+    if let Err(e) = soc_files::private_folder(&cfg.data_dir) {
+        if !cfg.data_dir.is_dir() {
+            return Err(e).with_context(|| format!("creating {}", cfg.data_dir.display()));
+        }
+        tracing::warn!(dir = %cfg.data_dir.display(), error = %e, "other users of this machine may be able to read the data folder");
+    }
     let shutdown = CancellationToken::new();
     let mut tasks = JoinSet::new();
 
@@ -264,6 +269,9 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
                 }
             }
         }
+    }
+    for w in exposure::warnings(&cfg) {
+        tracing::warn!(listen = %cfg.api.listen, "other machines can reach the API: {w}");
     }
     // Parsers next, so a VRL program that does not compile stops startup early.
     let mut registry = build_registry(&cfg)?;

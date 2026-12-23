@@ -145,11 +145,9 @@ impl Retrohunts {
     fn save(&self) {
         let Some(path) = &self.path else { return };
         let runs = self.inner.lock().unwrap().runs.clone();
-        let tmp = path.with_extension("json.tmp");
         let w = serde_json::to_vec(&runs)
             .map_err(std::io::Error::other)
-            .and_then(|b| std::fs::write(&tmp, b))
-            .and_then(|_| std::fs::rename(&tmp, path));
+            .and_then(|b| soc_files::replace(path, &b));
         if let Err(e) = w {
             tracing::error!(error = %e, "saving retrohunt runs");
         }

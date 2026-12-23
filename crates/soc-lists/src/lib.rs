@@ -623,18 +623,10 @@ impl ListStore {
             .filter(|l| l.origin == Origin::Api)
             .map(|l| l.as_ref())
             .collect();
-        (|| {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            let tmp = path.with_extension("tmp");
-            std::fs::write(
-                &tmp,
-                serde_json::to_vec(&api).map_err(std::io::Error::other)?,
-            )?;
-            std::fs::rename(tmp, path)
-        })()
-        .map_err(|e: std::io::Error| ListError::Io(e.to_string()))
+        serde_json::to_vec(&api)
+            .map_err(std::io::Error::other)
+            .and_then(|b| soc_files::replace(path, &b))
+            .map_err(|e| ListError::Io(e.to_string()))
     }
 }
 
