@@ -33,10 +33,14 @@ RUN test -f THIRD-PARTY-LICENSES.md || echo "Generate with: cargo about generate
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/* \
  && useradd --system --uid 10001 --user-group --no-create-home --home-dir /var/lib/soc soc \
- && install -d -o soc -g soc -m 700 /var/lib/soc
+ && install -d -o soc -g soc -m 700 /var/lib/soc \
+ && install -d -m 755 /etc/soc
 COPY --from=build /src/target/release/soc-server /usr/local/bin/soc-server
 COPY LICENSE /usr/share/doc/rust-soc/LICENSE
 COPY --from=build /src/THIRD-PARTY-LICENSES.md /usr/share/doc/rust-soc/THIRD-PARTY-LICENSES.md
+# /etc/soc is made above: COPY would give a new folder the file's mode, 644,
+# and only root could look into it.
+# /etc/soc 已在上方建立：否則 COPY 會讓新資料夾沿用檔案的 644 權限，只有 root 能進入。
 COPY --chmod=644 config/soc.docker.toml /etc/soc/soc.toml
 COPY --chmod=755 scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 VOLUME /var/lib/soc
