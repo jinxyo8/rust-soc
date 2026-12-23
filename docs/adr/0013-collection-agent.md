@@ -21,7 +21,7 @@ Status: accepted, 2026-11-28
 
 **Tokens only over TLS.** `http://` is accepted only for a server on the same host, unless `allow_insecure_http = true`.
 
-**Bounded requests.** A batch holds at most `max_lines` lines and `max_bytes` bytes (the server takes 2 MB). Lines longer than `max_line_bytes` are cut, and the rest of such a line is skipped up to its newline. Whether the rest is being skipped is saved with the position, so a failed send or a restart does not send that rest as a line. Blank lines are skipped.
+**Bounded requests.** A batch holds at most `max_lines` lines and `max_bytes` bytes (the server takes 2 MB), counted as they are sent: invalid UTF-8 is replaced, which can triple it. When the server or a proxy before it still answers 413, that input's batches are halved until they fit, and stay that size until the agent restarts. Lines longer than `max_line_bytes` are cut, and the rest of such a line is skipped up to its newline. Whether the rest is being skipped is saved with the position, so a failed send or a restart does not send that rest as a line. Blank lines are skipped.
 
 **Not included.** Windows (inodes), journald and Windows Event Log readers, on-disk buffering beyond the files themselves, compression and mTLS. These come later; the HTTP contract stays the same.
 
@@ -44,7 +44,7 @@ Status: accepted, 2026-11-28
 
 **令牌只经 TLS 发送。** 只有服务器在本机时才接受 `http://`，除非设置 `allow_insecure_http = true`。
 
-**请求有上限。** 每批最多 `max_lines` 行、`max_bytes` 字节（服务器最多接受 2 MB）。超过 `max_line_bytes` 的行会被截断，该行剩余部分会跳过直到换行符。是否正在跳过剩余部分会与位置一起保存，因此发送失败或重启都不会把剩余部分当作一行发送。空行会被跳过。
+**请求有上限。** 每批最多 `max_lines` 行、`max_bytes` 字节（服务器最多接受 2 MB），按实际发送的内容计算：无效的 UTF-8 会被替换，长度最多变为三倍。如果服务器或其前面的代理仍返回 413，该输入的批次会减半直到可以接受，并保持该大小直到代理重启。超过 `max_line_bytes` 的行会被截断，该行剩余部分会跳过直到换行符。是否正在跳过剩余部分会与位置一起保存，因此发送失败或重启都不会把剩余部分当作一行发送。空行会被跳过。
 
 **未包含。** Windows（没有 inode）、journald 和 Windows 事件日志读取、文件之外的磁盘缓冲、压缩以及 mTLS。这些以后再加，HTTP 接口保持不变。
 

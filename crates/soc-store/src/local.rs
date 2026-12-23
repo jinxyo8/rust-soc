@@ -50,13 +50,41 @@ impl LocalStore {
         self.root.join(EVENTS_TABLE)
     }
 
-    /// Deletes day folders older than `days`. Returns how many were removed.
+    /// Deletes what was stored more than `days` ago, from days older than
+    /// that. An event that says it is older than it is (a wrong clock, or
+    /// someone who wants it gone) stays as long as any other that came in
+    /// with it. Returns how many days were removed.
     pub fn apply_retention(&self, days: u32, now: DateTime<Utc>) -> Result<usize> {
-        self.apply_retention_except(days, now, |_| false)
+        let cutoff = now.date_naive() - chrono::Duration::days(days as i64);
+        let mut removed = 0;
+        for day in self.days()?.into_iter().filter(|d| *d < cutoff) {
+            let dir = self
+                .events_dir()
+                .join(format!("dt={}", day.format("%Y-%m-%d")));
+            let mut kept = false;
+            for entry in std::fs::read_dir(&dir)? {
+                let path = entry?.path();
+                if stored_on(&path).is_some_and(|d| d >= cutoff) {
+                    kept = true;
+                } else {
+                    std::fs::remove_file(&path)?;
+                }
+            }
+            if !kept {
+                // Not with its contents: a file may have come in just now.
+                match std::fs::remove_dir(&dir) {
+                    Ok(()) => removed += 1,
+                    Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        Ok(removed)
     }
 
-    /// Like [`Self::apply_retention`], but keeps the old days `hold` names,
-    /// such as days the archive has not copied yet.
+    /// Deletes day folders older than `days`, whenever their events came in,
+    /// except the days `hold` names. For use with an archive, which holds a
+    /// day before it goes and reads the hot days as one unbroken range.
     pub fn apply_retention_except(
         &self,
         days: u32,
@@ -121,6 +149,21 @@ impl LocalStore {
         std::fs::rename(&tmp, path)?;
         Ok(())
     }
+}
+
+/// The day a file was written, from its name (a version 7 UUID starts with
+/// the time) or else from the file system.
+fn stored_on(path: &Path) -> Option<NaiveDate> {
+    let named = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.split('.').next())
+        .and_then(|n| uuid::Uuid::parse_str(n).ok())
+        .and_then(|u| u.get_timestamp())
+        .and_then(|t| DateTime::from_timestamp(t.to_unix().0 as i64, 0));
+    named
+        .or_else(|| Some(path.metadata().ok()?.modified().ok()?.into()))
+        .map(|t: DateTime<Utc>| t.date_naive())
 }
 
 /// Splits a batch into one batch per event date (`time` column, UTC).
@@ -389,12 +432,43 @@ mod tests {
             .write(to_record_batch(&[ev(1, "A", "a"), ev(25, "B", "b")]).unwrap())
             .await
             .unwrap();
+        let count = async || {
+            let r = store.query("SELECT count(*) FROM events", 10).await;
+            r.unwrap().rows[0][0].as_i64().unwrap()
+        };
         let now = Utc.with_ymd_and_hms(2026, 11, 26, 0, 0, 0).unwrap();
-        assert_eq!(store.apply_retention(7, now).unwrap(), 1);
-        let r = store
-            .query("SELECT count(*) FROM events", 10)
+        assert_eq!(store.apply_retention_except(7, now, |_| true).unwrap(), 0);
+        assert_eq!(count().await, 2);
+        assert_eq!(store.apply_retention_except(7, now, |_| false).unwrap(), 1);
+        assert_eq!(count().await, 1);
+    }
+
+    /// An event that says it is a year old goes with the others that came in
+    /// on the same day, not at the next retention pass.
+    #[tokio::test]
+    async fn a_backdated_event_is_kept_as_long_as_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::new(dir.path());
+        store.init().await.unwrap();
+        let now = Utc::now();
+        let mut old = ev(1, "A", "a");
+        old.time = now - chrono::Duration::days(365);
+        let mut new = ev(1, "B", "b");
+        new.time = now;
+        store
+            .write(to_record_batch(&[old, new]).unwrap())
             .await
             .unwrap();
-        assert_eq!(r.rows[0][0], serde_json::json!(1));
+        let count = async || {
+            let r = store.query("SELECT count(*) FROM events", 10).await;
+            r.unwrap().rows[0][0].as_i64().unwrap()
+        };
+        assert_eq!(store.apply_retention(7, now).unwrap(), 0);
+        assert_eq!(count().await, 2);
+        let later = |days| now + chrono::Duration::days(days);
+        assert_eq!(store.apply_retention(7, later(7)).unwrap(), 0);
+        assert_eq!(count().await, 2);
+        assert_eq!(store.apply_retention(7, later(9)).unwrap(), 2);
+        assert_eq!(count().await, 0);
     }
 }

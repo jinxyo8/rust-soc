@@ -142,6 +142,18 @@ protocol = "udp"
 # max_line_bytes = 262144
 # max_connections = 1024
 # idle_timeout_secs = 3600
+# Old-style syslog times (Dec 22 10:00:00) carry no zone and are read as UTC.
+# Give the zone here when these hosts write local time. Hosts in different
+# zones need a source (a port) each. Also works on http sources.
+# 舊式 syslog 時間不帶時區，預設視為 UTC。若這些主機寫入的是當地時間，請在此指定時區；
+# 位於不同時區的主機需要各自的來源（連接埠）。http 來源亦適用。
+# timezone = "Asia/Taipei"
+# Events that arrive more than six days after their own time are out of the
+# rules' sight; the rule "Events with old times" reports the host once a day.
+# Set to false on a source you load old logs through (syslog and http).
+# 比自身時間晚六天以上才送達的事件，規則看不到；「事件時間過舊」規則會每天通報該主機一次。
+# 若以此來源匯入舊日誌，請設為 false（適用於 syslog 與 http）。
+# late_notices = true
 
 [[sources]]
 name = "http_json"
@@ -169,6 +181,7 @@ type = "http"            # POST /api/v1/ingest/http_json
 # poll_interval_secs = 60
 # compression = "gzip"
 # framing = "json_lines"
+# max_file_bytes = 536870912   # most bytes read from one file, unpacked / 單一檔案解壓後最多讀取的位元組數
 # parser = "aws_waf"
 
 # Microsoft 365 audit logs (Entra ID sign-ins, Exchange, SharePoint, Teams)

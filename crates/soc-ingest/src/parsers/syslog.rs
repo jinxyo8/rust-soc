@@ -1,6 +1,6 @@
 //! Syslog parser for RFC 5424 and RFC 3164 (BSD) messages.
 
-use chrono::{DateTime, Datelike, NaiveDateTime, Utc};
+use chrono::{DateTime, Datelike, Duration, NaiveDateTime, Utc};
 use soc_schema::{Event, ocsf};
 
 use super::{ParseError, Parser};
@@ -75,40 +75,48 @@ pub fn parse_line(line: &str, now: DateTime<Utc>) -> Result<SyslogMessage, Parse
             .to_string();
     } else {
         // RFC 3164: "Mmm dd hh:mm:ss HOST TAG[pid]: MSG"
-        if let Some(ts) = rest.get(..15) {
-            let with_year = format!("{} {}", now.year(), ts);
-            if let Ok(t) = NaiveDateTime::parse_from_str(&with_year, "%Y %b %e %H:%M:%S") {
-                let mut t = t.and_utc();
-                // A December line read in January belongs to last year.
-                if t > now + chrono::Duration::days(1)
-                    && let Some(prev) = t.with_year(now.year() - 1)
-                {
-                    t = prev;
-                }
-                msg.time = Some(t);
-                let r = rest.get(16..).unwrap_or("").trim_start();
-                let (host, r) = r.split_once(' ').unwrap_or((r, ""));
-                msg.hostname = nil(host);
-                let (tag, body) = match r.split_once(": ") {
-                    Some((tag, body)) if !tag.contains(' ') => (Some(tag), body),
-                    _ => (None, r),
-                };
-                if let Some(tag) = tag {
-                    match tag.split_once('[') {
-                        Some((app, pid)) => {
-                            msg.app_name = nil(app);
-                            msg.proc_id = nil(pid.trim_end_matches(']'));
-                        }
-                        None => msg.app_name = nil(tag),
+        if let Some(t) = rest.get(..15).and_then(|ts| bsd_time(ts, now)) {
+            msg.time = Some(t);
+            let r = rest.get(16..).unwrap_or("").trim_start();
+            let (host, r) = r.split_once(' ').unwrap_or((r, ""));
+            msg.hostname = nil(host);
+            let (tag, body) = match r.split_once(": ") {
+                Some((tag, body)) if !tag.contains(' ') => (Some(tag), body),
+                _ => (None, r),
+            };
+            if let Some(tag) = tag {
+                match tag.split_once('[') {
+                    Some((app, pid)) => {
+                        msg.app_name = nil(app);
+                        msg.proc_id = nil(pid.trim_end_matches(']'));
                     }
+                    None => msg.app_name = nil(tag),
                 }
-                msg.message = body.to_string();
-                return Ok(msg);
             }
+            msg.message = body.to_string();
+            return Ok(msg);
         }
         msg.message = rest.to_string();
     }
     Ok(msg)
+}
+
+/// A BSD stamp (`Mmm dd hh:mm:ss`) says neither its year nor its zone. The
+/// zone is the source's `timezone`, or UTC; the year is the latest one that
+/// does not put the line in the future. Read around New Year, that is last
+/// year's for a December line in January, and next year's for a sender whose
+/// clock is ahead of UTC.
+fn bsd_time(stamp: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let in_year = |y: i32| {
+        NaiveDateTime::parse_from_str(&format!("{y} {stamp}"), "%Y %b %e %H:%M:%S")
+            .ok()
+            .map(super::zone::to_utc)
+    };
+    let y = now.year();
+    [y + 1, y, y - 1]
+        .into_iter()
+        .filter_map(in_year)
+        .find(|t| *t <= now + Duration::days(1))
 }
 
 fn skip_structured_data(s: &str) -> &str {
@@ -353,6 +361,40 @@ mod tests {
         assert_eq!(m.app_name.as_deref(), Some("su"));
         assert_eq!(m.message, "'su root' failed");
         assert_eq!(m.time.unwrap().timestamp_millis() % 1000, 3);
+    }
+
+    #[test]
+    fn a_bsd_stamp_is_read_in_the_sources_zone() {
+        use crate::parsers::zone::{Zone, within};
+        let time = |zone: &str, stamp: &str, now: &str| {
+            let now = DateTime::parse_from_rfc3339(now).unwrap().to_utc();
+            let line = format!("<34>{stamp} fw1 kernel: up");
+            let m = within(Zone::parse(zone), || parse_line(&line, now)).unwrap();
+            m.time.unwrap().to_rfc3339()
+        };
+        let noon = "2026-12-22T12:00:00Z";
+        let none = time("", "Dec 22 20:00:00", noon);
+        assert_eq!(none, "2026-12-22T20:00:00+00:00", "UTC when not set");
+        let tpe = "Asia/Taipei";
+        assert_eq!(
+            time(tpe, "Dec 22 20:00:00", noon),
+            "2026-12-22T12:00:00+00:00"
+        );
+        // New Year in Taipei comes while UTC is still in the old year, and
+        // the last lines of the old year in Los Angeles after it.
+        let eve = "2026-12-31T16:30:00Z";
+        assert_eq!(
+            time(tpe, "Jan  1 00:30:00", eve),
+            "2026-12-31T16:30:00+00:00"
+        );
+        assert_eq!(
+            time(
+                "America/Los_Angeles",
+                "Dec 31 16:30:00",
+                "2027-01-01T00:30:00Z"
+            ),
+            "2027-01-01T00:30:00+00:00"
+        );
     }
 
     #[test]

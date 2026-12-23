@@ -18,7 +18,9 @@ pub mod sources;
 
 use async_trait::async_trait;
 
-pub use context::{Checkpoints, DeadLetter, EventSink, Secrets, SourceContext, SourceMetrics};
+pub use context::{
+    Checkpoints, DeadLetter, EventSink, LATE_EVENTS_TYPE, Secrets, SourceContext, SourceMetrics,
+};
 pub use parsers::{ParseError, Parser};
 pub use registry::{SourceConfig, SourceRegistry};
 

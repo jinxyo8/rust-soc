@@ -116,7 +116,11 @@ async fn archived_day_is_found_after_the_store_drops_it() {
 
     // Retention drops the day from the store.
     lab.store
-        .apply_retention(6, Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap())
+        .apply_retention_except(
+            6,
+            Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap(),
+            |_| false,
+        )
         .unwrap();
     assert_eq!(lab.store.query(&all, 100).await.unwrap().rows.len(), 0);
 

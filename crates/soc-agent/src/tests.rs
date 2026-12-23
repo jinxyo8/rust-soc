@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Path as AxPath, State};
@@ -14,6 +14,9 @@ use super::*;
 struct Server {
     lines: Arc<Mutex<Vec<(String, String)>>>,
     down: Arc<AtomicBool>,
+    /// Bodies longer than this are refused with 413 (0: no own limit, only
+    /// axum's 2 MB, which the real server has too).
+    max_body: Arc<AtomicUsize>,
 }
 
 async fn start(s: Server) -> String {
@@ -34,6 +37,10 @@ async fn start(s: Server) -> String {
                     }
                     if s.down.load(Ordering::SeqCst) {
                         return (StatusCode::SERVICE_UNAVAILABLE, "WAL full".to_string());
+                    }
+                    let max = s.max_body.load(Ordering::SeqCst);
+                    if max > 0 && body.len() > max {
+                        return (StatusCode::PAYLOAD_TOO_LARGE, "too large".to_string());
                     }
                     let mut v = s.lines.lock().unwrap();
                     for l in body.lines() {
@@ -643,4 +650,91 @@ format = "auditd"
             "audit:node=web01 type=EXECVE msg=audit(2.0:2): argc=1 a0=\"w\""
         ]
     );
+}
+
+/// Invalid UTF-8 grows threefold when it is replaced: a batch is counted by
+/// what is sent, so a log full of such bytes does not outgrow the server's
+/// limit and stop.
+#[tokio::test]
+async fn invalid_utf8_does_not_make_a_batch_too_large() {
+    let s = Server::default();
+    let url = start(s.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&url, dir.path(), true);
+    cfg.max_lines = 1000;
+    let mut a = Agent::new(cfg).unwrap();
+    let mut raw = Vec::new();
+    for _ in 0..40 {
+        raw.extend(std::iter::repeat_n(0xffu8, 60 * 1024));
+        raw.push(b'\n');
+    }
+    raw.extend(b"after\n");
+    std::fs::write(dir.path().join("auth.log"), &raw).unwrap();
+    // The stand-in server has the real server's 2 MB limit.
+    drain(&mut a).await;
+    let got = sent(&s);
+    assert_eq!(got.len(), 41);
+    assert_eq!(got.last().unwrap(), "auth:after");
+    assert!(got.iter().all(|l| l.len() <= 64 * 1024 + "auth:".len()));
+    assert_eq!(a.stats.send_errors, 0);
+}
+
+/// A server, or a proxy before it, that takes less than `max_bytes`: the
+/// batch is made smaller until it fits, and nothing is lost or repeated.
+#[tokio::test]
+async fn a_batch_refused_as_too_large_goes_in_smaller_ones() {
+    let s = Server::default();
+    s.max_body.store(20_000, Ordering::SeqCst);
+    let url = start(s.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&url, dir.path(), true);
+    cfg.max_lines = 1000;
+    let mut a = Agent::new(cfg).unwrap();
+    let lines: Vec<String> = (0..100)
+        .map(|i| format!("{i} {}", "x".repeat(996)))
+        .collect();
+    append(&dir.path().join("auth.log"), &(lines.join("\n") + "\n"));
+    // Each refused try halves the batch and stores nothing.
+    for _ in 0..3 {
+        assert_eq!(a.poll_once().await.unwrap(), 0);
+    }
+    drain(&mut a).await;
+    let want: Vec<String> = lines.iter().map(|l| format!("auth:{l}")).collect();
+    assert_eq!(sent(&s), want);
+    // One line that is too large on its own is cut, and the next one goes.
+    append(
+        &dir.path().join("auth.log"),
+        &format!("{}\nnext\n", "y".repeat(30_000)),
+    );
+    drain(&mut a).await;
+    assert_eq!(a.stats.send_errors, 3, "the smaller size is kept");
+    assert_eq!(sent(&s).len(), 102);
+    assert_eq!(sent(&s).last().unwrap(), "auth:next");
+}
+
+/// A rotated file whose last line does not fit any more keeps it for the
+/// next batch, whole.
+#[tokio::test]
+async fn a_full_batch_does_not_cut_a_rotated_files_last_lines() {
+    let s = Server::default();
+    let url = start(s.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(&url, dir.path(), true);
+    cfg.max_lines = 1000;
+    cfg.max_bytes = 1024;
+    let mut a = Agent::new(cfg).unwrap();
+    let log = dir.path().join("auth.log");
+    append(&log, "");
+    a.poll_once().await.unwrap();
+    let mut raw = vec![0xffu8; 300];
+    raw.push(b'\n');
+    raw.extend(vec![0xfeu8; 300]);
+    raw.push(b'\n');
+    raw.extend(b"last");
+    std::fs::write(&log, &raw).unwrap();
+    std::fs::rename(&log, dir.path().join("gone")).unwrap();
+    drain(&mut a).await;
+    let got = sent(&s);
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert_eq!(got[2], "auth:last");
 }
