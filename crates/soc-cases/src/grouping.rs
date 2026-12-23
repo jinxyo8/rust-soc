@@ -347,10 +347,12 @@ impl Grouper {
         }
         let recent: Vec<HistoryEntry> = self
             .history
-            .recent(usize::MAX, None)?
-            .into_iter()
+            .all()?
+            .iter()
+            .rev()
             .take_while(|e| now - e.alert.fired_at <= self.opts.window * 2)
             .filter(|e| !e.alert.test)
+            .cloned()
             .collect();
         let mut out = Vec::new();
         for e in &entries {

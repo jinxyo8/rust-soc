@@ -524,31 +524,31 @@ impl CaseService {
     /// so a page can say "showing 200 of 315".
     /// 同 [`Self::queue`]，另回傳套用 `limit` 前符合條件的總數，讓頁面能顯示「顯示 200／315」。
     pub fn queue_page(&self, f: &QueueFilter) -> Result<QueuePage> {
-        let triage = self.db.get().triage;
+        let db = self.db.get();
+        let history = self.history.all()?;
         let limit = f.limit.clamp(1, 1000);
-        let all: Vec<QueueItem> = self
-            .history
-            .recent(usize::MAX, f.rule_id.as_deref())?
-            .into_iter()
-            .map(|entry| {
-                let t = triage.get(&entry.alert.id).cloned().unwrap_or_default();
-                QueueItem { entry, triage: t }
+        let new = Triage::default();
+        // Only the page's alerts are copied, not every one that matches.
+        let all: Vec<(&HistoryEntry, &Triage)> = history
+            .iter()
+            .rev()
+            .filter(|e| f.rule_id.as_ref().is_none_or(|r| e.alert.rule_id == *r))
+            .map(|e| (e, db.triage.get(&e.alert.id).unwrap_or(&new)))
+            .filter(|(_, t)| f.status.is_none_or(|s| t.status == s))
+            .filter(|(e, _)| f.severity.is_none_or(|s| e.alert.severity == s))
+            .filter(|(e, _)| match f.test {
+                Some(t) => e.alert.test == t,
+                None => f.rule_id.is_some() || !e.alert.test,
             })
-            .filter(|i| f.status.is_none_or(|s| i.triage.status == s))
-            .filter(|i| f.severity.is_none_or(|s| i.entry.alert.severity == s))
-            .filter(|i| match f.test {
-                Some(t) => i.entry.alert.test == t,
-                None => f.rule_id.is_some() || !i.entry.alert.test,
-            })
-            .filter(|i| match f.assignee.as_deref() {
+            .filter(|(_, t)| match f.assignee.as_deref() {
                 None => true,
-                Some("none") => i.triage.assignee.is_none(),
-                Some(a) => i.triage.assignee.as_deref() == Some(a),
+                Some("none") => t.assignee.is_none(),
+                Some(a) => t.assignee.as_deref() == Some(a),
             })
-            .filter(|i| {
+            .filter(|(_, t)| {
                 f.case_id
                     .as_deref()
-                    .is_none_or(|c| i.triage.case_id.as_deref() == Some(c))
+                    .is_none_or(|c| t.case_id.as_deref() == Some(c))
             })
             .collect();
         let total = all.len();
@@ -556,7 +556,7 @@ impl CaseService {
             None => 0,
             Some(a) => {
                 all.iter()
-                    .position(|i| i.entry.alert.id == a)
+                    .position(|(e, _)| e.alert.id == a)
                     .ok_or_else(|| {
                         CaseError::Invalid(format!(
                             "cursor {a}: no such alert in this list (closed or changed since, or no longer kept); start again without `after`"
@@ -565,7 +565,12 @@ impl CaseService {
                     + 1
             }
         };
-        let items: Vec<QueueItem> = all.into_iter().skip(start).take(limit).collect();
+        let items: Vec<QueueItem> = (all.into_iter().skip(start).take(limit))
+            .map(|(entry, triage)| QueueItem {
+                entry: entry.clone(),
+                triage: triage.clone(),
+            })
+            .collect();
         let next = (start + items.len() < total)
             .then(|| items.last().map(|i| i.entry.alert.id.clone()))
             .flatten();
@@ -659,15 +664,11 @@ impl CaseService {
 
     /// Counts by status, new alerts by severity, and open cases.
     pub fn summary(&self) -> Result<Summary> {
-        let triage = self.db.get().triage;
+        let db = self.db.get();
+        let triage = &db.triage;
         let mut s = Summary::default();
         // Test-mode alerts wait for no one (ADR 0037).
-        for e in self
-            .history
-            .recent(usize::MAX, None)?
-            .into_iter()
-            .filter(|e| !e.alert.test)
-        {
+        for e in self.history.all()?.iter().rev().filter(|e| !e.alert.test) {
             match triage
                 .get(&e.alert.id)
                 .map(|t| t.status)
@@ -703,11 +704,10 @@ impl CaseService {
     /// Like [`Self::cases`], plus the number of matching cases before `limit` cuts the list.
     /// 同 [`Self::cases`]，另回傳套用 `limit` 前符合條件的案件總數。
     pub fn cases_page(&self, f: &CaseFilter) -> (Vec<Case>, usize) {
-        let mut v: Vec<Case> = self
-            .db
-            .get()
+        let db = self.db.get();
+        let mut v: Vec<&Case> = db
             .cases
-            .into_iter()
+            .iter()
             .filter(|c| f.status.is_none_or(|s| c.status == s))
             .filter(|c| !f.open || c.status != CaseStatus::Closed)
             .filter(|c| match f.assignee.as_deref() {
@@ -719,15 +719,14 @@ impl CaseService {
         v.sort_by_key(|c| std::cmp::Reverse(c.updated));
         let total = v.len();
         v.truncate(f.limit.clamp(1, 1000));
-        (v, total)
+        (v.into_iter().cloned().collect(), total)
     }
 
     pub fn case(&self, id: &str) -> Result<Case> {
-        self.db
-            .get()
-            .cases
-            .into_iter()
+        let db = self.db.get();
+        (db.cases.iter())
             .find(|c| c.id == id)
+            .cloned()
             .ok_or_else(|| CaseError::NotFound(format!("case {id}")))
     }
 
@@ -941,7 +940,7 @@ impl CaseService {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let all = self.history.recent(usize::MAX, None)?;
+        let all = self.history.all()?;
         let mut out = Vec::new();
         for id in ids {
             if out.iter().any(|e: &HistoryEntry| &e.alert.id == id) {
@@ -1073,7 +1072,7 @@ where
 #[derive(Clone)]
 struct JsonFile<T> {
     path: Option<PathBuf>,
-    value: Arc<Mutex<T>>,
+    value: Arc<Mutex<Arc<T>>>,
 }
 
 impl<T: Serialize + DeserializeOwned + Default + Clone> JsonFile<T> {
@@ -1085,7 +1084,7 @@ impl<T: Serialize + DeserializeOwned + Default + Clone> JsonFile<T> {
         };
         Ok(Self {
             path: Some(path),
-            value: Arc::new(Mutex::new(value)),
+            value: Arc::new(Mutex::new(Arc::new(value))),
         })
     }
 
@@ -1096,7 +1095,8 @@ impl<T: Serialize + DeserializeOwned + Default + Clone> JsonFile<T> {
         }
     }
 
-    fn get(&self) -> T {
+    /// The value as it stands, shared and not copied.
+    fn get(&self) -> Arc<T> {
         self.value.lock().expect("json file lock").clone()
     }
 
@@ -1107,7 +1107,7 @@ impl<T: Serialize + DeserializeOwned + Default + Clone> JsonFile<T> {
         f: impl FnOnce(&mut T) -> std::result::Result<R, E>,
     ) -> std::io::Result<std::result::Result<R, E>> {
         let mut g = self.value.lock().expect("json file lock");
-        let mut next = g.clone();
+        let mut next = T::clone(&g);
         let r = match f(&mut next) {
             Ok(r) => r,
             Err(e) => return Ok(Err(e)),
@@ -1123,7 +1123,7 @@ impl<T: Serialize + DeserializeOwned + Default + Clone> JsonFile<T> {
             )?;
             std::fs::rename(&tmp, path)?;
         }
-        *g = next;
+        *g = Arc::new(next);
         Ok(Ok(r))
     }
 }

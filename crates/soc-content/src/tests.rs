@@ -196,4 +196,31 @@ fn versions_order_by_number() {
     assert_eq!(version_cmp("0.9.0", "1.0.0"), Less);
     assert_eq!(version_cmp("2026.12.19", "2026.12.2"), Greater);
     assert_eq!(version_cmp("1.0", "1.0.1"), Less);
+    assert_eq!(version_cmp("2026-12-19", "2026-12-2"), Greater);
+    assert_eq!(version_cmp("1.0.0+2", "1.0.0"), Greater);
+}
+
+/// A pre-release was taken for the newer version, so the release that
+/// followed it counted as a step back.
+#[test]
+fn a_pre_release_comes_before_its_release() {
+    use std::cmp::Ordering::*;
+    let in_order = [
+        "0.9.9",
+        "1.0.0-alpha",
+        "1.0.0-alpha.1",
+        "1.0.0-beta",
+        "1.0.0-rc1",
+        "1.0.0-rc2",
+        "1.0.0-rc10",
+        "1.0.0",
+        "1.0.1-rc1",
+        "1.0.1",
+    ];
+    for (i, a) in in_order.iter().enumerate() {
+        for (j, b) in in_order.iter().enumerate() {
+            assert_eq!(version_cmp(a, b), i.cmp(&j), "{a} and {b}");
+        }
+    }
+    assert_eq!(version_cmp("v1.0.0-rc.1", "1.0.0-rc.1"), Equal);
 }

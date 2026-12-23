@@ -8,7 +8,7 @@ use soc_lists::agents::{AgentDecl, AgentKind, glob_match};
 use soc_pipeline::Transform;
 use soc_schema::Event;
 
-use crate::state::{AgentRef, Names, ProcessTable};
+use crate::state::{AgentRef, NameSource, Names, ProcessTable};
 use crate::{AgentsConfig, Directory, Sighting, catalog, credentials, discovered_id, keys, models};
 
 /// What the tagger decided about one event, stored as `unmapped.agent`.
@@ -39,6 +39,9 @@ pub struct Tag {
     pub target: Option<String>,
     /// The name the destination was looked up by.
     pub domain: Option<String>,
+    /// `dns`, or `client` when only the program that connected gave the name
+    /// (a TLS server name or an HTTP host, which it can make up).
+    pub domain_source: Option<&'static str>,
     /// The model provider, for a model call.
     pub provider: Option<String>,
     /// For connections: `allowed`, `off_list`, `model_api`, `local`,
@@ -84,6 +87,7 @@ impl Tag {
         put("parent_agent", self.parent_agent.as_deref());
         put("target", self.target.as_deref());
         put("domain", self.domain.as_deref());
+        put("domain_source", self.domain_source);
         put("provider", self.provider.as_deref());
         put("egress", self.egress);
         put("tool", self.tool.as_deref());
@@ -349,7 +353,7 @@ impl AgentTagger {
             (text(v, "query"), v.get("answers").and_then(Value::as_array))
         {
             for a in answers.iter().filter_map(Value::as_str) {
-                names.learn(a, &q, now);
+                names.learn(a, &q, NameSource::Dns, now);
             }
         }
         // Suricata dns answers: rrname with rdata, answers[], grouped.
@@ -362,7 +366,7 @@ impl AgentTagger {
             });
             if let Some(q) = q {
                 if let Some(r) = text(d, "rdata") {
-                    names.learn(&r, &q, now);
+                    names.learn(&r, &q, NameSource::Dns, now);
                 }
                 for a in d
                     .get("answers")
@@ -371,7 +375,7 @@ impl AgentTagger {
                     .flatten()
                 {
                     if let Some(r) = text(a, "rdata") {
-                        names.learn(&r, &q, now);
+                        names.learn(&r, &q, NameSource::Dns, now);
                     }
                 }
                 for t in ["A", "AAAA"] {
@@ -382,7 +386,7 @@ impl AgentTagger {
                         .flatten()
                         .filter_map(Value::as_str)
                     {
-                        names.learn(a, &q, now);
+                        names.learn(a, &q, NameSource::Dns, now);
                     }
                 }
             }
@@ -398,7 +402,12 @@ impl AgentTagger {
                 .flatten()
         });
         if let (Some(ip), Some(n)) = (dst, name) {
-            names.learn(&ip, n.split(':').next().unwrap_or(&n), now);
+            names.learn(
+                &ip,
+                n.split(':').next().unwrap_or(&n),
+                NameSource::Client,
+                now,
+            );
         }
     }
 
@@ -615,7 +624,10 @@ impl AgentTagger {
             } else {
                 format!("{ip}:{port}")
             });
-            t.domain = st.names.name(&ip, now);
+            if let Some((name, source)) = st.names.name(&ip, now) {
+                t.domain = Some(name);
+                t.domain_source = Some(source.as_str());
+            }
             self.judge_egress(&mut t, &ip);
             // The agent itself reaching a web site (a fetch tool built in).
             if proc.own && t.action == "net_connect" && t.egress != Some("local") {

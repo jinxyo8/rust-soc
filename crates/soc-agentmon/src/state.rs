@@ -122,14 +122,44 @@ impl ProcessTable {
     }
 }
 
+/// Who said that an address has a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameSource {
+    /// A DNS answer.
+    Dns,
+    /// The program that connected: a TLS server name or an HTTP host is
+    /// whatever it cares to write there.
+    Client,
+}
+
+impl NameSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dns => "dns",
+            Self::Client => "client",
+        }
+    }
+}
+
+/// Names of one address, with when each was last seen.
+#[derive(Debug, Default)]
+struct Known {
+    /// From DNS answers, the newest last; an address can serve many names.
+    dns: Vec<(String, i64)>,
+    client: Option<(String, i64)>,
+}
+
+/// DNS names kept per address.
+const MAX_DNS_NAMES: usize = 8;
+
 /// Address to name, from DNS answers, TLS server names and HTTP hosts.
 #[derive(Debug, Default)]
 pub struct Names {
-    names: HashMap<String, (String, i64)>,
+    names: HashMap<String, Known>,
 }
 
 impl Names {
-    pub fn learn(&mut self, ip: &str, name: &str, now: i64) {
+    pub fn learn(&mut self, ip: &str, name: &str, source: NameSource, now: i64) {
         let (ip, name) = (ip.trim(), name.trim().trim_end_matches('.').to_lowercase());
         if ip.parse::<std::net::IpAddr>().is_err()
             || name.is_empty()
@@ -137,19 +167,43 @@ impl Names {
         {
             return;
         }
-        self.names.insert(ip.to_string(), (name, now));
+        let known = self.names.entry(ip.to_string()).or_default();
+        match source {
+            NameSource::Dns => {
+                known.dns.retain(|(n, _)| *n != name);
+                known.dns.push((name, now));
+                if known.dns.len() > MAX_DNS_NAMES {
+                    known.dns.remove(0);
+                }
+            }
+            NameSource::Client => known.client = Some((name, now)),
+        }
         if self.names.len() > MAX_NAMES {
             let cutoff = now - NAME_TTL_SECS / 2;
-            self.names.retain(|_, (_, t)| *t >= cutoff);
+            self.names
+                .retain(|_, k| (k.dns.iter().chain(&k.client)).any(|(_, t)| *t >= cutoff));
             if self.names.len() > MAX_NAMES {
                 self.names.clear();
             }
         }
     }
 
-    pub fn name(&self, ip: &str, now: i64) -> Option<String> {
-        let (n, t) = self.names.get(ip.trim())?;
-        (now - *t <= NAME_TTL_SECS).then(|| n.clone())
+    /// The address's name and who said so. A client's word counts when DNS
+    /// gave that name too, which then tells which of the address's names was
+    /// meant, or when DNS gave none.
+    pub fn name(&self, ip: &str, now: i64) -> Option<(String, NameSource)> {
+        let known = self.names.get(ip.trim())?;
+        let fresh = |e: &&(String, i64)| now - e.1 <= NAME_TTL_SECS;
+        let client = known.client.as_ref().filter(fresh);
+        let dns: Vec<_> = known.dns.iter().filter(fresh).collect();
+        if let Some(c) = client
+            && dns.iter().any(|d| d.0 == c.0)
+        {
+            return Some((c.0.clone(), NameSource::Dns));
+        }
+        dns.last()
+            .map(|d| (d.0.clone(), NameSource::Dns))
+            .or_else(|| client.map(|c| (c.0.clone(), NameSource::Client)))
     }
 }
 
@@ -186,14 +240,35 @@ mod tests {
     #[test]
     fn names_expire() {
         let mut n = Names::default();
-        n.learn("203.0.113.5", "API.Anthropic.com.", 100);
-        n.learn("not-an-ip", "x.example", 100);
-        n.learn("203.0.113.6", "203.0.113.7", 100);
+        n.learn("203.0.113.5", "API.Anthropic.com.", NameSource::Dns, 100);
+        n.learn("not-an-ip", "x.example", NameSource::Dns, 100);
+        n.learn("203.0.113.6", "203.0.113.7", NameSource::Dns, 100);
         assert_eq!(
-            n.name("203.0.113.5", 200).as_deref(),
-            Some("api.anthropic.com")
+            n.name("203.0.113.5", 200),
+            Some(("api.anthropic.com".into(), NameSource::Dns))
         );
         assert_eq!(n.name("203.0.113.5", 100 + NAME_TTL_SECS + 1), None);
         assert_eq!(n.name("203.0.113.6", 100), None);
+    }
+    /// A program can write any server name it likes: DNS answers come first,
+    /// and a name only the program gave is marked as its own word.
+    #[test]
+    fn a_client_does_not_rename_an_address() {
+        use NameSource::{Client, Dns};
+        let ip = "203.0.113.9";
+        let mut n = Names::default();
+        n.learn(ip, "api.github.com", Client, 100);
+        assert_eq!(n.name(ip, 100), Some(("api.github.com".into(), Client)));
+        n.learn(ip, "drop.example.net", Dns, 110);
+        n.learn(ip, "api.github.com", Client, 120);
+        assert_eq!(n.name(ip, 120), Some(("drop.example.net".into(), Dns)));
+        // One address, many names: the client says which, if DNS agrees.
+        n.learn(ip, "a.example.net", Dns, 130);
+        n.learn(ip, "drop.example.net", Client, 140);
+        assert_eq!(n.name(ip, 140), Some(("drop.example.net".into(), Dns)));
+        for i in 0..20 {
+            n.learn(ip, &format!("n{i}.example.net"), Dns, 150);
+        }
+        assert_eq!(n.names[ip].dns.len(), MAX_DNS_NAMES);
     }
 }

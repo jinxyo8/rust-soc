@@ -927,3 +927,65 @@ fn bad_conditions_and_providers_are_refused() {
     );
     assert!(e.err().unwrap().to_string().contains("shodan"));
 }
+
+/// Approving steps runs those steps: when the config changed in between, the
+/// run shows the new ones and asks again.
+#[tokio::test]
+async fn steps_that_changed_are_not_run_on_an_old_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("responses.json");
+    let history = AlertHistory::in_memory();
+    history
+        .append(&alert("a1", "Rule", Severity::High, 0))
+        .unwrap();
+    let cases = CaseService::in_memory(history.clone());
+    let open = |comment: &str, name: &str| {
+        let p = Playbook {
+            name: name.into(),
+            description: None,
+            when: None,
+            steps: vec![
+                Step::OpenCase { title: None }.into(),
+                Step::CaseComment {
+                    text: format!("{comment} ({{row_count}})"),
+                }
+                .into(),
+            ],
+        };
+        Responder::new(
+            vec![p],
+            Channels::default(),
+            cases.clone(),
+            history.clone(),
+            Some(&path),
+        )
+        .unwrap()
+    };
+    let run = open("look", "p").propose("a1", "p", "ann").unwrap();
+
+    // The server restarts with another config.
+    let r = open("wipe the host", "p");
+    let e = r.approve(&run.id, "ann").await.unwrap_err();
+    assert!(matches!(e, RespondError::Conflict(_)), "{e}");
+    assert!(e.to_string().contains("has changed"), "{e}");
+    let now = r.run(&run.id).unwrap();
+    assert_eq!(now.status, RunStatus::Pending);
+    assert!(now.results.is_empty());
+    assert!(now.plan[1].contains("wipe the host"), "{:?}", now.plan);
+    // An alert that went on is no change of the steps.
+    history
+        .update_evidence("a1", Vec::new(), 7, Utc::now())
+        .unwrap();
+    assert_eq!(
+        r.approve(&run.id, "ann").await.unwrap().status,
+        RunStatus::Done
+    );
+
+    let gone = open("look", "p").propose("a1", "p", "ann").unwrap();
+    let e = open("look", "q").approve(&gone.id, "ann").await;
+    assert!(
+        e.unwrap_err()
+            .to_string()
+            .contains("no longer in the config")
+    );
+}

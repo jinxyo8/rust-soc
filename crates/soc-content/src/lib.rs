@@ -413,25 +413,52 @@ pub fn recover(packs: &Path) -> Result<()> {
 }
 
 /// Orders two pack versions: dot- or dash-separated parts, numbers
-/// compared as numbers (`1.10` > `1.9`), other parts as text.
+/// compared as numbers (`1.10` > `1.9`), other parts as text. What follows
+/// a dash after a dotted version is a pre-release, which comes before the
+/// version itself (`1.0.0-rc1` < `1.0.0`), and `rc2` comes before `rc10`.
 pub fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    let parts = |v: &str| -> Vec<String> {
-        v.trim_start_matches(['v', 'V'])
-            .split(['.', '-', '+'])
-            .map(str::to_string)
-            .collect()
-    };
-    let (a, b) = (parts(a), parts(b));
-    for (x, y) in a.iter().zip(&b) {
-        let o = match (x.parse::<u64>(), y.parse::<u64>()) {
-            (Ok(x), Ok(y)) => x.cmp(&y),
-            _ => x.cmp(y),
+    fn parts(a: &str, b: &str) -> std::cmp::Ordering {
+        /// `rc10` → (`rc`, 10); a plain number has no text and sorts first.
+        fn key(p: &str) -> (&str, u64) {
+            let text = p.trim_end_matches(|c: char| c.is_ascii_digit());
+            match p[text.len()..].parse() {
+                Ok(n) => (text, n),
+                Err(_) => (p, 0),
+            }
+        }
+        let split = |v| str::split(v, ['.', '-']);
+        for (x, y) in split(a).zip(split(b)) {
+            let o = key(x).cmp(&key(y));
+            if o.is_ne() {
+                return o;
+            }
+        }
+        split(a).count().cmp(&split(b).count())
+    }
+    /// The version, its pre-release and its build (`1.0.0-rc1+42`).
+    fn split(v: &str) -> (&str, Option<&str>, Option<&str>) {
+        let v = v.trim_start_matches(['v', 'V']);
+        let (v, build) = match v.split_once('+') {
+            Some((v, b)) => (v, Some(b)),
+            None => (v, None),
         };
-        if o.is_ne() {
-            return o;
+        match v.split_once('-') {
+            // Not `2026-12-19`, whose dashes separate its parts.
+            Some((core, pre)) if core.contains('.') => (core, Some(pre), build),
+            _ => (v, None, build),
         }
     }
-    a.len().cmp(&b.len())
+    let ((a, a_pre, a_build), (b, b_pre, b_build)) = (split(a), split(b));
+    parts(a, b)
+        .then_with(|| match (a_pre, b_pre) {
+            (Some(x), Some(y)) => parts(x, y),
+            // None: the release itself, the later one.
+            _ => a_pre.is_none().cmp(&b_pre.is_none()),
+        })
+        .then_with(|| match (a_build, b_build) {
+            (Some(x), Some(y)) => parts(x, y),
+            _ => a_build.is_some().cmp(&b_build.is_some()),
+        })
 }
 
 /// Every installed pack's `pack.json` (after [`recover`]).
