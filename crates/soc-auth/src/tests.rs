@@ -270,10 +270,15 @@ fn password_change_keeps_this_session_and_ends_others() {
     let s1 = session(a.login("fay", PW, now).unwrap());
     let s2 = session(a.login("fay", PW, now).unwrap());
     assert_eq!(
-        a.change_password(&s1.token, "wrong current pw", "a brand new passphrase"),
+        a.change_password(
+            &s1.token,
+            "wrong current pw",
+            "a brand new passphrase",
+            false
+        ),
         Err(AuthError::InvalidCredentials)
     );
-    a.change_password(&s1.token, PW, "a brand new passphrase")
+    a.change_password(&s1.token, PW, "a brand new passphrase", false)
         .unwrap();
     assert!(a.authenticate(&s1.token, now).is_some());
     assert!(a.authenticate(&s2.token, now).is_none());
@@ -288,6 +293,40 @@ fn admin_mfa_reset_requires_setup_again() {
     a.reset_mfa(&id).unwrap();
     let s = session(a.login("alice", PW, Utc::now()).unwrap());
     assert!(s.mfa_setup_required);
+}
+
+/// A key made on a stolen session does not outlive the reset that is meant
+/// to end it; other users' keys are left alone.
+#[test]
+fn resets_revoke_the_users_api_keys() {
+    let a = AuthService::in_memory(AuthOptions {
+        require_mfa: false,
+        ..Default::default()
+    });
+    let now = Utc::now();
+    let ann = a.create_user("ann", None, Role::Analyst, PW).unwrap();
+    let vic = a.create_user("vic", None, Role::Viewer, PW).unwrap();
+    let key = |u: &User| a.create_key(&u.id, "k", Role::Viewer, 90, now).unwrap().key;
+    let vics = key(&vic);
+
+    let (k1, k2) = (key(&ann), key(&ann));
+    assert_eq!(a.set_password(&ann.id, "a brand new passphrase"), Ok(2));
+    assert!(a.authenticate(&k1, now).is_none());
+    assert!(a.authenticate(&k2, now).is_none());
+
+    let k = key(&ann);
+    assert_eq!(a.reset_mfa(&ann.id), Ok(1));
+    assert!(a.authenticate(&k, now).is_none());
+
+    // A user's own change keeps them unless they ask.
+    let s = session(a.login("ann", "a brand new passphrase", now).unwrap());
+    let k = key(&ann);
+    let change = |old: &str, new: &str, revoke| a.change_password(&s.token, old, new, revoke);
+    assert_eq!(change("a brand new passphrase", PW, false), Ok(0));
+    assert!(a.authenticate(&k, now).is_some());
+    assert_eq!(change(PW, "yet another passphrase", true), Ok(1));
+    assert!(a.authenticate(&k, now).is_none());
+    assert!(a.authenticate(&vics, now).is_some());
 }
 
 #[test]
@@ -434,7 +473,7 @@ fn keys_act_as_their_owner_with_no_more_than_the_owners_role() {
 
     // Keys cannot change their owner's sign-in.
     assert!(
-        a.change_password(&full.key, PW, "another long password")
+        a.change_password(&full.key, PW, "another long password", false)
             .is_err()
     );
     assert!(a.mfa_setup(&full.key).is_err());
@@ -569,10 +608,51 @@ fn oidc_roles_come_from_the_role_claim() {
     assert_eq!(cfg.role_for(&g(&["soc-analysts"])), Some(Role::Analyst));
     assert_eq!(cfg.role_for(&g(&[])), Some(Role::Viewer));
     let none = oidc::OidcConfig {
-        default_role: oidc::DefaultRole::None,
+        default_role: Some(oidc::DefaultRole::None),
         ..cfg.clone()
     };
     assert_eq!(none.role_for(&g(&["staff"])), None);
+    // At a provider anyone can have an account with, a user in no group is
+    // refused unless the settings say who may come in.
+    let google = oidc::OidcConfig {
+        issuer: "https://accounts.google.com".into(),
+        ..cfg.clone()
+    };
+    assert_eq!(google.role_for(&g(&[])), None);
+    assert_eq!(google.role_for(&g(&["soc-admins"])), Some(Role::Admin));
+    assert!(!google.open_to_anyone());
+    let ours = oidc::OidcConfig {
+        allowed_domains: vec!["corp.example".into()],
+        ..google.clone()
+    };
+    assert_eq!(ours.role_for(&g(&[])), Some(Role::Viewer));
+    assert!(!ours.open_to_anyone());
+    // Asked for in so many words, it stays, and is reported at startup.
+    let open = oidc::OidcConfig {
+        default_role: Some(oidc::DefaultRole::Viewer),
+        ..google
+    };
+    assert_eq!(open.role_for(&g(&[])), Some(Role::Viewer));
+    assert!(open.open_to_anyone());
+    for (issuer, shared) in [
+        ("https://login.microsoftonline.com/common/v2.0", true),
+        (
+            "https://login.microsoftonline.com/11111111-2222-3333-4444-555555555555/v2.0",
+            false,
+        ),
+        ("https://corp.okta.com", false),
+        ("https://gitlab.com", true),
+        ("https://gitlab.corp.example", false),
+    ] {
+        assert_eq!(oidc::shared_issuer(issuer), shared, "{issuer}");
+    }
+    for bad in ["", "@corp.example", "*.corp.example"] {
+        let c = oidc::OidcConfig {
+            allowed_domains: vec![bad.into()],
+            ..cfg.clone()
+        };
+        assert!(c.check().is_err(), "{bad:?}");
+    }
     assert!(!cfg.insecure_issuer());
     assert!(
         oidc::OidcConfig {
@@ -787,5 +867,41 @@ async fn oidc_sign_in_against_a_mock_provider() {
     // An admin group makes an admin.
     let mut boss = dee.clone();
     boss["groups"] = serde_json::json!("soc-admins");
-    assert_eq!(sign_in(boss).await.0.unwrap().role, Some(Role::Admin));
+    assert_eq!(
+        sign_in(boss.clone()).await.0.unwrap().role,
+        Some(Role::Admin)
+    );
+
+    // With allowed_domains, only users of those organizations, groups or
+    // not: by `hd`, or by an address the provider confirmed.
+    let mut cfg = o.config().clone();
+    cfg.allowed_domains = vec!["Corp.Example".into()];
+    let o = oidc::Oidc::new(cfg, Some("client-secret".into())).unwrap();
+    for (hd, email, verified, ok) in [
+        (None, "dee@corp.example", Some(true), true),
+        (None, "dee@corp.example", Some(false), false),
+        (None, "dee@corp.example", None, false),
+        (None, "dee@other.example", Some(true), false),
+        (Some("corp.example"), "dee@alias.example", Some(true), true),
+        (Some("other.example"), "dee@corp.example", Some(true), false),
+    ] {
+        let begun = o.begin(now).await.unwrap();
+        let mut c = boss.clone();
+        c["nonce"] = serde_json::json!(query(&begun.url, "nonce"));
+        c["email"] = serde_json::json!(email);
+        c.as_object_mut().unwrap().remove("email_verified");
+        if let Some(v) = verified {
+            c["email_verified"] = serde_json::json!(v);
+        }
+        if let Some(hd) = hd {
+            c["hd"] = serde_json::json!(hd);
+        }
+        *next.lock().unwrap() = mock_idp::Next {
+            claims: c,
+            challenge: query(&begun.url, "code_challenge"),
+        };
+        let state = query(&begun.url, "state");
+        let r = o.finish("code-1", &state, Some(&begun.browser), now).await;
+        assert_eq!(r.is_ok(), ok, "{hd:?} {email} {verified:?}");
+    }
 }

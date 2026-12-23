@@ -38,7 +38,9 @@ sql() { api POST /query "$(jq -n --arg s "$1" '{sql: $s}')"; }
 
 step "health"
 for _ in $(seq 1 60); do curl -sf "$API/health" >/dev/null && break; sleep 2; done
-health=$(curl -sf "$API/health") || fail "the server does not answer at $URL"
+anon=$(curl -sf "$API/health") || fail "the server does not answer at $URL"
+[ "$(echo "$anon" | jq -c keys)" = '["status"]' ] || fail "health tells anyone more than its status: $anon"
+health=$(api GET /health)
 echo "$health" | jq -c '{status, store, detections: .detections.rules}'
 [ "$(echo "$health" | jq -r .status)" = ok ] || fail "health is not ok: $(echo "$health" | jq -c .problems)"
 
@@ -81,7 +83,7 @@ q="SELECT count(*) AS n FROM events WHERE time > now() - INTERVAL '1 hour' AND (
 for _ in $(seq 1 30); do
   n=$(sql "$q" | jq -r '.rows[0][0] // 0'); [ "$n" -ge 8 ] && break; sleep 2
 done
-echo "stored: $n of 8"; [ "$n" -ge 8 ] || fail "only $n of 8 events stored: $(curl -s "$API/health" | jq -c .pipeline)"
+echo "stored: $n of 8"; [ "$n" -ge 8 ] || fail "only $n of 8 events stored: $(api GET /health | jq -c .pipeline)"
 
 step "searches: SQL, pipes, Discover"
 r=$(sql "SELECT src_endpoint_ip, status FROM events WHERE time > now() - INTERVAL '1 hour' AND device_hostname = '$RUN' AND message LIKE 'Failed password%'")

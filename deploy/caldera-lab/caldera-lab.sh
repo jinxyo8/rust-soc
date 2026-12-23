@@ -489,7 +489,10 @@ cmd_status() {
   need_root
   compose ps
   echo
-  local_soc && curl -fsS http://127.0.0.1:8080/api/v1/health | python3 -c \
+  # The details of health need a sign-in; the token goes in on stdin, so it
+  # is not in the process list.
+  local_soc && sed -n 's/^SOC_API_TOKEN=\(.*\)/header = "authorization: Bearer \1"/p' "$LAB_DIR/soc/.env" \
+    | curl -fsS -K - http://127.0.0.1:8080/api/v1/health | python3 -c \
     'import sys,json;d=json.load(sys.stdin);print("rust-soc:",d["status"],{k:v["events"] for k,v in d["sources"].items() if k in ("audit","auth")})' || true
   caldera_api GET /api/v2/agents | python3 -c \
     'import sys,json;[print("agent:",a["paw"],a["host"],a["platform"],a["architecture"],"trusted" if a["trusted"] else "untrusted") for a in json.load(sys.stdin)]' || true

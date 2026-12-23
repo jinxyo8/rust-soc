@@ -245,7 +245,7 @@ async function loadUsers() {
       if (!u.sso) row.append(btn("Password / 密碼", () => userPasswordModal(u), "secondary xs"));
       if (u.mfa_enabled) {
         row.append(btn("Reset MFA / 重設 MFA", () => {
-          confirmModal("Reset MFA / 重設多因素驗證", `Clear TOTP MFA for ${u.username}? They must set it up again at next sign-in. / 清除 ${u.username} 的 TOTP？下次登入須重新設定。`, async () => {
+          confirmModal("Reset MFA / 重設多因素驗證", `Clear TOTP MFA for ${u.username}? They must set it up again at next sign-in; their API keys are revoked. / 清除 ${u.username} 的 TOTP？下次登入須重新設定；其 API 金鑰會一併撤銷。`, async () => {
             try { await api("POST", "/users/" + encodeURIComponent(u.id) + "/reset-mfa"); say("usermsg", "MFA reset / 已重設 MFA", true); loadUsers(); }
             catch (err) { say("usermsg", err.message); }
           }, true);
@@ -348,7 +348,7 @@ function userPasswordModal(u) {
       try {
         await api("POST", "/users/" + encodeURIComponent(u.id) + "/password", { password: pIn.value });
         close();
-        say("usermsg", "Password updated for " + u.username + " / 已更新密碼", true);
+        say("usermsg", "Password updated for " + u.username + "; API keys revoked / 已更新密碼並撤銷其 API 金鑰", true);
       } catch (err) { msg.textContent = err.message; sub.disabled = false; }
     };
   });

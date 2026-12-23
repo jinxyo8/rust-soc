@@ -15,6 +15,12 @@ Status: accepted, 2026-12-19 (v0.9 "team-ready", spec 4)
 - **Personal API keys.** `POST /api/v1/auth/keys` `{name, role?, days?}` makes a key for the signed-in user: `socak_` and 64 hex characters, shown once; only its SHA-256 is stored (`users.json`). Its role defaults to the user's and cannot be higher; every request acts with the lower of the key's role and the user's current role. Keys last 1 to 365 days (default 90), at most 20 per user. `GET /api/v1/auth/keys` lists your keys (admins: `?all=true` for everyone's; never the key or hash) with last use; `DELETE /api/v1/auth/keys/{id}` revokes (admins can revoke anyone's). A key is sent as `Authorization: Bearer`, never as the cookie. A disabled or deleted owner's keys stop working at once. A key cannot make keys, change the password or set up MFA. The audit log names the user; creating and revoking are audited. The UI has a "Keys" button next to "PW".
 - **Production profile.** An `http://` issuer is listed as an exposure problem, like an open API.
 
+**Update (2026-12-22), after a review.**
+
+- **API keys end with a reset.** An admin's password or MFA reset now also revokes the user's API keys: whoever made a key on a stolen session kept access for up to a year. A user's own password change keeps them, answers with the keys that still work, and revokes them with `revoke_keys: true` (a box in the dialog).
+- **Who may come in through a shared provider.** Anyone can have a Google account, so with an OAuth client open to external users "everyone else gets `viewer`" meant anyone at all could search the logs. `allowed_domains` limits sign-in to users whose `hd` claim, or without one whose confirmed email address, is of a listed domain. At a shared issuer (Google, Entra ID's `common` and `organizations`, GitLab.com and the like) with no `allowed_domains`, `default_role` left out now means `none`. Written out as `viewer` it still holds, with a warning at startup. Issuers of one organization are as before.
+- **Password checks are limited.** They run on blocking threads, at most half the cores and four at once, and one address gets 30 failed tries in five minutes (429 after that). Behind a proxy on a loopback or private address, the client is the last entry of `X-Forwarded-For`. A locked account answers like a wrong password; the audit log has the reason.
+
 **Not included.** SAML (most providers speak OIDC too). SCIM provisioning: a user deleted at the provider can no longer sign in, but their API keys keep working until they expire unless an admin disables the user here. Front-channel or back-channel logout. Group-to-role mapping per data source or rule (team-level permissions). Refresh tokens: sessions follow the server's own idle and maximum times.
 
 **Security notes.** The `rsa` crate (pulled in by `openidconnect`) has the Marvin timing advisory for decryption; here it only verifies signatures, which the advisory does not cover. The callback answers with a small page that moves on to `/`, so the browser's next request is same-site and carries the `SameSite=Strict` session cookie.
@@ -31,6 +37,12 @@ Status: accepted, 2026-12-19 (v0.9 "team-ready", spec 4)
 - **`[auth] allow_local_login = false`** 在 SSO 可用後關閉所有人的密碼登入（登入頁只顯示按鈕）。請保留退路：重新開啟需要修改設定檔。
 - **個人 API 金鑰。** `POST /api/v1/auth/keys` `{name, role?, days?}` 為登入中的使用者建立金鑰：`socak_` 加 64 個十六進位字元，只顯示一次；只儲存其 SHA-256（`users.json`）。角色預設為使用者的角色且不能更高；每次請求以金鑰角色與使用者目前角色中較低者執行。金鑰有效 1 到 365 天（預設 90），每位使用者最多 20 把。`GET /api/v1/auth/keys` 列出自己的金鑰與最後使用時間（管理員可用 `?all=true` 列出所有人的；永不回傳金鑰或雜湊）；`DELETE /api/v1/auth/keys/{id}` 撤銷（管理員可撤銷任何人的）。金鑰以 `Authorization: Bearer` 傳送，不能當作 cookie。擁有者被停用或刪除時其金鑰立即失效。金鑰不能建立金鑰、修改密碼或設定 MFA。稽核記錄顯示使用者名稱；建立與撤銷皆有稽核。介面在「PW」旁新增「Keys」按鈕。
 - **正式環境設定檔。** `http://` 的 issuer 會列為暴露問題，與開放的 API 相同。
+
+**更新（2026-12-22），經審查後。**
+
+- **重設時一併終止 API 金鑰。** 管理員重設密碼或 MFA 時，現在也會撤銷該使用者的 API 金鑰：先前在遭竊的工作階段中建立金鑰的人，最長可保有一年的存取權。使用者自行修改密碼時會保留金鑰、在回應中列出仍有效的金鑰，並可用 `revoke_keys: true`（對話框中的核取方塊）一併撤銷。
+- **誰能經由共用的提供者登入。** 任何人都能擁有 Google 帳號，因此當 OAuth 用戶端開放給外部使用者時，「其他人取得 `viewer`」等於任何人都能搜尋日誌。`allowed_domains` 限制只有 `hd` 宣告（沒有時則為已驗證的 email）屬於所列網域的使用者可登入。在共用的 issuer（Google、Entra ID 的 `common` 與 `organizations`、GitLab.com 等）且未設定 `allowed_domains` 時，省略 `default_role` 現在代表 `none`。明確寫出 `viewer` 時仍然有效，但啟動時會警告。單一組織專屬的 issuer 維持不變。
+- **密碼檢查受到限制。** 檢查在阻塞執行緒上進行，同時最多為核心數的一半且不超過四個；同一位址五分鐘內可失敗 30 次（之後回應 429）。位於回送或私有位址的代理之後時，用戶端取 `X-Forwarded-For` 的最後一項。帳號鎖定時的回應與密碼錯誤相同，原因記在稽核記錄中。
 
 **不包含。** SAML（多數提供者也支援 OIDC）。SCIM 佈建：在提供者端刪除的使用者無法再登入，但其 API 金鑰在到期前仍可使用，除非管理員在此停用該使用者。前端或後端通道登出。依資料來源或規則的群組權限（團隊層級權限）。更新權杖：工作階段遵循伺服器自己的閒置與最長時間。
 

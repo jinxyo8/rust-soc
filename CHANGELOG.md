@@ -16,6 +16,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 - **A damaged `checkpoints.json` stops the server** with a message, instead of reading every bucket again from the start. / **損壞的 `checkpoints.json` 會讓伺服器停止啟動**並顯示訊息，而不再從頭重讀每個儲存桶。
 - **Some queries are refused that were accepted before.** A time filter counts only when it limits the scan of `events`: one outside a `LIMIT`, a window function or an aggregate no longer does, so move it inside. Queries that build very large values (`repeat('x', 1000000000)`, long `range(...)`) and `WITH RECURSIVE` are refused. Saved searches, dashboards and custom rules go through the same check. / **部分以往可執行的查詢會被拒絕。** 時間條件只有在限制 `events` 掃描範圍時才算數：位於 `LIMIT`、視窗函式或彙總外層的條件不再算數，請移到內層。會產生極大值的查詢（`repeat('x', 1000000000)`、很長的 `range(...)`）與 `WITH RECURSIVE` 會被拒絕。已儲存的搜尋、儀表板與自訂規則也適用相同檢查。
 - **Alert channels are sent to in the background.** An alert shows as "delivering" for a moment before its result. / **告警改由背景寄送。** 告警會先短暫顯示為「delivering」，再顯示結果。
+- **`/api/v1/health` tells anonymous callers only `status`.** A monitor that reads more needs a token (a viewer's API key will do). / **`/api/v1/health` 對未登入者只回傳 `status`。** 需要更多資訊的監控請附上權杖（檢視者的 API 金鑰即可）。
+- **Single sign-on with a shared issuer refuses users in no group.** For Google and the multi-tenant Microsoft issuers, `default_role` is now `none` unless you set it. Set `allowed_domains = ["example.com"]`, or `default_role = "viewer"` to keep the old behaviour (the server then logs a warning). / **共用發行者的單一登入會拒絕不在任何群組的使用者。** 對 Google 與多租戶的 Microsoft 發行者，未設定時 `default_role` 現為 `none`。請設定 `allowed_domains = ["example.com"]`，或以 `default_role = "viewer"` 保留原行為（伺服器會記錄警告）。
+- **An admin's password or MFA reset revokes the user's API keys**, and those calls answer 200 with `{keys_revoked}` instead of 204. A user who changes their own password can choose to revoke theirs; the answer lists the keys that remain. / **管理員重設密碼或 MFA 會撤銷該使用者的 API 金鑰**，且這些呼叫改以 200 回傳 `{keys_revoked}`，不再是 204。使用者自行更改密碼時可選擇一併撤銷；回應會列出剩餘金鑰。
+- **Sign-in is limited per address**: 30 failed tries in five minutes, then 429. Behind a reverse proxy the address is the last one in `X-Forwarded-For`, trusted only from loopback and private addresses. / **登入依位址限制**：五分鐘內失敗 30 次後回應 429。位於反向代理之後時，位址取自 `X-Forwarded-For` 的最後一項，且僅信任來自本機與私有位址的標頭。
 
 ### Added
 
@@ -62,6 +66,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 - **A channel that does not answer no longer delays every rule.** Each run that fired waited for its notifications, about half a minute with a dead webhook. Alerts are now sent by a task of their own. / **沒有回應的通道不再拖慢所有規則。** 每次觸發的執行原本都要等待通知送出，遇到失效的 webhook 約需半分鐘。現在由獨立工作寄送告警。
 - **The time range check cannot be passed without limiting the scan**, which let any viewer or AI query read all of the history. / **時間範圍檢查不再能在未限制掃描的情況下通過**；原本任何檢視者或 AI 查詢都能藉此讀取全部歷史。
 - **A query can no longer exhaust the server's memory while it is checked.** Constant expressions are worked out during the check, with no timeout: one request with `repeat('x', 1000000000)` took 3 GB. / **查詢不再能在檢查階段耗盡伺服器記憶體。** 常數運算式會在檢查時計算且沒有逾時：一個含 `repeat('x', 1000000000)` 的請求就會占用 3 GB。
+- **Sign-in attempts cannot starve the server.** Password checks ran on the threads that serve every request; they now run apart, a few at a time. A locked account answers like a wrong password, so the answer no longer shows that the account exists. / **登入嘗試不再能癱瘓伺服器。** 密碼檢查原本在處理所有請求的執行緒上進行；現在獨立執行，且同時只有少數幾個。被鎖定的帳號與密碼錯誤的回應相同，不再透露帳號是否存在。
 
 ## [0.6.0] - 2026-12-15
 

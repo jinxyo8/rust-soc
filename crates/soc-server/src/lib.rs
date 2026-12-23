@@ -1004,6 +1004,19 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
     }
     let oidc = match &cfg.auth.oidc {
         Some(o) => {
+            if o.open_to_anyone() {
+                tracing::warn!(
+                    issuer = %o.issuer,
+                    "single sign-on lets anyone with an account at this provider in as a viewer, who can search all logs, unless the provider's own client settings limit it; set [auth.oidc] allowed_domains"
+                );
+            } else if o.default_role.is_none()
+                && o.everyone_else() == soc_auth::oidc::DefaultRole::None
+            {
+                tracing::warn!(
+                    issuer = %o.issuer,
+                    "single sign-on refuses users in no admin or analyst group: people of any organization can have an account at this provider; set [auth.oidc] allowed_domains to let yours in as viewers"
+                );
+            }
             let secret = match &o.client_secret_env {
                 Some(name) => Some(
                     secrets
@@ -1039,6 +1052,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         // forwarder credential: pushes need the source's own token.
         ingest_takes_api_token: !(exposed && cfg.api.profile == config::Profile::Production),
         auth,
+        sign_ins: Default::default(),
         cookie_secure: cfg.auth.cookie_secure,
         oidc,
         secrets: secrets.as_ref().clone(),
@@ -1079,7 +1093,8 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         .await
         .with_context(|| format!("binding {}", cfg.api.listen))?;
     let addr = listener.local_addr()?;
-    let app = soc_api::router(state);
+    // With the caller's address, for limiting failed sign-ins.
+    let app = soc_api::router(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
     {
         let stop = shutdown.clone();
         tasks.spawn(async move {
