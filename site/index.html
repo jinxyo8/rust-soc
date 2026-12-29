@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Introducing rust-soc</title>
+<meta name="description" content="rust-soc is an open-source security operations platform written in Rust. It collects logs, raises alerts on known attack steps and groups them into cases, on one server you run.">
+<meta property="og:type" content="website">
+<meta property="og:title" content="Introducing rust-soc">
+<meta property="og:description" content="rust-soc is an open-source security operations platform written in Rust. It collects logs, raises alerts on known attack steps and groups them into cases, on one server you run.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath fill='%23ff4f00' d='M12 1 3 4.4V11c0 5.6 3.7 10 9 12 5.3-2 9-6.4 9-12V4.4z'/%3E%3Cpath fill='none' stroke='%23000' stroke-width='2.2' d='m8 12 3 3 5-6'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=Geist+Mono:wght@400&amp;display=swap">
+<link rel="stylesheet" href="site.css">
+<script>
+{
+  const el = document.documentElement;
+  let l = null; try { l = localStorage.getItem("rs_lang"); } catch (_) {}
+  l = l || (/^zh/i.test(navigator.language || "") ? "zh" : "en");
+  el.dataset.lang = l; el.lang = l === "zh" ? "zh-Hant" : "en";
+}
+</script>
+</head>
+<body>
+<header class="bar">
+  <a class="brand" href="#top"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="s" d="M12 1 3 4.4V11c0 5.6 3.7 10 9 12 5.3-2 9-6.4 9-12V4.4z"/><path class="t" d="m8 12 3 3 5-6"/></svg>rust-soc</a>
+  <nav aria-label="Sections">
+    <a href="#try"><span lang="en">Try it</span><span lang="zh-Hant">試試看</span></a>
+    <a href="#screens"><span lang="en">Screens</span><span lang="zh-Hant">畫面</span></a>
+    <a href="#inside"><span lang="en">What it does</span><span lang="zh-Hant">功能</span></a>
+    <a href="#setup"><span lang="en">Set it up</span><span lang="zh-Hant">安裝</span></a>
+    <a href="#fit"><span lang="en">Is it for you?</span><span lang="zh-Hant">適合你嗎？</span></a>
+    <a href="https://github.com/jinxyo8/rust-soc">GitHub</a>
+  </nav>
+  <button id="lang" type="button"><span lang="en">中文</span><span lang="zh-Hant">English</span></button>
+</header>
+
+<main id="top">
+<section class="band hero">
+  <div class="intro">
+    <h1><span lang="en">A security operations center you can run on one server</span><span lang="zh-Hant"><span class="nb">一台伺服器就能執行的</span><span class="nb">資安維運中心</span></span></h1>
+    <div>
+      <p><span lang="en">rust-soc collects logs from your Linux hosts, websites and cloud accounts. When the logs match a known attack step it raises an alert, and it puts alerts about the same machine into one case for you to work through.</span><span lang="zh-Hant">rust-soc 收集 Linux 主機、網站與雲端帳號的日誌。日誌符合已知的攻擊步驟時，它會發出告警，並把同一台機器的告警歸入同一個案件，讓你逐步處理。</span></p>
+      <p><span lang="en">It is free, open source and written in Rust. It suits home labs and small teams who want to learn or try it. The project does not call it ready for production yet.</span><span lang="zh-Hant">它免費、開源，以 Rust 撰寫，適合想學習或試用的家庭實驗室與小型團隊。專案目前尚未宣告可用於正式環境。</span></p>
+      <p class="go"><a class="btn" href="#setup"><span lang="en">Set it up with Docker</span><span lang="zh-Hant">用 Docker 安裝</span></a> <a class="btn two" href="#screens"><span lang="en">Look around first</span><span lang="zh-Hant">先看看畫面</span></a></p>
+    </div>
+  </div>
+
+  <section class="inst" id="try" aria-labelledby="try-h">
+    <div class="ihead">
+      <h2 id="try-h"><span lang="en">You are the attacker. What does rust-soc notice?</span><span lang="zh-Hant">你是攻擊者。rust-soc 會發現什麼？</span></h2>
+      <div class="pre" id="presets"></div>
+    </div>
+    <div class="scale" id="scale" aria-hidden="true"><i id="needle"></i></div>
+    <div class="lv" id="levels" aria-hidden="true"></div>
+    <p class="read" id="read" role="status"></p>
+    <ol class="moves" id="moves"></ol>
+    <div class="case" id="case"></div>
+    <div class="detail" id="detail"></div>
+    <p class="cap"><span lang="en">Recorded, not simulated: all 127 combinations of these steps, with and without the extra rule, ran through a rust-soc 0.9.0 server, and this panel shows what it raised. The machines and log lines are made up.</span><span lang="zh-Hant">這是錄製結果，不是模擬：這些步驟的全部 127 種組合（含與不含額外規則）都在 rust-soc 0.9.0 伺服器上執行過，此面板顯示它當時發出的告警。機器與日誌內容皆為虛構。</span></p>
+  </section>
+</section>
+
+<section class="band" id="screens">
+  <div class="shead">
+    <h2><span lang="en">Walk through the real screens</span><span lang="zh-Hant">逛逛真正的畫面</span></h2>
+    <p><span lang="en">This is the web page of rust-soc 0.9.0 itself, running on answers recorded from a server filled with made-up logs. Click anything. You are signed in as a viewer, so nothing can be changed.</span><span lang="zh-Hant">這就是 rust-soc 0.9.0 自己的網頁，使用從一台裝滿虛構日誌的伺服器錄下的回應執行。可以隨意點選。你以檢視者身分登入，因此無法變更任何內容。</span></p>
+  </div>
+  <div class="tour">
+    <div class="stops" id="stops" role="group" aria-label="Tour stops"></div>
+    <p class="say" id="say" role="status"></p>
+    <div class="win" id="win">
+      <div class="winbar"><span><span lang="en">rust-soc 0.9.0, recorded data</span><span lang="zh-Hant">rust-soc 0.9.0，錄製資料</span></span><button type="button" id="full"><span class="a"><span lang="en">Fill the window</span><span lang="zh-Hant">放大至整個視窗</span></span><span class="b"><span lang="en">Back to the page</span><span lang="zh-Hant">回到頁面</span></span></button></div>
+      <iframe id="app" loading="lazy" title="rust-soc 0.9.0 web interface with recorded data" src="app/index.html#cases/01a2a817-c8da-7641-9402-9e4ecb612461"></iframe>
+    </div>
+  </div>
+</section>
+
+<section class="band dark" id="inside">
+  <div class="shead">
+    <h2><span lang="en">From a log line to a closed case</span><span lang="zh-Hant">從一行日誌到結案</span></h2>
+    <p><span lang="en">One Rust program does all of this. Events are kept in GreptimeDB, or in plain Parquet files on the same machine.</span><span lang="zh-Hant">以下全部由一個 Rust 程式完成。事件保存在 GreptimeDB，或同一台機器上的 Parquet 檔案中。</span></p>
+  </div>
+  <ol class="path">
+    <li><h3><span lang="en">Collect</span><span lang="zh-Hant">收集</span></h3><b>18</b><p><strong><span lang="en">log formats read out of the box</span><span lang="zh-Hant">種日誌格式可直接讀取</span></strong> <span lang="en">Linux sign-ins and commands, nginx, AWS CloudTrail, VPC flow and WAF, Google Cloud, Microsoft 365, Zeek, Suricata, PostgreSQL, MySQL, Wazuh and Windows events sent through Winlogbeat. Other formats take a short parser script.</span><span lang="zh-Hant">Linux 登入與指令、nginx、AWS CloudTrail、VPC flow 與 WAF、Google Cloud、Microsoft 365、Zeek、Suricata、PostgreSQL、MySQL、Wazuh，以及透過 Winlogbeat 傳來的 Windows 事件。其他格式可寫一小段解析腳本。</span></p></li>
+    <li><h3><span lang="en">Search</span><span lang="zh-Hant">搜尋</span></h3><b>4</b><p><strong><span lang="en">ways to ask</span><span lang="zh-Hant">種查詢方式</span></strong> <span lang="en">SQL, a piped language in the style of Splunk, a point-and-click log browser, and plain questions in English or Chinese that an AI turns into SQL for you to check.</span><span lang="zh-Hant">SQL、類似 Splunk 的管線語法、點選式日誌瀏覽，以及用英文或中文提問，由 AI 轉成 SQL 供你檢查。</span></p></li>
+    <li><h3><span lang="en">Detect</span><span lang="zh-Hant">偵測</span></h3><b>94</b><p><strong><span lang="en">rules on from the first start</span><span lang="zh-Hant">條規則在首次啟動時即啟用</span></strong> <span lang="en">85 come from Sigma files, the open format many tools share, so you can read them, change them and add your own. A map shows which MITRE ATT&amp;CK techniques your rules and logs can see, and where you are blind.</span><span lang="zh-Hant">其中 85 條來自 Sigma 檔案，這是許多工具共用的開放格式，你可以閱讀、修改並加入自己的規則。另有一張圖顯示你的規則與日誌看得到哪些 MITRE ATT&amp;CK 技術，以及哪裡是盲點。</span></p></li>
+    <li><h3><span lang="en">Work the case</span><span lang="zh-Hant">處理案件</span></h3><b>1</b><p><strong><span lang="en">case per machine, not one per alert</span><span lang="zh-Hant">台機器一個案件，而非每則告警一個</span></strong> <span lang="en">Each case has a timeline, tasks, an owner and a priority. Alerts can go to Slack, Telegram, email, a webhook, Jira or PagerDuty.</span><span lang="zh-Hant">每個案件都有時間軸、任務、負責人與優先級。告警可送往 Slack、Telegram、電子郵件、webhook、Jira 或 PagerDuty。</span></p></li>
+    <li><h3><span lang="en">Respond</span><span lang="zh-Hant">回應</span></h3><b>0</b><p><strong><span lang="en">changes to your systems without your approval</span><span lang="zh-Hant">項系統變更會在未經你核准時執行</span></strong> <span lang="en">Playbooks propose what to do. They only look things up on their own, and changes such as disabling a leaked key wait for a person to approve.</span><span lang="zh-Hant">劇本會提出處理方式。它們只會自行查詢資訊；停用外洩金鑰之類的變更，都要等人核准。</span></p></li>
+    <li><h3><span lang="en">Watch AI agents</span><span lang="zh-Hant">監看 AI 代理</span></h3><b>10</b><p><strong><span lang="en">of 10 staged misuses caught in the project's own replay</span><span lang="zh-Hant">次預演濫用中全數偵測到（專案自己的重播測試，共 10 次）</span></strong> <span lang="en">It recognizes coding agents such as Claude Code, Codex, Gemini CLI and Aider, keeps a list of the ones you allow, and alerts when one reads credentials or connects somewhere off its list.</span><span lang="zh-Hant">它能辨識 Claude Code、Codex、Gemini CLI、Aider 等程式代理，保存你允許的清單，並在代理讀取憑證或連往清單外的位置時發出告警。</span></p></li>
+  </ol>
+  <p class="note"><span lang="en">The AI parts are off until you add a key for an OpenAI-compatible service or your own local model. When they use an outside service, rust-soc hides IP addresses, email addresses, AWS account numbers, passwords and keys first. User names, host names and message text are sent as they are.</span><span lang="zh-Hant">AI 功能預設關閉，需加入 OpenAI 相容服務的金鑰或你自己的本機模型才會啟用。使用外部服務時，rust-soc 會先隱藏 IP 位址、電子郵件、AWS 帳號、密碼與金鑰；使用者名稱、主機名稱與訊息文字則原樣送出。</span></p>
+</section>
+
+<section class="band" id="setup">
+  <div class="shead">
+    <h2><span lang="en">Set it up and see your first alert</span><span lang="zh-Hant">安裝並看到第一則告警</span></h2>
+    <p><span lang="en">You need a Linux or Mac computer, or a small server, with Docker, git and openssl. When idle, the two containers used about 150 MB of memory in our test. Run these in a terminal, in order.</span><span lang="zh-Hant">你需要一台裝有 Docker、git 與 openssl 的 Linux 或 Mac 電腦，或一台小型伺服器。在我們的測試中，兩個容器閒置時約使用 150 MB 記憶體。請在終端機依序執行。</span></p>
+  </div>
+  <ol class="steps">
+    <li><div class="tx"><h3><span lang="en">Get version 0.9.0</span><span lang="zh-Hant">取得 0.9.0 版</span></h3><p><span lang="en">The last two lines fetch the ready-made image and give it the name the project's Docker file expects. Without them, Docker builds everything from source, which takes far longer.</span><span lang="zh-Hant">最後兩行會下載現成映像，並取成專案 Docker 設定所需的名稱。若略過，Docker 會從原始碼建置，時間長得多。</span></p></div><pre><code>git clone --depth 1 --branch v0.9.0 https://github.com/jinxyo8/rust-soc.git
+cd rust-soc
+docker pull ghcr.io/jinxyo8/rust-soc:v0.9.0
+docker tag ghcr.io/jinxyo8/rust-soc:v0.9.0 rust-soc:local</code></pre></li>
+    <li><div class="tx"><h3><span lang="en">Make its keys</span><span lang="zh-Hant">產生金鑰</span></h3><p><span lang="en">The API token has full admin rights. The master key locks stored passwords and sign-in codes, so keep a copy of this file somewhere safe.</span><span lang="zh-Hant">API 權杖擁有完整管理權限。主金鑰用來保護已儲存的密碼與登入驗證資料，請在安全的地方另存一份此檔案。</span></p></div><pre><code>for name in SOC_API_TOKEN SOC_VECTOR_TOKEN SOC_MASTER_KEY; do
+  echo "$name=$(openssl rand -hex 32)"
+done &gt; .env
+chmod 600 .env</code></pre></li>
+    <li><div class="tx"><h3><span lang="en">Create your account and start</span><span lang="zh-Hant">建立帳號並啟動</span></h3><p><span lang="en">The first line asks for a password of at least 12 characters. It shows on the screen as you type.</span><span lang="zh-Hant">第一行會要求輸入至少 12 個字元的密碼，輸入時會顯示在畫面上。</span></p></div><pre><code>docker compose run --rm soc create-admin admin
+docker compose up -d</code></pre></li>
+    <li><div class="tx"><h3><span lang="en">Sign in</span><span lang="zh-Hant">登入</span></h3></div><p class="wide"><span lang="en">Open <a href="http://localhost:8080">localhost:8080</a> in a browser on the same computer and sign in as <code>admin</code>. The first time, it has you connect an authenticator app such as Google Authenticator or 1Password, then shows ten recovery codes once. Save them.</span><span lang="zh-Hant">在同一台電腦的瀏覽器開啟 <a href="http://localhost:8080">localhost:8080</a>，以 <code>admin</code> 登入。首次登入時需連結驗證器應用程式（例如 Google Authenticator 或 1Password），接著會顯示一次十組復原碼，請妥善保存。</span></p></li>
+    <li><div class="tx"><h3><span lang="en">Send a suspicious log line</span><span lang="zh-Hant">送出一行可疑日誌</span></h3><p><span lang="en">It says that someone signed in to a machine called web01 directly as root. Rules run every five minutes. In our test the alert came 5 minutes and 6 seconds later.</span><span lang="zh-Hant">內容表示有人直接以 root 登入名為 web01 的機器。規則每五分鐘執行一次；在我們的測試中，告警於 5 分 6 秒後出現。</span></p>
+      <div class="see"><h4><span lang="en">What you should see</span><span lang="zh-Hant">你應該會看到</span></h4><ul><li><i class="sv high"><span lang="en">high</span><span lang="zh-Hant">高</span></i> SSH Login as Root</li><li><i class="sv low"><span lang="en">low</span><span lang="zh-Hant">低</span></i> First SSH Login from a Source Address for a User</li><li><i class="sv high"><span lang="en">high</span><span lang="zh-Hant">高</span></i> <span lang="en">Under Cases:</span><span lang="zh-Hant">在「案件」中：</span> Host web01: related alerts</li></ul></div></div><pre><code>echo "&lt;38&gt;1 $(date -u +%Y-%m-%dT%H:%M:%SZ) web01 sshd 4242 - - Accepted password for root from 203.0.113.9 port 50122 ssh2" | nc -u -w1 127.0.0.1 5514</code></pre></li>
+    <li><div class="tx"><h3><span lang="en">Add a rule of your own</span><span lang="zh-Hant">加入自己的規則</span></h3><p><span lang="en">Version 0.9.0 ships no rule for password guessing, so this fills a real gap: ten or more failed passwords from one address against one machine between two runs of the rule. You can also write rules on the Rules page.</span><span lang="zh-Hant">0.9.0 版沒有內建密碼猜測規則，因此這條規則補上了真正的缺口：在規則兩次執行之間，同一位址對同一台機器輸入錯誤密碼十次以上。你也可以在「規則」頁面撰寫規則。</span></p></div><pre><code>. ./.env
+curl -s http://localhost:8080/api/v1/alerts/rules \
+  -H "Authorization: Bearer $SOC_API_TOKEN" \
+  -H "Content-Type: application/json" -d @- &lt;&lt;'EOF'
+{
+  "name": "SSH password guessing",
+  "severity": "medium",
+  "interval_secs": 300,
+  "sql": "SELECT device_hostname, src_endpoint_ip, count(*) AS failures FROM events WHERE time &gt; now() - INTERVAL '1 day' AND received_time &gt;= $window_start AND received_time &lt; $window_end AND message LIKE 'Failed password%' GROUP BY 1, 2 HAVING count(*) &gt;= 10"
+}
+EOF</code></pre></li>
+    <li><div class="tx"><h3><span lang="en">Connect a real Linux server</span><span lang="zh-Hant">接上真正的 Linux 伺服器</span></h3><p><span lang="en">Put this file on the server you want to watch, with the address of your rust-soc machine, then run <code>sudo systemctl restart rsyslog</code>. It sends sign-ins and sudo use. This traffic is not encrypted, so keep it on a network you trust. To see every command that runs, add <a href="https://github.com/jinxyo8/rust-soc/blob/v0.9.0/README.md#collection-agent">the collection agent</a>.</span><span lang="zh-Hant">把此檔案放在要監看的伺服器上，填入 rust-soc 機器的位址，再執行 <code>sudo systemctl restart rsyslog</code>。它會送出登入與 sudo 使用紀錄。這些流量未加密，請只在可信任的網路使用。若要看到每個執行的指令，請加裝<a href="https://github.com/jinxyo8/rust-soc/blob/v0.9.0/README.md#collection-agent">收集代理</a>。</span></p></div><pre><code># /etc/rsyslog.d/60-rust-soc.conf
+auth,authpriv.* @192.0.2.50:5514;RSYSLOG_SyslogProtocol23Format</code></pre></li>
+  </ol>
+  <div class="more">
+    <div><h3><span lang="en">Before other machines can reach it</span><span lang="zh-Hant">開放給其他機器連線之前</span></h3><ul>
+      <li><span lang="en">The web page is open to your own computer only. For others, put a proxy with HTTPS in front, such as Caddy.</span><span lang="zh-Hant">網頁只開放給本機。若要讓其他人連線，請在前面放置具 HTTPS 的代理，例如 Caddy。</span></li>
+      <li><span lang="en">The log port, 5514 over UDP, accepts lines from any machine that can reach it. Limit it with your cloud or network firewall. Docker's open ports go past ufw.</span><span lang="zh-Hant">日誌連接埠（UDP 5514）會接受任何可連線機器送來的內容。請用雲端或網路防火牆限制；Docker 開放的連接埠會繞過 ufw。</span></li>
+      <li><span lang="en">Events are kept forever by default in this setup. The next box sets a limit.</span><span lang="zh-Hant">此安裝方式預設永久保留事件。下方說明如何設定上限。</span></li></ul></div>
+    <div><h3><span lang="en">Change the settings</span><span lang="zh-Hant">變更設定</span></h3>
+      <pre><code>sed 's/^# retention_days/retention_days/' config/soc.docker.toml &gt; soc.toml
+cat &gt; docker-compose.override.yml &lt;&lt;'EOF'
+services:
+  soc:
+    volumes:
+      - ./soc.toml:/etc/soc/soc.toml:ro
+EOF
+docker compose up -d</code></pre><p><span lang="en">This keeps 30 days of events. Every setting is explained in <a href="https://github.com/jinxyo8/rust-soc/blob/v0.9.0/config/soc.example.toml">the example file</a>.</span><span lang="zh-Hant">這會保留 30 天的事件。各項設定的說明見<a href="https://github.com/jinxyo8/rust-soc/blob/v0.9.0/config/soc.example.toml">範例檔</a>。</span></p></div>
+    <div><h3><span lang="en">Stop it</span><span lang="zh-Hant">停止</span></h3><pre><code>docker compose down</code></pre><p><span lang="en">Your data stays. Adding <code>-v</code> deletes it all.</span><span lang="zh-Hant">資料會保留。加上 <code>-v</code> 則會全部刪除。</span></p>
+      <h3><span lang="en">Without Docker</span><span lang="zh-Hant">不使用 Docker</span></h3><p><span lang="en"><a href="https://github.com/jinxyo8/rust-soc/releases/tag/v0.9.0">The release</a> has ready-made programs. The server for x86_64 Linux needs a very new system (glibc 2.43, as in Ubuntu 26.04), so on older ones use Docker.</span><span lang="zh-Hant"><a href="https://github.com/jinxyo8/rust-soc/releases/tag/v0.9.0">發布頁</a>提供現成程式。x86_64 Linux 的伺服器程式需要很新的系統（glibc 2.43，例如 Ubuntu 26.04），較舊的系統請使用 Docker。</span></p></div>
+  </div>
+</section>
+
+<section class="band pale" id="fit">
+  <div class="shead">
+    <h2><span lang="en">Is it for you?</span><span lang="zh-Hant">適合你嗎？</span></h2>
+    <p><span lang="en">An honest answer from its own tests and documents.</span><span lang="zh-Hant">根據它自己的測試與文件，誠實回答。</span></p>
+  </div>
+  <div class="fit">
+    <div><h3><span lang="en">A good fit if</span><span lang="zh-Hant">適合的情況</span></h3><ul>
+      <li><span lang="en">You run a home lab or a few servers and want to see what happens on them.</span><span lang="zh-Hant">你有家庭實驗室或幾台伺服器，想知道上面發生了什麼。</span></li>
+      <li><span lang="en">You want your logs to stay on a machine you control.</span><span lang="zh-Hant">你希望日誌留在自己掌控的機器上。</span></li>
+      <li><span lang="en">You want to read every rule, change it and test it.</span><span lang="zh-Hant">你想閱讀、修改並測試每一條規則。</span></li>
+      <li><span lang="en">You are learning how a security operations center works.</span><span lang="zh-Hant">你正在學習資安維運中心如何運作。</span></li>
+      <li><span lang="en">You work in English or Chinese. The app switches between the two.</span><span lang="zh-Hant">你使用英文或中文工作。應用程式可在兩者間切換。</span></li></ul></div>
+    <div><h3><span lang="en">Not yet if</span><span lang="zh-Hant">還不適合的情況</span></h3><ul>
+      <li><span lang="en">Your business depends on it. The project says it is not ready for production.</span><span lang="zh-Hant">你的業務需要倚賴它。專案表示尚不可用於正式環境。</span></li>
+      <li><span lang="en">You need more than one server or automatic failover. It runs on a single machine.</span><span lang="zh-Hant">你需要多台伺服器或自動容錯移轉。它只在單一機器上執行。</span></li>
+      <li><span lang="en">You want software that blocks attacks on laptops and servers. Its agent only sends logs. <a href="https://wazuh.com">Wazuh</a> has a full endpoint agent.</span><span lang="zh-Hant">你想要能在筆電與伺服器上阻擋攻擊的軟體。它的代理只傳送日誌；<a href="https://wazuh.com">Wazuh</a> 有完整的端點代理。</span></li>
+      <li><span lang="en">You need thousands of ready-made rules. It ships 85, though it can import from the public Sigma collection.</span><span lang="zh-Hant">你需要數千條現成規則。它內建 85 條，但可從公開的 Sigma 規則庫匯入。</span></li>
+      <li><span lang="en">You cannot back up before upgrades. Until 1.0, a new version may change settings and stored data.</span><span lang="zh-Hant">你無法在升級前備份。在 1.0 之前，新版本可能變更設定與已儲存的資料。</span></li></ul></div>
+  </div>
+  <div class="tests">
+    <h3><span lang="en">How much it caught in the project's own attack replays</span><span lang="zh-Hant">在專案自己的攻擊重播中偵測到多少</span></h3>
+    <div id="bars"></div>
+    <p><span lang="en">These tests run on every change to the code. The project wrote both the staged logs and the rules, so read them as a check that nothing broke, not as an independent score. In a replay of one normal day, 230 log lines raised 2 alerts. <a href="https://github.com/jinxyo8/rust-soc/tree/v0.9.0/content/harness">Read the full reports</a>.</span><span lang="zh-Hant">每次修改程式碼都會執行這些測試。預演日誌與規則都由專案自己撰寫，因此請視為「沒有東西壞掉」的檢查，而非獨立評分。在一個正常日的重播中，230 行日誌產生 2 則告警。<a href="https://github.com/jinxyo8/rust-soc/tree/v0.9.0/content/harness">閱讀完整報告</a>。</span></p>
+  </div>
+</section>
+</main>
+
+<footer class="band dark foot">
+  <div><h2><span lang="en">Read it, run it, change it</span><span lang="zh-Hant">閱讀、執行、修改</span></h2><p><span lang="en">rust-soc is free software under the AGPL-3.0 license. If you offer a changed version to others over a network, you share your changes too.</span><span lang="zh-Hant">rust-soc 是採用 AGPL-3.0 授權的自由軟體。若你透過網路向他人提供修改後的版本，也必須公開你的修改。</span></p></div>
+  <ul>
+    <li><a href="https://github.com/jinxyo8/rust-soc"><span lang="en">Source code</span><span lang="zh-Hant">原始碼</span></a></li>
+    <li><a href="https://github.com/jinxyo8/rust-soc/releases/tag/v0.9.0"><span lang="en">Release 0.9.0</span><span lang="zh-Hant">0.9.0 版</span></a></li>
+    <li><a href="https://github.com/jinxyo8/rust-soc/blob/v0.9.0/README.md"><span lang="en">Full documentation</span><span lang="zh-Hant">完整文件</span></a></li>
+    <li><a href="https://github.com/jinxyo8/rust-soc/issues"><span lang="en">Questions and bugs</span><span lang="zh-Hant">問題與錯誤回報</span></a></li>
+    <li><a href="https://github.com/jinxyo8/rust-soc/blob/v0.9.0/SECURITY.md"><span lang="en">Report a security problem</span><span lang="zh-Hant">回報安全問題</span></a></li>
+  </ul>
+  <p class="fine"><span lang="en">Checked against rust-soc 0.9.0, released December 23, 2026. ATT&amp;CK® is © The MITRE Corporation, used under its terms of use.</span><span lang="zh-Hant">內容依 2026 年 12 月 23 日發布的 rust-soc 0.9.0 查核。ATT&amp;CK® 為 © The MITRE Corporation 所有，依其使用條款使用。</span></p>
+</footer>
+<script src="site.js"></script>
+</body>
+</html>
