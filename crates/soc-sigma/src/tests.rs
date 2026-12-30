@@ -19,6 +19,16 @@ fn err(yaml: &str) -> SigmaError {
 
 const CT: &str = "logsource: {product: aws, service: cloudtrail}\n";
 
+/// Sample logs with dates moved to yesterday (and 2026-11-25 to the day
+/// before), so the tests do not age.
+fn shift(text: &str) -> String {
+    let y = chrono::Utc::now() - chrono::Duration::days(1);
+    let before = y - chrono::Duration::days(1);
+    text.replace("2026-11-26", &y.format("%Y-%m-%d").to_string())
+        .replace("2026-11-25", &before.format("%Y-%m-%d").to_string())
+        .replace("26/Nov/2026", &y.format("%d/%b/%Y").to_string())
+}
+
 #[test]
 fn mapped_and_json_fields() {
     let s = sql(&format!(
@@ -187,12 +197,12 @@ mod end_to_end {
     async fn engine_with_samples(dir: &std::path::Path) -> QueryEngine {
         let parsers = ParserRegistry::with_builtins();
         let mut events = Vec::new();
-        let ct = include_str!("../../soc-ingest/testdata/cloudtrail.json");
-        events.extend(parsers.get("cloudtrail").unwrap().parse("ct", ct).unwrap());
-        for line in include_str!("../../soc-ingest/testdata/m365_audit.jsonl").lines() {
+        let ct = shift(include_str!("../../soc-ingest/testdata/cloudtrail.json"));
+        events.extend(parsers.get("cloudtrail").unwrap().parse("ct", &ct).unwrap());
+        for line in shift(include_str!("../../soc-ingest/testdata/m365_audit.jsonl")).lines() {
             events.extend(parsers.get("m365").unwrap().parse("m365", line).unwrap());
         }
-        for line in include_str!("../../soc-ingest/testdata/gcp_audit.jsonl").lines() {
+        for line in shift(include_str!("../../soc-ingest/testdata/gcp_audit.jsonl")).lines() {
             events.extend(
                 parsers
                     .get("gcp_audit")
@@ -210,7 +220,7 @@ mod end_to_end {
                 parsers
                     .get("nginx_access")
                     .unwrap()
-                    .parse("web", line)
+                    .parse("web", &shift(line))
                     .unwrap(),
             );
         }
@@ -460,13 +470,6 @@ mod content_pack {
         ids.dedup();
         assert_eq!(ids.len(), n, "rule ids are unique");
         assert_eq!(n, BUNDLED_RULES.len());
-    }
-
-    /// Sample logs with dates moved to yesterday, so the test does not age.
-    fn shift(text: &str) -> String {
-        let y = chrono::Utc::now() - chrono::Duration::days(1);
-        text.replace("2026-11-26", &y.format("%Y-%m-%d").to_string())
-            .replace("26/Nov/2026", &y.format("%d/%b/%Y").to_string())
     }
 
     /// Audit records carry epoch seconds (`audit(1795687200.100:1)`): moves

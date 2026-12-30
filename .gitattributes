@@ -1,0 +1,3 @@
+# The introduction site is not part of the program: keep it out of the language statistics.
+site/** linguist-documentation
+site/app/recording.js -diff linguist-generated
