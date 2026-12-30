@@ -17,6 +17,7 @@
 //! | * | `/api/v1/alerts/fired/...`, `/api/v1/cases/...` | Alert triage and cases; see [`cases`] |
 //! | GET | `/api/v1/coverage`, `/api/v1/coverage/navigator` | MITRE ATT&CK coverage and its Navigator layer; see [`coverage`] |
 //! | * | `/api/v1/dashboards/...` | Dashboards of checked SQL panels; see [`dashboards`] |
+//! | * | `/api/v1/connectors`, `/api/v1/runs/...`, `/api/v1/assets` | On-demand checks over read-only inventories; see [`checks`] |
 //! | POST | `/api/v1/discover/...` | Filter mode: KQL-style query, filters, histogram, field values; see [`discover`] |
 //! | * | `/api/v1/playbooks`, `/api/v1/responses/...` | Response playbooks and their runs; see [`responses`] |
 //!
@@ -39,6 +40,7 @@ pub mod audit;
 pub mod auth;
 pub mod autotriage;
 pub mod cases;
+pub mod checks;
 pub mod coverage;
 pub mod dashboards;
 pub mod discover;
@@ -126,6 +128,8 @@ pub struct AppState {
     pub retrohunts: soc_detect::Retrohunts,
     /// Searches over archived days (ADR 0042); `None` without `[archive]`.
     pub archive: Option<Arc<soc_archive::ArchiveSearch>>,
+    /// On-demand checks (ADR 0048); `None` without `[checks]`.
+    pub checks: Option<soc_checks::Checks>,
     /// The MCP server at `/mcp` (ADR 0040).
     pub mcp_server: mcp_server::Options,
 }
@@ -180,6 +184,7 @@ fn api_parts() -> (Router<AppState>, Router<AppState>, utoipa::openapi::OpenApi)
         .merge(alerts::read_routes())
         .merge(archive::read_routes())
         .merge(cases::read_routes())
+        .merge(checks::read_routes())
         .merge(coverage::read_routes())
         .merge(dashboards::read_routes())
         .merge(discover::routes())
@@ -195,11 +200,13 @@ fn api_parts() -> (Router<AppState>, Router<AppState>, utoipa::openapi::OpenApi)
         .routes(routes!(delete_saved))
         .merge(alerts::write_routes())
         .merge(cases::write_routes())
+        .merge(checks::write_routes())
         .merge(dashboards::write_routes())
         .merge(hunting::write_routes())
         .merge(responses::write_routes())
         .route_layer(role(Role::Analyst));
     let admin = auth::admin_routes()
+        .merge(checks::admin_routes())
         .merge(secrets::routes())
         .merge(settings::routes())
         .merge(lists::write_routes())
@@ -257,6 +264,8 @@ pub fn router(state: AppState) -> Router {
     let doc = Arc::new(doc.to_json().expect("the OpenAPI document serializes"));
     Router::new()
         .route("/", get(index))
+        // For probes: that the process answers and its status word, no more.
+        .route("/health", get(status_only))
         .route(
             "/api/v1/openapi.json",
             get(move || {
@@ -315,6 +324,7 @@ const UI_JS: &str = concat!(
     include_str!("ui/js/20-coverage.js"),
     include_str!("ui/js/21-rule-lifecycle.js"),
     include_str!("ui/js/22-case-workflow.js"),
+    include_str!("ui/js/23-checks.js"),
 );
 
 /// The search page, with a link to this server's source code: the AGPL asks
@@ -408,6 +418,11 @@ async fn health(State(s): State<AppState>, headers: HeaderMap) -> Json<Value> {
     } else {
         json!({ "status": full["status"] })
     })
+}
+
+/// The status word, whoever asks.
+async fn status_only(State(s): State<AppState>) -> Json<Value> {
+    Json(json!({ "status": (s.health)()["status"] }))
 }
 
 #[utoipa::path(

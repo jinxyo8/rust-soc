@@ -157,6 +157,7 @@ const SPEC_META = {
 };
 const ENTITY_KIND_LABELS = {
   agent: "AI agent / AI 代理",
+  asset: "Cloud instance / 雲端主機",
   host: "Host / 主機",
   user: "User / 使用者",
   session: "Session / 工作階段",

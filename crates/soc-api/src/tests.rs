@@ -233,6 +233,7 @@ async fn fixture_with(
         coverage_replays: Some(dir.path().join("coverage_replays.json")),
         retrohunts: soc_detect::Retrohunts::open(dir.path().join("retrohunts.json")),
         archive: None,
+        checks: None,
         mcp_server: Default::default(),
     };
     Fixture {
@@ -5160,6 +5161,7 @@ fn the_openapi_document_is_whole() {
         ("archive", include_str!("archive.rs")),
         ("auth", include_str!("auth.rs")),
         ("cases", include_str!("cases.rs")),
+        ("checks", include_str!("checks.rs")),
         ("coverage", include_str!("coverage.rs")),
         ("dashboards", include_str!("dashboards.rs")),
         ("discover", include_str!("discover.rs")),
@@ -5183,7 +5185,7 @@ fn the_openapi_document_is_whole() {
         .collect();
     assert_eq!(
         plain,
-        ["/mcp", "/", "/api/v1/openapi.json"],
+        ["/mcp", "/", "/health", "/api/v1/openapi.json"],
         "routes outside the document"
     );
     // Operation ids are unique (generated clients name methods by them), and
@@ -5411,6 +5413,11 @@ async fn rules_export_then_import_changes_nothing() {
             .unwrap()
             .contains("file-driven")
     );
+    // The ids of on-demand checks are not for rules.
+    let check = json!({"id": "check:x", "name": "Not a check", "sql": sql}).to_string();
+    let (_, v) = ndjson(&f.app, "/api/v1/alerts/rules/import", &check, "t0k").await;
+    let e = v["rules"][0]["error"].as_str().unwrap();
+    assert!(e.contains("on-demand checks"), "{e}");
     let (s, v) = ndjson(&f.app, "/api/v1/alerts/rules/import", "{not json", "t0k").await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert!(v["error"].as_str().unwrap().starts_with("line 1:"));
@@ -5674,4 +5681,166 @@ async fn health_details_need_a_sign_in() {
     assert_eq!(health(None).await, only_status);
     assert_eq!(health(Some("not-a-token".into())).await, only_status);
     assert_eq!(health(Some(key)).await["decoys"]["rules"], 2);
+}
+
+/// On-demand checks over the shipped fixtures (ADR 0048): who may do what,
+/// and a finding's way into the alert queue and a case.
+#[tokio::test]
+async fn checks_roles_findings_and_cases() {
+    let mut f = fixture(None).await;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/fixtures");
+    let cfg: soc_checks::ChecksConfig = serde_json::from_value(json!({
+        "enabled": true, "owner_tag": "Owner",
+        "connectors": [
+            { "id": "cloud", "kind": "fixture_cloud", "provider": "aws", "account": "111122223333",
+              "location": "us-east-1", "file": root.join("cloud.json") },
+            { "id": "hids", "kind": "fixture_hids", "group": "production",
+              "covers": ["aws/111122223333"], "file": root.join("hids.json") },
+        ],
+    }))
+    .unwrap();
+    // Off, the routes say so and the page hides itself.
+    let (_, v) = call(&f.app, Method::GET, "/api/v1/connectors", None, None).await;
+    assert_eq!(v["enabled"], false, "{v}");
+    let (s, _) = call(&f.app, Method::GET, "/api/v1/findings", None, None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    let checks = soc_checks::Builder::new(cfg, soc_checks::store::Store::in_memory())
+        .workflow(Arc::new(crate::checks::AlertsAndCases {
+            history: f.history.clone(),
+            cases: f.state.cases.clone(),
+        }))
+        .build()
+        .unwrap();
+    f.state.checks = Some(checks);
+    f.app = router(f.state.clone());
+    for (name, role) in [
+        ("vic", soc_auth::Role::Viewer),
+        ("ann", soc_auth::Role::Analyst),
+        ("root", soc_auth::Role::Admin),
+    ] {
+        f.auth.create_user(name, None, role, PW).unwrap();
+    }
+    let (vic, ann, root) = (
+        signed_in(&f, "vic").await,
+        signed_in(&f, "ann").await,
+        signed_in(&f, "root").await,
+    );
+    let ask = async |m: Method, path: &str, body: Option<Value>, who: &str| {
+        call(&f.app, m, &format!("/api/v1{path}"), body, Some(who)).await
+    };
+    let scopes = json!({ "scopes": ["aws/111122223333/us-east-1", "hids/hids/production"] });
+
+    // A viewer launches nothing, and an analyst manages no connector.
+    for (path, body) in [
+        ("/runs", scopes.clone()),
+        ("/runs/preview", scopes.clone()),
+        ("/runs/x/cancel", json!({})),
+        ("/findings/x/case", json!({})),
+        ("/findings/x/accept", json!({ "reason": "r" })),
+    ] {
+        let (s, _) = ask(Method::POST, path, Some(body), &vic).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{path}");
+    }
+    let off = Some(json!({ "enabled": false }));
+    for who in [&vic, &ann] {
+        let (s, _) = ask(Method::POST, "/connectors/cloud/test", Some(json!({})), who).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        let (s, _) = ask(Method::PUT, "/connectors/cloud", off.clone(), who).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+    }
+    let (s, _) = call(&f.app, Method::GET, "/api/v1/findings", None, None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (_, v) = ask(Method::GET, "/connectors", None, &vic).await;
+    assert_eq!(v["connectors"][0]["requests_since_start"], 0);
+
+    let (s, t) = ask(
+        Method::POST,
+        "/connectors/cloud/test",
+        Some(json!({})),
+        &root,
+    )
+    .await;
+    assert_eq!((s, &t["ok"]), (StatusCode::OK, &json!(true)));
+    let (_, v) = ask(Method::GET, "/findings", None, &vic).await;
+    assert_eq!(v, json!([]), "a test creates nothing");
+
+    let (s, r) = ask(Method::POST, "/runs", Some(scopes), &ann).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{r}");
+    let path = format!("/runs/{}", r["id"].as_str().unwrap());
+    let mut r = r;
+    for _ in 0..200 {
+        if r["status"] != "running" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        r = ask(Method::GET, &path, None, &vic).await.1;
+    }
+    assert_eq!(r["status"], "complete", "{r}");
+    assert_eq!(r["changes"]["opened"], 2);
+
+    let (_, o) = ask(Method::GET, "/checks/overview", None, &vic).await;
+    assert_eq!(o["totals"]["percent"], 60.0, "{o}");
+    let (_, v) = ask(
+        Method::GET,
+        "/findings?check=HIDS-001&state=open",
+        None,
+        &vic,
+    )
+    .await;
+    let found = &v[0];
+    assert_eq!(found["asset_name"], "batch-1");
+    assert_eq!(
+        found["owner"],
+        json!({ "name": "data-team", "source": "tag" })
+    );
+    assert_eq!(found["case"], Value::Null);
+    let (s, _) = ask(Method::GET, "/findings?check=nope", None, &vic).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // The alert says it comes from a check, and carries no query or event.
+    let entries = f.history.all().unwrap();
+    assert_eq!(entries.len(), 2);
+    let a = entries
+        .iter()
+        .map(|e| &e.alert)
+        .find(|a| a.rule_id == "check:HIDS-001")
+        .unwrap();
+    assert!(a.sql.is_empty());
+    assert!(!a.columns.iter().any(|c| c == "uid"));
+
+    // One case, however often it is asked for.
+    let id = found["id"].as_str().unwrap();
+    let path = format!("/findings/{id}/case");
+    let (s, c1) = ask(Method::POST, &path, None, &ann).await;
+    assert_eq!((s, &c1["linked"]), (StatusCode::OK, &json!(true)), "{c1}");
+    let (_, c2) = ask(Method::POST, &path, None, &ann).await;
+    assert_eq!(
+        (&c2["case_id"], &c2["linked"]),
+        (&c1["case_id"], &json!(false))
+    );
+    let (_, v) = ask(Method::GET, &format!("/findings/{id}"), None, &vic).await;
+    assert_eq!(v["case"]["id"], c1["case_id"]);
+    assert_eq!(v["latest"]["reason"], "no_agent");
+    // Closing the case leaves the finding as it is.
+    let case = format!("/cases/{}", c1["case_id"].as_str().unwrap());
+    let done = json!({ "status": "closed", "disposition": "true_positive" });
+    let (s, v) = ask(Method::PATCH, &case, Some(done), &ann).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (_, v) = ask(Method::GET, &format!("/findings/{id}"), None, &vic).await;
+    assert_eq!(
+        (&v["state"], &v["case"]["closed"]),
+        (&json!("open"), &json!(true))
+    );
+    // Only a healthy agent resolves a missing one.
+    let why = Some(json!({ "reason": "fine" }));
+    let (s, _) = ask(Method::POST, &format!("/findings/{id}/accept"), why, &ann).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+
+    // Switched off, nothing can be read from it.
+    let (s, _) = ask(Method::PUT, "/connectors/cloud", off, &root).await;
+    assert_eq!(s, StatusCode::OK);
+    let one = Some(json!({ "scopes": ["aws/111122223333/us-east-1"] }));
+    let (s, _) = ask(Method::POST, "/runs", one, &ann).await;
+    assert_eq!(s, StatusCode::CONFLICT);
 }

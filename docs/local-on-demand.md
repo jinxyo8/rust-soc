@@ -1,0 +1,396 @@
+# On-demand checks on one computer / 單機按需檢查
+
+This page has an English half and a 繁體中文 half with the same content.
+本頁分為英文與繁體中文兩部分，內容相同。
+
+## English
+
+rust-soc can run on a Mac (or any Docker host) as a small local tool that answers one question when you ask it: *which running production Linux instances have no verified HIDS coverage, and who follows up?* It needs no log source, no agent, no external database and no AI. Design: [ADR 0048](adr/0048-on-demand-checks.md).
+
+What the local profile does and does not do:
+
+- One container, one data volume, published on `127.0.0.1` only.
+- Signing in is required (production profile).
+- No log sources, AI, intel feeds, scheduled hunts, notifications or MCP server. No Vector token exists.
+- **Only "Run now" and "Test connection" contact a provider.** Opening a page, refreshing, restarting the server and waking the computer read local state.
+
+### First start
+
+Run everything from the repository folder. You need Docker Desktop (or another Docker with Compose v2.24 or later) and about 10 GB of free disk for the first build, which compiles everything and can take half an hour. Later builds reuse it.
+
+1. **Master key.** It encrypts stored credentials and MFA secrets. Create it once and keep it outside the repository and the data volume. On macOS the login keychain is a good place:
+
+   ```sh
+   security add-generic-password -a "$USER" -s rust-soc-pilot-master-key -w "$(openssl rand -hex 32)"
+   ```
+
+2. **Load the key** into the shell. Every `docker compose` command below needs it:
+
+   ```sh
+   export SOC_MASTER_KEY="$(security find-generic-password -s rust-soc-pilot-master-key -w)"
+   ```
+
+3. **Check the setup, build, create the first admin, start.** The admin is created while the service is stopped; the password is asked for and not shown.
+
+   ```sh
+   docker compose -p rust-soc-pilot -f compose.local.yaml config --quiet
+   docker compose -p rust-soc-pilot -f compose.local.yaml build soc
+   docker compose -p rust-soc-pilot -f compose.local.yaml run --rm soc create-admin admin
+   docker compose -p rust-soc-pilot -f compose.local.yaml up -d
+   curl -fsS http://127.0.0.1:8080/health     # {"status":"ok"}
+   docker compose -p rust-soc-pilot -f compose.local.yaml ps
+   ```
+
+4. Open <http://127.0.0.1:8080>, sign in, set up MFA, and open **Checks**. The shipped config reads made-up inventories from `config/fixtures`, so the first run works offline. The page marks them as synthetic.
+
+If port 8080 is taken, set `SOC_LOCAL_PORT=8090` for all commands. `127.0.0.1` stays fixed.
+
+### Later starts and stops
+
+```sh
+export SOC_MASTER_KEY="$(security find-generic-password -s rust-soc-pilot-master-key -w)"
+docker compose -p rust-soc-pilot -f compose.local.yaml up -d
+docker compose -p rust-soc-pilot -f compose.local.yaml down      # keeps the data
+```
+
+Never add `-v` to `down`: it deletes the volume with the users, findings, cases and evidence. Do not run `create-admin` again; add users on the Settings page.
+
+A run that the computer's sleep or a stop interrupted ends as failed and is not resumed. Start a new one.
+
+### What to keep out of reach
+
+- Do not mount the Docker socket, your home folder, `~/.ssh`, `~/.aws` or `~/.config/gcloud` into the container. Sign in to clouds on the Mac and give rust-soc only the short-lived or read-only credential one connector needs.
+- Keep files with account ids, addresses or private adapters out of the repository. `/private`, `/backups` and `config/*.private.toml` are ignored by git and by the image build; `SOC_LOCAL_CONFIG=/path/outside/pilot.toml` mounts a config from elsewhere.
+- `scripts/local/check_build_context.sh` checks that planted credential files stay out of the image build.
+
+### Real inventories
+
+1. Copy `config/soc.local.toml` to a file outside the repository, for example `~/rust-soc-private/pilot.toml`. Replace its two `fixture-…` entries with the ones you need from [`config/checks-connectors.example.toml`](../config/checks-connectors.example.toml).
+2. Use a new project name, and so a new data volume: made-up and real findings should not share one.
+
+   ```sh
+   export SOC_LOCAL_CONFIG="$HOME/rust-soc-private/pilot.toml"
+   docker compose -p rust-soc-live -f compose.local.yaml run --rm soc create-admin admin
+   docker compose -p rust-soc-live -f compose.local.yaml up -d
+   ```
+
+3. As the admin, store each credential under **Settings, Secrets**, with the name the config gives it. It is encrypted, never shown again, and used from the next request on, without a restart.
+4. Open **Checks, Integrations** and press **Test connection** for each scope: one small read that keeps nothing.
+5. Press **Run now**. The dialog lists what will be read, with which operations, before anything is sent.
+
+The config takes the *name* of a secret. A value pasted there is refused at start and not printed.
+
+| Source | What it sends | The least access it needs |
+|---|---|---|
+| `aws_ec2` | `sts:GetCallerIdentity`, `ec2:DescribeInstances` in each listed region | an IAM policy with `ec2:DescribeInstances` (`Resource: "*"`; AWS has no narrower one) |
+| `gcp_compute` | `instances.list` in each listed zone, with a fixed field list | a custom role with `compute.instances.list` on the project |
+| `hids_mcp` | one read-only tool of one MCP server, with fixed arguments | a read-only HIDS account, limited to the group |
+
+These are the only operations in the code. There is no setting for another one, and redirects are never followed.
+
+**Short-lived credentials.** Sign in on the Mac, make a credential that ends by itself, and paste it into Settings, Secrets. When it has expired, the run says so and does not retry; put in a new one and run again.
+
+```sh
+# AWS: temporary keys of a read-only role (access key, secret key, session token)
+aws sts assume-role --role-arn arn:aws:iam::111122223333:role/soc-inventory --role-session-name soc-checks
+# Google Cloud: a one-hour token of a read-only service account
+gcloud auth print-access-token --impersonate-service-account=soc-inventory@example-project.iam.gserviceaccount.com
+```
+
+**HIDS.** rust-soc knows no HIDS product. It calls one tool of an MCP server you choose and maps the answer with JSON pointers. The tool must declare `readOnlyHint: true`. An adapter of your own needs one tool that lists agents with an id, and as far as the HIDS has them: the cloud's instance id, state, last heartbeat, next page token and total.
+
+- *An adapter on the Mac:* `http://host.docker.internal:<port>/mcp` with `allow_docker_host = true`. Let it listen on `127.0.0.1` only and ask for a token; Docker Desktop forwards that name to the Mac. `127.0.0.1` inside the container is the container itself.
+- *An adapter elsewhere:* `https://` only.
+- *A program (`command`):* it runs inside the container, so it must be in the image. The shipped image has none.
+- `docker compose -p rust-soc-live -f compose.local.yaml run --rm soc mcp tools hids` shows the tools and why one is refused.
+
+**`covers` is a statement you make**: "the agents of these accounts are in this inventory". A missing agent is only reported for instances under it. State it only when it is true.
+
+**VPN, proxy, own certificate authority.** The container uses the Mac's network, VPN included. For a proxy or an internal CA, add a second compose file outside the repository and pass it with another `-f`:
+
+```yaml
+services:
+  soc:
+    environment:
+      HTTPS_PROXY: http://proxy.example:3128
+      SSL_CERT_FILE: /etc/soc/ca.pem     # replaces the built-in list: put the public CAs in it too
+    volumes:
+      - /Users/me/rust-soc-private/ca.pem:/etc/soc/ca.pem:ro
+```
+
+### A check, from run to case
+
+1. **Overview** says how far today's picture can be trusted: when each scope was last read in full, and the share of eligible instances with verified coverage. It gives no percentage when a part is missing or older than `max_evidence_age_secs`.
+2. **Findings** lists what is wrong:
+
+   | Check | Means | Ends when |
+   |---|---|---|
+   | HIDS-001 | a running Linux instance past its grace time has no agent | a later run finds a healthy or known agent, or the instance is gone |
+   | HIDS-002 | its agent is offline or silent | the agent reports again |
+   | CLOUD-001 | an instance that was not in the first full reading | you accept it |
+   | CLOUD-002 | it has more public addresses than before | the addresses go, or you accept them |
+
+   "Unknown" is not "fine": it names the missing evidence. A finding never closes because a source could not be read.
+3. **Who follows up:** each finding shows the instance's owner, from the `assets` list or the `owner_tag`. It is also an alert, which can be assigned and put into a case. These alerts send no message and start no playbook or AI.
+4. Ask the owner to fix it, then **run again**. The next complete reading closes the finding; the case keeps the evidence of both runs.
+
+Try it with one account, one region and one HIDS group first. Before trusting a "no agent" answer, compare ten of them by hand with the HIDS console.
+
+### What is kept
+
+Only the normalized fields named in the run dialog, never a provider's raw answer: 10 complete readings per scope, 200 runs, and findings without a case for 180 days after they end (`keep_snapshots`, `keep_runs`, `keep_resolved_days`). Tags outside `approved_tags` are dropped. Everything is in the data volume.
+
+Size, measured on a 4-core Linux machine with made-up data: a run over 50,000 instances and 49,500 agents, the default limit of a scope, took about 6 seconds, 1.1 GB of memory at its peak and 50 MB of disk; 5,000 of each took under a second and 190 MB. A real run also waits for the provider.
+
+### Backup, restore, upgrade, rollback
+
+```sh
+export SOC_PROJECT=rust-soc-live                     # default: rust-soc-pilot
+scripts/local/backup.sh save                         # stops, copies to backups/, starts again
+scripts/local/backup.sh check backups/<file>.tgz     # restores into a throwaway volume, compares, starts it, removes it
+```
+
+The backup holds users, findings and cases, so treat it like the volume itself. It does not hold the master key: without that key, stored credentials and MFA secrets cannot be read. Keep the two apart.
+
+**Upgrade.** `save` and `check` first. Keep the old image (`docker tag rust-soc:local-pilot rust-soc:before-upgrade`), then build and `up -d`. Data is brought to the new format at the first start.
+
+**Roll back.** An older version refuses check data written by a newer one, so go back with the image *and* the backup, into a new project:
+
+```sh
+docker compose -p rust-soc-live -f compose.local.yaml down
+docker tag rust-soc:before-upgrade rust-soc:local-pilot
+scripts/local/backup.sh restore backups/<file>.tgz rust-soc-live-restored
+docker compose -p rust-soc-live-restored -f compose.local.yaml up -d
+```
+
+The old volume stays until you remove it yourself.
+
+### When something is wrong
+
+| You see | Do |
+|---|---|
+| The credentials are missing, wrong or expired | Put a new credential into Settings, Secrets, and run again |
+| The account may not read this | Compare the role with the table above; wait a few minutes after a change |
+| The credentials belong to another AWS account | The keys are of another account than `account`; nothing was read |
+| No connection to the provider | VPN, proxy, or the internal CA (see above) |
+| The tool cannot be used | `soc mcp tools <server>`: the tool is missing or not marked read-only |
+| Read N of M records, cut off, same page twice | The source did not give the whole list; raise its page size or fix the adapter. The last complete reading stays |
+| Many instances "Unknown", mapping not proven | The HIDS gives no cloud instance ids, or not for more than `max_unmapped_percent` of agents. Host names and addresses are shown as hints only |
+| "Sources apart" | The cloud and HIDS were read too far apart in time; select both in one run |
+| The run ended as interrupted or out of time | The computer slept, or the service stopped; run again |
+| The log warns "other machines can reach the API" | The server only sees its own address inside the container; `docker compose ps` shows that the port is published on `127.0.0.1` |
+| The server does not start: master key | `SOC_MASTER_KEY` is not the one the data was written with |
+
+### Acceptance
+
+`scripts/local/accept_checks.py` walks the whole scenario over made-up inventories on a new, empty project; its header shows the command. It changes the fixture files, so give it and the server the same *copy* of `config/fixtures` (`SOC_LOCAL_FIXTURES`). After each change it waits until the container shows the same bytes (`--read`): a folder shared from a Mac can show an old or cut-off file for a moment. When you change a fixture by hand, wait a second before you press **Run now**; a file that was read half is refused, and the last complete reading stays.
+
+```sh
+cp -R config/fixtures /tmp/soc-fixtures
+export SOC_LOCAL_FIXTURES=/tmp/soc-fixtures SOC_LOCAL_PORT=18080 SOC_ADMIN_PASSWORD="$(openssl rand -hex 16)"
+export COMPOSE_PROJECT_NAME=rust-soc-accept COMPOSE_FILE=compose.local.yaml
+docker compose run --rm soc create-admin admin
+docker compose up -d
+scripts/local/accept_checks.py --url http://127.0.0.1:18080 --fixtures /tmp/soc-fixtures \
+  --restart "docker compose restart soc" --logs "docker compose logs --no-color soc" \
+  --data "docker compose exec -T soc grep -rlF {} /var/lib/soc" \
+  --read "docker compose exec -T soc cat /etc/soc/fixtures/{}"
+docker compose down -v        # this throwaway project only
+unset COMPOSE_PROJECT_NAME COMPOSE_FILE SOC_LOCAL_FIXTURES SOC_LOCAL_PORT SOC_ADMIN_PASSWORD
+```
+
+## 繁體中文
+
+rust-soc 可以在 Mac（或任何 Docker 主機）上當成小型的本機工具使用，只在你詢問時回答一個問題：*哪些執行中的正式環境 Linux 主機沒有經過驗證的 HIDS 覆蓋，由誰跟進？* 不需要日誌來源、採集代理、外部資料庫或 AI。設計見 [ADR 0048](adr/0048-on-demand-checks.md)。
+
+本機設定檔會做與不會做的事：
+
+- 一個容器、一個資料磁碟區，只在 `127.0.0.1` 上公開。
+- 必須登入（production 設定檔）。
+- 沒有日誌來源、AI、情報來源、排程狩獵、通知或 MCP 伺服器，也沒有 Vector 權杖。
+- **只有「立即執行」與「測試連線」會連線服務商。** 開啟頁面、重新整理、重啟服務與電腦喚醒都只讀取本機狀態。
+
+### 首次啟動
+
+所有指令都在儲存庫資料夾中執行。需要 Docker Desktop（或其他含 Compose v2.24 以上的 Docker），首次建置約需 10 GB 可用空間；首次建置會編譯全部程式碼，可能需要半小時，之後的建置會重複使用結果。
+
+1. **主金鑰。** 用來加密已儲存的憑證與 MFA 密鑰。只需建立一次，並存放在儲存庫與資料磁碟區之外。在 macOS 上可放在登入鑰匙圈：
+
+   ```sh
+   security add-generic-password -a "$USER" -s rust-soc-pilot-master-key -w "$(openssl rand -hex 32)"
+   ```
+
+2. **將金鑰載入 shell。** 以下每個 `docker compose` 指令都需要它：
+
+   ```sh
+   export SOC_MASTER_KEY="$(security find-generic-password -s rust-soc-pilot-master-key -w)"
+   ```
+
+3. **檢查設定、建置、建立第一個管理員、啟動。** 管理員要在服務停止時建立；程式會詢問密碼，且不會顯示。
+
+   ```sh
+   docker compose -p rust-soc-pilot -f compose.local.yaml config --quiet
+   docker compose -p rust-soc-pilot -f compose.local.yaml build soc
+   docker compose -p rust-soc-pilot -f compose.local.yaml run --rm soc create-admin admin
+   docker compose -p rust-soc-pilot -f compose.local.yaml up -d
+   curl -fsS http://127.0.0.1:8080/health     # {"status":"ok"}
+   docker compose -p rust-soc-pilot -f compose.local.yaml ps
+   ```
+
+4. 開啟 <http://127.0.0.1:8080>，登入並設定 MFA，然後開啟 **檢查**。隨附的設定會讀取 `config/fixtures` 中的虛構清單，因此首次執行可離線完成；頁面會標示這是虛構資料。
+
+若 8080 連接埠已被使用，請為所有指令設定 `SOC_LOCAL_PORT=8090`；`127.0.0.1` 固定不變。
+
+### 之後的啟動與停止
+
+```sh
+export SOC_MASTER_KEY="$(security find-generic-password -s rust-soc-pilot-master-key -w)"
+docker compose -p rust-soc-pilot -f compose.local.yaml up -d
+docker compose -p rust-soc-pilot -f compose.local.yaml down      # 保留資料
+```
+
+絕不要在 `down` 後加上 `-v`：這會刪除含有使用者、發現、案件與證據的磁碟區。不要再次執行 `create-admin`；請在設定頁新增使用者。
+
+因電腦睡眠或服務停止而中斷的執行會以失敗結束，不會自動繼續。請重新執行一次。
+
+### 不應放入容器的內容
+
+- 不要把 Docker socket、家目錄、`~/.ssh`、`~/.aws` 或 `~/.config/gcloud` 掛載到容器中。雲端登入留在 Mac 上，只提供某個連接器所需的短效或唯讀憑證。
+- 含有帳號 ID、位址或私有轉接程式的檔案不要放進儲存庫。`/private`、`/backups` 與 `config/*.private.toml` 會被 git 與映像檔建置忽略；`SOC_LOCAL_CONFIG=/path/outside/pilot.toml` 可掛載其他位置的設定檔。
+- `scripts/local/check_build_context.sh` 會檢查放入的虛構憑證檔不會進入映像檔建置。
+
+### 真實清單
+
+1. 將 `config/soc.local.toml` 複製到儲存庫以外的位置，例如 `~/rust-soc-private/pilot.toml`，並以 [`config/checks-connectors.example.toml`](../config/checks-connectors.example.toml) 中所需的項目取代兩個 `fixture-…` 項目。
+2. 使用新的專案名稱，也就是新的資料磁碟區：虛構與真實的發現不應混在一起。
+
+   ```sh
+   export SOC_LOCAL_CONFIG="$HOME/rust-soc-private/pilot.toml"
+   docker compose -p rust-soc-live -f compose.local.yaml run --rm soc create-admin admin
+   docker compose -p rust-soc-live -f compose.local.yaml up -d
+   ```
+
+3. 以管理員身分在 **設定 → 金鑰** 儲存每個憑證，名稱與設定檔中所寫的相同。憑證會加密，之後不再顯示，並從下一次請求開始使用，不需重啟。
+4. 開啟 **檢查 → 整合**，對每個範圍按下 **測試連線**：只做一次小量讀取，不保留任何內容。
+5. 按下 **立即執行**。送出任何請求之前，對話框會列出將讀取的範圍與使用的操作。
+
+設定檔只接受密鑰的「名稱」。若誤貼密鑰的值，伺服器會拒絕啟動，且不會印出該值。
+
+| 來源 | 送出的請求 | 所需的最小權限 |
+|---|---|---|
+| `aws_ec2` | 在每個列出的區域執行 `sts:GetCallerIdentity`、`ec2:DescribeInstances` | 含 `ec2:DescribeInstances` 的 IAM 政策（`Resource: "*"`，AWS 不支援更小的範圍） |
+| `gcp_compute` | 在每個列出的可用區執行 `instances.list`，欄位清單固定 | 該專案上含 `compute.instances.list` 的自訂角色 |
+| `hids_mcp` | 一個 MCP 伺服器的一個唯讀工具，參數固定 | 限定於該群組的唯讀 HIDS 帳號 |
+
+程式中只有這些操作，沒有可加入其他操作的設定，也絕不跟隨重新導向。
+
+**短效憑證。** 在 Mac 上登入，產生會自動到期的憑證，再貼到「設定 → 金鑰」。到期後執行結果會直接說明，不會重試；請放入新的憑證再執行一次。
+
+```sh
+# AWS：唯讀角色的臨時金鑰（access key、secret key、session token）
+aws sts assume-role --role-arn arn:aws:iam::111122223333:role/soc-inventory --role-session-name soc-checks
+# Google Cloud：唯讀服務帳號的一小時權杖
+gcloud auth print-access-token --impersonate-service-account=soc-inventory@example-project.iam.gserviceaccount.com
+```
+
+**HIDS。** rust-soc 不內建任何 HIDS 產品。它呼叫您指定的 MCP 伺服器上的一個工具，並以 JSON 指標對應回應欄位。該工具必須宣告 `readOnlyHint: true`。自行撰寫轉接程式時，只需一個列出代理的工具，提供代理 ID，以及 HIDS 所擁有的下列資料：雲端執行個體 ID、狀態、最後心跳、下一頁權杖與總數。
+
+- *轉接程式在 Mac 上：* 使用 `http://host.docker.internal:<連接埠>/mcp` 並設定 `allow_docker_host = true`。請讓它只監聽 `127.0.0.1` 並要求權杖；Docker Desktop 會把該名稱轉送到 Mac。容器內的 `127.0.0.1` 是容器自己。
+- *轉接程式在其他主機：* 只能使用 `https://`。
+- *程式（`command`）：* 在容器內執行，因此必須包含在映像檔中；隨附的映像檔沒有任何這類程式。
+- `docker compose -p rust-soc-live -f compose.local.yaml run --rm soc mcp tools hids` 會顯示可用工具，以及工具被拒絕的原因。
+
+**`covers` 是您作出的聲明**：「這些帳號的代理都在這份清單中」。只有在此範圍內的主機才會回報缺少代理，因此請只在屬實時填寫。
+
+**VPN、代理伺服器與自有憑證機構。** 容器使用 Mac 的網路，包含 VPN。若需要代理伺服器或內部 CA，請在儲存庫以外新增第二個 compose 檔，並以另一個 `-f` 傳入：
+
+```yaml
+services:
+  soc:
+    environment:
+      HTTPS_PROXY: http://proxy.example:3128
+      SSL_CERT_FILE: /etc/soc/ca.pem     # 會取代內建清單：請一併放入公開 CA
+    volumes:
+      - /Users/me/rust-soc-private/ca.pem:/etc/soc/ca.pem:ro
+```
+
+### 從執行檢查到建立案件
+
+1. **總覽** 說明目前的結果可信到什麼程度：每個範圍上次完整讀取的時間，以及適用主機中經驗證覆蓋的比例。只要有部分證據缺少，或超過 `max_evidence_age_secs`，就不顯示百分比。
+2. **發現** 列出問題：
+
+   | 檢查 | 意義 | 何時結束 |
+   |---|---|---|
+   | HIDS-001 | 已過寬限期且執行中的 Linux 主機沒有代理 | 之後的執行找到其代理，或主機已不存在 |
+   | HIDS-002 | 代理離線或沒有心跳 | 代理恢復回報 |
+   | CLOUD-001 | 首次完整讀取時不存在的主機 | 由您接受 |
+   | CLOUD-002 | 公開位址比先前多 | 位址消失，或由您接受 |
+
+   「未知」不代表「沒問題」：它會指出缺少哪項證據。來源無法讀取時，發現絕不會因此關閉。
+3. **由誰跟進：** 每項發現都會顯示主機的負責人，來自 `assets` 清單或 `owner_tag` 標籤。它同時是一則告警，可指派並放入案件。這類告警不會送出訊息，也不會啟動回應劇本或 AI。
+4. 請負責人處理後 **再執行一次**。下一次完整讀取會關閉該發現，案件則保留兩次執行的證據。
+
+請先以一個帳號、一個區域與一個 HIDS 群組試用。在採信「無代理」的結果之前，先人工與 HIDS 主控台比對其中十台。
+
+### 保留的內容
+
+只保留執行對話框中列出的正規化欄位，絕不保留服務商的原始回應：每個範圍 10 次完整讀取、200 次執行紀錄，沒有案件的發現在結束後保留 180 天（`keep_snapshots`、`keep_runs`、`keep_resolved_days`）。不在 `approved_tags` 中的標籤一律捨棄。所有內容都在資料磁碟區中。
+
+容量（在 4 核心 Linux 機器上以虛構資料量測）：一次涵蓋 50,000 台主機與 49,500 個代理的執行（單一範圍的預設上限）約需 6 秒，記憶體峰值 1.1 GB，磁碟約 50 MB；各 5,000 筆時不到 1 秒、190 MB。真實執行還需等待服務商回應。
+
+### 備份、還原、升級與退回
+
+```sh
+export SOC_PROJECT=rust-soc-live                     # 預設：rust-soc-pilot
+scripts/local/backup.sh save                         # 停止、複製到 backups/、再啟動
+scripts/local/backup.sh check backups/<檔名>.tgz     # 還原到暫用磁碟區、比對、啟動，然後移除
+```
+
+備份含有使用者、發現與案件，請比照磁碟區本身保護。備份不含主金鑰：沒有該金鑰就無法讀取已儲存的憑證與 MFA 密鑰。請將兩者分開保存。
+
+**升級。** 先執行 `save` 與 `check`。保留舊映像檔（`docker tag rust-soc:local-pilot rust-soc:before-upgrade`），再建置並 `up -d`。資料會在首次啟動時轉為新格式。
+
+**退回。** 舊版會拒絕讀取由新版寫入的檢查資料，因此必須同時退回映像檔「與」備份，並還原到新的專案：
+
+```sh
+docker compose -p rust-soc-live -f compose.local.yaml down
+docker tag rust-soc:before-upgrade rust-soc:local-pilot
+scripts/local/backup.sh restore backups/<檔名>.tgz rust-soc-live-restored
+docker compose -p rust-soc-live-restored -f compose.local.yaml up -d
+```
+
+舊的磁碟區會保留，直到您自行移除。
+
+### 疑難排解
+
+| 看到的訊息 | 處理方式 |
+|---|---|
+| 憑證缺少、錯誤或已過期 | 在「設定 → 金鑰」放入新憑證，再執行一次 |
+| 帳號無權讀取 | 將角色與上表比對；變更後請等待數分鐘 |
+| 憑證屬於另一個 AWS 帳號 | 金鑰的帳號與 `account` 不同；沒有讀取任何內容 |
+| 無法連線服務商 | 檢查 VPN、代理伺服器或內部 CA（見上文） |
+| 工具無法使用 | 執行 `soc mcp tools <伺服器>`：工具不存在，或未標示為唯讀 |
+| 只讀到 M 筆中的 N 筆、被截斷、同一頁出現兩次 | 來源沒有提供完整清單；請加大每頁筆數或修正轉接程式。上一次完整讀取仍會保留 |
+| 許多主機為「未知」，對應關係未經證明 | HIDS 沒有提供雲端執行個體 ID，或超過 `max_unmapped_percent` 的代理沒有。主機名稱與位址只作為提示 |
+| 來源讀取時間相差過大 | 雲端與 HIDS 的讀取時間相距太久；請在同一次執行中選取兩者 |
+| 執行因中斷或逾時結束 | 電腦曾睡眠或服務曾停止；請重新執行 |
+| 日誌警告 "other machines can reach the API" | 伺服器只看得到容器內的位址；`docker compose ps` 會顯示連接埠只在 `127.0.0.1` 上公開 |
+| 伺服器無法啟動：主金鑰 | `SOC_MASTER_KEY` 不是寫入資料時的金鑰 |
+
+### 驗收
+
+`scripts/local/accept_checks.py` 會在全新空白的專案上，以虛構清單走完整個情境；檔案開頭有指令說明。它會改寫測試清單檔，因此請讓它與伺服器使用同一份 `config/fixtures` 的「副本」（`SOC_LOCAL_FIXTURES`）。每次變更後，腳本會等到容器顯示相同內容為止（`--read`）：從 Mac 共用的資料夾可能會短暫顯示舊的或被截斷的檔案。手動修改測試清單時，請稍候一秒再按 **立即執行**；只讀到一半的檔案會被拒絕，並保留上一次完整讀取。
+
+```sh
+cp -R config/fixtures /tmp/soc-fixtures
+export SOC_LOCAL_FIXTURES=/tmp/soc-fixtures SOC_LOCAL_PORT=18080 SOC_ADMIN_PASSWORD="$(openssl rand -hex 16)"
+export COMPOSE_PROJECT_NAME=rust-soc-accept COMPOSE_FILE=compose.local.yaml
+docker compose run --rm soc create-admin admin
+docker compose up -d
+scripts/local/accept_checks.py --url http://127.0.0.1:18080 --fixtures /tmp/soc-fixtures \
+  --restart "docker compose restart soc" --logs "docker compose logs --no-color soc" \
+  --data "docker compose exec -T soc grep -rlF {} /var/lib/soc" \
+  --read "docker compose exec -T soc cat /etc/soc/fixtures/{}"
+docker compose down -v        # 僅限這個暫用專案
+unset COMPOSE_PROJECT_NAME COMPOSE_FILE SOC_LOCAL_FIXTURES SOC_LOCAL_PORT SOC_ADMIN_PASSWORD
+```

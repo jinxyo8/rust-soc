@@ -742,8 +742,11 @@ impl Responder {
             return Ok(Vec::new());
         }
         let mut proposed = Vec::new();
-        // A rule in test mode proposes no response (ADR 0037).
-        for e in fresh.iter().filter(|e| !e.alert.test) {
+        // A rule in test mode proposes no response (ADR 0037), and an
+        // on-demand check never does (ADR 0048).
+        for e in fresh.iter().filter(|e| {
+            !e.alert.test && !e.alert.rule_id.starts_with(soc_detect::CHECK_RULE_PREFIX)
+        }) {
             let origin = (self.origins)(&e.alert.rule_id);
             for p in self
                 .playbooks

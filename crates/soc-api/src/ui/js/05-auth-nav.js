@@ -1,5 +1,5 @@
 // ---- Auth & Navigation / 驗證與導覽 ----
-const VIEWS = ["login", "enroll", "app", "discoverview", "alertsview", "casesview", "huntingview", "rulesview", "coverageview", "dashview", "settingsview", "healthview", "entityview"];
+const VIEWS = ["login", "enroll", "app", "discoverview", "alertsview", "casesview", "huntingview", "rulesview", "coverageview", "checksview", "dashview", "settingsview", "healthview", "entityview"];
 
 function screen(name) {
   currentView = name;
@@ -14,6 +14,7 @@ function screen(name) {
   show("nav", authed);
   show("healthbtn", authed);
   if (name !== "alertsview") clearTimeout(runPoll);
+  if (name !== "checksview") clearTimeout(checksTimer);
 }
 
 function viewHash(name, subId) {
@@ -36,6 +37,7 @@ function navigate(name, subId) {
   if (name === "huntingview") { loadHunts().then(() => { if (subId) showHunt(subId); }); }
   if (name === "rulesview") { loadRules().then(() => { if (subId) showRule(subId); }); }
   if (name === "coverageview") loadCoverage(subId);
+  if (name === "checksview") loadChecks(subId);
   if (name === "dashview") loadDashboards(subId);
   if (name === "discoverview") openDiscover();
   if (name === "settingsview") loadSettings();
@@ -264,6 +266,7 @@ async function start() {
   for (const b of document.querySelectorAll(".write")) b.hidden = principal.role === "viewer";
   show("navsettings", principal.role === "admin");
 
+  probeChecks();
   loadSaved();
   loadSummary();
   pollHealthBadge();

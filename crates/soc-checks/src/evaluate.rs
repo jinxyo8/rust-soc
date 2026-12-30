@@ -1,0 +1,850 @@
+//! The checks. They compare inventories of one run only, so a fresh cloud
+//! list is never held against an old agent list.
+//!
+//! What the checks refuse to conclude matters most: a missing agent needs
+//! every inventory that should hold it, read in full, in the same run, with
+//! the mapping shown to work. Anything less is unknown.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use chrono::{DateTime, TimeDelta, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::config::ChecksConfig;
+use crate::finding::*;
+use crate::matching::{Agents, Match, Seen};
+use crate::model::*;
+use crate::store::{Asset, State};
+
+/// A heartbeat this far ahead of our clock is not believed.
+const MAX_AHEAD: TimeDelta = TimeDelta::minutes(5);
+
+/// Where an instance stands on HIDS coverage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Bucket {
+    /// Not a running production Linux instance past its grace time.
+    Excluded,
+    /// Whether it is one cannot be told.
+    Undetermined,
+    Healthy,
+    Offline,
+    /// The agent is there; whether it reports cannot be told.
+    InstalledUnknown,
+    Missing,
+    /// Eligible, but whether it has an agent cannot be told.
+    Unknown,
+}
+
+/// The coverage verdict of one instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HidsStatus {
+    pub bucket: Bucket,
+    pub reason: String,
+    pub detail: String,
+    pub agents: Vec<AgentRef>,
+    pub run_id: String,
+    pub observed_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRef {
+    pub connector: String,
+    pub agent_id: String,
+    pub hostname: Option<String>,
+    pub state: AgentState,
+    pub heartbeat: Option<DateTime<Utc>>,
+}
+
+/// Counts of one cloud scope. Every instance is in exactly one of them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Counts {
+    pub total: usize,
+    pub excluded: usize,
+    pub undetermined: usize,
+    pub healthy: usize,
+    pub offline: usize,
+    pub installed_unknown: usize,
+    pub missing: usize,
+    pub unknown: usize,
+}
+
+impl Counts {
+    fn add(&mut self, b: Bucket) {
+        self.total += 1;
+        *match b {
+            Bucket::Excluded => &mut self.excluded,
+            Bucket::Undetermined => &mut self.undetermined,
+            Bucket::Healthy => &mut self.healthy,
+            Bucket::Offline => &mut self.offline,
+            Bucket::InstalledUnknown => &mut self.installed_unknown,
+            Bucket::Missing => &mut self.missing,
+            Bucket::Unknown => &mut self.unknown,
+        } += 1;
+    }
+
+    pub fn plus(&mut self, o: &Counts) {
+        self.total += o.total;
+        self.excluded += o.excluded;
+        self.undetermined += o.undetermined;
+        self.healthy += o.healthy;
+        self.offline += o.offline;
+        self.installed_unknown += o.installed_unknown;
+        self.missing += o.missing;
+        self.unknown += o.unknown;
+    }
+
+    /// Instances whose agent was matched, reporting or not.
+    pub fn verified(&self) -> usize {
+        self.healthy + self.offline + self.installed_unknown
+    }
+
+    /// The denominator: running production Linux past its grace time.
+    pub fn eligible(&self) -> usize {
+        self.verified() + self.missing + self.unknown
+    }
+}
+
+/// The last coverage that could be worked out for a cloud scope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Coverage {
+    pub scope: String,
+    pub run_id: String,
+    /// The older of the inventories it rests on.
+    pub observed_at: DateTime<Utc>,
+    pub hids_scopes: Vec<String>,
+    pub counts: Counts,
+}
+
+/// How often each outcome came up in a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckSummary {
+    pub check: Check,
+    pub version: u32,
+    pub pass: usize,
+    pub fail: usize,
+    pub unknown: usize,
+    pub not_applicable: usize,
+}
+
+/// What a run changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Changes {
+    pub opened: usize,
+    pub reopened: usize,
+    pub resolved: usize,
+    pub retired: usize,
+}
+
+/// A verdict: outcome, reason code and sentence.
+struct Verdict {
+    outcome: Outcome,
+    reason: &'static str,
+    detail: String,
+}
+
+fn verdict(outcome: Outcome, reason: &'static str, detail: impl Into<String>) -> Verdict {
+    Verdict {
+        outcome,
+        reason,
+        detail: detail.into(),
+    }
+}
+
+/// Whether an instance is one the HIDS checks ask about.
+enum Eligible {
+    Yes,
+    No(&'static str, String),
+    CannotTell(&'static str, String),
+}
+
+fn eligible(a: &Asset, cfg: &ChecksConfig, now: DateTime<Utc>) -> Eligible {
+    let i = &a.instance;
+    let mut unclear = None;
+    match i.state {
+        InstanceState::Running => {}
+        InstanceState::Unknown => {
+            unclear = Some((
+                "state_unknown",
+                "The inventory does not say whether it runs.",
+            ))
+        }
+        _ => return Eligible::No("not_running", "The instance is not running.".into()),
+    }
+    match i.os.family {
+        OsFamily::Linux => {}
+        OsFamily::Windows => return Eligible::No("not_linux", "The instance runs Windows.".into()),
+        OsFamily::Unknown => {
+            unclear = unclear.or(Some((
+                "os_unknown",
+                "The inventory does not say which operating system it runs.",
+            )))
+        }
+    }
+    if let Some(env) = &cfg.environment {
+        match i.tags.get(&env.tag) {
+            Some(v) if env.values.contains(v) => {}
+            Some(v) => {
+                return Eligible::No(
+                    "other_environment",
+                    format!("Its {} tag is {v}, which is not checked.", env.tag),
+                );
+            }
+            None => {
+                unclear = unclear.or(Some((
+                    "environment_unknown",
+                    "It has no environment tag, so it may or may not be production.",
+                )))
+            }
+        }
+    }
+    // A stopped and started instance gets a new launch time; when it was
+    // first seen still counts.
+    let since = i.launched_at.map_or(a.first_seen, |l| l.min(a.first_seen));
+    if now - since < cfg.grace() {
+        return Eligible::No(
+            "in_grace",
+            format!(
+                "It is younger than the {} h an instance has to get its agent.",
+                cfg.enrollment_grace_hours
+            ),
+        );
+    }
+    match unclear {
+        Some((code, text)) => Eligible::CannotTell(code, text.into()),
+        None => Eligible::Yes,
+    }
+}
+
+/// Whether the agent reports.
+fn health(a: &Agent, cfg: &ChecksConfig, now: DateTime<Utc>) -> (Bucket, Verdict) {
+    use Outcome::*;
+    let stale = cfg.heartbeat_stale();
+    if a.state == AgentState::Offline {
+        return (
+            Bucket::Offline,
+            verdict(Fail, "agent_offline", "The HIDS says the agent is offline."),
+        );
+    }
+    let Some(beat) = a.heartbeat else {
+        return (
+            Bucket::InstalledUnknown,
+            verdict(
+                Unknown,
+                "heartbeat_missing",
+                "The HIDS gives no last heartbeat, so its state cannot be confirmed.",
+            ),
+        );
+    };
+    if beat > now + MAX_AHEAD {
+        return (
+            Bucket::InstalledUnknown,
+            verdict(
+                Unknown,
+                "heartbeat_in_future",
+                "The last heartbeat is in the future; a clock is wrong.",
+            ),
+        );
+    }
+    if now - beat > stale {
+        return (
+            Bucket::Offline,
+            verdict(
+                Fail,
+                "heartbeat_stale",
+                format!(
+                    "The last heartbeat is older than {} minutes.",
+                    cfg.heartbeat_stale_minutes
+                ),
+            ),
+        );
+    }
+    match a.state {
+        AgentState::Online => (
+            Bucket::Healthy,
+            verdict(
+                Pass,
+                "agent_online",
+                "The agent is online and its heartbeat is recent.",
+            ),
+        ),
+        _ => (
+            Bucket::InstalledUnknown,
+            verdict(
+                Unknown,
+                "agent_state_unknown",
+                "The HIDS does not say whether the agent is online.",
+            ),
+        ),
+    }
+}
+
+/// The agent inventories a cloud scope is compared with.
+struct Compared<'a> {
+    agents: Agents<'a>,
+    /// All covering scopes, read in this run.
+    snapshots: Vec<&'a Snapshot>,
+    /// Why absence cannot be concluded, if so.
+    no_absence: Option<(&'static str, String)>,
+}
+
+/// Everything a run read.
+pub struct RunData<'a> {
+    pub run_id: &'a str,
+    pub now: DateTime<Utc>,
+    pub cfg: &'a ChecksConfig,
+    /// Every configured scope.
+    pub scopes: &'a BTreeMap<String, ScopeInfo>,
+    /// The scopes this run was asked to read.
+    pub selected: &'a BTreeSet<String>,
+    /// Those it read in full.
+    pub complete: &'a BTreeMap<String, Snapshot>,
+}
+
+impl<'a> RunData<'a> {
+    fn covering(&self, cloud: &str) -> Vec<&'a ScopeInfo> {
+        self.scopes.values().filter(|s| s.covers(cloud)).collect()
+    }
+
+    /// The agent inventories to hold `cloud` against, or why there is no
+    /// comparison. `Ok(None)`: this run was not asked for one.
+    fn compared(
+        &self,
+        cloud: &Snapshot,
+        ambiguous: &BTreeSet<&str>,
+    ) -> Result<Option<Compared<'a>>, (&'static str, String)> {
+        let covering = self.covering(&cloud.scope);
+        if !covering.iter().any(|s| self.selected.contains(&s.id)) {
+            return Ok(None);
+        }
+        let mut snapshots = Vec::new();
+        for s in &covering {
+            match self.complete.get(&s.id) {
+                Some(snap) => snapshots.push(snap),
+                None => {
+                    return Err((
+                        "hids_incomplete",
+                        format!(
+                            "The agent inventory {} was not read in full in this run.",
+                            s.id
+                        ),
+                    ));
+                }
+            }
+        }
+        for s in &snapshots {
+            if (s.observed_at - cloud.observed_at).abs() > self.cfg.max_skew() {
+                return Err((
+                    "sources_apart",
+                    format!(
+                        "The cloud and agent inventories were read more than {} s apart.",
+                        self.cfg.max_source_skew_secs
+                    ),
+                ));
+            }
+        }
+        // Claims count wherever they come from, also from an inventory that
+        // is not declared to cover this scope.
+        let all = self.complete.values().filter_map(|s| match &s.records {
+            Records::Agents(a) => Some((s.connector.as_str(), a.as_slice())),
+            Records::Instances(_) => None,
+        });
+        let agents = Agents::new(all);
+        let (mut total, mut unmapped) = (0, 0);
+        for s in &snapshots {
+            let Records::Agents(a) = &s.records else {
+                continue;
+            };
+            total += a.len();
+            unmapped += a.iter().filter(|a| a.cloud.is_none()).count();
+        }
+        // A list of agents none of which maps to any instance is more
+        // likely mapped wrong than proof that no instance has one.
+        let mapped = self.complete.values().any(|s| match &s.records {
+            Records::Instances(v) => v.iter().any(|i| {
+                matches!(
+                    agents.of(i, ambiguous.contains(i.instance_id.as_str())),
+                    Match::Agent(..)
+                )
+            }),
+            Records::Agents(_) => false,
+        });
+        let no_absence = if !mapped {
+            Some((
+                "mapping_unproven",
+                "No agent of this run maps to any instance, so a missing one proves nothing."
+                    .to_string(),
+            ))
+        } else if unmapped * 100 > total * usize::from(self.cfg.max_unmapped_percent) {
+            Some((
+                "too_many_unmapped",
+                format!(
+                    "{unmapped} of {total} agents have no cloud identity; one of them may be this instance's."
+                ),
+            ))
+        } else {
+            None
+        };
+        Ok(Some(Compared {
+            agents,
+            snapshots,
+            no_absence,
+        }))
+    }
+}
+
+/// The two HIDS verdicts and the bucket of one instance.
+fn hids_verdicts(
+    a: &Asset,
+    cmp: &Compared<'_>,
+    ambiguous: bool,
+    cfg: &ChecksConfig,
+    now: DateTime<Utc>,
+) -> (Bucket, Verdict, Verdict, Vec<AgentRef>) {
+    use Outcome::*;
+    let same = |b, o, code, text: String| {
+        (
+            b,
+            verdict(o, code, text.clone()),
+            verdict(o, code, text),
+            Vec::new(),
+        )
+    };
+    match eligible(a, cfg, now) {
+        Eligible::No(code, text) => return same(Bucket::Excluded, NotApplicable, code, text),
+        Eligible::CannotTell(code, text) => {
+            return same(Bucket::Undetermined, Unknown, code, text);
+        }
+        Eligible::Yes => {}
+    }
+    let refs = |v: &[Seen<'_>]| -> Vec<AgentRef> {
+        v.iter().map(|s| agent_ref(s.connector, s.agent)).collect()
+    };
+    match cmp.agents.of(&a.instance, ambiguous) {
+        Match::Agent(agent, connector) => {
+            let (bucket, v) = health(&agent, cfg, now);
+            (
+                bucket,
+                verdict(
+                    Pass,
+                    "agent_installed",
+                    "An agent reports this instance's cloud id.",
+                ),
+                v,
+                vec![agent_ref(connector, &agent)],
+            )
+        }
+        Match::Conflict(code, seen) => {
+            let text = match code {
+                "several_agents" => "Several agents claim this instance.",
+                "agent_id_reused" => "An agent id claims more than one instance.",
+                "identity_ambiguous" => {
+                    "The agent does not name its account, and two instances have this id."
+                }
+                _ => "The agent's cloud identity contradicts the inventory.",
+            };
+            let mut r = same(Bucket::Unknown, Unknown, code, text.into());
+            r.3 = refs(&seen);
+            r
+        }
+        Match::Hint(seen) => {
+            let mut r = same(
+                Bucket::Unknown,
+                Unknown,
+                "hint_only",
+                "Only a hostname or address points at an agent, which does not prove it is this \
+                 instance's. The agent's cloud instance id is missing."
+                    .into(),
+            );
+            r.3 = refs(&seen);
+            r
+        }
+        Match::None => match &cmp.no_absence {
+            Some((code, text)) => same(Bucket::Unknown, Unknown, code, text.clone()),
+            None => (
+                Bucket::Missing,
+                verdict(
+                    Fail,
+                    "no_agent",
+                    "No agent in any inventory that covers it reports this instance's cloud id.",
+                ),
+                verdict(
+                    NotApplicable,
+                    "no_agent",
+                    "There is no agent; HIDS-001 reports that.",
+                ),
+                Vec::new(),
+            ),
+        },
+    }
+}
+
+fn agent_ref(connector: &str, a: &Agent) -> AgentRef {
+    AgentRef {
+        connector: connector.into(),
+        agent_id: a.agent_id.clone(),
+        hostname: a.hostname.clone(),
+        state: a.state,
+        heartbeat: a.heartbeat,
+    }
+}
+
+fn new_instance(a: &Asset) -> Verdict {
+    use Outcome::*;
+    if a.instance.state == InstanceState::Terminated {
+        verdict(NotApplicable, "terminated", "The instance is terminated.")
+    } else if a.baseline {
+        verdict(
+            Pass,
+            "in_baseline",
+            "It was in the first complete inventory.",
+        )
+    } else if a.accepted.is_some() {
+        verdict(Pass, "accepted", "An analyst accepted it.")
+    } else {
+        verdict(
+            Fail,
+            "new_instance",
+            "It was not in the first complete inventory of its scope, and nobody accepted it yet.",
+        )
+    }
+}
+
+fn public_address(a: &Asset) -> Verdict {
+    use Outcome::*;
+    if a.instance.state != InstanceState::Running {
+        return verdict(NotApplicable, "not_running", "The instance is not running.");
+    }
+    let Some(known) = &a.known_public else {
+        return verdict(
+            NotApplicable,
+            "first_seen",
+            "First time seen running, so there is nothing to compare with.",
+        );
+    };
+    // Counted, not compared one by one: a restart may give an instance
+    // another address without exposing it more.
+    if a.instance.public_addresses.len() > known.len() {
+        verdict(
+            Fail,
+            "public_address_added",
+            "It has more public addresses than when it was last accepted or passed.",
+        )
+    } else {
+        verdict(Pass, "no_new_address", "It gained no public address.")
+    }
+}
+
+fn join(v: &BTreeSet<String>) -> String {
+    v.iter().cloned().collect::<Vec<_>>().join(", ")
+}
+
+fn state_word<T: Serialize>(v: &T) -> String {
+    serde_json::to_value(v)
+        .ok()
+        .and_then(|v| v.as_str().map(String::from))
+        .unwrap_or_default()
+}
+
+fn instance_facts(a: &Asset) -> Vec<Fact> {
+    let i = &a.instance;
+    let mut out = vec![
+        fact("instance_id", &i.instance_id),
+        fact("instance_state", state_word(&i.state)),
+        fact(
+            "os",
+            match i.os.field.as_str() {
+                "" => "not given".into(),
+                f => format!("{} ({f}: {})", state_word(&i.os.family), i.os.value),
+            },
+        ),
+        fact("first_seen", a.first_seen.to_rfc3339()),
+    ];
+    if let Some(n) = &i.name {
+        out.insert(0, fact("name", n));
+    }
+    if let Some(t) = i.launched_at {
+        out.push(fact("launched_at", t.to_rfc3339()));
+    }
+    out
+}
+
+fn agent_facts(v: &[AgentRef]) -> Vec<Fact> {
+    v.iter()
+        .take(10)
+        .map(|a| {
+            fact(
+                "agent",
+                format!(
+                    "{} in {}: {}, last heartbeat {}",
+                    a.agent_id,
+                    a.connector,
+                    state_word(&a.state),
+                    a.heartbeat.map_or("not given".into(), |t| t.to_rfc3339())
+                ),
+            )
+        })
+        .collect()
+}
+
+/// Runs the checks a run can answer and records what they say.
+pub fn evaluate(s: &mut State, d: &RunData<'_>) -> (Vec<CheckSummary>, Changes) {
+    let mut summary: BTreeMap<Check, CheckSummary> = BTreeMap::new();
+    let mut changes = Changes::default();
+    let mut ids: BTreeMap<&str, usize> = BTreeMap::new();
+    for snap in d.complete.values() {
+        if let Records::Instances(v) = &snap.records {
+            for i in v {
+                *ids.entry(&i.instance_id).or_default() += 1;
+            }
+        }
+    }
+    let ambiguous: BTreeSet<&str> = ids
+        .into_iter()
+        .filter(|(_, n)| *n > 1)
+        .map(|(id, _)| id)
+        .collect();
+
+    for snap in d.complete.values() {
+        let Records::Instances(instances) = &snap.records else {
+            continue;
+        };
+        let cloud = Source {
+            scope: snap.scope.clone(),
+            run_id: d.run_id.into(),
+            observed_at: snap.observed_at,
+        };
+        let compared = d.compared(snap, &ambiguous);
+        let mut both = vec![cloud.clone()];
+        if let Ok(Some(c)) = &compared {
+            both.extend(c.snapshots.iter().map(|h| Source {
+                scope: h.scope.clone(),
+                run_id: d.run_id.into(),
+                observed_at: h.observed_at,
+            }));
+        }
+        let mut counts = Counts::default();
+        let mut record = |s: &mut State, check: Check, asset: &str, v: Verdict, facts, sources| {
+            let sum = summary.entry(check).or_insert(CheckSummary {
+                check,
+                version: check.version(),
+                pass: 0,
+                fail: 0,
+                unknown: 0,
+                not_applicable: 0,
+            });
+            *match v.outcome {
+                Outcome::Pass => &mut sum.pass,
+                Outcome::Fail => &mut sum.fail,
+                Outcome::Unknown => &mut sum.unknown,
+                Outcome::NotApplicable => &mut sum.not_applicable,
+            } += 1;
+            let e = Evidence {
+                run_id: d.run_id.into(),
+                at: d.now,
+                check_version: check.version(),
+                outcome: v.outcome,
+                reason: v.reason.into(),
+                detail: v.detail,
+                facts,
+                sources,
+            };
+            apply(
+                s,
+                check,
+                &snap.scope,
+                asset,
+                snap.synthetic,
+                e,
+                &mut changes,
+            );
+        };
+        // An instance twice in one answer is one instance.
+        let mut done = BTreeSet::new();
+        for i in instances {
+            let id = i.asset_id();
+            if !done.insert(id.clone()) {
+                continue;
+            }
+            let a = s.assets[&id].clone();
+            let mut facts = instance_facts(&a);
+            match &compared {
+                Ok(None) => {}
+                Err((code, text)) => {
+                    for c in [Check::MissingAgent, Check::AgentOffline] {
+                        let v = verdict(Outcome::Unknown, code, text);
+                        record(s, c, &id, v, facts.clone(), both.clone());
+                    }
+                }
+                Ok(Some(cmp)) => {
+                    let (bucket, missing, offline, agents) = hids_verdicts(
+                        &a,
+                        cmp,
+                        ambiguous.contains(i.instance_id.as_str()),
+                        d.cfg,
+                        d.now,
+                    );
+                    counts.add(bucket);
+                    let shown = if bucket == Bucket::Unknown || bucket == Bucket::Missing {
+                        &missing
+                    } else {
+                        &offline
+                    };
+                    s.assets.get_mut(&id).expect("cloned above").hids = Some(HidsStatus {
+                        bucket,
+                        reason: shown.reason.into(),
+                        detail: shown.detail.clone(),
+                        agents: agents.clone(),
+                        run_id: d.run_id.into(),
+                        observed_at: snap.observed_at,
+                    });
+                    let mut f = facts.clone();
+                    f.extend(agent_facts(&agents));
+                    record(
+                        s,
+                        Check::MissingAgent,
+                        &id,
+                        missing,
+                        f.clone(),
+                        both.clone(),
+                    );
+                    record(s, Check::AgentOffline, &id, offline, f, both.clone());
+                }
+            }
+            facts.push(fact(
+                "public_addresses",
+                match join(&i.public_addresses) {
+                    v if v.is_empty() => "none".into(),
+                    v => v,
+                },
+            ));
+            let alone = vec![cloud.clone()];
+            record(
+                s,
+                Check::NewInstance,
+                &id,
+                new_instance(&a),
+                facts.clone(),
+                alone.clone(),
+            );
+            facts.push(fact(
+                "known_public_addresses",
+                match a.known_public.as_ref().map(join) {
+                    None => "not seen running before".into(),
+                    Some(v) if v.is_empty() => "none".into(),
+                    Some(v) => v,
+                },
+            ));
+            let v = public_address(&a);
+            if v.outcome == Outcome::Pass || v.reason == "first_seen" {
+                s.assets.get_mut(&id).expect("cloned above").known_public =
+                    Some(i.public_addresses.clone());
+            }
+            record(s, Check::PublicAddress, &id, v, facts, alone);
+        }
+        if let Ok(Some(c)) = &compared {
+            s.coverage.insert(
+                snap.scope.clone(),
+                Coverage {
+                    scope: snap.scope.clone(),
+                    run_id: d.run_id.into(),
+                    observed_at: c
+                        .snapshots
+                        .iter()
+                        .map(|h| h.observed_at)
+                        .fold(snap.observed_at, DateTime::min),
+                    hids_scopes: c.snapshots.iter().map(|h| h.scope.clone()).collect(),
+                    counts,
+                },
+            );
+        }
+        gone(s, d, &snap.scope, &cloud, &mut changes);
+    }
+    (summary.into_values().collect(), changes)
+}
+
+fn apply(
+    s: &mut State,
+    check: Check,
+    scope: &str,
+    asset: &str,
+    synthetic: bool,
+    e: Evidence,
+    changes: &mut Changes,
+) {
+    let id = finding_id(check, scope, asset);
+    let change = match s.findings.get_mut(&id) {
+        Some(f) => f.apply(e),
+        None if e.outcome == Outcome::Fail => {
+            s.findings
+                .insert(id.clone(), Finding::open(check, scope, asset, synthetic, e));
+            Change::Opened
+        }
+        None => Change::None,
+    };
+    match change {
+        Change::None => {}
+        Change::Opened | Change::Reopened => {
+            if change == Change::Opened {
+                changes.opened += 1;
+            } else {
+                changes.reopened += 1;
+            }
+            s.pending_alerts.insert(id);
+        }
+        Change::Resolved => changes.resolved += 1,
+        Change::Retired => changes.retired += 1,
+    }
+}
+
+/// Open findings of instances that are terminated or no longer listed. Only
+/// the provider's word that an instance is terminated retires one; an
+/// instance that just vanished may have moved or be hidden.
+fn gone(s: &mut State, d: &RunData<'_>, scope: &str, cloud: &Source, changes: &mut Changes) {
+    for f in s
+        .findings
+        .values_mut()
+        .filter(|f| f.scope == scope && f.state == FindingState::Open)
+    {
+        let Some(a) = s.assets.get(&f.asset_id) else {
+            continue;
+        };
+        let terminated = a.present && a.instance.state == InstanceState::Terminated;
+        if a.present && !terminated {
+            continue;
+        }
+        let (reason, detail) = if terminated {
+            (
+                "terminated",
+                "The provider says the instance is terminated.",
+            )
+        } else {
+            (
+                "asset_gone",
+                "The instance is no longer in the complete inventory. That does not prove it was \
+                 fixed or removed.",
+            )
+        };
+        let e = Evidence {
+            run_id: d.run_id.into(),
+            at: d.now,
+            check_version: f.check.version(),
+            outcome: if terminated {
+                Outcome::NotApplicable
+            } else {
+                Outcome::Unknown
+            },
+            reason: reason.into(),
+            detail: detail.into(),
+            facts: instance_facts(a),
+            sources: vec![cloud.clone()],
+        };
+        if !terminated {
+            f.apply(e);
+            continue;
+        }
+        // The checks already recorded that they do not apply.
+        f.close(FindingState::Retired, ClosedHow::Terminated, d.now, Some(e));
+        changes.retired += 1;
+    }
+}

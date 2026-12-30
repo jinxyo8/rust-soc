@@ -97,6 +97,11 @@ pub struct ServerConfig {
     /// this machine).
     #[serde(default)]
     pub url: Option<String>,
+    /// Allow `http://host.docker.internal`, the computer that runs this
+    /// container under Docker Desktop: the request does not leave it. Not
+    /// for a Docker host elsewhere.
+    #[serde(default)]
+    pub allow_docker_host: bool,
     /// Secret holding a bearer token for `url`.
     #[serde(default)]
     pub token_secret: Option<String>,
@@ -181,9 +186,12 @@ impl ServerConfig {
                 if self.token_secret.is_some() || !self.token_command.is_empty() {
                     return bad("token_secret and token_command are for a `url` server".into());
                 }
+                if self.allow_docker_host {
+                    return bad("allow_docker_host is for a `url` server".into());
+                }
             }
             (None, Some(u)) => {
-                check_url(u).or_else(bad)?;
+                check_url(u, self.allow_docker_host).or_else(bad)?;
                 if !self.args.is_empty() || !self.env.is_empty() || !self.env_secrets.is_empty() {
                     return bad("args, env and env_secrets are for a `command` server".into());
                 }
@@ -286,9 +294,12 @@ impl ServerConfig {
     }
 }
 
+/// How a container under Docker Desktop calls the computer it runs on.
+pub(crate) const DOCKER_HOST: &str = "host.docker.internal";
+
 /// `https://...`, or `http://` to this machine only (a token sent in clear
 /// text over a network can be read by anyone on the way).
-fn check_url(u: &str) -> std::result::Result<(), String> {
+fn check_url(u: &str, docker_host: bool) -> std::result::Result<(), String> {
     let parsed = reqwest::Url::parse(u).map_err(|e| format!("url: {e}"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("url: put credentials in token_secret, not in the URL".into());
@@ -297,7 +308,7 @@ fn check_url(u: &str) -> std::result::Result<(), String> {
         "https" => Ok(()),
         "http" => {
             let local = match parsed.host() {
-                Some(url::Host::Domain(d)) => d == "localhost",
+                Some(url::Host::Domain(d)) => d == "localhost" || (docker_host && d == DOCKER_HOST),
                 Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
                 Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
                 None => false,

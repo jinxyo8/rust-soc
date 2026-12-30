@@ -40,6 +40,7 @@ An open-source security operations platform written in Rust: a SIEM first, growi
 | `soc-notify` | `Notifier` trait; webhook (HMAC-signed), email, Slack and Telegram channels |
 | `soc-auth` | Local accounts: Argon2id passwords, TOTP MFA, recovery codes, sessions, roles; OpenID Connect sign-in and personal API keys (ADR 0039) |
 | `soc-secrets` | `Secrets` trait; master key and encrypted secret store (XChaCha20-Poly1305) |
+| `soc-checks` | On-demand checks over read-only cloud and HIDS inventories: runs, assets, findings |
 | `soc-api` | REST API under `/api/v1` |
 | `soc-harness` | Scores detection against an adversary emulation run (MITRE Caldera event logs) |
 | `soc-server` | The server binary |
@@ -501,6 +502,10 @@ pageSize = 500
 
 **Grafana.** `config/grafana-mcp.example.toml` is a ready recipe for Grafana's own MCP server (`mcp-grafana`): a Viewer service account, the token in a file only the server's own user can read, `--disable-write`, and three investigator tools (`query_loki_logs`, `query_prometheus`, `search_dashboards`) pinned to one datasource each, with a look-back of at most 24 hours. Grafana is used as investigator context, not as a log source: its Loki tool returns at most 100 lines per call and has no page token, so a source would drop lines silently. To get Grafana alerts into rust-soc, point a Grafana webhook contact point at an HTTP source. See `docs/grafana-mcp.md` and ADR 0029.
 
+#### On-demand checks (HIDS coverage)
+
+Which running Linux instances have no verified HIDS agent? With `[checks]` on, an operator starts a run on the **Checks** page: rust-soc reads the cloud's inventory (AWS EC2, Google Compute Engine) and the HIDS's (a read-only MCP tool), compares them, and keeps findings that become alerts and cases. Nothing is read in the background. An inventory that could not be read in full gives "unknown", never "missing" or "fine". It runs on one computer without any log source: `docs/local-on-demand.md` and ADR 0048.
+
 #### MCP server for agents
 
 rust-soc is also an MCP server, so Claude Code, Claude Desktop and other agents can search events and read alerts and cases. Make a personal API key (the Keys button, or `POST /api/v1/auth/keys`; a viewer key is enough), then:
@@ -671,6 +676,7 @@ Security problems: see [SECURITY.md](SECURITY.md).
 | `soc-notify` | `Notifier` trait；Webhook（HMAC 签名）、邮件、Slack 与 Telegram 通道 |
 | `soc-auth` | 本地账号：Argon2id 密码、TOTP 多因素登录、恢复码、会话、角色；OpenID Connect 單一登入與個人 API 金鑰（ADR 0039） |
 | `soc-secrets` | `Secrets` trait；主密钥与加密密钥存储（XChaCha20-Poly1305） |
+| `soc-checks` | 對唯讀的雲端與 HIDS 清單執行按需檢查：執行紀錄、資產、發現 |
 | `soc-api` | `/api/v1` 下的 REST API |
 | `soc-harness` | 以攻擊模擬演練（MITRE Caldera 事件紀錄）為偵測評分 |
 | `soc-server` | 服务端可执行程序 |
@@ -931,6 +937,10 @@ Web shell、持久化和資料外洩都是以指令執行，網站和登入記�
 **AI 調查者** 以 `<伺服器>.<工具>` 的名稱看到 `agent_tools`，附上伺服器提供的說明與參數，可用它取代一次查詢。`fixed_args` 會覆蓋模型送出的值，參數必須符合工具的結構描述（任何一層都不得有未宣告的欄位），`allow_args` 列出的參數都必須存在且符合樣式，`agent_calls_per_hour` 限制呼叫次數。說明與結果與日誌資料列同等看待：以資料形式顯示（絕不放在系統訊息中）、對外部 AI 服務遮罩、掃描是否有試圖向 AI 下指令的文字，而且不能被引用。呼叫過雲端工具的調查（無論回傳資料或錯誤）不會自行關閉或升級告警，其報告交由分析師處理。AI 稽核日誌記錄每次呼叫實際送出的參數與結果。`soc-server mcp tools <伺服器>` 會印出伺服器的工具與參數，以及 rust-soc 是否會呼叫每個工具；`soc-server mcp call <伺服器> <工具> '<JSON>'` 會呼叫其 `tools` 之一並印出結果。詳見 ADR 0025。
 
 **Grafana。** `config/grafana-mcp.example.toml` 是 Grafana 官方 MCP 伺服器（`mcp-grafana`）的現成設定範例：Viewer 角色的服務帳號、令牌放在只有該伺服器自己的使用者能讀的檔案、`--disable-write`，以及三個調查者工具（`query_loki_logs`、`query_prometheus`、`search_dashboards`），各自固定在一個資料來源，回溯時間最多 24 小時。Grafana 用作調查者的背景資料，而不是日誌來源：它的 Loki 工具每次呼叫最多回傳 100 行且沒有分頁令牌，作為來源會悄悄漏掉資料行。若要把 Grafana 的告警送進 rust-soc，請把 Grafana 的 webhook 聯絡點指向 HTTP 來源。詳見 `docs/grafana-mcp.md` 與 ADR 0029。
+
+#### 按需檢查（HIDS 覆蓋）
+
+哪些執行中的 Linux 主機沒有經過驗證的 HIDS 代理？啟用 `[checks]` 後，操作者可在 **檢查** 頁啟動一次執行：rust-soc 會讀取雲端清單（AWS EC2、Google Compute Engine）與 HIDS 清單（唯讀的 MCP 工具），加以比對，並保留可成為告警與案件的發現。不會在背景讀取任何資料。清單無法完整讀取時，結果為「未知」，絕不會是「缺少」或「正常」。可在單一電腦上執行，不需任何日誌來源：見 `docs/local-on-demand.md` 與 ADR 0048。
 
 #### 供代理使用的 MCP 伺服器
 

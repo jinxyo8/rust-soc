@@ -25,6 +25,7 @@
     <button data-view="huntingview" data-hash="hunting">Hunting / 威脅獵捕<span id="huntreviewcount" class="badge" hidden></span></button>
     <button data-view="rulesview" data-hash="rules">Rules / 規則</button>
     <button data-view="coverageview" data-hash="coverage">Coverage / 覆蓋</button>
+    <button data-view="checksview" data-hash="checks" id="navchecks" hidden>Checks / 檢查</button>
     <button data-view="dashview" data-hash="dashboards">Dashboards / 儀表板</button>
     <button data-view="settingsview" data-hash="settings" id="navsettings" hidden>Settings / 設定</button>
   </nav>
@@ -378,6 +379,70 @@ LIMIT 100</textarea>
     <div id="covnotice" class="muted small" data-raw></div>
   </section>
   <aside class="detail" id="covdetail"><span class="muted">Pick a technique / 選擇一個技術</span></aside>
+</main>
+
+<main id="checksview" class="single" hidden>
+  <section>
+    <div class="row" style="margin-top:0">
+      <span id="checkstabs" class="tabs" style="margin:0" role="group" aria-label="Checks pages / 檢查頁面">
+        <button type="button" data-tab="overview">Overview / 總覽</button>
+        <button type="button" data-tab="findings">Findings / 發現</button>
+        <button type="button" data-tab="assets">Assets / 資產</button>
+        <button type="button" data-tab="integrations">Integrations / 整合</button>
+      </span>
+      <span id="checksstate" class="row" style="margin:0"></span>
+      <span class="spacer"></span>
+      <button id="checksrefresh" type="button" class="secondary" title="Reads this server only / 只讀取本伺服器">Refresh / 重新整理</button>
+      <button id="checksrun" type="button" class="write">Run now / 立即執行</button>
+    </div>
+    <div id="checkssynthetic" class="banner" hidden>Made-up data from fixture files, not your inventory. / 此為測試檔中的虛構資料，不是您的實際清單。</div>
+    <div id="checkserror" class="err" role="alert"></div>
+    <div id="checksoverview"></div>
+    <div id="checksfindings" class="check-split" hidden>
+      <div>
+        <div class="row" style="margin-top:0">
+          <select id="cfstate" aria-label="Finding state / 發現狀態">
+            <option value="open">Open / 未解決</option>
+            <option value="">All states / 全部狀態</option>
+            <option value="resolved">Resolved / 已解決</option>
+            <option value="retired">Retired / 已除役</option>
+          </select>
+          <select id="cfcheck" aria-label="Check / 檢查">
+            <option value="">All checks / 全部檢查</option>
+            <option>HIDS-001</option>
+            <option>HIDS-002</option>
+            <option>CLOUD-001</option>
+            <option>CLOUD-002</option>
+          </select>
+          <input id="cfsearch" aria-label="Filter findings / 搜尋發現" placeholder="Asset, address or owner / 資產、位址或負責單位">
+        </div>
+        <div id="cftrunc" class="strip" hidden></div>
+        <div class="table-wrap"><table id="cflist"></table></div>
+      </div>
+      <aside class="detail" id="cfdetail"></aside>
+    </div>
+    <div id="checksassets" class="check-split" hidden>
+      <div>
+        <div class="row" style="margin-top:0">
+          <select id="casscov" aria-label="HIDS coverage / HIDS 覆蓋">
+            <option value="">All coverage / 全部覆蓋狀態</option>
+            <option value="healthy">Healthy / 健康</option>
+            <option value="offline">Agent offline / 代理離線</option>
+            <option value="installed_unknown">Installed, state unknown / 已安裝，狀態未知</option>
+            <option value="missing">No agent / 無代理</option>
+            <option value="unknown">Unknown / 未知</option>
+            <option value="undetermined">Scope unclear / 範圍不明</option>
+            <option value="excluded">Not in scope / 不在範圍</option>
+          </select>
+          <input id="casssearch" aria-label="Filter assets / 搜尋資產" placeholder="Name, id, address or owner / 名稱、ID、位址或負責單位">
+        </div>
+        <div id="casstrunc" class="strip" hidden></div>
+        <div class="table-wrap"><table id="casslist"></table></div>
+      </div>
+      <aside class="detail" id="cassdetail"></aside>
+    </div>
+    <div id="checksintegrations" hidden></div>
+  </section>
 </main>
 
 <main id="dashview" class="single" hidden>

@@ -832,6 +832,15 @@ impl AlertService {
                         .all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c)))
             {
                 Some("an id is 1 to 100 letters, digits, '-', '_', '.' or ':'".into())
+            } else if r
+                .id
+                .as_ref()
+                .is_some_and(|id| id.starts_with(CHECK_RULE_PREFIX))
+            {
+                // Its alerts would pass for a check's and skip AI triage.
+                Some(format!(
+                    "ids starting with '{CHECK_RULE_PREFIX}' are for on-demand checks"
+                ))
             } else {
                 None
             };
@@ -2619,6 +2628,11 @@ fn digest<'a>(alerts: impl Iterator<Item = &'a Alert>) -> Alert {
         rule_version: first.rule_version,
     }
 }
+
+/// Rule ids of alerts raised by on-demand checks (ADR 0048). Their evidence
+/// is an inventory, not events, so nothing that works on events (automatic AI
+/// triage, playbooks) takes them.
+pub const CHECK_RULE_PREFIX: &str = "check:";
 
 /// Namespace of [`alert_id`]s.
 const ALERT_ID_NS: uuid::Uuid = uuid::Uuid::from_u128(0x2f0b_91c4_7d3e_4a85_b6d2_59e1_0c7a_43f8);

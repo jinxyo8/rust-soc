@@ -146,6 +146,7 @@ function renderEntityChip(entityStr, extraNote) {
       if (e && e.stopPropagation) e.stopPropagation();
       // Sessions have no entity page; they open in Discover. / 工作階段沒有實體頁面，改在日誌瀏覽中開啟。
       if (kind === "session" || kind === "subject") openEntityInDiscover(entityStr);
+      else if (kind === "asset") openChecks("assets", val);
       else navigate("entityview", entityStr);
     },
     "chip",

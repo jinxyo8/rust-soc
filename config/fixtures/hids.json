@@ -1,0 +1,23 @@
+{
+  "note": "SYNTHETIC. Agents for the made-up instances in cloud.json; two of them claim instance 5.",
+  "pages": [
+    {
+      "records": [
+        { "agent_id": "agent-web-1", "hostname": "web-1", "addresses": ["10.20.0.11"], "state": "online", "heartbeat": "-2m",
+          "cloud": { "provider": "aws", "account": "111122223333", "location": "us-east-1", "instance_id": "i-0f1x000000000001" } },
+        { "agent_id": "agent-web-2", "hostname": "web-2", "addresses": ["10.20.0.12"], "state": "online", "heartbeat": "-1m",
+          "cloud": { "provider": "aws", "account": "111122223333", "location": "us-east-1", "instance_id": "i-0f1x000000000002" } },
+        { "agent_id": "agent-db-1", "hostname": "db-1", "addresses": ["10.20.1.21"], "state": "offline", "heartbeat": "-52h",
+          "cloud": { "provider": "aws", "account": "111122223333", "location": "us-east-1", "instance_id": "i-0f1x000000000003" } }
+      ]
+    },
+    {
+      "records": [
+        { "agent_id": "agent-api-1", "hostname": "api-1", "addresses": ["10.20.2.41"], "state": "online", "heartbeat": "-3m",
+          "cloud": { "provider": "aws", "account": "111122223333", "location": "us-east-1", "instance_id": "i-0f1x000000000005" } },
+        { "agent_id": "agent-api-1-old", "hostname": "api-1", "addresses": ["10.20.2.41"], "state": "offline", "heartbeat": "-400h",
+          "cloud": { "provider": "aws", "account": "111122223333", "location": "us-east-1", "instance_id": "i-0f1x000000000005" } }
+      ]
+    }
+  ]
+}

@@ -216,6 +216,20 @@ impl AlertHistory {
         Ok(())
     }
 
+    /// Appends an alert unless one with its id is kept, and returns once it
+    /// is on the disk: the caller then forgets that it still had to be
+    /// written. Callers with the same id must not run at the same time.
+    pub fn append_once(&self, e: &HistoryEntry) -> std::io::Result<bool> {
+        if self.contains(&e.alert.id)? {
+            return Ok(false);
+        }
+        self.append(e)?;
+        if let Some(path) = &self.path {
+            std::fs::File::open(path)?.sync_all()?;
+        }
+        Ok(true)
+    }
+
     /// True when an alert with this id is kept. The scheduler gives an
     /// alert an id made from its rule, window and group, so a run repeated
     /// after a crash (its state was not saved) finds the alert it already

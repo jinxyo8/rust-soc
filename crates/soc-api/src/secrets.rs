@@ -10,8 +10,9 @@
 //! `password_env`, `secret_env`, `api_key_env`, `token_env`). Stored secrets
 //! take precedence over environment variables of the same name. Most modules
 //! read secrets at startup, so restart after a change; the M365 source reads
-//! its secret at each sign-in, and the AI key applies at once. Changes are
-//! audited by name, never value.
+//! its secret at each sign-in, the connectors of on-demand checks read theirs
+//! at each request, and the AI key applies at once. Changes are audited by
+//! name, never value.
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;

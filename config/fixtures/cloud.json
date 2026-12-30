@@ -1,0 +1,37 @@
+{
+  "note": "SYNTHETIC. Six made-up instances: 1 and 2 healthy, 3 offline agent, 4 no agent, 5 claimed by two agents, 6 stopped. Addresses are from RFC 5737 and private ranges.",
+  "pages": [
+    {
+      "records": [
+        { "instance_id": "i-0f1x000000000001", "name": "web-1", "state": "running", "launched_at": "-240h",
+          "os": { "family": "linux", "field": "platformDetails", "value": "Linux/UNIX" },
+          "private_addresses": ["10.20.0.11"], "public_addresses": ["203.0.113.11"],
+          "tags": { "Name": "web-1", "Environment": "production", "Owner": "web-team" } },
+        { "instance_id": "i-0f1x000000000002", "name": "web-2", "state": "running", "launched_at": "-240h",
+          "os": { "family": "linux", "field": "platformDetails", "value": "Linux/UNIX" },
+          "private_addresses": ["10.20.0.12"],
+          "tags": { "Name": "web-2", "Environment": "production", "Owner": "web-team" } },
+        { "instance_id": "i-0f1x000000000003", "name": "db-1", "state": "running", "launched_at": "-720h",
+          "os": { "family": "linux", "field": "platformDetails", "value": "Red Hat Enterprise Linux" },
+          "private_addresses": ["10.20.1.21"],
+          "tags": { "Name": "db-1", "Environment": "production", "Owner": "data-team" } }
+      ]
+    },
+    {
+      "records": [
+        { "instance_id": "i-0f1x000000000004", "name": "batch-1", "state": "running", "launched_at": "-96h",
+          "os": { "family": "linux", "field": "platformDetails", "value": "Linux/UNIX" },
+          "private_addresses": ["10.20.2.31"],
+          "tags": { "Name": "batch-1", "Environment": "production", "Owner": "data-team" } },
+        { "instance_id": "i-0f1x000000000005", "name": "api-1", "state": "running", "launched_at": "-480h",
+          "os": { "family": "linux", "field": "platformDetails", "value": "Linux/UNIX" },
+          "private_addresses": ["10.20.2.41"],
+          "tags": { "Name": "api-1", "Environment": "production" } },
+        { "instance_id": "i-0f1x000000000006", "name": "old-1", "state": "stopped", "launched_at": "-2400h",
+          "os": { "family": "linux", "field": "platformDetails", "value": "Linux/UNIX" },
+          "private_addresses": ["10.20.3.51"],
+          "tags": { "Name": "old-1", "Environment": "production", "Owner": "web-team" } }
+      ]
+    }
+  ]
+}

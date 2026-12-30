@@ -1,0 +1,75 @@
+# rust-soc on one computer, for on-demand checks (compose.local.yaml,
+# docs/local-on-demand.md). Nothing here collects logs, calls an AI, sends a
+# notification or contacts a provider by itself: only "Run now" and
+# "Test connection" do, when an operator presses them.
+# 在單一電腦上執行按需檢查的 rust-soc 設定。這裡不採集日誌、不呼叫 AI、不送通知，也不會自行
+# 連線任何服務商：只有操作者按下「立即執行」或「測試連線」時才會連線。
+data_dir = "/var/lib/soc"
+
+[api]
+# Inside the container; compose.local.yaml publishes it on 127.0.0.1 only.
+# 容器內的位址；compose.local.yaml 只在 127.0.0.1 上公開。
+listen = "0.0.0.0:8080"
+profile = "production"
+
+[store]
+backend = "local"
+
+[secrets]
+# The key comes from SOC_MASTER_KEY and is never written to the data volume.
+# 金鑰來自 SOC_MASTER_KEY，絕不寫入資料磁碟區。
+key_env = "SOC_MASTER_KEY"
+create_key_file = false
+
+# No [ai], [[sources]], [[notify]], [[intel.feeds]], [[hunting.hunts]] or
+# [[mcp.servers]] here. Log detections have no logs to read, so they are off.
+# 此處沒有 AI、日誌來源、通知、情報來源、狩獵或 MCP 伺服器；沒有日誌可讀，因此關閉日誌偵測。
+[alerts]
+enabled = false
+
+[detections]
+enabled = false
+
+[cases]
+auto_group = false
+
+[mcp_server]
+enabled = false
+
+[checks]
+enabled = true
+# A new instance has this long to get its HIDS agent.
+# 新主機安裝 HIDS 代理的寬限時間。
+enrollment_grace_hours = 24
+# An agent silent for longer than this is not healthy.
+# 代理超過此時間沒有心跳即視為不健康。
+heartbeat_stale_minutes = 60
+# Evidence older than this is shown as stale. / 超過此時間的證據顯示為過期。
+max_evidence_age_secs = 43200
+# Tags kept from the cloud inventory; every other tag is dropped.
+# 從雲端清單保留的標籤；其他標籤一律捨棄。
+approved_tags = ["Name", "Environment"]
+owner_tag = "Owner"
+# To check production only (an instance without the tag counts as unknown):
+# 只檢查正式環境（沒有此標籤的主機視為未知）：
+# environment = { tag = "Environment", values = ["production", "prod"] }
+
+# SYNTHETIC data, so the first run works offline. To read real inventories,
+# replace both entries as docs/local-on-demand.md shows, and start with a new
+# data volume: made-up and real findings should not share one.
+# 虛構資料，讓首次執行可離線完成。要讀取真實清單時，請依 docs/local-on-demand.md 取代這兩個項目，
+# 並使用新的資料磁碟區：虛構與真實的發現不應混在一起。
+[[checks.connectors]]
+id = "fixture-cloud"
+kind = "fixture_cloud"
+provider = "aws"
+account = "111122223333"
+location = "us-east-1"
+file = "/etc/soc/fixtures/cloud.json"
+
+[[checks.connectors]]
+id = "fixture-hids"
+kind = "fixture_hids"
+group = "production"
+covers = ["aws/111122223333"]
+file = "/etc/soc/fixtures/hids.json"

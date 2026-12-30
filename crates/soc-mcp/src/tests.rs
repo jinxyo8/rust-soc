@@ -593,6 +593,13 @@ fn configs_are_checked() {
     url("http://127.0.0.1:9/mcp").unwrap();
     url("http://localhost:9/mcp").unwrap();
     assert!(url("http://example.com/mcp").unwrap_err().contains("https"));
+    // The computer a container runs on, only when asked for.
+    assert!(url("http://host.docker.internal:9/mcp").is_err());
+    let docker = |u: &str| {
+        cfg(json!({"name": "x", "url": u, "tools": ["t"], "allow_docker_host": true})).check()
+    };
+    docker("http://host.docker.internal:9/mcp").unwrap();
+    assert!(docker("http://example.com/mcp").is_err());
     assert!(
         url("https://u:p@example.com/mcp")
             .unwrap_err()

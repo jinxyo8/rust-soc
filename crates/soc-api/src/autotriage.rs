@@ -642,8 +642,10 @@ impl AutoTriage {
         }
         for e in entries {
             let a = e.alert;
-            // A rule in test mode is not triaged (ADR 0037).
+            // A rule in test mode is not triaged (ADR 0037). Neither is an
+            // on-demand check: it has no events to verify (ADR 0048).
             if a.test
+                || a.rule_id.starts_with(soc_detect::CHECK_RULE_PREFIX)
                 || a.severity < auto.min_severity
                 || now - a.fired_at > MAX_AGE
                 || st.waiting.iter().any(|w| w.id == a.id)

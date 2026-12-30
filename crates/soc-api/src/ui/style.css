@@ -666,3 +666,19 @@
 .vdiff pre { margin: 0; padding: 4px 8px; border-radius: 4px; white-space: pre-wrap; word-break: break-word; font-size: 12px; }
 .vdiff-old { background: color-mix(in srgb, var(--err, #c0392b) 12%, transparent); text-decoration: line-through; }
 .vdiff-new { background: color-mix(in srgb, var(--ok, #2e8b57) 14%, transparent); }
+
+/* On-demand checks (ADR 0048) / 按需檢查 */
+.check-split { display: grid; grid-template-columns: minmax(0, 1fr) 440px; gap: 14px; }
+.check-split[hidden] { display: none; }
+@media (max-width: 1100px) { .check-split { grid-template-columns: 1fr; } }
+.check-stats { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+.check-stat {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 120px; padding: 8px 12px;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--fg); text-align: left;
+}
+button.check-stat:hover { border-color: var(--line-strong); background: var(--card); }
+.check-stat strong { font-size: 20px; line-height: 1.2; }
+.check-stat span { font-size: 12px; color: var(--muted); font-weight: 400; }
+.check-share strong { font-size: 28px; margin-right: 8px; }
+.check-scopes { display: grid; gap: 6px; margin: 4px 0 12px; }
+.check-scopes label { display: flex; align-items: center; gap: 6px; }
