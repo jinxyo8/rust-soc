@@ -133,13 +133,18 @@ fn cfg() -> ChecksConfig {
     }
 }
 
-/// Waits for a run to end.
+/// Waits for a run to end and, when no other one is under way, for its
+/// alerts.
 async fn done(c: &Checks, id: &str) -> Run {
     for _ in 0..20_000 {
         let r = c.run(id).unwrap();
         if !r.active() {
-            // The run's scopes are free once `start` accepts them again.
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            for _ in 0..200 {
+                if c.idle() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             return r;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -491,6 +496,32 @@ async fn snapshots_are_kept_up_to_a_limit() {
         .unwrap();
     assert!(snap.complete);
     assert_eq!(snap.records.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn runs_that_end_together_keep_each_others_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cloud, hids) = (Mock::cloud(), Mock::hids());
+    cloud.set(vec![instances(vec![instance("i-1")])]);
+    hids.set(vec![agents(vec![])]);
+    let c = Builder::open(cfg(), dir.path())
+        .unwrap()
+        .connector("cloud", "mock", cloud)
+        .connector("hids", "mock", hids)
+        .build()
+        .unwrap();
+    for _ in 0..40 {
+        tokio::join!(run(&c, &[CLOUD]), run(&c, &[HIDS]));
+    }
+    // What the state names is on disk.
+    let store = Store::open(&dir.path().join("checks")).unwrap();
+    let named = store.read(|s| s.snapshots.clone());
+    assert_eq!(named.len(), 2);
+    for (scope, refs) in named {
+        for r in refs {
+            store.read_snapshot(&scope, &r.run_id).unwrap();
+        }
+    }
 }
 
 #[test]

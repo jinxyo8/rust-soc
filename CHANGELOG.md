@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); ver
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Remove `[checks]` from the config before you go back to 0.9**: 0.9 does not start with a section it does not know. The data can stay as it is; 0.9 ignores the folder `checks`. / **退回 0.9 前請先從設定檔移除 `[checks]`**：0.9 遇到不認得的區段不會啟動。資料可保持不變，0.9 會忽略 `checks` 資料夾。
+
+### Added
+
+- **On-demand checks**: which running Linux instances have no verified HIDS coverage, which are new, and which gained a public address. An operator starts a run; it reads a cloud inventory (AWS EC2, Google Compute Engine) and a HIDS inventory (a read-only tool of any MCP server) with fixed read-only calls, and keeps assets and findings that become alerts and cases. Nothing is read in the background, and an unread or partial source gives "unknown", never "missing" or "fine". Off by default; see `docs/local-on-demand.md` and ADR 0048. / **按需檢查**：哪些執行中的 Linux 主機沒有經過驗證的 HIDS 覆蓋、哪些是新主機、哪些新增了公開位址。由操作者啟動，以固定的唯讀呼叫讀取雲端清單（AWS EC2、Google Compute Engine）與 HIDS 清單（任何 MCP 伺服器的唯讀工具），並保留可成為告警與案件的資產與發現。不會在背景讀取；來源未讀取或只讀到部分時結果為「未知」，絕不會是「缺少」或「正常」。預設關閉；見 `docs/local-on-demand.md` 與 ADR 0048。
+- **A profile for one computer** (`compose.local.yaml`, `config/soc.local.toml`): one container on `127.0.0.1` with sign-in required and no log source, AI or notification, made-up inventories for an offline first run, and scripts to back up, restore and accept it (`scripts/local`). / **單機設定檔**（`compose.local.yaml`、`config/soc.local.toml`）：一個只在 `127.0.0.1` 公開、必須登入的容器，沒有日誌來源、AI 或通知；附有供離線首次執行的虛構清單，以及備份、還原與驗收腳本（`scripts/local`）。
+- **`/health`** outside the API says that the process answers, without a sign-in. / API 之外的 **`/health`** 不需登入，只表示程序有回應。
+- **`allow_docker_host`** on an `[[mcp.servers]]` entry permits `http://host.docker.internal`, for a server on the computer that runs the container. / `[[mcp.servers]]` 項目的 **`allow_docker_host`** 允許使用 `http://host.docker.internal`，供連線到執行容器之電腦上的伺服器。
+
 ## [0.9.0] - 2026-12-23
 
 Who and what an alert is about, a SOC a team can share, and a watch on AI agents. Alerts name one host, user or address each and carry its importance, owner and threat-intel record; rules have versions, a test mode, ATT&CK coverage and first-seen logic; and sign-in takes single sign-on and personal API keys. Also new: a read-only MCP server and an OpenAPI document, an event archive on object storage, response plans for cases, enrichment, Jira and PagerDuty, Suricata and Windows events, signed content packs, and the inventory and rules for AI agents. The fixes close ways to lose events, blind a rule or stop the server, one of them with a single crafted log message, so upgrade servers that take logs from outside soon. There is no 0.7 or 0.8 release: the work planned under those numbers is in this one, and entries name the plan they came from. Read the upgrade notes first, above all the ones on the container. / 告警所指的對象、團隊可共用的 SOC，以及對 AI 代理的監看。每則告警對應一個主機、使用者或位址，並帶有其重要性、負責人與威脅情資記錄；規則有版本、測試模式、ATT&CK 覆蓋與首次出現邏輯；登入支援單一登入與個人 API 金鑰。另新增唯讀 MCP 伺服器與 OpenAPI 文件、物件儲存上的事件封存、案件回應計畫、資訊補充、Jira 與 PagerDuty、Suricata 與 Windows 事件、簽章內容包，以及 AI 代理的清冊與規則。修正項目封堵了遺失事件、使規則失效或讓伺服器停止的途徑，其中一項只需一則特製日誌訊息，因此接收外部日誌的伺服器請儘早升級。沒有 0.7 與 0.8 版本：原定於這兩個版本號的工作都包含在本版，各條目會註明所屬計畫。請先閱讀升級說明，尤其是與容器有關的項目。

@@ -120,6 +120,8 @@ struct Inner {
     clock: Clock,
     on_finished: Option<OnFinished>,
     workflow: Option<Arc<dyn Workflow>>,
+    /// Held while a run writes its snapshots and names them.
+    publishing: Mutex<()>,
     /// Held while alerts are written and cases opened, so two requests do
     /// not open two cases for one finding.
     filing: Mutex<()>,
@@ -269,6 +271,7 @@ impl Builder {
                 clock: self.clock,
                 on_finished: self.on_finished,
                 workflow: self.workflow,
+                publishing: Mutex::new(()),
                 filing: Mutex::new(()),
             }),
         };
@@ -279,6 +282,12 @@ impl Builder {
 }
 
 impl Checks {
+    /// Every run has ended and filed its alerts.
+    #[cfg(test)]
+    pub(crate) fn idle(&self) -> bool {
+        self.inner.active.lock().unwrap().is_empty()
+    }
+
     fn now(&self) -> DateTime<Utc> {
         (self.inner.clock)()
     }
@@ -569,7 +578,13 @@ impl Checks {
             // Held while the run is saved, so two requests cannot both
             // find the scope free.
             let mut active = self.inner.active.lock().expect("active runs lock");
-            if let Some((other, a)) = active.iter().find(|(_, a)| !a.scopes.is_disjoint(&ids)) {
+            // A run whose result is saved may still be filing its alerts:
+            // it reads nothing more.
+            let reading = |id: &String| self.run(id).is_ok_and(|r| r.active());
+            if let Some((other, a)) = active
+                .iter()
+                .find(|(id, a)| !a.scopes.is_disjoint(&ids) && reading(id))
+            {
                 return Err(ChecksError::Conflict(format!(
                     "run {other} is reading {}; wait for it or cancel it",
                     a.scopes
@@ -611,7 +626,6 @@ impl Checks {
                     ),
                 )
             });
-            // Only now may another run read these scopes.
             me.inner
                 .active
                 .lock()
@@ -692,6 +706,9 @@ impl Checks {
                 })
             })
             .collect();
+        // One run at a time from here: the clean-up at the end removes every
+        // file the state does not name, and another run's are not named yet.
+        let publishing = self.inner.publishing.lock().expect("publishing lock");
         for s in &snapshots {
             self.inner.store.write_snapshot(s)?;
         }
@@ -746,6 +763,7 @@ impl Checks {
             run
         })?;
         self.inner.store.remove_leftovers();
+        drop(publishing);
         self.file_alerts();
         Ok(run)
     }
