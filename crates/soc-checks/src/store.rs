@@ -1,0 +1,198 @@
+//! What the checks remember: `checks/state.json` in the data folder and one
+//! file per complete snapshot. Nothing here goes into the event store.
+//!
+//! The state file is replaced as a whole and synced, so a stop leaves the
+//! state of before or after a run and never part of one. Snapshot files are
+//! written first and named by the state afterwards; one the state does not
+//! name is a leftover and is removed at the next start.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::model::{Instance, Snapshot};
+use crate::run::Run;
+
+/// Version of `state.json`. A newer one stops the server instead of being
+/// read wrong.
+pub const STATE_SCHEMA: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct State {
+    pub schema: u32,
+    /// Oldest first.
+    #[serde(default)]
+    pub runs: Vec<Run>,
+    /// Complete snapshots kept, by scope, oldest first.
+    #[serde(default)]
+    pub snapshots: BTreeMap<String, Vec<SnapshotRef>>,
+    #[serde(default)]
+    pub assets: BTreeMap<String, Asset>,
+    /// Connectors an admin switched off.
+    #[serde(default)]
+    pub disabled: BTreeSet<String>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            schema: STATE_SCHEMA,
+            runs: Vec::new(),
+            snapshots: BTreeMap::new(),
+            assets: BTreeMap::new(),
+            disabled: BTreeSet::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SnapshotRef {
+    pub run_id: String,
+    pub observed_at: DateTime<Utc>,
+    pub records: usize,
+    #[serde(default)]
+    pub synthetic: bool,
+}
+
+/// An instance as last seen in a complete snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Asset {
+    pub id: String,
+    pub scope: String,
+    pub instance: Instance,
+    pub first_seen: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+    pub last_run: String,
+    /// In the latest complete snapshot of its scope. An instance that is
+    /// gone from it may be deleted, moved or hidden: only the provider's
+    /// `terminated` state proves it was decommissioned.
+    pub present: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing_since: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub synthetic: bool,
+}
+
+pub struct Store {
+    dir: Option<PathBuf>,
+    state: Mutex<State>,
+}
+
+/// A scope's folder name: scope ids hold slashes.
+fn folder(scope: &str) -> String {
+    hex::encode(&Sha256::digest(scope.as_bytes())[..12])
+}
+
+impl Store {
+    pub fn open(dir: &Path) -> std::io::Result<Self> {
+        soc_files::private_folder(dir)?;
+        let state = match std::fs::read(dir.join("state.json")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
+            Err(e) => return Err(e),
+            Ok(b) => {
+                #[derive(Deserialize)]
+                struct Version {
+                    schema: u32,
+                }
+                let v: Version = serde_json::from_slice(&b).map_err(std::io::Error::other)?;
+                if v.schema > STATE_SCHEMA {
+                    return Err(std::io::Error::other(format!(
+                        "checks/state.json has schema {}, and this version reads up to {STATE_SCHEMA}: \
+                         start the newer version, or restore a backup from before the upgrade",
+                        v.schema
+                    )));
+                }
+                serde_json::from_slice(&b).map_err(std::io::Error::other)?
+            }
+        };
+        let s = Self {
+            dir: Some(dir.to_path_buf()),
+            state: Mutex::new(state),
+        };
+        s.remove_leftovers();
+        Ok(s)
+    }
+
+    pub fn in_memory() -> Self {
+        Self {
+            dir: None,
+            state: Mutex::default(),
+        }
+    }
+
+    pub fn read<R>(&self, f: impl FnOnce(&State) -> R) -> R {
+        f(&self.state.lock().expect("checks state lock"))
+    }
+
+    /// Changes the state and saves it; on an error nothing changes.
+    pub fn update<R>(&self, f: impl FnOnce(&mut State) -> R) -> std::io::Result<R> {
+        let mut g = self.state.lock().expect("checks state lock");
+        let mut next = g.clone();
+        let r = f(&mut next);
+        if let Some(dir) = &self.dir {
+            soc_files::replace(
+                &dir.join("state.json"),
+                &serde_json::to_vec(&next).map_err(std::io::Error::other)?,
+            )?;
+        }
+        *g = next;
+        Ok(r)
+    }
+
+    fn snapshot_path(&self, scope: &str, run_id: &str) -> Option<PathBuf> {
+        Some(
+            self.dir
+                .as_ref()?
+                .join("snapshots")
+                .join(folder(scope))
+                .join(format!("{run_id}.json")),
+        )
+    }
+
+    pub fn write_snapshot(&self, s: &Snapshot) -> std::io::Result<()> {
+        let Some(p) = self.snapshot_path(&s.scope, &s.run_id) else {
+            return Ok(());
+        };
+        soc_files::replace(&p, &serde_json::to_vec(s).map_err(std::io::Error::other)?)
+    }
+
+    pub fn read_snapshot(&self, scope: &str, run_id: &str) -> std::io::Result<Snapshot> {
+        let p = self
+            .snapshot_path(scope, run_id)
+            .ok_or(std::io::ErrorKind::NotFound)?;
+        serde_json::from_slice(&std::fs::read(p)?).map_err(std::io::Error::other)
+    }
+
+    /// Removes snapshot files the state does not name. Best effort: a file
+    /// left behind costs only space.
+    pub fn remove_leftovers(&self) {
+        let Some(dir) = &self.dir else { return };
+        let named: BTreeSet<PathBuf> = self.read(|s| {
+            s.snapshots
+                .iter()
+                .flat_map(|(scope, refs)| {
+                    refs.iter()
+                        .filter_map(|r| self.snapshot_path(scope, &r.run_id))
+                })
+                .collect()
+        });
+        let Ok(scopes) = std::fs::read_dir(dir.join("snapshots")) else {
+            return;
+        };
+        for f in scopes
+            .flatten()
+            .filter_map(|d| std::fs::read_dir(d.path()).ok())
+            .flat_map(|d| d.flatten())
+        {
+            if !named.contains(&f.path())
+                && let Err(e) = std::fs::remove_file(f.path())
+            {
+                tracing::warn!(error = %e, "removing an old inventory snapshot");
+            }
+        }
+    }
+}

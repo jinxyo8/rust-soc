@@ -29,6 +29,7 @@ soc-files = { path = "crates/soc-files" }
 soc-secrets = { path = "crates/soc-secrets" }
 soc-lists = { path = "crates/soc-lists" }
 soc-agentmon = { path = "crates/soc-agentmon" }
+soc-checks = { path = "crates/soc-checks" }
 soc-intel = { path = "crates/soc-intel" }
 soc-sigma = { path = "crates/soc-sigma" }
 soc-coverage = { path = "crates/soc-coverage" }

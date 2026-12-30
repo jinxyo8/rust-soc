@@ -1,0 +1,43 @@
+# On-demand checks on one computer (docs/local-on-demand.md): one service, no
+# log sources, no database, no collection agents, nothing scheduled that
+# leaves this machine. Use this file by itself, not merged with
+# docker-compose.yml, and always with its own project name:
+#   docker compose -p rust-soc-pilot -f compose.local.yaml up -d
+# 單機按需檢查（docs/local-on-demand.md）：只有一個服務，沒有日誌來源、資料庫與採集代理，
+# 也沒有任何對外的排程。請單獨使用本檔案，不要與 docker-compose.yml 合併，並固定使用專屬的專案名稱。
+services:
+  soc:
+    build: .
+    image: rust-soc:local-pilot
+    environment:
+      # Encrypts stored credentials and MFA secrets. Keep it outside this
+      # folder and outside the data volume, and use the same one at every
+      # start (docs/local-on-demand.md, "Master key").
+      # 加密已儲存的憑證與 MFA 密鑰。請存放在本資料夾與資料磁碟區之外，每次啟動都使用同一把。
+      SOC_MASTER_KEY: ${SOC_MASTER_KEY:?set SOC_MASTER_KEY, see docs/local-on-demand.md}
+      # Only for the unattended create-admin of the acceptance test.
+      # 僅供驗收測試自動建立管理員時使用。
+      SOC_ADMIN_PASSWORD:
+    ports:
+      # This computer only. / 僅限本機。
+      - "127.0.0.1:${SOC_LOCAL_PORT:-8080}:8080"
+    volumes:
+      - type: bind
+        source: ${SOC_LOCAL_CONFIG:-./config/soc.local.toml}
+        target: /etc/soc/soc.toml
+        read_only: true
+        bind: { create_host_path: false }
+      # Made-up inventories for the offline first run.
+      # 供離線首次執行使用的虛構清單。
+      - type: bind
+        source: ${SOC_LOCAL_FIXTURES:-./config/fixtures}
+        target: /etc/soc/fixtures
+        read_only: true
+        bind: { create_host_path: false }
+      - soc-pilot-data:/var/lib/soc
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+volumes:
+  soc-pilot-data:

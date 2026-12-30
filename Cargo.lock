@@ -5192,6 +5192,7 @@ dependencies = [
  "soc-archive",
  "soc-auth",
  "soc-cases",
+ "soc-checks",
  "soc-coverage",
  "soc-detect",
  "soc-files",
@@ -5285,6 +5286,27 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "soc-checks"
+version = "0.9.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "futures",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.2",
+ "soc-files",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "toml",
  "tracing",
  "uuid",
 ]
@@ -5643,6 +5665,7 @@ dependencies = [
  "soc-archive",
  "soc-auth",
  "soc-cases",
+ "soc-checks",
  "soc-content",
  "soc-coverage",
  "soc-detect",

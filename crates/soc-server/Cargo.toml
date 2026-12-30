@@ -16,6 +16,7 @@ soc-auth.workspace = true
 soc-secrets.workspace = true
 soc-detect.workspace = true
 soc-cases.workspace = true
+soc-checks.workspace = true
 soc-respond.workspace = true
 soc-script.workspace = true
 soc-investigate.workspace = true

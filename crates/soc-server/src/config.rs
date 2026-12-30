@@ -90,6 +90,9 @@ pub struct Config {
     /// use only the internal lists.
     #[serde(default)]
     pub enrich: soc_respond::EnrichConfig,
+    /// On-demand checks over read-only inventories (`[checks]`, ADR 0048).
+    #[serde(default)]
+    pub checks: soc_checks::ChecksConfig,
     /// Signed content packs (`[content]`, ADR 0046).
     #[serde(default)]
     pub content: ContentConfig,

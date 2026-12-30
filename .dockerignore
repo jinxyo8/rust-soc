@@ -1,3 +1,33 @@
 target
 data
 .git
+# Credentials and local settings must never reach a build layer.
+# 憑證與本機設定絕不可進入建置層。
+**/.env
+**/.env.*
+**/*.env
+**/.envrc
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/id_rsa*
+**/id_ed25519*
+**/.aws
+**/.azure
+**/.config
+**/.docker
+**/.gcloud
+**/.kube
+**/.netrc
+**/.ssh
+**/*credentials*.json
+**/*service-account*.json
+**/secrets.json
+**/*.local-private.*
+private
+backups
+# Local runs mount their config; it is not part of the image.
+# 本機執行時以掛載方式提供設定，不屬於映像檔。
+compose.local.yaml
+config/*.private.toml

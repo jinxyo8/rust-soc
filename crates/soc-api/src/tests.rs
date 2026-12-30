@@ -233,6 +233,7 @@ async fn fixture_with(
         coverage_replays: Some(dir.path().join("coverage_replays.json")),
         retrohunts: soc_detect::Retrohunts::open(dir.path().join("retrohunts.json")),
         archive: None,
+        checks: None,
         mcp_server: Default::default(),
     };
     Fixture {
@@ -5160,6 +5161,7 @@ fn the_openapi_document_is_whole() {
         ("archive", include_str!("archive.rs")),
         ("auth", include_str!("auth.rs")),
         ("cases", include_str!("cases.rs")),
+        ("checks", include_str!("checks.rs")),
         ("coverage", include_str!("coverage.rs")),
         ("dashboards", include_str!("dashboards.rs")),
         ("discover", include_str!("discover.rs")),
@@ -5183,7 +5185,7 @@ fn the_openapi_document_is_whole() {
         .collect();
     assert_eq!(
         plain,
-        ["/mcp", "/", "/api/v1/openapi.json"],
+        ["/mcp", "/", "/health", "/api/v1/openapi.json"],
         "routes outside the document"
     );
     // Operation ids are unique (generated clients name methods by them), and
