@@ -1,7 +1,7 @@
 //! Reads one scope to its end, or says why it could not: paging, retries,
 //! limits, the deadline and cancellation, the same for every connector.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -85,6 +85,7 @@ pub struct Reader<'a> {
     pub cfg: &'a ChecksConfig,
     pub deadline: Deadline,
     pub cancel: CancellationToken,
+    pub kept_tags: &'a BTreeSet<String>,
 }
 
 impl Reader<'_> {
@@ -147,7 +148,7 @@ impl Reader<'_> {
                     format!("more than {} pages (max_pages)", self.cfg.max_pages),
                 ));
             }
-            let page: Page = self
+            let mut page: Page = self
                 .with_retries(r, || self.slot.connector.page(self.scope, token.as_deref()))
                 .await?;
             r.pages += 1;
@@ -157,6 +158,17 @@ impl Reader<'_> {
                     ErrorKind::Limit,
                     format!("more than {} records (max_records)", self.cfg.max_records),
                 ));
+            }
+            if let Records::Instances(v) = &mut page.records {
+                for i in v {
+                    if i.scope() != self.scope.id {
+                        return Err(ReadError::new(
+                            ErrorKind::WrongAccount,
+                            "the answer holds an instance of another account or location",
+                        ));
+                    }
+                    i.tags.retain(|k, _| self.kept_tags.contains(k));
+                }
             }
             if !all.extend(page.records) {
                 return Err(ReadError::new(

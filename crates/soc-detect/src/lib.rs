@@ -2620,6 +2620,11 @@ fn digest<'a>(alerts: impl Iterator<Item = &'a Alert>) -> Alert {
     }
 }
 
+/// Rule ids of alerts raised by on-demand checks (ADR 0048). Their evidence
+/// is an inventory, not events, so nothing that works on events (automatic AI
+/// triage, playbooks) takes them.
+pub const CHECK_RULE_PREFIX: &str = "check:";
+
 /// Namespace of [`alert_id`]s.
 const ALERT_ID_NS: uuid::Uuid = uuid::Uuid::from_u128(0x2f0b_91c4_7d3e_4a85_b6d2_59e1_0c7a_43f8);
 

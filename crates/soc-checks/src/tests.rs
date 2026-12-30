@@ -13,6 +13,8 @@ use crate::run::{Run, RunStatus, ScopeStatus};
 use crate::service::{Builder, Checks, ChecksError, Clock};
 use crate::store::Store;
 
+mod scenario;
+
 const CLOUD: &str = "aws/111122223333/us-east-1";
 const HIDS: &str = "hids/hids/production";
 
@@ -203,6 +205,33 @@ async fn pages_are_read_to_the_end_and_published_together() {
     assert_eq!((s.pages, s.records, s.requests, s.retries), (2, 3, 2, 0));
     assert_eq!(c.assets().len(), 3);
     assert_eq!(c.connectors()[0].requests_since_start, 2);
+}
+
+#[tokio::test]
+async fn only_approved_tags_and_the_scopes_own_instances_are_kept() {
+    let (c, m) = one_cloud(
+        ChecksConfig {
+            approved_tags: ["Name".to_string()].into(),
+            owner_tag: Some("Owner".into()),
+            ..cfg()
+        },
+        &TestClock::new(),
+    );
+    let mut i = instance("i-1");
+    for t in ["Name", "Owner", "db-password"] {
+        i.tags.insert(t.into(), "x".into());
+    }
+    m.set(vec![instances(vec![i.clone()])]);
+    run(&c, &[CLOUD]).await;
+    let kept: Vec<String> = c.assets()[0].instance.tags.keys().cloned().collect();
+    assert_eq!(kept, ["Name", "Owner"]);
+    i.account = "999999999999".into();
+    m.set(vec![instances(vec![i])]);
+    let r = run(&c, &[CLOUD]).await;
+    assert_eq!(
+        r.scopes[0].error.as_ref().unwrap().kind,
+        ErrorKind::WrongAccount
+    );
 }
 
 #[tokio::test]

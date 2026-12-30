@@ -440,7 +440,7 @@ pub struct Summary {
 }
 
 const MAX_TEXT: usize = 10_000;
-const MAX_TITLE: usize = 200;
+pub const MAX_TITLE: usize = 200;
 
 /// Everything this crate stores.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -605,6 +605,14 @@ impl CaseService {
             .ok_or_else(|| CaseError::NotFound(format!("alert {id}")))?;
         let triage = self.db.get().triage.get(id).cloned().unwrap_or_default();
         Ok(QueueItem { entry, triage })
+    }
+
+    /// The case an alert is in. Also known for an alert the history no
+    /// longer keeps.
+    pub fn case_of(&self, alert_id: &str) -> Option<Case> {
+        let db = self.db.get();
+        let id = db.triage.get(alert_id)?.case_id.as_ref()?;
+        db.cases.iter().find(|c| &c.id == id).cloned()
     }
 
     /// Changes an alert's status, assignee or disposition, or adds a note.

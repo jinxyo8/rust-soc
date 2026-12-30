@@ -396,6 +396,12 @@ async function showAlert(id) {
           lk.onclick = () => navigate("huntingview", a.rule_id.slice(5));
           return lk;
         })()
+      : isCheckAlert(i)
+      ? (() => {
+          const lk = h("a", {}, null, "View finding / 查看發現");
+          lk.onclick = () => openChecks("findings", checkFindingId(a));
+          return lk;
+        })()
       : (() => {
           const lk = h("a", {}, null, "View rule / 查看規則");
           lk.onclick = () => navigate("rulesview", a.rule_id);
@@ -442,7 +448,7 @@ async function showAlert(id) {
     r.append(btn("Assign… / 指派", () => promptAssigneeModal(t.assignee, (who) => triage(id, { assignee: who })), "secondary sm"));
     if (t.status === "new") r.append(btn("Acknowledge / 確認", () => triage(id, { status: "acknowledged" }), "secondary sm"));
     if (t.status === "closed") r.append(btn("Reopen / 重新開啟", () => triage(id, { status: "acknowledged" }), "secondary sm"));
-    if (canInvestigate) r.append(investigateButton("/alerts/fired/" + encodeURIComponent(id) + "/investigate", () => showAlert(id), $("aerror"), "alert:" + id));
+    if (canInvestigate && !isCheckAlert(i)) r.append(investigateButton("/alerts/fired/" + encodeURIComponent(id) + "/investigate", () => showAlert(id), $("aerror"), "alert:" + id));
     if (t.status !== "closed") {
       const r2 = h("div", { class: "row" }, box);
       h("span", { class: "muted" }, r2, "Close as / 關閉為:");
@@ -456,7 +462,8 @@ async function showAlert(id) {
     texts.sql = $("sql").value;
     navigate("app");
   }, "secondary sm");
-  h("div", { class: "row" }, box).append(open);
+  // A check's alert rests on an inventory, not on events. / 檢查告警的依據是清單，不是事件。
+  if (!isCheckAlert(i)) h("div", { class: "row" }, box).append(open);
 
   if (a.columns.length) {
     const w = h("div", { class: "table-wrap", style: "max-height:240px" }, box);

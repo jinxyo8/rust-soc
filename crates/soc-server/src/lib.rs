@@ -1042,7 +1042,14 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         }
         None => None,
     };
-    let checks = open_checks(&cfg, &audit)?;
+    let checks = open_checks(
+        &cfg,
+        &audit,
+        soc_api::checks::AlertsAndCases {
+            history: alerts.history().clone(),
+            cases: cases.clone(),
+        },
+    )?;
     let state = AppState {
         hunter,
         engine,
@@ -1126,19 +1133,24 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
 
 /// The on-demand checks. Opening them reads local state only: no provider
 /// is contacted until an operator asks.
-fn open_checks(cfg: &Config, audit: &AuditLog) -> anyhow::Result<Option<soc_checks::Checks>> {
+fn open_checks(
+    cfg: &Config,
+    audit: &AuditLog,
+    workflow: soc_api::checks::AlertsAndCases,
+) -> anyhow::Result<Option<soc_checks::Checks>> {
     if !cfg.checks.enabled {
         return Ok(None);
     }
     let audit = audit.clone();
     let checks = soc_checks::Builder::open(cfg.checks.clone(), &cfg.data_dir)
         .context("opening the checks' state")?
+        .workflow(Arc::new(workflow))
         .on_finished(move |r| {
             audit.record(
                 "checks.run.finished",
                 Some(&r.operator),
                 json!({ "id": r.id, "status": r.status, "error": r.error.as_ref().map(|e| e.kind),
-                        "scopes": r.scopes.iter().map(|s| json!({
+                        "changes": r.changes, "scopes": r.scopes.iter().map(|s| json!({
                             "scope": s.scope, "status": s.status, "requests": s.requests,
                             "retries": s.retries, "pages": s.pages, "records": s.records,
                             "elapsed_ms": s.elapsed_ms, "error": s.error.as_ref().map(|e| e.kind),

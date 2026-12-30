@@ -11,9 +11,16 @@
 //! | GET | `/runs/{id}` | viewer | A run and how each scope went |
 //! | POST | `/runs/{id}/cancel` | analyst | Stop a run; nothing it read is kept |
 //! | GET | `/assets` | viewer | Instances seen in complete snapshots |
+//! | GET | `/findings` | viewer | What the checks found, open ones first |
+//! | GET | `/findings/{id}` | viewer | One finding with its evidence and history |
+//! | POST | `/findings/{id}/case` | analyst | Open its case, or make one |
+//! | POST | `/findings/{id}/accept` | analyst | Accept a change, or confirm a removed instance |
+//! | GET | `/checks/overview` | viewer | Coverage, freshness and warnings |
 //!
 //! Only `POST /runs` and the connection test reach a provider. Every other
 //! route answers from local state.
+
+use std::collections::BTreeSet;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -21,7 +28,12 @@ use axum::{Extension, Json};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use soc_auth::Principal;
+use soc_cases::{CaseService, CaseStatus, NewCase};
+use soc_checks::finding::{Check, Finding, FindingState, Severity};
+use soc_checks::service::{CaseRef, CheckAlert, Workflow};
+use soc_checks::store::Asset;
 use soc_checks::{Checks, ChecksError};
+use soc_detect::{AlertHistory, HistoryEntry};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{ApiError, ApiResult, AppState};
@@ -32,6 +44,9 @@ pub(crate) fn read_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(runs))
         .routes(routes!(run))
         .routes(routes!(assets))
+        .routes(routes!(findings))
+        .routes(routes!(finding))
+        .routes(routes!(overview))
 }
 
 pub(crate) fn write_routes() -> OpenApiRouter<AppState> {
@@ -39,12 +54,124 @@ pub(crate) fn write_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(preview))
         .routes(routes!(start))
         .routes(routes!(cancel))
+        .routes(routes!(open_case))
+        .routes(routes!(accept))
 }
 
 pub(crate) fn admin_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(set_connector))
         .routes(routes!(test_connector))
+}
+
+/// Puts findings into this server's alert queue and cases.
+pub struct AlertsAndCases {
+    pub history: AlertHistory,
+    pub cases: CaseService,
+}
+
+fn alert_severity(s: Severity) -> soc_notify::Severity {
+    match s {
+        Severity::Low => soc_notify::Severity::Low,
+        Severity::Medium => soc_notify::Severity::Medium,
+        Severity::High => soc_notify::Severity::High,
+    }
+}
+
+/// The alert of a finding's current occurrence. Its rows are the facts the
+/// check used; it has no query and names no event.
+fn alert(a: &CheckAlert) -> soc_notify::Alert {
+    let f = &a.finding;
+    let o = f.current();
+    let mut rows = vec![
+        vec![json!("finding"), json!(f.id)],
+        vec![json!("scope"), json!(f.scope)],
+        vec![json!("reason"), json!(o.first.reason)],
+    ];
+    rows.extend(
+        o.first
+            .facts
+            .iter()
+            .map(|x| vec![json!(x.name), json!(x.value)]),
+    );
+    rows.truncate(soc_notify::MAX_SAMPLE_ROWS);
+    let seen = o.first.sources.iter().map(|s| s.observed_at);
+    soc_notify::Alert {
+        id: a.id.clone(),
+        rule_id: format!("{}{}", soc_detect::CHECK_RULE_PREFIX, f.check.id()),
+        rule_name: f.check.title().into(),
+        severity: alert_severity(f.check.severity()),
+        description: Some(if f.synthetic {
+            format!("{} (Made-up fixture data.)", o.first.detail)
+        } else {
+            o.first.detail.clone()
+        }),
+        fired_at: o.opened_at,
+        window_from: seen.min().unwrap_or(o.opened_at),
+        window_to: o.opened_at,
+        row_count: rows.len(),
+        truncated: false,
+        columns: vec!["fact".into(), "value".into()],
+        rows,
+        sql: String::new(),
+        entity: Some(format!("asset:{}", f.asset_id)),
+        summary_of: None,
+        digest_of: Vec::new(),
+        context: None,
+        attack: Vec::new(),
+        test: false,
+        rule_version: Some(o.first.check_version.into()),
+    }
+}
+
+impl Workflow for AlertsAndCases {
+    fn raise(&self, a: &CheckAlert) -> std::io::Result<()> {
+        self.history
+            .append_once(&HistoryEntry {
+                alert: alert(a),
+                deliveries: Vec::new(),
+            })
+            .map(|_| ())
+    }
+
+    fn case_of(&self, alert_id: &str) -> Option<CaseRef> {
+        self.cases.case_of(alert_id).map(|c| CaseRef {
+            closed: c.status == CaseStatus::Closed,
+            id: c.id,
+        })
+    }
+
+    fn open_case(&self, a: &CheckAlert, join: Option<&str>, by: &str) -> Result<String, String> {
+        let ids = vec![a.id.clone()];
+        let f = &a.finding;
+        let case = match join {
+            Some(id) => self.cases.change_alerts(id, &ids, &[], by),
+            None => self.cases.create_case(
+                NewCase {
+                    title: format!(
+                        "{}: {}",
+                        f.check.title(),
+                        a.name.as_deref().unwrap_or(&f.asset_id)
+                    )
+                    .chars()
+                    .take(soc_cases::MAX_TITLE)
+                    .collect(),
+                    description: format!(
+                        "Check {} on {}\n{}\nFinding {}",
+                        f.check.id(),
+                        f.asset_id,
+                        f.current().first.detail,
+                        f.id
+                    ),
+                    severity: None,
+                    assignee: None,
+                    alert_ids: ids,
+                },
+                by,
+            ),
+        };
+        case.map(|c| c.id).map_err(|e| e.to_string())
+    }
 }
 
 impl From<ChecksError> for ApiError {
@@ -260,11 +387,7 @@ async fn cancel(
 const MAX_PAGE: usize = 1000;
 
 /// One page of `items`, with how many there are in `X-Total-Count`.
-fn paged<T: serde::Serialize>(
-    items: Vec<T>,
-    limit: Option<usize>,
-    offset: Option<usize>,
-) -> (HeaderMap, Json<Value>) {
+fn page<T>(items: Vec<T>, limit: Option<usize>, offset: Option<usize>) -> (HeaderMap, Vec<T>) {
     let total = items.len();
     let page: Vec<T> = items
         .into_iter()
@@ -273,7 +396,7 @@ fn paged<T: serde::Serialize>(
         .collect();
     let mut h = HeaderMap::new();
     h.insert("x-total-count", HeaderValue::from(total));
-    (h, to_json(page))
+    (h, page)
 }
 
 #[derive(Deserialize, utoipa::IntoParams)]
@@ -285,6 +408,10 @@ struct AssetsQuery {
     /// Text in the id, the name, an address or the owner.
     #[serde(default)]
     q: Option<String>,
+    /// A coverage state: `healthy`, `offline`, `installed_unknown`,
+    /// `missing`, `unknown`, `undetermined` or `excluded`.
+    #[serde(default)]
+    coverage: Option<String>,
     #[serde(default)]
     limit: Option<usize>,
     #[serde(default)]
@@ -304,21 +431,278 @@ async fn assets(
     State(s): State<AppState>,
     Query(q): Query<AssetsQuery>,
 ) -> Result<(HeaderMap, Json<Value>), ApiError> {
+    let c = service(&s)?;
     let text = q.q.unwrap_or_default().trim().to_lowercase();
-    let items: Vec<_> = service(&s)?
+    let owners = Owners::new(&s);
+    let items: Vec<(Asset, Option<Owner>)> = c
         .assets()
         .into_iter()
         .filter(|a| q.scope.as_ref().is_none_or(|w| w == &a.scope))
         .filter(|a| {
-            text.is_empty()
-                || a.id.to_lowercase().contains(&text)
-                || a.instance
-                    .name
-                    .iter()
-                    .chain(&a.instance.private_addresses)
-                    .chain(&a.instance.public_addresses)
-                    .any(|v| v.to_lowercase().contains(&text))
+            q.coverage
+                .as_ref()
+                .is_none_or(|w| a.hids.as_ref().is_some_and(|h| &json!(h.bucket) == w))
+        })
+        .map(|a| {
+            let owner = owners.of(&a);
+            (a, owner)
+        })
+        .filter(|(a, o)| text.is_empty() || asset_mentions(a, o.as_ref(), &text))
+        .collect();
+    let stale = c.stale_scopes();
+    let (h, page) = page(items, q.limit, q.offset);
+    let page: Vec<Value> = page
+        .into_iter()
+        .map(|(a, owner)| {
+            let old = stale.contains(&a.scope);
+            let mut v = json!(a);
+            v["owner"] = json!(owner);
+            v["stale"] = json!(old);
+            v
         })
         .collect();
-    Ok(paged(items, q.limit, q.offset))
+    Ok((h, Json(json!(page))))
+}
+
+fn asset_mentions(a: &Asset, owner: Option<&Owner>, text: &str) -> bool {
+    a.id.to_lowercase().contains(text)
+        || a.instance
+            .name
+            .iter()
+            .chain(&a.instance.private_addresses)
+            .chain(&a.instance.public_addresses)
+            .chain(owner.map(|o| &o.name))
+            .any(|v| v.to_lowercase().contains(text))
+}
+
+/// Who follows up on an asset, and what says so.
+#[derive(Clone, serde::Serialize)]
+struct Owner {
+    name: String,
+    /// `inventory` (the `assets` list) or `tag`.
+    source: &'static str,
+}
+
+/// Looks owners up when asked, so a changed list counts at once.
+struct Owners {
+    inventory: std::sync::Arc<soc_lists::inventory::Inventory>,
+    tag: Option<String>,
+}
+
+impl Owners {
+    fn new(s: &AppState) -> Self {
+        Self {
+            inventory: s.lists.inventory(),
+            tag: s.checks.as_ref().and_then(|c| c.config().owner_tag.clone()),
+        }
+    }
+
+    fn of(&self, a: &Asset) -> Option<Owner> {
+        let i = &a.instance;
+        let host = i.name.iter().map(|n| format!("host:{n}"));
+        let ips = i.private_addresses.iter().map(|ip| format!("ip:{ip}"));
+        let listed = host
+            .chain(ips)
+            .find_map(|e| self.inventory.context(&e)?.owner)
+            .map(|name| Owner {
+                name,
+                source: "inventory",
+            });
+        listed.or_else(|| {
+            Some(Owner {
+                name: i.tags.get(self.tag.as_ref()?)?.clone(),
+                source: "tag",
+            })
+        })
+    }
+}
+
+/// A finding with what people need beside it.
+fn finding_view(c: &Checks, owners: &Owners, stale: &BTreeSet<String>, f: &Finding) -> Value {
+    let asset = c.asset(&f.asset_id);
+    json!({
+        "id": f.id,
+        "check": f.check,
+        "title": f.check.title(),
+        "severity": f.check.severity(),
+        "state": f.state,
+        "scope": f.scope,
+        "asset_id": f.asset_id,
+        "asset_name": asset.as_ref().and_then(|a| a.instance.name.clone()),
+        "owner": asset.as_ref().and_then(|a| owners.of(a)),
+        "opened_at": f.current().opened_at,
+        "last_seen_at": f.current().last_seen_at,
+        "updated_at": f.updated_at,
+        "occurrence": f.current().number,
+        "latest_outcome": f.latest.outcome,
+        "latest_reason": f.latest.reason,
+        "synthetic": f.synthetic,
+        "stale": stale.contains(&f.scope),
+        "case": c.case_of(f),
+    })
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+struct FindingsQuery {
+    /// `open`, `resolved` or `retired`.
+    #[serde(default)]
+    state: Option<String>,
+    /// E.g. `HIDS-001`.
+    #[serde(default)]
+    check: Option<String>,
+    #[serde(default)]
+    scope: Option<String>,
+    /// Exactly this asset id.
+    #[serde(default)]
+    asset: Option<String>,
+    /// Text in the asset's id, name, an address or the owner.
+    #[serde(default)]
+    q: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    offset: Option<usize>,
+}
+
+/// The number of matching findings is in `X-Total-Count`.
+#[utoipa::path(
+    get,
+    path = "/findings",
+    tag = "checks",
+    operation_id = "checks_list_findings",
+    params(FindingsQuery),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
+async fn findings(
+    State(s): State<AppState>,
+    Query(q): Query<FindingsQuery>,
+) -> Result<(HeaderMap, Json<Value>), ApiError> {
+    let c = service(&s)?;
+    let bad = |what: &str| ApiError(StatusCode::BAD_REQUEST, format!("no such {what}"));
+    let state: Option<FindingState> = q
+        .state
+        .map(|v| serde_json::from_value(json!(v)).map_err(|_| bad("state")))
+        .transpose()?;
+    let check: Option<Check> = q
+        .check
+        .map(|v| serde_json::from_value(json!(v)).map_err(|_| bad("check")))
+        .transpose()?;
+    let text = q.q.unwrap_or_default().trim().to_lowercase();
+    let owners = Owners::new(&s);
+    let items: Vec<Finding> = c
+        .findings()
+        .into_iter()
+        .filter(|f| state.is_none_or(|w| w == f.state))
+        .filter(|f| check.is_none_or(|w| w == f.check))
+        .filter(|f| q.scope.as_ref().is_none_or(|w| w == &f.scope))
+        .filter(|f| q.asset.as_ref().is_none_or(|w| w == &f.asset_id))
+        .filter(|f| {
+            text.is_empty()
+                || f.asset_id.to_lowercase().contains(&text)
+                || c.asset(&f.asset_id)
+                    .is_some_and(|a| asset_mentions(&a, owners.of(&a).as_ref(), &text))
+        })
+        .collect();
+    let stale = c.stale_scopes();
+    let (h, page) = page(items, q.limit, q.offset);
+    let page: Vec<Value> = page
+        .iter()
+        .map(|f| finding_view(c, &owners, &stale, f))
+        .collect();
+    Ok((h, Json(json!(page))))
+}
+
+#[utoipa::path(
+    get,
+    path = "/findings/{id}",
+    tag = "checks",
+    operation_id = "checks_get_finding",
+    params(("id" = String, Path)),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
+async fn finding(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
+    let c = service(&s)?;
+    let f = c.finding(&id)?;
+    let mut v = finding_view(c, &Owners::new(&s), &c.stale_scopes(), &f);
+    v["latest"] = json!(f.latest);
+    v["previous"] = json!(f.previous);
+    v["occurrences"] = json!(f.occurrences);
+    Ok(Json(v))
+}
+
+/// Answers with the case and whether this call linked it.
+#[utoipa::path(
+    post,
+    path = "/findings/{id}/case",
+    tag = "checks",
+    operation_id = "checks_open_case",
+    params(("id" = String, Path)),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
+async fn open_case(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+) -> ApiResult<Value> {
+    let c = service(&s)?.clone();
+    let (case_id, linked) = {
+        let (id, by) = (id.clone(), p.username.clone());
+        blocking(move || c.open_case(&id, &by)).await?
+    };
+    if linked {
+        s.audit.record(
+            "checks.finding.case",
+            Some(&p.username),
+            json!({ "id": id, "case_id": case_id }),
+        );
+    }
+    Ok(Json(json!({ "case_id": case_id, "linked": linked })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcceptBody {
+    reason: String,
+}
+
+#[utoipa::path(
+    post,
+    path = "/findings/{id}/accept",
+    tag = "checks",
+    operation_id = "checks_accept_finding",
+    params(("id" = String, Path)),
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
+async fn accept(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+    Json(b): Json<AcceptBody>,
+) -> ApiResult<Value> {
+    let c = service(&s)?.clone();
+    let f = {
+        let (id, by) = (id.clone(), p.username.clone());
+        blocking(move || c.accept(&id, &by, &b.reason)).await?
+    };
+    s.audit.record(
+        "checks.finding.accept",
+        Some(&p.username),
+        json!({ "id": id, "check": f.check, "asset": f.asset_id, "state": f.state }),
+    );
+    Ok(to_json(f))
+}
+
+/// Coverage with its denominator, how fresh each source is, and SOC-001
+/// warnings. Reads local state only.
+#[utoipa::path(
+    get,
+    path = "/checks/overview",
+    tag = "checks",
+    operation_id = "checks_overview",
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
+async fn overview(State(s): State<AppState>) -> ApiResult<Value> {
+    Ok(to_json(service(&s)?.overview()))
 }

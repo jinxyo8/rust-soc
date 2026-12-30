@@ -13,11 +13,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{ChecksConfig, ConnectorKind};
 use crate::connector::{Connector, ErrorKind, ReadError};
+use crate::evaluate::{RunData, evaluate};
+use crate::finding::*;
 use crate::fixture::Fixture;
 use crate::model::*;
+use crate::overview::{self, Overview, ScopeState};
 use crate::reader::{CONCURRENT_REQUESTS, Deadline, Reader, Slot};
 use crate::run::*;
-use crate::store::{Asset, SnapshotRef, State, Store};
+use crate::store::{Asset, Attempt, Decision, SnapshotRef, State, Store};
 
 /// Says what time it is; tests bring their own.
 pub type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
@@ -63,6 +66,37 @@ pub struct TestOutcome {
     pub error: Option<ReadError>,
 }
 
+/// The alert that stands for one occurrence of a finding.
+#[derive(Debug, Clone, Serialize)]
+pub struct CheckAlert {
+    pub id: String,
+    pub finding: Finding,
+    /// The asset's name, for people.
+    pub name: Option<String>,
+}
+
+/// A case an alert is in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CaseRef {
+    pub id: String,
+    pub closed: bool,
+}
+
+/// The server's alert queue and cases. All of it is local.
+pub trait Workflow: Send + Sync {
+    /// Puts the alert in the queue, once: an alert already there stays as
+    /// it is.
+    fn raise(&self, a: &CheckAlert) -> std::io::Result<()>;
+    fn case_of(&self, alert_id: &str) -> Option<CaseRef>;
+    /// Adds the alert to case `join`, or opens a case for it.
+    fn open_case(
+        &self,
+        a: &CheckAlert,
+        join: Option<&str>,
+        by: &str,
+    ) -> std::result::Result<String, String>;
+}
+
 struct Active {
     cancel: CancellationToken,
     scopes: BTreeSet<String>,
@@ -80,6 +114,10 @@ struct Inner {
     active: Mutex<HashMap<String, Active>>,
     clock: Clock,
     on_finished: Option<OnFinished>,
+    workflow: Option<Arc<dyn Workflow>>,
+    /// Held while alerts are written and cases opened, so two requests do
+    /// not open two cases for one finding.
+    filing: Mutex<()>,
 }
 
 #[derive(Clone)]
@@ -116,6 +154,7 @@ pub struct Builder {
     store: Store,
     clock: Clock,
     on_finished: Option<OnFinished>,
+    workflow: Option<Arc<dyn Workflow>>,
 }
 
 impl Builder {
@@ -126,6 +165,7 @@ impl Builder {
             store,
             clock: Arc::new(Utc::now),
             on_finished: None,
+            workflow: None,
         }
     }
 
@@ -149,6 +189,12 @@ impl Builder {
     /// Called once with each run that ended (for the audit log).
     pub fn on_finished(mut self, f: impl Fn(&Run) + Send + Sync + 'static) -> Self {
         self.on_finished = Some(Arc::new(f));
+        self
+    }
+
+    /// Where findings become alerts and cases.
+    pub fn workflow(mut self, w: Arc<dyn Workflow>) -> Self {
+        self.workflow = Some(w);
         self
     }
 
@@ -181,9 +227,12 @@ impl Builder {
                 active: Mutex::default(),
                 clock: self.clock,
                 on_finished: self.on_finished,
+                workflow: self.workflow,
+                filing: Mutex::new(()),
             }),
         };
         checks.recover()?;
+        checks.file_alerts();
         Ok(checks)
     }
 }
@@ -215,6 +264,9 @@ impl Checks {
                         now,
                     );
                     ended.push(r.clone());
+                }
+                for r in &ended {
+                    note_attempts(s, r);
                 }
                 ended
             })?;
@@ -367,10 +419,76 @@ impl Checks {
                 run_timeout_secs: cfg.run_timeout_secs,
                 max_records_per_scope: cfg.max_records,
             },
-            checks: Vec::new(),
-            notes: Vec::new(),
+            checks: checks_for(&scopes),
+            notes: self.notes(&scopes),
             scopes,
         })
+    }
+
+    /// What reading only `scopes` leaves open.
+    fn notes(&self, scopes: &[ScopeInfo]) -> Vec<Note> {
+        let picked = |id: &str| scopes.iter().any(|s| s.id == id);
+        let mut out = Vec::new();
+        let mut note = |code, scope: &str, text: String| {
+            out.push(Note {
+                code,
+                scope: scope.into(),
+                text,
+            })
+        };
+        for c in scopes.iter().filter(|s| s.kind == ScopeKind::Cloud) {
+            let covering: Vec<&ScopeInfo> = self
+                .inner
+                .scopes
+                .values()
+                .filter(|h| h.covers(&c.id))
+                .collect();
+            if covering.is_empty() {
+                note(
+                    "no_hids",
+                    &c.id,
+                    "No agent inventory is declared to cover it, so agents are not checked.".into(),
+                );
+            } else if !covering.iter().any(|h| picked(&h.id)) {
+                note(
+                    "hids_not_selected",
+                    &c.id,
+                    "No agent inventory that covers it is selected, so agents are not checked."
+                        .into(),
+                );
+            } else {
+                for h in covering.iter().filter(|h| !picked(&h.id)) {
+                    note(
+                        "hids_partly_selected",
+                        &c.id,
+                        format!(
+                            "{} also covers it and is not selected, so agent checks end as unknown.",
+                            h.id
+                        ),
+                    );
+                }
+            }
+            if !self.inner.store.read(|s| s.baselines.contains_key(&c.id)) {
+                note(
+                    "baseline",
+                    &c.id,
+                    "This is its first complete reading: it becomes the baseline for changes, \
+                     and reports none."
+                        .into(),
+                );
+            }
+        }
+        for h in scopes.iter().filter(|s| s.kind == ScopeKind::Hids) {
+            if !scopes.iter().any(|c| h.covers(&c.id)) {
+                note(
+                    "nothing_to_compare",
+                    &h.id,
+                    "No cloud scope it covers is selected, so its agents are compared with nothing."
+                        .into(),
+                );
+            }
+        }
+        out
     }
 
     /// Starts a run and returns at once; the reading goes on in the
@@ -385,7 +503,9 @@ impl Checks {
             status: RunStatus::Running,
             started_at: self.now(),
             finished_at: None,
-            checks: Vec::new(),
+            checks: checks_for(&scopes),
+            outcomes: Vec::new(),
+            changes: Default::default(),
             scopes: scopes
                 .iter()
                 .map(|s| ScopeResult {
@@ -471,6 +591,7 @@ impl Checks {
         cancel: CancellationToken,
     ) -> Result<Run> {
         let deadline = Deadline::new(self.inner.clock.clone(), self.inner.cfg.run_timeout());
+        let kept_tags = self.inner.cfg.kept_tags();
         let reads = scopes.iter().map(|scope| {
             let reader = Reader {
                 slot: &self.inner.slots[&scope.connector],
@@ -478,6 +599,7 @@ impl Checks {
                 cfg: &self.inner.cfg,
                 deadline: deadline.clone(),
                 cancel: cancel.clone(),
+                kept_tags: &kept_tags,
             };
             async move { reader.read().await }
         });
@@ -533,11 +655,31 @@ impl Checks {
             self.inner.store.write_snapshot(s)?;
         }
         let now = self.now();
+        let selected: BTreeSet<String> = scopes.iter().map(|s| s.id.clone()).collect();
+        let complete: BTreeMap<String, Snapshot> = snapshots
+            .into_iter()
+            .map(|s| (s.scope.clone(), s))
+            .collect();
+        let expired = self.expired(now);
         let run = self.inner.store.update(|s| {
-            for snap in &snapshots {
+            for snap in complete.values() {
                 publish_snapshot(s, snap, self.inner.cfg.keep_snapshots);
             }
+            let (outcomes, changes) = evaluate(
+                s,
+                &RunData {
+                    run_id: id,
+                    now,
+                    cfg: &self.inner.cfg,
+                    scopes: &self.inner.scopes,
+                    selected: &selected,
+                    complete: &complete,
+                },
+            );
+            prune(s, &expired, now - self.inner.cfg.keep_resolved());
             let r = run_mut(s, id);
+            r.outcomes = outcomes;
+            r.changes = changes;
             let complete = results
                 .iter()
                 .filter(|r| r.status == ScopeStatus::Complete)
@@ -552,6 +694,7 @@ impl Checks {
             r.scopes = results;
             r.finished_at = Some(now);
             let run = r.clone();
+            note_attempts(s, &run);
             let excess = s.runs.len().saturating_sub(self.inner.cfg.keep_runs);
             let mut dropped = 0;
             s.runs.retain(|r| {
@@ -562,7 +705,82 @@ impl Checks {
             run
         })?;
         self.inner.store.remove_leftovers();
+        self.file_alerts();
         Ok(run)
+    }
+
+    /// Closed findings past their time that no case refers to.
+    fn expired(&self, now: DateTime<Utc>) -> Vec<String> {
+        let before = now - self.inner.cfg.keep_resolved();
+        let old: Vec<(String, Vec<String>)> = self.inner.store.read(|s| {
+            s.findings
+                .values()
+                .filter(|f| f.state != FindingState::Open && f.updated_at < before)
+                .map(|f| {
+                    let alerts = f.occurrences.iter().map(|o| o.alert_id.clone());
+                    (f.id.clone(), alerts.collect())
+                })
+                .collect()
+        });
+        old.into_iter()
+            .filter(|(_, alerts)| {
+                let w = self.inner.workflow.as_ref();
+                !alerts
+                    .iter()
+                    .any(|a| w.is_some_and(|w| w.case_of(a).is_some()))
+            })
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    fn check_alert(&self, finding: &str) -> Option<CheckAlert> {
+        self.inner.store.read(|s| {
+            let f = s.findings.get(finding)?;
+            Some(CheckAlert {
+                id: f.current().alert_id.clone(),
+                name: s
+                    .assets
+                    .get(&f.asset_id)
+                    .and_then(|a| a.instance.name.clone()),
+                finding: f.clone(),
+            })
+        })
+    }
+
+    /// Writes the alerts that findings still wait for. One that cannot be
+    /// written now is tried again after the next run and at the next start.
+    fn file_alerts(&self) {
+        let Some(w) = &self.inner.workflow else {
+            return;
+        };
+        let _filing = self.inner.filing.lock().expect("filing lock");
+        let waiting = self.inner.store.read(|s| s.pending_alerts.clone());
+        let mut filed = Vec::new();
+        for id in waiting {
+            let Some(a) = self.check_alert(&id) else {
+                filed.push((id, None));
+                continue;
+            };
+            match w.raise(&a) {
+                Ok(()) => filed.push((id, Some(a.id))),
+                Err(e) => tracing::error!(finding = %id, error = %e, "writing a check's alert"),
+            }
+        }
+        if filed.is_empty() {
+            return;
+        }
+        let r = self.inner.store.update(|s| {
+            for (id, alert) in &filed {
+                // It may have reopened meanwhile, with another alert.
+                let same = s.findings.get(id).map(|f| &f.current().alert_id) == alert.as_ref();
+                if same {
+                    s.pending_alerts.remove(id);
+                }
+            }
+        });
+        if let Err(e) = r {
+            tracing::error!(error = %e, "saving that the checks' alerts are written");
+        }
     }
 
     fn end(&self, id: &str, status: RunStatus, why: ReadError) -> Result<Run> {
@@ -570,7 +788,9 @@ impl Checks {
         Ok(self.inner.store.update(|s| {
             let r = run_mut(s, id);
             end_early(r, status, why, now);
-            r.clone()
+            let r = r.clone();
+            note_attempts(s, &r);
+            r
         })?)
     }
 
@@ -609,6 +829,205 @@ impl Checks {
             .store
             .read(|s| s.assets.values().cloned().collect())
     }
+
+    pub fn asset(&self, id: &str) -> Option<Asset> {
+        self.inner.store.read(|s| s.assets.get(id).cloned())
+    }
+
+    /// Scopes whose evidence is not current.
+    pub fn stale_scopes(&self) -> BTreeSet<String> {
+        let now = self.now();
+        self.inner.store.read(|s| {
+            s.snapshots
+                .keys()
+                .filter(|id| {
+                    overview::scope_state(s, id, &self.inner.cfg, now) != ScopeState::Complete
+                })
+                .cloned()
+                .collect()
+        })
+    }
+
+    pub fn overview(&self) -> Overview {
+        let now = self.now();
+        self.inner
+            .store
+            .read(|s| overview::overview(s, &self.inner.scopes, &self.inner.cfg, now))
+    }
+
+    /// Open ones first, then the latest changed.
+    pub fn findings(&self) -> Vec<Finding> {
+        let mut v: Vec<Finding> = self
+            .inner
+            .store
+            .read(|s| s.findings.values().cloned().collect());
+        v.sort_by_key(|f| {
+            (
+                f.state != FindingState::Open,
+                std::cmp::Reverse(f.updated_at),
+                f.check,
+                f.asset_id.clone(),
+            )
+        });
+        v
+    }
+
+    pub fn finding(&self, id: &str) -> Result<Finding> {
+        self.inner
+            .store
+            .read(|s| s.findings.get(id).cloned())
+            .ok_or_else(|| ChecksError::NotFound(format!("finding {id}")))
+    }
+
+    /// The case of the finding's current occurrence.
+    pub fn case_of(&self, f: &Finding) -> Option<CaseRef> {
+        self.inner.workflow.as_ref()?.case_of(&f.current().alert_id)
+    }
+
+    /// The finding's case; opened when there is none. A finding that came
+    /// back joins its earlier case while that is open. The second value is
+    /// true when this call linked it.
+    pub fn open_case(&self, id: &str, by: &str) -> Result<(String, bool)> {
+        let w = self
+            .inner
+            .workflow
+            .as_ref()
+            .ok_or_else(|| ChecksError::Conflict("this server keeps no cases".into()))?;
+        let _filing = self.inner.filing.lock().expect("filing lock");
+        let a = self
+            .check_alert(id)
+            .ok_or_else(|| ChecksError::NotFound(format!("finding {id}")))?;
+        if let Some(c) = w.case_of(&a.id) {
+            return Ok((c.id, false));
+        }
+        // It may still wait to be written, or be rotated out of the history.
+        w.raise(&a)?;
+        let earlier = a
+            .finding
+            .occurrences
+            .iter()
+            .rev()
+            .skip(1)
+            .filter_map(|o| w.case_of(&o.alert_id))
+            .find(|c| !c.closed);
+        w.open_case(&a, earlier.as_ref().map(|c| c.id.as_str()), by)
+            .map(|id| (id, true))
+            .map_err(ChecksError::Conflict)
+    }
+
+    /// Closes an open finding on an analyst's word. A change becomes the
+    /// new normal. Any finding whose instance vanished can be closed as
+    /// removed. A missing or silent agent cannot be accepted away: only a
+    /// run that finds it healthy resolves that.
+    pub fn accept(&self, id: &str, by: &str, reason: &str) -> Result<Finding> {
+        let reason = reason.trim();
+        if reason.is_empty() || reason.chars().count() > 1000 {
+            return Err(ChecksError::Invalid(
+                "give a reason of 1 to 1000 characters".into(),
+            ));
+        }
+        let now = self.now();
+        self.inner.store.update(|s| {
+            let f = s
+                .findings
+                .get_mut(id)
+                .ok_or_else(|| ChecksError::NotFound(format!("finding {id}")))?;
+            if f.state != FindingState::Open {
+                return Err(ChecksError::Conflict("the finding is not open".into()));
+            }
+            let asset = s.assets.get_mut(&f.asset_id);
+            match asset {
+                Some(a) if a.present => match f.check {
+                    Check::NewInstance => {
+                        a.accepted = Some(Decision {
+                            at: now,
+                            by: by.into(),
+                            reason: reason.into(),
+                        })
+                    }
+                    Check::PublicAddress => {
+                        a.known_public = Some(a.instance.public_addresses.clone())
+                    }
+                    Check::MissingAgent | Check::AgentOffline => {
+                        return Err(ChecksError::Conflict(
+                            "the instance is still there: only a run that finds a healthy agent \
+                             resolves this"
+                                .into(),
+                        ));
+                    }
+                },
+                _ => {
+                    f.close_by(
+                        FindingState::Retired,
+                        ClosedHow::ConfirmedGone,
+                        now,
+                        by,
+                        reason,
+                    );
+                    return Ok(f.clone());
+                }
+            }
+            f.close_by(FindingState::Resolved, ClosedHow::Accepted, now, by, reason);
+            Ok(f.clone())
+        })?
+    }
+}
+
+/// The checks a run over `scopes` evaluates.
+fn checks_for(scopes: &[ScopeInfo]) -> Vec<CheckRef> {
+    let clouds: Vec<&ScopeInfo> = scopes
+        .iter()
+        .filter(|s| s.kind == ScopeKind::Cloud)
+        .collect();
+    let mut out = Vec::new();
+    if clouds
+        .iter()
+        .any(|c| scopes.iter().any(|h| h.covers(&c.id)))
+    {
+        out.extend([Check::MissingAgent, Check::AgentOffline]);
+    }
+    if !clouds.is_empty() {
+        out.extend([Check::NewInstance, Check::PublicAddress]);
+    }
+    out.into_iter()
+        .map(|c| CheckRef {
+            id: c,
+            version: c.version(),
+        })
+        .collect()
+}
+
+/// Remembers how the run's scopes went, for the freshness warnings.
+fn note_attempts(s: &mut State, r: &Run) {
+    for sc in &r.scopes {
+        s.attempts.insert(
+            sc.scope.clone(),
+            Attempt {
+                run_id: r.id.clone(),
+                at: r.finished_at.unwrap_or(r.started_at),
+                // A canceled run keeps nothing, also of a scope it had read.
+                error: sc.error.clone().or_else(|| r.error.clone()),
+            },
+        );
+    }
+}
+
+/// Drops closed findings past their time, and instances gone as long that
+/// no finding mentions.
+fn prune(s: &mut State, findings: &[String], before: DateTime<Utc>) {
+    for id in findings {
+        // It may have reopened since it was looked up.
+        if s.findings
+            .get(id)
+            .is_some_and(|f| f.state != FindingState::Open)
+        {
+            s.findings.remove(id);
+        }
+    }
+    let named: BTreeSet<&String> = s.findings.values().map(|f| &f.asset_id).collect();
+    s.assets.retain(|id, a| {
+        a.present || a.missing_since.is_none_or(|t| t >= before) || named.contains(id)
+    });
 }
 
 fn run_mut<'a>(s: &'a mut State, id: &str) -> &'a mut Run {
@@ -653,6 +1072,10 @@ fn publish_snapshot(s: &mut State, snap: &Snapshot, keep: usize) {
             a.missing_since = Some(snap.observed_at);
         }
     }
+    let baseline = !s.baselines.contains_key(&snap.scope);
+    if baseline {
+        s.baselines.insert(snap.scope.clone(), snap.observed_at);
+    }
     for i in instances {
         let id = i.asset_id();
         let a = s.assets.entry(id.clone()).or_insert_with(|| Asset {
@@ -665,6 +1088,10 @@ fn publish_snapshot(s: &mut State, snap: &Snapshot, keep: usize) {
             present: true,
             missing_since: None,
             synthetic: snap.synthetic,
+            baseline,
+            accepted: None,
+            known_public: None,
+            hids: None,
         });
         a.instance = i.clone();
         a.last_seen = snap.observed_at;

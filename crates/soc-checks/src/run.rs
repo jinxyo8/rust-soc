@@ -4,6 +4,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::connector::ReadError;
+use crate::evaluate::{Changes, CheckSummary};
+use crate::finding::Check;
 use crate::model::ScopeInfo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +59,11 @@ pub struct Run {
     pub finished_at: Option<DateTime<Utc>>,
     /// Checks this run evaluates, with their versions.
     pub checks: Vec<CheckRef>,
+    /// How often each outcome came up.
+    #[serde(default)]
+    pub outcomes: Vec<CheckSummary>,
+    #[serde(default)]
+    pub changes: Changes,
     pub scopes: Vec<ScopeResult>,
     /// Made-up data.
     #[serde(default)]
@@ -74,8 +81,16 @@ impl Run {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckRef {
-    pub id: String,
+    pub id: Check,
     pub version: u32,
+}
+
+/// Something a selection cannot answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Note {
+    pub code: &'static str,
+    pub scope: String,
+    pub text: String,
 }
 
 /// What a run would do, shown before it starts. Making one reads nothing.
@@ -85,7 +100,7 @@ pub struct Preview {
     pub checks: Vec<CheckRef>,
     pub budget: Budget,
     /// What this selection cannot answer.
-    pub notes: Vec<String>,
+    pub notes: Vec<Note>,
 }
 
 #[derive(Debug, Clone, Serialize)]

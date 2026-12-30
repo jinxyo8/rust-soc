@@ -14,6 +14,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::connector::ReadError;
+use crate::evaluate::{Coverage, HidsStatus};
+use crate::finding::Finding;
 use crate::model::{Instance, Snapshot};
 use crate::run::Run;
 
@@ -35,6 +38,31 @@ pub struct State {
     /// Connectors an admin switched off.
     #[serde(default)]
     pub disabled: BTreeSet<String>,
+    /// When each cloud scope was first read in full.
+    #[serde(default)]
+    pub baselines: BTreeMap<String, DateTime<Utc>>,
+    /// The latest try at each scope, complete or not.
+    #[serde(default)]
+    pub attempts: BTreeMap<String, Attempt>,
+    /// By cloud scope.
+    #[serde(default)]
+    pub coverage: BTreeMap<String, Coverage>,
+    #[serde(default)]
+    pub findings: BTreeMap<String, Finding>,
+    /// Findings whose current occurrence has no alert yet. Saved with the
+    /// findings and cleared once the alert is written, so a stop in between
+    /// loses none.
+    #[serde(default)]
+    pub pending_alerts: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Attempt {
+    pub run_id: String,
+    pub at: DateTime<Utc>,
+    /// None when the scope was read in full.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ReadError>,
 }
 
 impl Default for State {
@@ -45,6 +73,11 @@ impl Default for State {
             snapshots: BTreeMap::new(),
             assets: BTreeMap::new(),
             disabled: BTreeSet::new(),
+            baselines: BTreeMap::new(),
+            attempts: BTreeMap::new(),
+            coverage: BTreeMap::new(),
+            findings: BTreeMap::new(),
+            pending_alerts: BTreeSet::new(),
         }
     }
 }
@@ -75,6 +108,26 @@ pub struct Asset {
     pub missing_since: Option<DateTime<Utc>>,
     #[serde(default)]
     pub synthetic: bool,
+    /// It was in the first complete inventory of its scope.
+    #[serde(default)]
+    pub baseline: bool,
+    /// An analyst's word that a new instance is expected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted: Option<Decision>,
+    /// The public addresses it had when CLOUD-002 last passed or was
+    /// accepted; none until it was first seen running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_public: Option<BTreeSet<String>>,
+    /// Its HIDS coverage, from the last run that could compare.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hids: Option<HidsStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Decision {
+    pub at: DateTime<Utc>,
+    pub by: String,
+    pub reason: String,
 }
 
 pub struct Store {

@@ -148,6 +148,10 @@ impl ChecksConfig {
         chrono::TimeDelta::seconds(self.max_source_skew_secs as i64)
     }
 
+    pub fn keep_resolved(&self) -> chrono::TimeDelta {
+        chrono::TimeDelta::days(self.keep_resolved_days.into())
+    }
+
     pub fn request_timeout(&self) -> Duration {
         Duration::from_secs(self.request_timeout_secs)
     }
