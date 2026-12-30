@@ -449,6 +449,14 @@ enable_new = true        # new rules start enabled / 新规则默认启用
 # max_rows = 100         # most rows a search returns (at most 500) / search 最多返回的行数（上限 500）
 # record_calls = true    # store tool calls as events for agent monitoring / 将工具调用存为事件供代理监控
 
+# On-demand checks (ADR 0048): which running instances have no verified HIDS
+# coverage. Off by default. Connectors: config/checks-connectors.example.toml;
+# a ready profile for one computer: config/soc.local.toml.
+# 按需檢查（ADR 0048）：哪些執行中的主機沒有經過驗證的 HIDS 覆蓋。預設關閉。連接器範例見
+# config/checks-connectors.example.toml；單機設定檔見 config/soc.local.toml。
+# [checks]
+# enabled = true
+
 # Alert channels. Secrets come from environment variables, never this file.
 # 告警通道。密钥只从环境变量读取，不写在本文件中。
 [[notify]]

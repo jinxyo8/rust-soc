@@ -13,6 +13,7 @@ use crate::run::{Run, RunStatus, ScopeStatus};
 use crate::service::{Builder, Checks, ChecksError, Clock};
 use crate::store::Store;
 
+mod providers;
 mod scenario;
 
 const CLOUD: &str = "aws/111122223333/us-east-1";

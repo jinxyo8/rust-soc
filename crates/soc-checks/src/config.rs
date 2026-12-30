@@ -104,6 +104,232 @@ pub enum ConnectorKind {
         covers: Vec<String>,
         file: PathBuf,
     },
+    /// EC2 instances of one account.
+    AwsEc2(AwsConfig),
+    /// Compute Engine instances of one project.
+    GcpCompute(GcpConfig),
+    /// HIDS agents through a read-only MCP tool.
+    HidsMcp(Box<HidsMcpConfig>),
+}
+
+/// Secret names, never values: the values are in the secret store or the
+/// environment.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AwsConfig {
+    /// The 12-digit account id. Every run checks that the keys belong to it.
+    pub account: String,
+    /// Each region is a scope of its own; no others are read.
+    pub regions: Vec<String>,
+    pub access_key_secret: String,
+    pub secret_key_secret: String,
+    /// For temporary keys of an assumed role.
+    #[serde(default)]
+    pub session_token_secret: Option<String>,
+    /// A made-up AWS on this computer, for tests.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GcpConfig {
+    /// The project id.
+    pub project: String,
+    /// Each zone is a scope of its own; no others are read.
+    pub zones: Vec<String>,
+    /// Secret holding a short-lived access token of a read-only service
+    /// account.
+    pub token_secret: String,
+    /// A made-up Google Cloud on this computer, for tests.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+}
+
+/// Which tool to call and where in its answer the fields are. Paths are
+/// JSON pointers, as in `mcp` sources; the field paths start at a record.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HidsMcpConfig {
+    /// Name of a `[[mcp.servers]]` entry.
+    pub server: String,
+    /// A read-only tool in that entry's `tools`.
+    pub tool: String,
+    /// Sent with every call, unchanged.
+    #[serde(default)]
+    pub arguments: serde_json::Map<String, serde_json::Value>,
+    /// Names the scope: the agent group or environment `arguments` select.
+    pub group: String,
+    /// The cloud accounts, projects or regions whose instances this
+    /// inventory holds.
+    pub covers: Vec<String>,
+    /// The list of agents; empty when the answer is the list.
+    pub records: String,
+    /// The next page's token, and the argument that takes it.
+    #[serde(default)]
+    pub next_token: Option<String>,
+    #[serde(default)]
+    pub next_token_arg: Option<String>,
+    /// How many agents there are in all: a shorter reading is incomplete.
+    #[serde(default)]
+    pub total: Option<String>,
+    /// Anything but `false` here means the answer is cut off.
+    #[serde(default)]
+    pub truncated: Option<String>,
+    pub fields: HidsFields,
+    /// Values of `state` (any letter case); any other one is unknown.
+    #[serde(default)]
+    pub online: BTreeSet<String>,
+    #[serde(default)]
+    pub offline: BTreeSet<String>,
+    #[serde(default)]
+    pub heartbeat_format: HeartbeatFormat,
+    /// The server is a made-up one.
+    #[serde(default)]
+    pub synthetic: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HidsFields {
+    pub agent_id: String,
+    pub state: Option<String>,
+    pub heartbeat: Option<String>,
+    pub hostname: Option<String>,
+    /// A list, or a text with commas or spaces between.
+    pub addresses: Option<String>,
+    /// The cloud's own instance id: the only field that proves a match.
+    pub instance_id: Option<String>,
+    /// `aws` or `gcp`, account or project, region or zone.
+    pub provider: Option<String>,
+    pub account: Option<String>,
+    pub location: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeartbeatFormat {
+    #[default]
+    Rfc3339,
+    /// Seconds since 1970.
+    UnixS,
+    /// Milliseconds since 1970.
+    UnixMs,
+}
+
+impl AwsConfig {
+    fn check(&self) -> Result<(), String> {
+        if self.account.len() != 12 || !self.account.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("account must be the 12-digit AWS account id".into());
+        }
+        check_places("regions", &self.regions)?;
+        for s in [&self.access_key_secret, &self.secret_key_secret]
+            .into_iter()
+            .chain(&self.session_token_secret)
+        {
+            check_secret(s)?;
+        }
+        self.endpoint
+            .as_deref()
+            .map_or(Ok(()), crate::http::check_endpoint)
+    }
+}
+
+impl GcpConfig {
+    fn check(&self) -> Result<(), String> {
+        if !valid_part(&self.project) || self.project.starts_with('.') {
+            return Err("project must be a project id".into());
+        }
+        check_places("zones", &self.zones)?;
+        check_secret(&self.token_secret)?;
+        self.endpoint
+            .as_deref()
+            .map_or(Ok(()), crate::http::check_endpoint)
+    }
+}
+
+impl HidsMcpConfig {
+    fn check(&self) -> Result<(), String> {
+        if !valid_part(&self.group) {
+            return Err("group must be a plain name".into());
+        }
+        check_covers(&self.covers)?;
+        let f = &self.fields;
+        let pointers = [
+            &self.next_token,
+            &self.total,
+            &self.truncated,
+            &f.state,
+            &f.heartbeat,
+            &f.hostname,
+            &f.addresses,
+            &f.instance_id,
+            &f.provider,
+            &f.account,
+            &f.location,
+        ];
+        if let Some(p) = pointers
+            .into_iter()
+            .flatten()
+            .chain([&f.agent_id])
+            .find(|p| !p.starts_with('/'))
+        {
+            return Err(format!(
+                "{p:?} is not a JSON pointer like /cloud/instance_id"
+            ));
+        }
+        if !self.records.is_empty() && !self.records.starts_with('/') {
+            return Err("records must be empty or a JSON pointer like /agents".into());
+        }
+        if self.next_token.is_some() != self.next_token_arg.is_some() {
+            return Err("next_token and next_token_arg go together".into());
+        }
+        if let Some(a) = &self.next_token_arg
+            && self.arguments.contains_key(a)
+        {
+            return Err(format!("{a} is both next_token_arg and in arguments"));
+        }
+        if f.state.is_some() && self.online.is_empty() {
+            return Err("name the values of the state field that mean online in `online`".into());
+        }
+        if self.online.iter().any(|v| self.offline.contains(v)) {
+            return Err("a value is in both online and offline".into());
+        }
+        Ok(())
+    }
+}
+
+/// Regions or zones: they become part of an address, so only the letters,
+/// digits and hyphens real ones have.
+fn check_places(name: &str, v: &[String]) -> Result<(), String> {
+    if v.is_empty() {
+        return Err(format!("{name} is empty: name each one to read"));
+    }
+    let ok = |s: &str| {
+        s.len() <= 40
+            && s.contains('-')
+            && s.starts_with(|c: char| c.is_ascii_lowercase())
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    match v.iter().find(|s| !ok(s)) {
+        Some(s) => Err(format!("{name}: {s:?} is not one (there are no wildcards)")),
+        None => Ok(()),
+    }
+}
+
+/// A name, so that a pasted key is refused without being printed.
+fn check_secret(s: &str) -> Result<(), String> {
+    let ok = s.len() <= 64
+        && s.starts_with(|c: char| c.is_ascii_uppercase())
+        && s.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        && s.contains('_');
+    if ok {
+        Ok(())
+    } else {
+        Err("the *_secret settings take the name of a secret, like SOC_AWS_ACCESS_KEY, not its value".into())
+    }
 }
 
 impl ConnectorKind {
@@ -111,6 +337,9 @@ impl ConnectorKind {
         match self {
             ConnectorKind::FixtureCloud { .. } => "fixture_cloud",
             ConnectorKind::FixtureHids { .. } => "fixture_hids",
+            ConnectorKind::AwsEc2(_) => "aws_ec2",
+            ConnectorKind::GcpCompute(_) => "gcp_compute",
+            ConnectorKind::HidsMcp(_) => "hids_mcp",
         }
     }
 }
@@ -245,6 +474,9 @@ impl ChecksConfig {
                     }
                     check_covers(covers).or_else(|m| bad(&m))?;
                 }
+                ConnectorKind::AwsEc2(a) => a.check().or_else(|m| bad(&m))?,
+                ConnectorKind::GcpCompute(g) => g.check().or_else(|m| bad(&m))?,
+                ConnectorKind::HidsMcp(h) => h.check().or_else(|m| bad(&m))?,
             }
         }
         Ok(())

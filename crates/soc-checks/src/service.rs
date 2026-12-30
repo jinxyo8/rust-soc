@@ -9,13 +9,18 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
+use soc_mcp::Servers;
+use soc_secrets::{EnvSecrets, Secrets};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{ChecksConfig, ConnectorKind};
+use crate::aws::Aws;
+use crate::config::{ChecksConfig, ConnectorConfig, ConnectorKind};
 use crate::connector::{Connector, ErrorKind, ReadError};
 use crate::evaluate::{RunData, evaluate};
 use crate::finding::*;
 use crate::fixture::Fixture;
+use crate::gcp::Gcp;
+use crate::hids::HidsMcp;
 use crate::model::*;
 use crate::overview::{self, Overview, ScopeState};
 use crate::reader::{CONCURRENT_REQUESTS, Deadline, Reader, Slot};
@@ -125,32 +130,51 @@ pub struct Checks {
     inner: Arc<Inner>,
 }
 
-/// Builds the connectors named in the config.
-pub fn build_connectors(cfg: &ChecksConfig) -> Vec<(String, &'static str, Arc<dyn Connector>)> {
+type Named = (String, &'static str, Arc<dyn Connector>);
+
+/// Builds the connectors named in the config. Contacts nobody.
+fn build_connectors(
+    cfg: &ChecksConfig,
+    secrets: &Arc<dyn Secrets>,
+    mcp: &Servers,
+) -> std::result::Result<Vec<Named>, String> {
+    let build = |c: &ConnectorConfig| -> std::result::Result<Arc<dyn Connector>, String> {
+        Ok(match c.kind.clone() {
+            ConnectorKind::FixtureCloud {
+                provider,
+                account,
+                location,
+                file,
+            } => Arc::new(Fixture::cloud(&c.id, provider, &account, &location, file)),
+            ConnectorKind::FixtureHids {
+                group,
+                covers,
+                file,
+            } => Arc::new(Fixture::hids(&c.id, &group, covers, file)),
+            ConnectorKind::AwsEc2(a) => Arc::new(Aws::new(&c.id, a, secrets.clone())?),
+            ConnectorKind::GcpCompute(g) => Arc::new(Gcp::new(&c.id, g, secrets.clone())?),
+            ConnectorKind::HidsMcp(h) => {
+                let server = mcp
+                    .get(&h.server)
+                    .ok_or_else(|| format!("no [[mcp.servers]] entry is named {}", h.server))?;
+                Arc::new(HidsMcp::new(&c.id, *h, server)?)
+            }
+        })
+    };
     cfg.connectors
         .iter()
         .map(|c| {
-            let conn: Arc<dyn Connector> = match c.kind.clone() {
-                ConnectorKind::FixtureCloud {
-                    provider,
-                    account,
-                    location,
-                    file,
-                } => Arc::new(Fixture::cloud(&c.id, provider, &account, &location, file)),
-                ConnectorKind::FixtureHids {
-                    group,
-                    covers,
-                    file,
-                } => Arc::new(Fixture::hids(&c.id, &group, covers, file)),
-            };
-            (c.id.clone(), c.kind.name(), conn)
+            let conn = build(c).map_err(|e| format!("connector {:?}: {e}", c.id))?;
+            Ok((c.id.clone(), c.kind.name(), conn))
         })
         .collect()
 }
 
 pub struct Builder {
     cfg: ChecksConfig,
-    connectors: Vec<(String, &'static str, Arc<dyn Connector>)>,
+    connectors: Vec<Named>,
+    secrets: Arc<dyn Secrets>,
+    mcp: Servers,
     store: Store,
     clock: Clock,
     on_finished: Option<OnFinished>,
@@ -160,7 +184,9 @@ pub struct Builder {
 impl Builder {
     pub fn new(cfg: ChecksConfig, store: Store) -> Self {
         Self {
-            connectors: build_connectors(&cfg),
+            connectors: Vec::new(),
+            secrets: Arc::new(EnvSecrets),
+            mcp: Servers::default(),
             cfg,
             store,
             clock: Arc::new(Utc::now),
@@ -173,6 +199,18 @@ impl Builder {
     pub fn open(cfg: ChecksConfig, data_dir: &Path) -> std::io::Result<Self> {
         let store = Store::open(&data_dir.join("checks"))?;
         Ok(Self::new(cfg, store))
+    }
+
+    /// Where the connectors' credentials are; without it, the environment.
+    pub fn secrets(mut self, s: Arc<dyn Secrets>) -> Self {
+        self.secrets = s;
+        self
+    }
+
+    /// The `[[mcp.servers]]` that `hids_mcp` connectors name.
+    pub fn mcp(mut self, m: Servers) -> Self {
+        self.mcp = m;
+        self
     }
 
     /// For add-ons and tests that bring their own connectors.
@@ -202,10 +240,13 @@ impl Builder {
     /// state only.
     pub fn build(self) -> Result<Checks> {
         self.cfg.check().map_err(ChecksError::Invalid)?;
+        let mut connectors =
+            build_connectors(&self.cfg, &self.secrets, &self.mcp).map_err(ChecksError::Invalid)?;
+        connectors.extend(self.connectors);
         let mut scopes = BTreeMap::new();
         let mut slots = BTreeMap::new();
         let mut kinds = BTreeMap::new();
-        for (id, kind, c) in self.connectors {
+        for (id, kind, c) in connectors {
             for s in c.scopes() {
                 if let Some(other) = scopes.insert(s.id.clone(), s) {
                     return Err(ChecksError::Invalid(format!(

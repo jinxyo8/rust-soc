@@ -29,6 +29,38 @@ fn config(dir: &Path) -> Config {
     Config::from_toml(&text).unwrap()
 }
 
+/// The example connectors, in place of the fixtures as the guide says,
+/// make a config the server takes. Nothing is contacted.
+#[test]
+fn the_example_connectors_fit_the_local_profile() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
+    let read = |f: &str| std::fs::read_to_string(root.join(f)).unwrap();
+    let local = read("soc.local.toml");
+    let (base, _) = local.split_once("[[checks.connectors]]").unwrap();
+    let cfg =
+        Config::from_toml(&format!("{base}{}", read("checks-connectors.example.toml"))).unwrap();
+    let checks = soc_checks::Builder::new(cfg.checks, soc_checks::store::Store::in_memory())
+        .mcp(soc_mcp::Servers::new(&cfg.mcp, std::sync::Arc::new(soc_secrets::EnvSecrets)).unwrap())
+        .build()
+        .unwrap();
+    let scopes: Vec<String> = checks
+        .connectors()
+        .into_iter()
+        .flat_map(|c| c.scopes)
+        .map(|s| s.id)
+        .collect();
+    assert_eq!(
+        scopes,
+        [
+            "aws/111122223333/us-east-1",
+            "aws/111122223333/ap-east-1",
+            "gcp/example-project/asia-east1-a",
+            "gcp/example-project/asia-east1-b",
+            "hids/hids/production",
+        ]
+    );
+}
+
 struct Client(String);
 
 impl Client {
@@ -79,8 +111,8 @@ impl Client {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_local_profile_works_offline_with_no_events() {
-    // SAFETY: the only test of this binary; nothing else reads the
-    // environment while it is set.
+    // SAFETY: no other test of this binary reads this variable, and this one
+    // sets it before it starts a thread that does.
     unsafe { std::env::set_var("SOC_MASTER_KEY", "ab".repeat(32)) };
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(dir.path());

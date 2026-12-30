@@ -1,0 +1,74 @@
+# Real inventories for on-demand checks (docs/local-on-demand.md, ADR 0048).
+# Copy config/soc.local.toml to a file outside the repository, put the entries
+# you need in place of its two fixture entries, and start with a new data
+# volume. The names, ids and paths here are made up. A secret's value never
+# goes in this file: only its name does.
+# 按需檢查的真實清單來源（docs/local-on-demand.md、ADR 0048）。請將 config/soc.local.toml
+# 複製到儲存庫以外的位置，以所需項目取代其中兩個測試檔項目，並使用新的資料磁碟區。此處的名稱、
+# ID 與路徑皆為虛構。密鑰的值絕不寫入本檔，只寫名稱。
+
+# EC2 instances of one account. The key needs ec2:DescribeInstances only.
+# 單一 AWS 帳號的 EC2 主機。金鑰只需要 ec2:DescribeInstances。
+[[checks.connectors]]
+id = "aws-prod"
+kind = "aws_ec2"
+account = "111122223333"              # every run checks that the key belongs to it / 每次執行都會確認金鑰屬於此帳號
+regions = ["us-east-1", "ap-east-1"]  # no wildcards; each one is a scope / 不支援萬用字元；每個區域為一個範圍
+access_key_secret = "SOC_AWS_ACCESS_KEY"
+secret_key_secret = "SOC_AWS_SECRET_KEY"
+session_token_secret = "SOC_AWS_SESSION_TOKEN"   # leave out for a long-lived key / 長期金鑰可省略
+
+# Compute Engine instances of one project. The token's service account needs
+# compute.instances.list only.
+# 單一 Google Cloud 專案的主機。權杖的服務帳號只需要 compute.instances.list。
+[[checks.connectors]]
+id = "gcp-prod"
+kind = "gcp_compute"
+project = "example-project"
+zones = ["asia-east1-a", "asia-east1-b"]
+token_secret = "SOC_GCP_TOKEN"
+
+# HIDS agents, through one read-only tool of an MCP server. Paths are JSON
+# pointers: into the answer first, then (`fields`) into one agent.
+# HIDS 代理清單，透過 MCP 伺服器的一個唯讀工具讀取。路徑為 JSON 指標：先指向回應，再（`fields`）
+# 指向單一代理。
+[[checks.connectors]]
+id = "hids"
+kind = "hids_mcp"
+server = "hids"
+tool = "list_agents"
+arguments = { group = "production", limit = 200 }  # sent unchanged / 原樣送出
+group = "production"
+covers = ["aws/111122223333", "gcp/example-project"]  # whose instances this inventory holds / 此清單涵蓋哪些帳號的主機
+records = "/agents"
+next_token = "/next_cursor"
+next_token_arg = "cursor"
+total = "/total"                  # optional; a shorter reading is incomplete / 選填；讀到的數量較少即視為不完整
+# truncated = "/truncated"        # optional; true means cut off / 選填；true 表示被截斷
+online = ["online"]               # any other word is unknown / 其他值一律視為未知
+offline = ["offline"]
+heartbeat_format = "rfc3339"      # rfc3339 | unix_s | unix_ms
+
+[checks.connectors.fields]
+agent_id = "/agent_id"
+state = "/status"
+heartbeat = "/last_seen"
+hostname = "/hostname"
+addresses = "/addresses"
+# The cloud's own instance id is the only field that proves a match.
+# 只有雲端本身的執行個體 ID 能證明對應關係。
+instance_id = "/cloud/instance_id"
+provider = "/cloud/provider"
+account = "/cloud/account"
+location = "/cloud/region"
+
+# The HIDS adapter, here on the Mac itself. For one elsewhere use https and
+# leave allow_docker_host out.
+# HIDS 轉接程式，此例執行於 Mac 本機。若在其他主機上，請使用 https 並移除 allow_docker_host。
+[[mcp.servers]]
+name = "hids"
+url = "http://host.docker.internal:8765/mcp"
+allow_docker_host = true
+token_secret = "SOC_HIDS_TOKEN"
+tools = ["list_agents"]
+timeout_secs = 15

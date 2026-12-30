@@ -1045,6 +1045,8 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
     let checks = open_checks(
         &cfg,
         &audit,
+        secrets.clone(),
+        mcp.clone(),
         soc_api::checks::AlertsAndCases {
             history: alerts.history().clone(),
             cases: cases.clone(),
@@ -1136,6 +1138,8 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
 fn open_checks(
     cfg: &Config,
     audit: &AuditLog,
+    secrets: Arc<dyn soc_secrets::Secrets>,
+    mcp: soc_mcp::Servers,
     workflow: soc_api::checks::AlertsAndCases,
 ) -> anyhow::Result<Option<soc_checks::Checks>> {
     if !cfg.checks.enabled {
@@ -1144,6 +1148,8 @@ fn open_checks(
     let audit = audit.clone();
     let checks = soc_checks::Builder::open(cfg.checks.clone(), &cfg.data_dir)
         .context("opening the checks' state")?
+        .secrets(secrets)
+        .mcp(mcp)
         .workflow(Arc::new(workflow))
         .on_finished(move |r| {
             audit.record(

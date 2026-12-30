@@ -59,7 +59,7 @@ impl Http {
         let loopback = match parsed.host() {
             Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
             Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-            Some(url::Host::Domain(d)) => d == "localhost",
+            Some(url::Host::Domain(d)) => d == "localhost" || d == crate::DOCKER_HOST,
             None => false,
         };
         if loopback {
