@@ -5413,6 +5413,11 @@ async fn rules_export_then_import_changes_nothing() {
             .unwrap()
             .contains("file-driven")
     );
+    // The ids of on-demand checks are not for rules.
+    let check = json!({"id": "check:x", "name": "Not a check", "sql": sql}).to_string();
+    let (_, v) = ndjson(&f.app, "/api/v1/alerts/rules/import", &check, "t0k").await;
+    let e = v["rules"][0]["error"].as_str().unwrap();
+    assert!(e.contains("on-demand checks"), "{e}");
     let (s, v) = ndjson(&f.app, "/api/v1/alerts/rules/import", "{not json", "t0k").await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert!(v["error"].as_str().unwrap().starts_with("line 1:"));

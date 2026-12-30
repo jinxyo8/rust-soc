@@ -30,7 +30,7 @@ pub fn check_endpoint(u: &str) -> Result<(), String> {
     let bad = || "endpoint is for a mock on this computer: http://127.0.0.1:<port>".to_string();
     let url = reqwest::Url::parse(u).map_err(|_| bad())?;
     let host = url.host_str().unwrap_or_default();
-    let local = ["127.0.0.1", "localhost", "[::1]", "host.docker.internal"].contains(&host);
+    let local = ["127.0.0.1", "localhost", "[::1]"].contains(&host);
     if !local || !url.username().is_empty() || url.path() != "/" || url.query().is_some() {
         return Err(bad());
     }

@@ -832,6 +832,15 @@ impl AlertService {
                         .all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c)))
             {
                 Some("an id is 1 to 100 letters, digits, '-', '_', '.' or ':'".into())
+            } else if r
+                .id
+                .as_ref()
+                .is_some_and(|id| id.starts_with(CHECK_RULE_PREFIX))
+            {
+                // Its alerts would pass for a check's and skip AI triage.
+                Some(format!(
+                    "ids starting with '{CHECK_RULE_PREFIX}' are for on-demand checks"
+                ))
             } else {
                 None
             };

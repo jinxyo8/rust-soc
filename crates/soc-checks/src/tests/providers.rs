@@ -728,6 +728,12 @@ fn connector_settings_are_checked() {
             "endpoint",
             "http://127.0.0.1:9@evil.example/".into(),
         ),
+        // Outside Docker Desktop this name can be another computer's.
+        set(
+            a.clone(),
+            "endpoint",
+            "http://host.docker.internal:9".into(),
+        ),
         set(a.clone(), "action", "RunInstances".into()),
         set(g.clone(), "project", "a/b".into()),
         set(g.clone(), "zones", json!(["../x-1"])),
