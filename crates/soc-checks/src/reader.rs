@@ -4,10 +4,11 @@
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use tokio::sync::Semaphore;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::ChecksConfig;
@@ -106,7 +107,7 @@ impl Reader<'_> {
         let out = tokio::select! {
             // A canceled run drops the request under way and sends no more.
             _ = self.cancel.cancelled() => Err(canceled()),
-            _ = tokio::time::sleep_until(self.deadline.at.into()) => Err(deadline()),
+            _ = tokio::time::sleep_until(self.deadline.at) => Err(deadline()),
             out = self.pages(&mut r) => out,
         };
         r.elapsed_ms = began.elapsed().as_millis() as u64;

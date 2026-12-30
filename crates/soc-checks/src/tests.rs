@@ -330,7 +330,9 @@ async fn slow_answers_time_out_and_the_run_has_a_deadline() {
     *m.delay.lock().unwrap() = Duration::from_secs(60);
     let r = run(&c, &[CLOUD]).await;
     assert_eq!(r.scopes[0].error.as_ref().unwrap().kind, ErrorKind::Timeout);
-    assert!((15_000..16_000).contains(&r.scopes[0].elapsed_ms) || r.scopes[0].elapsed_ms < 1000);
+    // The paused clock moves only when a timer is due, so this is exact
+    // however slow the computer is.
+    assert_eq!(r.scopes[0].elapsed_ms / 100, 150);
 
     let (c, m) = one_cloud(
         ChecksConfig {
@@ -346,6 +348,33 @@ async fn slow_answers_time_out_and_the_run_has_a_deadline() {
         r.scopes[0].error.as_ref().unwrap().kind,
         ErrorKind::Deadline
     );
+    assert_eq!(r.scopes[0].elapsed_ms / 100, 50);
+}
+
+/// The same two limits on the real clock. Only lower bounds: a busy
+/// computer may take longer.
+#[tokio::test]
+async fn both_limits_hold_in_real_time() {
+    let limited = |request_timeout_secs, run_timeout_secs| ChecksConfig {
+        max_retries: 0,
+        request_timeout_secs,
+        run_timeout_secs,
+        ..cfg()
+    };
+    let slow = |cfg| {
+        let (c, m) = one_cloud(cfg, &TestClock::new());
+        m.set(vec![instances(vec![])]);
+        *m.delay.lock().unwrap() = Duration::from_secs(600);
+        c
+    };
+    let (a, b) = (slow(limited(1, 300)), slow(limited(120, 1)));
+    let began = std::time::Instant::now();
+    let (a, b) = tokio::join!(run(&a, &[CLOUD]), run(&b, &[CLOUD]));
+    assert!(began.elapsed() >= Duration::from_secs(1));
+    for (r, kind) in [(a, ErrorKind::Timeout), (b, ErrorKind::Deadline)] {
+        assert_eq!(r.scopes[0].error.as_ref().unwrap().kind, kind);
+        assert!(r.scopes[0].elapsed_ms >= 1000);
+    }
 }
 
 /// The steady clock stops while a laptop sleeps; the wall clock does not.
@@ -521,6 +550,35 @@ async fn runs_that_end_together_keep_each_others_snapshots() {
         for r in refs {
             store.read_snapshot(&scope, &r.run_id).unwrap();
         }
+    }
+}
+
+/// A shared folder can show a file before all of it has arrived.
+#[tokio::test]
+async fn a_fixture_that_was_read_half_is_refused_and_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("cloud.json");
+    let c = Builder::new(
+        serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "connectors": [{"id": "f", "kind": "fixture_cloud", "provider": "aws",
+                            "account": "111122223333", "location": "us-east-1", "file": file}],
+        }))
+        .unwrap(),
+        Store::in_memory(),
+    )
+    .build()
+    .unwrap();
+    let whole = r#"{"pages": [{"records": [{"instance_id": "i-1", "state": "running"}]}]}"#;
+    std::fs::write(&file, whole).unwrap();
+    assert_eq!(run(&c, &[CLOUD]).await.status, RunStatus::Complete);
+    let before = c.assets();
+    for cut in [0, 1, whole.len() / 2, whole.len() - 1] {
+        std::fs::write(&file, &whole[..cut]).unwrap();
+        let r = run(&c, &[CLOUD]).await;
+        let e = r.scopes[0].error.as_ref().unwrap();
+        assert_eq!(e.kind, ErrorKind::BadResponse, "{cut}");
+        assert_eq!(c.assets(), before);
     }
 }
 

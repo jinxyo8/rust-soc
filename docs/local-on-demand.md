@@ -183,7 +183,7 @@ The old volume stays until you remove it yourself.
 
 ### Acceptance
 
-`scripts/local/accept_checks.py` walks the whole scenario over made-up inventories on a new, empty project; its header shows the command. It changes the fixture files, so give it and the server the same *copy* of `config/fixtures` (`SOC_LOCAL_FIXTURES`).
+`scripts/local/accept_checks.py` walks the whole scenario over made-up inventories on a new, empty project; its header shows the command. It changes the fixture files, so give it and the server the same *copy* of `config/fixtures` (`SOC_LOCAL_FIXTURES`). After each change it waits until the container shows the same bytes (`--read`): a folder shared from a Mac can show an old or cut-off file for a moment. When you change a fixture by hand, wait a second before you press **Run now**; a file that was read half is refused, and the last complete reading stays.
 
 ```sh
 cp -R config/fixtures /tmp/soc-fixtures
@@ -193,7 +193,8 @@ docker compose run --rm soc create-admin admin
 docker compose up -d
 scripts/local/accept_checks.py --url http://127.0.0.1:18080 --fixtures /tmp/soc-fixtures \
   --restart "docker compose restart soc" --logs "docker compose logs --no-color soc" \
-  --data "docker compose exec -T soc grep -rlF {} /var/lib/soc"
+  --data "docker compose exec -T soc grep -rlF {} /var/lib/soc" \
+  --read "docker compose exec -T soc cat /etc/soc/fixtures/{}"
 docker compose down -v        # this throwaway project only
 unset COMPOSE_PROJECT_NAME COMPOSE_FILE SOC_LOCAL_FIXTURES SOC_LOCAL_PORT SOC_ADMIN_PASSWORD
 ```
@@ -378,7 +379,7 @@ docker compose -p rust-soc-live-restored -f compose.local.yaml up -d
 
 ### 驗收
 
-`scripts/local/accept_checks.py` 會在全新空白的專案上，以虛構清單走完整個情境；檔案開頭有指令說明。它會改寫測試清單檔，因此請讓它與伺服器使用同一份 `config/fixtures` 的「副本」（`SOC_LOCAL_FIXTURES`）。
+`scripts/local/accept_checks.py` 會在全新空白的專案上，以虛構清單走完整個情境；檔案開頭有指令說明。它會改寫測試清單檔，因此請讓它與伺服器使用同一份 `config/fixtures` 的「副本」（`SOC_LOCAL_FIXTURES`）。每次變更後，腳本會等到容器顯示相同內容為止（`--read`）：從 Mac 共用的資料夾可能會短暫顯示舊的或被截斷的檔案。手動修改測試清單時，請稍候一秒再按 **立即執行**；只讀到一半的檔案會被拒絕，並保留上一次完整讀取。
 
 ```sh
 cp -R config/fixtures /tmp/soc-fixtures
@@ -388,7 +389,8 @@ docker compose run --rm soc create-admin admin
 docker compose up -d
 scripts/local/accept_checks.py --url http://127.0.0.1:18080 --fixtures /tmp/soc-fixtures \
   --restart "docker compose restart soc" --logs "docker compose logs --no-color soc" \
-  --data "docker compose exec -T soc grep -rlF {} /var/lib/soc"
+  --data "docker compose exec -T soc grep -rlF {} /var/lib/soc" \
+  --read "docker compose exec -T soc cat /etc/soc/fixtures/{}"
 docker compose down -v        # 僅限這個暫用專案
 unset COMPOSE_PROJECT_NAME COMPOSE_FILE SOC_LOCAL_FIXTURES SOC_LOCAL_PORT SOC_ADMIN_PASSWORD
 ```

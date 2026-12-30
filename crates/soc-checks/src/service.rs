@@ -390,7 +390,7 @@ impl Checks {
             None => scopes.first(),
         }
         .ok_or_else(|| ChecksError::NotFound(format!("scope in connector {id}")))?;
-        let began = std::time::Instant::now();
+        let began = tokio::time::Instant::now();
         let res = {
             let _permit = slot
                 .permits

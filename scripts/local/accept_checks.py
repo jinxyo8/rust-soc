@@ -15,10 +15,16 @@ no packages, no network beyond the server.
       --url http://127.0.0.1:8080 --fixtures /path/to/copy \\
       --restart 'docker compose -p rust-soc-accept -f compose.local.yaml restart soc' \\
       --logs 'docker compose -p rust-soc-accept -f compose.local.yaml logs --no-color soc' \\
-      --data 'docker compose -p rust-soc-accept -f compose.local.yaml exec -T soc grep -rlF {} /var/lib/soc'
+      --data 'docker compose -p rust-soc-accept -f compose.local.yaml exec -T soc grep -rlF {} /var/lib/soc' \\
+      --read 'docker compose -p rust-soc-accept -f compose.local.yaml exec -T soc cat /etc/soc/fixtures/{}'
 
 --restart, --logs and --data are optional; steps that need them are then NOT
-RUN.
+RUN. --read prints a fixture file as the server sees it, and the script waits
+until a change has arrived: folders shared with a container on a Mac can show
+an old or cut-off file for a moment. Leave it out only when the server runs
+on this computer without a container.
+--read 會印出伺服器所看到的測試清單檔，腳本會等到變更已送達：在 Mac 上與容器共用的資料夾，可能會短暫
+顯示舊的或被截斷的檔案。只有伺服器未使用容器、直接在本機執行時才可省略。
 Exit code 0 when nothing failed. / 沒有失敗時結束碼為 0。
 """
 
@@ -115,13 +121,33 @@ def wait_up(url):
 class Files:
     """The two fixture files, changed between runs."""
 
-    def __init__(self, folder):
-        self.dir = pathlib.Path(folder)
+    def __init__(self, folder, read):
+        self.dir, self.read = pathlib.Path(folder), read
         self.first = {n: json.loads((self.dir / n).read_text()) for n in ("cloud.json", "hids.json")}
 
     def write(self, name, value):
-        # Rewritten in place: a container that mounts the folder sees it.
-        (self.dir / name).write_text(json.dumps(value, indent=1))
+        # Put in place whole, so no reader finds half a file.
+        path, new = self.dir / name, self.dir / (name + ".new")
+        text = json.dumps(value, indent=1).encode()
+        new.write_bytes(text)
+        new.chmod(path.stat().st_mode & 0o777)
+        os.replace(new, path)
+        self.arrive(name, text)
+
+    def arrive(self, name, text):
+        """Waits, at most 15 s, until the server's side has these bytes."""
+        if not self.read:
+            return
+        cmd = [x.replace("{}", name) for x in shlex.split(self.read)]
+        end = time.monotonic() + 15
+        while True:
+            out = subprocess.run(cmd, capture_output=True, timeout=30)
+            if out.returncode == 0 and out.stdout == text:
+                return
+            if time.monotonic() > end:
+                sys.exit(f"{name} did not arrive at the server (--read: exit {out.returncode}, "
+                         f"{len(out.stdout)} of {len(text)} bytes) {out.stderr.decode(errors='replace')[:200]}")
+            time.sleep(0.1)
 
     def reset(self):
         for n, v in self.first.items():
@@ -140,9 +166,10 @@ def main():
     p.add_argument("--restart")
     p.add_argument("--logs")
     p.add_argument("--data")
+    p.add_argument("--read")
     a = p.parse_args()
     password = os.environ.get("SOC_ADMIN_PASSWORD") or sys.exit("set SOC_ADMIN_PASSWORD")
-    files = Files(a.fixtures)
+    files = Files(a.fixtures, a.read)
 
     check("health answers ok", wait_up(a.url) == "ok")
     admin = Api(a.url).sign_in(os.environ.get("SOC_ADMIN", "admin"), password)
