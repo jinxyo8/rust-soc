@@ -140,6 +140,8 @@ Try it with one account, one region and one HIDS group first. Before trusting a 
 
 Only the normalized fields named in the run dialog, never a provider's raw answer: 10 complete readings per scope, 200 runs, and findings without a case for 180 days after they end (`keep_snapshots`, `keep_runs`, `keep_resolved_days`). Tags outside `approved_tags` are dropped. Everything is in the data volume.
 
+Size, measured on a 4-core Linux machine with made-up data: a run over 50,000 instances and 49,500 agents, the default limit of a scope, took about 6 seconds, 1.1 GB of memory at its peak and 50 MB of disk; 5,000 of each took under a second and 190 MB. A real run also waits for the provider.
+
 ### Backup, restore, upgrade, rollback
 
 ```sh
@@ -176,6 +178,7 @@ The old volume stays until you remove it yourself.
 | Many instances "Unknown", mapping not proven | The HIDS gives no cloud instance ids, or not for more than `max_unmapped_percent` of agents. Host names and addresses are shown as hints only |
 | "Sources apart" | The cloud and HIDS were read too far apart in time; select both in one run |
 | The run ended as interrupted or out of time | The computer slept, or the service stopped; run again |
+| The log warns "other machines can reach the API" | The server only sees its own address inside the container; `docker compose ps` shows that the port is published on `127.0.0.1` |
 | The server does not start: master key | `SOC_MASTER_KEY` is not the one the data was written with |
 
 ### Acceptance
@@ -185,12 +188,14 @@ The old volume stays until you remove it yourself.
 ```sh
 cp -R config/fixtures /tmp/soc-fixtures
 export SOC_LOCAL_FIXTURES=/tmp/soc-fixtures SOC_LOCAL_PORT=18080 SOC_ADMIN_PASSWORD="$(openssl rand -hex 16)"
-C="docker compose -p rust-soc-accept -f compose.local.yaml"
-$C run --rm soc create-admin admin && $C up -d
+export COMPOSE_PROJECT_NAME=rust-soc-accept COMPOSE_FILE=compose.local.yaml
+docker compose run --rm soc create-admin admin
+docker compose up -d
 scripts/local/accept_checks.py --url http://127.0.0.1:18080 --fixtures /tmp/soc-fixtures \
-  --restart "$C restart soc" --logs "$C logs --no-color soc" \
-  --data "$C exec -T soc grep -rlF {} /var/lib/soc"
-$C down -v        # this throwaway project only
+  --restart "docker compose restart soc" --logs "docker compose logs --no-color soc" \
+  --data "docker compose exec -T soc grep -rlF {} /var/lib/soc"
+docker compose down -v        # this throwaway project only
+unset COMPOSE_PROJECT_NAME COMPOSE_FILE SOC_LOCAL_FIXTURES SOC_LOCAL_PORT SOC_ADMIN_PASSWORD
 ```
 
 ## 繁體中文
@@ -330,6 +335,8 @@ services:
 
 只保留執行對話框中列出的正規化欄位，絕不保留服務商的原始回應：每個範圍 10 次完整讀取、200 次執行紀錄，沒有案件的發現在結束後保留 180 天（`keep_snapshots`、`keep_runs`、`keep_resolved_days`）。不在 `approved_tags` 中的標籤一律捨棄。所有內容都在資料磁碟區中。
 
+容量（在 4 核心 Linux 機器上以虛構資料量測）：一次涵蓋 50,000 台主機與 49,500 個代理的執行（單一範圍的預設上限）約需 6 秒，記憶體峰值 1.1 GB，磁碟約 50 MB；各 5,000 筆時不到 1 秒、190 MB。真實執行還需等待服務商回應。
+
 ### 備份、還原、升級與退回
 
 ```sh
@@ -366,6 +373,7 @@ docker compose -p rust-soc-live-restored -f compose.local.yaml up -d
 | 許多主機為「未知」，對應關係未經證明 | HIDS 沒有提供雲端執行個體 ID，或超過 `max_unmapped_percent` 的代理沒有。主機名稱與位址只作為提示 |
 | 來源讀取時間相差過大 | 雲端與 HIDS 的讀取時間相距太久；請在同一次執行中選取兩者 |
 | 執行因中斷或逾時結束 | 電腦曾睡眠或服務曾停止；請重新執行 |
+| 日誌警告 "other machines can reach the API" | 伺服器只看得到容器內的位址；`docker compose ps` 會顯示連接埠只在 `127.0.0.1` 上公開 |
 | 伺服器無法啟動：主金鑰 | `SOC_MASTER_KEY` 不是寫入資料時的金鑰 |
 
 ### 驗收
@@ -375,10 +383,12 @@ docker compose -p rust-soc-live-restored -f compose.local.yaml up -d
 ```sh
 cp -R config/fixtures /tmp/soc-fixtures
 export SOC_LOCAL_FIXTURES=/tmp/soc-fixtures SOC_LOCAL_PORT=18080 SOC_ADMIN_PASSWORD="$(openssl rand -hex 16)"
-C="docker compose -p rust-soc-accept -f compose.local.yaml"
-$C run --rm soc create-admin admin && $C up -d
+export COMPOSE_PROJECT_NAME=rust-soc-accept COMPOSE_FILE=compose.local.yaml
+docker compose run --rm soc create-admin admin
+docker compose up -d
 scripts/local/accept_checks.py --url http://127.0.0.1:18080 --fixtures /tmp/soc-fixtures \
-  --restart "$C restart soc" --logs "$C logs --no-color soc" \
-  --data "$C exec -T soc grep -rlF {} /var/lib/soc"
-$C down -v        # 僅限這個暫用專案
+  --restart "docker compose restart soc" --logs "docker compose logs --no-color soc" \
+  --data "docker compose exec -T soc grep -rlF {} /var/lib/soc"
+docker compose down -v        # 僅限這個暫用專案
+unset COMPOSE_PROJECT_NAME COMPOSE_FILE SOC_LOCAL_FIXTURES SOC_LOCAL_PORT SOC_ADMIN_PASSWORD
 ```
