@@ -10,6 +10,7 @@ use serde::Serialize;
 
 use crate::config::ChecksConfig;
 use crate::evaluate::{Counts, Coverage};
+use crate::file::Mode;
 use crate::finding::{CheckId, FindingState, Outcome};
 use crate::model::{ScopeInfo, ScopeKind};
 use crate::run::RunStatus;
@@ -100,10 +101,12 @@ pub struct Overview {
     pub scopes: Vec<ScopeView>,
     pub coverage: Vec<CoverageView>,
     pub totals: Totals,
-    /// Open findings by check.
+    /// Open findings by check, without those of checks in test mode.
     pub open: BTreeMap<CheckId, usize>,
     /// Open findings the latest run could not confirm.
     pub open_unconfirmed: usize,
+    /// Open findings of checks in test mode.
+    pub open_test: BTreeMap<CheckId, usize>,
     /// SOC-001.
     pub warnings: Vec<Warning>,
 }
@@ -288,12 +291,17 @@ pub(crate) fn overview(
     }
 
     let mut open: BTreeMap<CheckId, usize> = BTreeMap::new();
+    let mut open_test: BTreeMap<CheckId, usize> = BTreeMap::new();
     let mut open_unconfirmed = 0;
     for f in s
         .findings
         .values()
         .filter(|f| f.state == FindingState::Open)
     {
+        if s.mode(&f.check) != Mode::Live {
+            *open_test.entry(f.check.clone()).or_default() += 1;
+            continue;
+        }
         *open.entry(f.check.clone()).or_default() += 1;
         open_unconfirmed += usize::from(f.latest.outcome != Outcome::Fail);
     }
@@ -314,6 +322,7 @@ pub(crate) fn overview(
         totals,
         open,
         open_unconfirmed,
+        open_test,
         warnings,
     }
 }

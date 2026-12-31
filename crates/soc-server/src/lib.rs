@@ -1051,6 +1051,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
             history: alerts.history().clone(),
             cases: cases.clone(),
         },
+        lists.clone(),
     )?;
     let state = AppState {
         hunter,
@@ -1141,16 +1142,26 @@ fn open_checks(
     secrets: Arc<dyn soc_secrets::Secrets>,
     mcp: soc_mcp::Servers,
     workflow: soc_api::checks::AlertsAndCases,
+    lists: soc_lists::ListStore,
 ) -> anyhow::Result<Option<soc_checks::Checks>> {
     if !cfg.checks.enabled {
         return Ok(None);
     }
+    let bundled = soc_checks::file::BUNDLED
+        .iter()
+        .map(|(name, text)| (format!("bundled/{name}"), text.to_string()));
+    let packs = match &cfg.detections.packs_dir {
+        Some(dir) => soc_content::installed_checks(dir).context("reading the content packs")?,
+        None => Vec::new(),
+    };
     let audit = audit.clone();
     let checks = soc_checks::Builder::open(cfg.checks.clone(), &cfg.data_dir)
         .context("opening the checks' state")?
         .secrets(secrets)
         .mcp(mcp)
         .workflow(Arc::new(workflow))
+        .files(bundled.chain(packs))
+        .listed_owner(move |i| soc_api::checks::listed_owner(&lists.inventory(), i))
         .on_finished(move |r| {
             audit.record(
                 "checks.run.finished",

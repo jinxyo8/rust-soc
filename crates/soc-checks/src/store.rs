@@ -16,16 +16,17 @@ use sha2::{Digest, Sha256};
 
 use crate::connector::ReadError;
 use crate::evaluate::{Coverage, HidsStatus};
-use crate::finding::Finding;
+use crate::file::Mode;
+use crate::finding::{CheckId, Finding, built_in};
 use crate::matching::Confirmation;
 use crate::model::{Instance, Snapshot};
 use crate::run::Run;
 
 /// Version of `state.json`. A newer one stops the server instead of being
 /// read wrong. 2: a finding may be about a scope and name no asset. 3: an
-/// asset may have a confirmed agent. An older file needs no change to be read
+/// asset may have a confirmed agent. 4: checks from files. An older file needs no change to be read
 /// as the current one.
-pub const STATE_SCHEMA: u32 = 3;
+pub const STATE_SCHEMA: u32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct State {
@@ -57,6 +58,23 @@ pub struct State {
     /// loses none.
     #[serde(default)]
     pub pending_alerts: BTreeSet<String>,
+    /// How checks from files run, where somebody decided.
+    #[serde(default)]
+    pub modes: BTreeMap<CheckId, Mode>,
+}
+
+/// A check from a file starts in test mode; a built-in one is always live.
+pub(crate) fn mode_in(modes: &BTreeMap<CheckId, Mode>, check: &CheckId) -> Mode {
+    if built_in(check).is_some() {
+        return Mode::Live;
+    }
+    modes.get(check).copied().unwrap_or(Mode::Test)
+}
+
+impl State {
+    pub fn mode(&self, check: &CheckId) -> Mode {
+        mode_in(&self.modes, check)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -81,6 +99,7 @@ impl Default for State {
             coverage: BTreeMap::new(),
             findings: BTreeMap::new(),
             pending_alerts: BTreeSet::new(),
+            modes: BTreeMap::new(),
         }
     }
 }

@@ -11,10 +11,11 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::config::ChecksConfig;
+use crate::file::{FileCheck, Mode};
 use crate::finding::*;
 use crate::matching::{Agents, By, Match, Seen, confirmed, shared};
 use crate::model::*;
-use crate::store::{Asset, State};
+use crate::store::{Asset, State, mode_in};
 
 /// A heartbeat this far ahead of our clock is not believed.
 const MAX_AHEAD: TimeDelta = TimeDelta::minutes(5);
@@ -331,6 +332,10 @@ pub struct RunData<'a> {
     pub selected: &'a BTreeSet<String>,
     /// Those it read in full.
     pub complete: &'a BTreeMap<String, Snapshot>,
+    /// The checks from files that are switched on and have their settings.
+    pub files: Vec<&'a FileCheck>,
+    /// Who the `assets` list names for an instance.
+    pub owner: &'a dyn Fn(&Instance) -> Option<String>,
 }
 
 impl<'a> RunData<'a> {
@@ -758,7 +763,8 @@ pub fn evaluate(s: &mut State, d: &RunData<'_>) -> (Vec<CheckSummary>, Changes) 
         let mut counts = Counts::default();
         let mut affected: BTreeMap<&CheckId, Affected> = BTreeMap::new();
         let mut record = |s: &mut State,
-                          check: &'static CheckDef,
+                          check: &CheckDef,
+                          definition: Option<&str>,
                           asset: Option<&str>,
                           v: Verdict,
                           facts,
@@ -781,6 +787,7 @@ pub fn evaluate(s: &mut State, d: &RunData<'_>) -> (Vec<CheckSummary>, Changes) 
                 run_id: d.run_id.into(),
                 at: d.now,
                 check_version: check.version,
+                definition: definition.map(Into::into),
                 outcome: v.outcome,
                 reason: v.reason.into(),
                 detail: v.detail,
@@ -811,7 +818,7 @@ pub fn evaluate(s: &mut State, d: &RunData<'_>) -> (Vec<CheckSummary>, Changes) 
                 Err((code, text)) => {
                     for c in [&MISSING_AGENT, &AGENT_OFFLINE] {
                         let v = verdict(Outcome::Unknown, code, text);
-                        record(s, c, Some(&id), v, facts.clone(), both.clone());
+                        record(s, c, None, Some(&id), v, facts.clone(), both.clone());
                     }
                 }
                 Ok(Some(cmp)) => {
@@ -847,12 +854,13 @@ pub fn evaluate(s: &mut State, d: &RunData<'_>) -> (Vec<CheckSummary>, Changes) 
                     record(
                         s,
                         &MISSING_AGENT,
+                        None,
                         Some(&id),
                         missing,
                         f.clone(),
                         both.clone(),
                     );
-                    record(s, &AGENT_OFFLINE, Some(&id), offline, f, both.clone());
+                    record(s, &AGENT_OFFLINE, None, Some(&id), offline, f, both.clone());
                 }
             }
             facts.push(fact(
@@ -866,6 +874,7 @@ pub fn evaluate(s: &mut State, d: &RunData<'_>) -> (Vec<CheckSummary>, Changes) 
             record(
                 s,
                 &NEW_INSTANCE,
+                None,
                 Some(&id),
                 new_instance(&a),
                 facts.clone(),
@@ -884,7 +893,22 @@ pub fn evaluate(s: &mut State, d: &RunData<'_>) -> (Vec<CheckSummary>, Changes) 
                 s.assets.get_mut(&id).expect("cloned above").known_public =
                     Some(i.public_addresses.clone());
             }
-            record(s, &PUBLIC_ADDRESS, Some(&id), v, facts, alone);
+            record(s, &PUBLIC_ADDRESS, None, Some(&id), v, facts, alone.clone());
+            for c in &d.files {
+                let (outcome, reason, detail) = c.look_at(i, || (d.owner)(i), d.cfg);
+                let mut f = instance_facts(&a);
+                f.extend(c.facts(i));
+                let v = verdict(outcome, reason, detail);
+                record(
+                    s,
+                    &c.def,
+                    Some(&c.definition),
+                    Some(&id),
+                    v,
+                    f,
+                    alone.clone(),
+                );
+            }
         }
         for c in SCOPE_CHECKS {
             let (v, facts) = match &compared {
@@ -900,7 +924,7 @@ pub fn evaluate(s: &mut State, d: &RunData<'_>) -> (Vec<CheckSummary>, Changes) 
                     (scope_verdict(c, a.count(), of), a.facts(of))
                 }
             };
-            record(s, c, None, v, facts, both.clone());
+            record(s, c, None, None, v, facts, both.clone());
         }
         if let Ok(Some(c)) = &compared {
             s.coverage.insert(
@@ -934,7 +958,7 @@ fn apply(
 ) {
     let id = finding_id(check, scope, asset);
     let change = match s.findings.get_mut(&id) {
-        Some(f) => f.apply(e),
+        Some(f) => f.check_again(check, e),
         None if e.outcome == Outcome::Fail => {
             s.findings
                 .insert(id.clone(), Finding::open(check, scope, asset, synthetic, e));
@@ -942,6 +966,10 @@ fn apply(
         }
         None => Change::None,
     };
+    // What a check on trial finds is no news.
+    if s.mode(&check.id) != Mode::Live {
+        return;
+    }
     match change {
         Change::None => {}
         Change::Opened | Change::Reopened => {
@@ -990,6 +1018,7 @@ fn gone(s: &mut State, d: &RunData<'_>, scope: &str, cloud: &Source, changes: &m
             at: d.now,
             // No check ran on it.
             check_version: f.latest.check_version,
+            definition: f.latest.definition.clone(),
             outcome: if terminated {
                 Outcome::NotApplicable
             } else {
@@ -1006,6 +1035,6 @@ fn gone(s: &mut State, d: &RunData<'_>, scope: &str, cloud: &Source, changes: &m
         }
         // The checks already recorded that they do not apply.
         f.close(FindingState::Retired, ClosedHow::Terminated, d.now, Some(e));
-        changes.retired += 1;
+        changes.retired += usize::from(mode_in(&s.modes, &f.check) == Mode::Live);
     }
 }

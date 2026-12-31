@@ -2,7 +2,7 @@
 //!
 //! A pack is one file (`<name>-<version>.socpack`): gzip-compressed JSON
 //! holding the pack's name, version, creation time and its files by path
-//! (`rules/...yml`, `mappings.yml`, `parsers/...vrl`, `replays/...`). Next to
+//! (`rules/...yml`, `checks/...yml`, `mappings.yml`, `parsers/...vrl`, `replays/...`). Next to
 //! it, `<file>.sig` holds an ed25519 signature of the pack's exact bytes and
 //! the signing public key. A server installs a pack only when its signature
 //! verifies with one of the keys in `[content] trusted_keys`.
@@ -32,6 +32,7 @@ pub const MAX_FILES: usize = 20_000;
 pub const EXTENSION: &str = "socpack";
 const SIG_HEADER: &str = "rust-soc content pack signature v1";
 const FORMAT: u32 = 1;
+const FOLDERS: [&str; 4] = ["rules", "checks", "parsers", "replays"];
 
 #[derive(Debug, thiserror::Error)]
 pub enum ContentError {
@@ -83,12 +84,11 @@ fn check_name(what: &str, s: &str) -> Result<()> {
 pub fn check_path(p: &str) -> Result<()> {
     let ok_top = p == "mappings.yml"
         || p == "README.md"
-        || ["rules/", "parsers/", "replays/"]
-            .iter()
-            .any(|t| p.starts_with(t));
+        || p.split_once('/')
+            .is_some_and(|(top, _)| FOLDERS.contains(&top));
     if !ok_top {
         return invalid(format!(
-            "{p}: files go in rules/, parsers/ or replays/, or are mappings.yml or README.md"
+            "{p}: files go in rules/, checks/, parsers/ or replays/, or are mappings.yml or README.md"
         ));
     }
     if p.contains('\\') || p.contains('\0') || p.len() > 300 {
@@ -103,7 +103,7 @@ pub fn check_path(p: &str) -> Result<()> {
 }
 
 impl Pack {
-    /// Builds a pack from a folder laid out as a pack (`rules/`,
+    /// Builds a pack from a folder laid out as a pack (`rules/`, `checks/`,
     /// `parsers/`, `replays/`, `mappings.yml`, `README.md`). Other files
     /// and hidden files are left out; every file must be UTF-8 text.
     pub fn from_dir(dir: &Path, name: &str, version: &str, description: &str) -> Result<Pack> {
@@ -112,8 +112,9 @@ impl Pack {
         let mut files = BTreeMap::new();
         let mut total = 0u64;
         collect(dir, dir, &mut files, &mut total)?;
-        if !files.keys().any(|p| p.starts_with("rules/")) {
-            return invalid(format!("{}: no rules/ folder with rules", dir.display()));
+        let content = |p: &String| p.starts_with("rules/") || p.starts_with("checks/");
+        if !files.keys().any(content) {
+            return invalid(format!("{}: nothing in rules/ or checks/", dir.display()));
         }
         let pack = Pack {
             format: FORMAT,
@@ -178,9 +179,18 @@ impl Pack {
 
     /// Rule files (`rules/...`).
     pub fn rules(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.yaml_in("rules/")
+    }
+
+    /// Check files (`checks/...`).
+    pub fn checks(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.yaml_in("checks/")
+    }
+
+    fn yaml_in(&self, folder: &'static str) -> impl Iterator<Item = (&String, &String)> {
         self.files
             .iter()
-            .filter(|(p, _)| p.starts_with("rules/") && is_yaml(p))
+            .filter(move |(p, _)| p.starts_with(folder) && is_yaml(p))
     }
 }
 
@@ -214,7 +224,7 @@ fn collect(
             .collect::<Vec<_>>()
             .join("/");
         if ft.is_dir() {
-            if dir == root && !["rules", "parsers", "replays"].contains(&name.as_str()) {
+            if dir == root && !FOLDERS.contains(&name.as_str()) {
                 continue;
             }
             collect(root, &path, out, total)?;
@@ -566,12 +576,21 @@ pub fn install(packs: &Path, pack: &Pack, pack_bytes: &[u8], key: &str) -> Resul
 
 /// Rule files of every installed pack: (`pack/<name>/<path>`, text).
 pub fn installed_rules(packs: &Path) -> Result<Vec<(String, String)>> {
+    installed_in(packs, "rules/")
+}
+
+/// Check files of every installed pack: (`pack/<name>/<path>`, text).
+pub fn installed_checks(packs: &Path) -> Result<Vec<(String, String)>> {
+    installed_in(packs, "checks/")
+}
+
+fn installed_in(packs: &Path, folder: &str) -> Result<Vec<(String, String)>> {
     let mut out = Vec::new();
     for m in list_installed(packs)? {
         for p in m
             .files
             .iter()
-            .filter(|p| p.starts_with("rules/") && is_yaml(p))
+            .filter(|p| p.starts_with(folder) && is_yaml(p))
         {
             let text = std::fs::read_to_string(packs.join(&m.name).join(p))?;
             out.push((format!("pack/{}/{p}", m.name), text));

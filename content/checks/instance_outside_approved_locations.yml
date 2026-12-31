@@ -1,0 +1,8 @@
+id: CLOUD-007
+version: 1
+title: Instance outside the approved locations
+description: >
+  It runs in a region or zone that is not on the approved list. Only regions
+  and zones that a connector reads are looked at.
+severity: medium
+require: approved_location

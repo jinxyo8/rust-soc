@@ -150,6 +150,37 @@ Until then there are two smaller helps:
 - **Likely match.** With `macs` mapped in `[checks.connectors.fields]`, an agent that has both the network card (MAC) and a private address of exactly one instance is shown as *likely*. It is counted apart, never as covered, and it never makes another instance "missing". Google Cloud's inventory names no network cards, so this works for AWS only.
 - **An analyst's word.** Open the instance under **Assets**, compare an agent listed there with the HIDS console or the host, and choose **This is its agent** with how you know. From the next run on it counts as verified, and the page says how many rest on such a word. It ends after `confirmation_days` (90), when the agent's hostname, the instance's name or what they had in common changes, or when the agent starts to report a cloud id. **Withdraw** ends it at once. Meant for a few hosts, not for a whole fleet.
 
+### Checks from files
+
+**All checks** lists every check and how it runs. Three come as files and start in **test mode**: their findings are kept and marked, and raise no alert. Look at what they find, then choose **Go live**; what is open then gets its alerts. **Switch off** stops one and closes its findings.
+
+| Check | Means | Runs when `[checks]` has |
+|---|---|---|
+| CLOUD-004 | nobody is named for the instance, by the owner tag or the `assets` list | `owner_tag` |
+| CLOUD-005 | it has no environment tag, so nobody can tell whether it is production | `environment` |
+| CLOUD-007 | it is outside the approved regions and zones | `approved_locations`, e.g. `["us-east-1", "europe-west1"]` |
+
+CLOUD-007 sees only the regions and zones a connector reads. It does not find instances in a region nobody listed.
+
+Your own checks are the same kind of file. Put them into a `checks/` folder and make a signed content pack of it (`soc-server content pack`, then `content update --apply` and a restart):
+
+```yaml
+id: LAB-001              # capital letters and digits, joined by hyphens
+version: 1               # raise it when the meaning changes
+title: Instance without a cost center
+severity: low            # low, medium or high
+when:                    # optional; what is left out does not matter
+  provider: [aws]
+  state: [running]
+  os: [linux]
+require:                 # one of: owner, environment_tag, approved_location, or a tag
+  tag:
+    name: CostCenter     # must be in approved_tags, or the check waits for it
+    one_of: [web, data]  # optional; without it any value will do
+```
+
+A file can only ask about what a run reads anyway. A file that cannot be used is listed at the end of the page with the reason, and the others still run.
+
 ### What is kept
 
 Only the normalized fields named in the run dialog, never a provider's raw answer: 10 complete readings per scope, 200 runs, and findings without a case for 180 days after they end (`keep_snapshots`, `keep_runs`, `keep_resolved_days`). Tags outside `approved_tags` are dropped. Everything is in the data volume.
@@ -359,6 +390,37 @@ services:
 
 - **可能相符。** 在 `[checks.connectors.fields]` 對應 `macs` 後，若某代理的網路卡（MAC）與私有位址都只與一台主機相符，就會顯示為「可能相符」。它會另外計數，絕不算作已覆蓋，也絕不會使其他主機變成「缺少代理」。Google Cloud 的清單不提供網路卡位址，因此只適用於 AWS。
 - **分析師的確認。** 在 **資產** 中開啟該主機，將列出的代理與 HIDS 主控台或主機本身比對，再選擇 **這是它的代理** 並說明如何得知。自下一次執行起它會算作已驗證，頁面也會說明有多少台以此為依據。經過 `confirmation_days`（90 天）、代理的主機名稱、主機名稱或兩者的共同之處有變更，或代理開始回報雲端 ID 時，確認即失效；**撤回** 則會立即結束。此功能適合少數主機，不適合整個環境。
+
+### 來自檔案的檢查
+
+**所有檢查** 列出每項檢查及其執行方式。其中三項以檔案提供，並以 **測試模式** 起始：發現會保留並加上標示，但不會產生告警。先看看它們找到什麼，再選擇 **轉為正式**；此時尚未解決的發現會產生告警。**停用** 會停止該檢查並結束其發現。
+
+| 檢查 | 意義 | `[checks]` 需要設定 |
+|---|---|---|
+| CLOUD-004 | 負責單位標籤與 `assets` 清單都沒有指明主機由誰負責 | `owner_tag` |
+| CLOUD-005 | 沒有環境標籤，因此無法得知是否為正式環境 | `environment` |
+| CLOUD-007 | 位於核准的區域與可用區之外 | `approved_locations`，例如 `["us-east-1", "europe-west1"]` |
+
+CLOUD-007 只看得到連接器所讀取的區域與可用區，無法發現位於未列出區域的主機。
+
+您也可以用相同格式撰寫自己的檢查。將檔案放入 `checks/` 資料夾，製作成已簽章的內容包（`soc-server content pack`，再執行 `content update --apply` 並重新啟動）：
+
+```yaml
+id: LAB-001              # 大寫字母與數字，以連字號相連
+version: 1               # 意義變更時請增加
+title: Instance without a cost center
+severity: low            # low、medium 或 high
+when:                    # 選填；未列出的條件不影響
+  provider: [aws]
+  state: [running]
+  os: [linux]
+require:                 # 擇一：owner、environment_tag、approved_location，或一個標籤
+  tag:
+    name: CostCenter     # 必須在 approved_tags 中，否則檢查會等待此設定
+    one_of: [web, data]  # 選填；未填時任何值皆可
+```
+
+檔案只能針對執行時本來就會讀取的內容。無法使用的檔案會列在頁面最下方並說明原因，其他檢查仍會執行。
 
 ### 保留的內容
 

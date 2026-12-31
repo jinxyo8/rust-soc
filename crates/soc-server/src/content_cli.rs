@@ -67,6 +67,9 @@ pub async fn content(cfg: &Config, cmd: ContentCmd) -> anyhow::Result<String> {
             let secret = std::fs::read_to_string(&key)
                 .with_context(|| format!("reading {}", key.display()))?;
             let pack = Pack::from_dir(&dir, &name, &version, &description)?;
+            for (path, text) in pack.checks() {
+                soc_checks::file::check_text(text).map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
+            }
             let bytes = pack.encode()?;
             let sig = soc_content::sign(&bytes, &secret)?;
             std::fs::create_dir_all(&out)?;
@@ -74,10 +77,11 @@ pub async fn content(cfg: &Config, cmd: ContentCmd) -> anyhow::Result<String> {
             std::fs::write(&file, &bytes)?;
             std::fs::write(sig_path(&file), &sig)?;
             Ok(format!(
-                "wrote {} ({} files, {} rules, sha256 {}) and its .sig\nsigned by {}\n",
+                "wrote {} ({} files, {} rules, {} checks, sha256 {}) and its .sig\nsigned by {}\n",
                 file.display(),
                 pack.files.len(),
                 pack.rules().count(),
+                pack.checks().count(),
                 soc_content::sha256_hex(&bytes),
                 soc_content::public_key(&secret)?
             ))
@@ -138,14 +142,17 @@ pub async fn content(cfg: &Config, cmd: ContentCmd) -> anyhow::Result<String> {
                         .unwrap_or_default()
                 ));
             }
-            let new_rules = changes
-                .iter()
-                .filter(|c| c.kind == ChangeKind::Added && c.path.starts_with("rules/"))
-                .count();
+            let new_in = |folder: &str| {
+                let new = |c: &&soc_content::Change| {
+                    c.kind == ChangeKind::Added && c.path.starts_with(folder)
+                };
+                changes.iter().filter(new).count()
+            };
+            let (new_rules, new_checks) = (new_in("rules/"), new_in("checks/"));
             if apply {
                 soc_content::install(&packs, &pack, &bytes, &key)?;
                 s.push_str(&format!(
-                    "installed in {}. Restart the server to load it: its {new_rules} new rule(s) start in test mode.\n",
+                    "installed in {}. Restart the server to load it: its {new_rules} new rule(s) and {new_checks} new check(s) start in test mode.\n",
                     packs.join(&pack.name).display()
                 ));
             } else {
@@ -686,21 +693,28 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         std::fs::write(src.path().join("rules/a.yml"), rule).unwrap();
+        std::fs::create_dir_all(src.path().join("checks")).unwrap();
+        let check = |id: &str| {
+            let text =
+                format!("id: {id}\nversion: 1\ntitle: No owner\nseverity: low\nrequire: owner\n");
+            std::fs::write(src.path().join("checks/b.yml"), text).unwrap();
+        };
         let built = tempfile::tempdir().unwrap();
         let cfg = Config::from_toml(&cfg_text(&format!("{public:?}"))).unwrap();
-        content(
-            &cfg,
-            ContentCmd::Pack {
-                dir: src.path().into(),
-                name: "lab".into(),
-                version: "1.0.0".into(),
-                description: String::new(),
-                key: key.clone(),
-                out: built.path().into(),
-            },
-        )
-        .await
-        .unwrap();
+        let pack = || ContentCmd::Pack {
+            dir: src.path().into(),
+            name: "lab".into(),
+            version: "1.0.0".into(),
+            description: String::new(),
+            key: key.clone(),
+            out: built.path().into(),
+        };
+        // A check no server would run is not signed.
+        check("HIDS-001");
+        let e = content(&cfg, pack()).await.unwrap_err().to_string();
+        assert_eq!(e, "checks/b.yml: HIDS-001 is a built-in check");
+        check("LAB-001");
+        content(&cfg, pack()).await.unwrap();
         let file = built.path().join("lab-1.0.0.socpack");
         let source = file.display().to_string();
         // Untrusted: refused.
@@ -744,7 +758,8 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(done.contains("1 new rule(s) start in test mode"), "{done}");
+        let new = "1 new rule(s) and 1 new check(s) start in test mode";
+        assert!(done.contains(new), "{done}");
         // The installed rule loads, in test mode, with a pack origin.
         let (rules, failed) = crate::detections::load(&cfg.detections).unwrap();
         assert!(failed.is_empty(), "{failed:?}");

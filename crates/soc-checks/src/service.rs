@@ -17,6 +17,7 @@ use crate::aws::Aws;
 use crate::config::{ChecksConfig, ConnectorConfig, ConnectorKind};
 use crate::connector::{Connector, ErrorKind, ReadError};
 use crate::evaluate::{AgentRef, RunData, evaluate};
+use crate::file::{self, FileCheck, Mode, Refused};
 use crate::finding::*;
 use crate::fixture::Fixture;
 use crate::gcp::Gcp;
@@ -26,7 +27,9 @@ use crate::model::*;
 use crate::overview::{self, Overview, ScopeState};
 use crate::reader::{CONCURRENT_REQUESTS, Deadline, Reader, Slot};
 use crate::run::*;
-use crate::store::{Asset, Attempt, Decision, SnapshotRef, State, Store};
+use crate::store::{Asset, Attempt, Decision, SnapshotRef, State, Store, mode_in};
+
+type Modes = BTreeMap<CheckId, Mode>;
 
 /// Says what time it is; tests bring their own.
 pub type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
@@ -103,12 +106,30 @@ pub trait Workflow: Send + Sync {
     ) -> std::result::Result<String, String>;
 }
 
+/// A check as shown to people.
+#[derive(Debug, Clone, Serialize)]
+pub struct CheckView {
+    pub id: CheckId,
+    pub version: u32,
+    pub title: String,
+    pub description: String,
+    pub severity: Severity,
+    /// `built-in`, or where its file is from.
+    pub origin: String,
+    pub mode: Mode,
+    /// The setting of `[checks]` it waits for; it does not run without.
+    pub waits_for: Option<&'static str>,
+    /// Open findings.
+    pub open: usize,
+}
+
 struct Active {
     cancel: CancellationToken,
     scopes: BTreeSet<String>,
 }
 
 type OnFinished = Arc<dyn Fn(&Run) + Send + Sync>;
+type ListedOwner = Arc<dyn Fn(&Instance) -> Option<String> + Send + Sync>;
 
 struct Inner {
     cfg: ChecksConfig,
@@ -116,6 +137,10 @@ struct Inner {
     slots: BTreeMap<String, Slot>,
     /// Every configured scope, by id.
     scopes: BTreeMap<String, ScopeInfo>,
+    /// Checks from files, and the files that could not be used.
+    files: Vec<FileCheck>,
+    refused: Vec<Refused>,
+    owner: ListedOwner,
     store: Store,
     active: Mutex<HashMap<String, Active>>,
     clock: Clock,
@@ -178,6 +203,8 @@ pub struct Builder {
     connectors: Vec<Named>,
     secrets: Arc<dyn Secrets>,
     mcp: Servers,
+    files: Vec<(String, String)>,
+    owner: ListedOwner,
     store: Store,
     clock: Clock,
     on_finished: Option<OnFinished>,
@@ -191,6 +218,8 @@ impl Builder {
             secrets: Arc::new(EnvSecrets),
             mcp: Servers::default(),
             cfg,
+            files: Vec::new(),
+            owner: Arc::new(|_| None),
             store,
             clock: Arc::new(Utc::now),
             on_finished: None,
@@ -213,6 +242,21 @@ impl Builder {
     /// The `[[mcp.servers]]` that `hids_mcp` connectors name.
     pub fn mcp(mut self, m: Servers) -> Self {
         self.mcp = m;
+        self
+    }
+
+    /// Checks written as files: (origin, text).
+    pub fn files(mut self, f: impl IntoIterator<Item = (String, String)>) -> Self {
+        self.files.extend(f);
+        self
+    }
+
+    /// Who the `assets` list names for an instance.
+    pub fn listed_owner(
+        mut self,
+        f: impl Fn(&Instance) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.owner = Arc::new(f);
         self
     }
 
@@ -261,12 +305,19 @@ impl Builder {
             kinds.insert(id.clone(), kind);
             slots.insert(id, Slot::new(c));
         }
+        let (files, refused) = file::load(self.files, &self.cfg);
+        for r in &refused {
+            tracing::warn!(file = %r.origin, error = %r.error, "check file not used");
+        }
         let checks = Checks {
             inner: Arc::new(Inner {
                 cfg: self.cfg,
                 kinds,
                 slots,
                 scopes,
+                files,
+                refused,
+                owner: self.owner,
                 store: self.store,
                 active: Mutex::default(),
                 clock: self.clock,
@@ -334,29 +385,112 @@ impl Checks {
     /// them to be fixed. One that is found again reopens.
     fn close_orphans(&self) -> Result<()> {
         let scopes = &self.inner.scopes;
-        let why = |f: &Finding| {
+        let why = |modes: &Modes, f: &Finding| {
             if f.state != FindingState::Open {
                 return None;
             }
-            let Some(check) = built_in(&f.check) else {
-                return Some(ClosedHow::CheckRemoved);
+            let needs_agents = match built_in(&f.check) {
+                Some(c) => c.needs_agents,
+                None if self.running(modes).any(|c| c.def.id == f.check) => false,
+                None => return Some(ClosedHow::CheckRemoved),
             };
             let covered = || scopes.values().any(|h| h.covers(&f.scope));
-            let looked_at = scopes.contains_key(&f.scope) && (!check.needs_agents || covered());
+            let looked_at = scopes.contains_key(&f.scope) && (!needs_agents || covered());
             (!looked_at).then_some(ClosedHow::ScopeRemoved)
         };
         let store = &self.inner.store;
-        if !store.read(|s| s.findings.values().any(|f| why(f).is_some())) {
+        if !store.read(|s| s.findings.values().any(|f| why(&s.modes, f).is_some())) {
             return Ok(());
         }
         let now = self.now();
         Ok(store.update(|s| {
             for f in s.findings.values_mut() {
-                if let Some(how) = why(f) {
+                if let Some(how) = why(&s.modes, f) {
                     f.close(FindingState::Retired, how, now, None);
                 }
             }
         })?)
+    }
+
+    /// The checks from files that run: switched on, and with their settings.
+    fn running<'a>(&'a self, modes: &'a Modes) -> impl Iterator<Item = &'a FileCheck> {
+        self.inner
+            .files
+            .iter()
+            .filter(|c| c.waits_for.is_none() && mode_in(modes, &c.def.id) != Mode::Off)
+    }
+
+    pub fn mode(&self, check: &CheckId) -> Mode {
+        self.inner.store.read(|s| s.mode(check))
+    }
+
+    /// Every check, and the files that could not be used.
+    pub fn list(&self) -> (Vec<CheckView>, Vec<Refused>) {
+        let i = &self.inner;
+        let checks = i.store.read(|s| {
+            let mut open: BTreeMap<&CheckId, usize> = BTreeMap::new();
+            for f in s
+                .findings
+                .values()
+                .filter(|f| f.state == FindingState::Open)
+            {
+                *open.entry(&f.check).or_default() += 1;
+            }
+            let view = |c: &CheckDef, file: Option<&FileCheck>| CheckView {
+                id: c.id.clone(),
+                version: c.version,
+                title: c.title.to_string(),
+                description: file.map(|f| f.description.clone()).unwrap_or_default(),
+                severity: c.severity,
+                origin: file.map_or("built-in".into(), |f| f.origin.clone()),
+                mode: s.mode(&c.id),
+                waits_for: file.and_then(|f| f.waits_for),
+                open: open.get(&c.id).copied().unwrap_or_default(),
+            };
+            let built_in = BUILT_IN.iter().map(|c| view(c, None));
+            built_in
+                .chain(i.files.iter().map(|f| view(&f.def, Some(f))))
+                .collect()
+        });
+        (checks, i.refused.clone())
+    }
+
+    /// Changes how a check from a file runs. Its open findings get their
+    /// alerts when it goes live, and are closed when it is switched off.
+    pub fn set_mode(&self, id: &str, mode: Mode) -> Result<CheckView> {
+        let known = self.inner.files.iter().find(|c| c.def.id.as_str() == id);
+        let Some(c) = known else {
+            return Err(match BUILT_IN.iter().any(|c| c.id.as_str() == id) {
+                true => ChecksError::Conflict(format!("{id} is built in and always live")),
+                false => ChecksError::NotFound(format!("check {id}")),
+            });
+        };
+        let id = &c.def.id;
+        let now = self.now();
+        self.inner.store.update(|s| {
+            s.modes.insert(id.clone(), mode);
+            for f in s.findings.values_mut() {
+                if &f.check != id || f.state != FindingState::Open {
+                    continue;
+                }
+                match mode {
+                    // One that has its alert keeps it: filing again adds none.
+                    Mode::Live => {
+                        s.pending_alerts.insert(f.id.clone());
+                    }
+                    Mode::Test => {
+                        s.pending_alerts.remove(&f.id);
+                    }
+                    Mode::Off => {
+                        s.pending_alerts.remove(&f.id);
+                        f.close(FindingState::Retired, ClosedHow::CheckRemoved, now, None);
+                    }
+                }
+            }
+        })?;
+        self.file_alerts();
+        let (all, _) = self.list();
+        Ok(all.into_iter().find(|v| &v.id == id).expect("known above"))
     }
 
     fn finished(&self, r: &Run) {
@@ -501,10 +635,32 @@ impl Checks {
                 run_timeout_secs: cfg.run_timeout_secs,
                 max_records_per_scope: cfg.max_records,
             },
-            checks: checks_for(&scopes),
+            checks: self.checks_for(&scopes),
             notes: self.notes(&scopes),
             scopes,
         })
+    }
+
+    /// The checks a run over `scopes` evaluates.
+    fn checks_for(&self, scopes: &[ScopeInfo]) -> Vec<CheckRef> {
+        let clouds: Vec<&ScopeInfo> = scopes
+            .iter()
+            .filter(|s| s.kind == ScopeKind::Cloud)
+            .collect();
+        let agents = clouds
+            .iter()
+            .any(|c| scopes.iter().any(|h| h.covers(&c.id)));
+        let modes = self.inner.store.read(|s| s.modes.clone());
+        BUILT_IN
+            .iter()
+            .copied()
+            .chain(self.running(&modes).map(|c| &c.def))
+            .filter(|c| !clouds.is_empty() && (agents || !c.needs_agents))
+            .map(|c| CheckRef {
+                id: c.id.clone(),
+                version: c.version,
+            })
+            .collect()
     }
 
     /// What reading only `scopes` leaves open.
@@ -585,7 +741,7 @@ impl Checks {
             status: RunStatus::Running,
             started_at: self.now(),
             finished_at: None,
-            checks: checks_for(&scopes),
+            checks: self.checks_for(&scopes),
             outcomes: Vec::new(),
             changes: Default::default(),
             scopes: scopes
@@ -755,6 +911,7 @@ impl Checks {
             for snap in complete.values() {
                 publish_snapshot(s, snap, self.inner.cfg.keep_snapshots);
             }
+            let modes = s.modes.clone();
             let (outcomes, changes) = evaluate(
                 s,
                 &RunData {
@@ -764,6 +921,8 @@ impl Checks {
                     scopes: &self.inner.scopes,
                     selected: &selected,
                     complete: &complete,
+                    files: self.running(&modes).collect(),
+                    owner: &*self.inner.owner,
                 },
             );
             prune(s, &expired, now - self.inner.cfg.keep_resolved());
@@ -1104,7 +1263,7 @@ impl Checks {
             }
             let only_a_run = || {
                 Err(ChecksError::Conflict(
-                    "only a run that finds the agents in order resolves this".into(),
+                    "only a run that finds it in order resolves this".into(),
                 ))
             };
             let Some(asset) = &f.asset_id else {
@@ -1153,25 +1312,6 @@ fn reason_given(reason: &str) -> Result<&str> {
         ));
     }
     Ok(reason)
-}
-
-/// The checks a run over `scopes` evaluates.
-fn checks_for(scopes: &[ScopeInfo]) -> Vec<CheckRef> {
-    let clouds: Vec<&ScopeInfo> = scopes
-        .iter()
-        .filter(|s| s.kind == ScopeKind::Cloud)
-        .collect();
-    let agents = clouds
-        .iter()
-        .any(|c| scopes.iter().any(|h| h.covers(&c.id)));
-    BUILT_IN
-        .iter()
-        .filter(|c| !clouds.is_empty() && (agents || !c.needs_agents))
-        .map(|c| CheckRef {
-            id: c.id.clone(),
-            version: c.version,
-        })
-        .collect()
 }
 
 /// Remembers how the run's scopes went, for the freshness warnings.

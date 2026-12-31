@@ -9,6 +9,7 @@ fn sample_dir() -> tempfile::TempDir {
     };
     w("rules/linux/a.yml", "title: Rule A\nid: 1\n");
     w("rules/b.yml", "title: 'Rule B'\n");
+    w("checks/c.yml", "title: Check C\n");
     w("mappings.yml", "sources: []\n");
     w("parsers/x.vrl", ". = .\n");
     w("replays/r1/events.jsonl", "{}\n");
@@ -27,6 +28,7 @@ fn pack_round_trip_sign_verify_install_and_diff() {
         pack.files.keys().collect::<Vec<_>>(),
         [
             "README.md",
+            "checks/c.yml",
             "mappings.yml",
             "parsers/x.vrl",
             "replays/r1/events.jsonl",
@@ -86,6 +88,9 @@ fn pack_round_trip_sign_verify_install_and_diff() {
             .collect::<Vec<_>>(),
         ["pack/core/rules/b.yml", "pack/core/rules/linux/a.yml"]
     );
+    let checks = installed_checks(packs.path()).unwrap();
+    let c = ("pack/core/checks/c.yml", "title: Check C\n");
+    assert_eq!(checks, [(c.0.to_string(), c.1.to_string())]);
     assert_eq!(installed_mappings(packs.path()).unwrap().len(), 1);
 
     // Version 2: one rule changed, one removed, one added.

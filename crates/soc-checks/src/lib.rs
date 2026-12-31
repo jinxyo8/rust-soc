@@ -6,8 +6,8 @@
 //! - [`connector`]: what a source of inventory must do. [`aws`], [`gcp`] and
 //!   [`hids`] read real ones, [`fixture`] a file.
 //! - [`reader`]: reads one scope to its end, with the same limits for all.
-//! - [`matching`] and [`evaluate`]: the checks. [`finding`]: what they
-//!   concluded, over time. [`overview`]: how far that can be trusted now.
+//! - [`matching`] and [`evaluate`]: the checks, and [`file`] those that are
+//!   files. [`finding`]: what they concluded, over time. [`overview`]: how far that can be trusted now.
 //! - [`store`]: durable state.
 //! - [`service`]: runs, and the answers from local state.
 
@@ -15,6 +15,7 @@ pub mod aws;
 pub mod config;
 pub mod connector;
 pub mod evaluate;
+pub mod file;
 pub mod finding;
 pub mod fixture;
 pub mod gcp;

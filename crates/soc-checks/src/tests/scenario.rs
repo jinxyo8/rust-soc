@@ -10,6 +10,8 @@ use crate::matching::{By, EndedWhy};
 use crate::overview::OverviewState;
 use crate::service::{CaseRef, CheckAlert, Workflow};
 
+mod files;
+
 const BOTH: &[&str] = &[CLOUD, HIDS];
 
 /// An alert queue and cases, in memory.
@@ -62,6 +64,8 @@ struct World {
     hids: Arc<Mock>,
     queue: Arc<Queue>,
     dir: tempfile::TempDir,
+    /// Check files: (origin, text).
+    files: Vec<(String, String)>,
     checks: Checks,
 }
 
@@ -75,13 +79,14 @@ impl World {
         let (cloud, hids) = (Mock::cloud(), Mock::hids());
         let queue = Arc::new(Queue::default());
         let dir = tempfile::tempdir().unwrap();
-        let checks = build(cfg, &dir, &cloud, &hids, &queue, &clock);
+        let checks = build(cfg, &dir, &cloud, &hids, &queue, &clock, &[]);
         let w = Self {
             clock,
             cloud,
             hids,
             queue,
             dir,
+            files: Vec::new(),
             checks,
         };
         w.set_cloud(fleet());
@@ -91,13 +96,18 @@ impl World {
 
     /// The process stops and starts again.
     fn restart(&mut self) {
+        self.restart_set(self.checks.config().clone());
+    }
+
+    fn restart_set(&mut self, cfg: ChecksConfig) {
         self.checks = build(
-            self.checks.config().clone(),
+            cfg,
             &self.dir,
             &self.cloud,
             &self.hids,
             &self.queue,
             &self.clock,
+            &self.files,
         );
     }
 
@@ -183,6 +193,7 @@ fn build(
     hids: &Arc<Mock>,
     queue: &Arc<Queue>,
     clock: &TestClock,
+    files: &[(String, String)],
 ) -> Checks {
     Builder::open(cfg, dir.path())
         .unwrap()
@@ -190,6 +201,8 @@ fn build(
         .connector("hids", "mock", hids.clone())
         .workflow(queue.clone())
         .clock(clock.clock())
+        .files(files.iter().cloned())
+        .listed_owner(|i| (i.instance_id == "i-2").then(|| "listed-team".into()))
         .build()
         .unwrap()
 }
@@ -587,7 +600,7 @@ async fn an_older_state_file_keeps_its_findings() {
     assert_eq!((r.changes.opened, r.changes.reopened), (1, 0));
     assert_eq!(w.queue.count(), 3, "the two old ones raise no new alert");
     // The file now says what is in it, so the older version refuses it.
-    w.restart_with(|v| assert_eq!(v["schema"], 3));
+    w.restart_with(|v| assert_eq!(v["schema"], 4));
 }
 
 /// What no run looks at again ends, and not as fixed.

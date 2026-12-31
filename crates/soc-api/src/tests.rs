@@ -5710,6 +5710,12 @@ async fn checks_roles_findings_and_cases() {
             history: f.history.clone(),
             cases: f.state.cases.clone(),
         }))
+        .files(
+            soc_checks::file::BUNDLED
+                .iter()
+                .map(|(n, t)| (n.to_string(), t.to_string())),
+        )
+        .files([("bad.yml".to_string(), "id: 1".to_string())])
         .build()
         .unwrap();
     f.state.checks = Some(checks);
@@ -5754,6 +5760,9 @@ async fn checks_roles_findings_and_cases() {
         let (s, _) = ask(Method::PUT, "/connectors/cloud", off.clone(), who).await;
         assert_eq!(s, StatusCode::FORBIDDEN);
     }
+    let live = Some(json!({ "mode": "live" }));
+    let (s, _) = ask(Method::PUT, "/checks/CLOUD-004", live.clone(), &vic).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
     let (s, _) = call(&f.app, Method::GET, "/api/v1/findings", None, None).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
     let (_, v) = ask(Method::GET, "/connectors", None, &vic).await;
@@ -5871,6 +5880,37 @@ async fn checks_roles_findings_and_cases() {
     }));
     let (s, v) = ask(Method::POST, "/assets/confirm-agent", word, &ann).await;
     assert_eq!(s, StatusCode::CONFLICT, "{v}");
+
+    // A check from a file is on trial until an analyst switches it: then
+    // its finding gets its alert.
+    let (_, v) = ask(Method::GET, "/findings?check=CLOUD-004", None, &vic).await;
+    assert_eq!(
+        (&v[0]["asset_name"], &v[0]["test"]),
+        (&json!("api-1"), &json!(true))
+    );
+    let (_, v) = ask(Method::GET, "/checks", None, &vic).await;
+    assert_eq!(v["refused"][0]["origin"], "bad.yml", "{v}");
+    let all = v["checks"].as_array().unwrap();
+    let of = |id: &str| all.iter().find(|c| c["id"] == id).unwrap();
+    assert_eq!(
+        (&of("CLOUD-004")["mode"], &of("CLOUD-004")["open"]),
+        (&json!("test"), &json!(1))
+    );
+    assert_eq!(of("CLOUD-005")["waits_for"], "environment");
+    assert_eq!(
+        (&of("HIDS-001")["mode"], &of("HIDS-001")["origin"]),
+        (&json!("live"), &json!("built-in"))
+    );
+    let (s, v) = ask(Method::PUT, "/checks/CLOUD-004", live.clone(), &ann).await;
+    assert_eq!((s, &v["mode"]), (StatusCode::OK, &json!("live")), "{v}");
+    let last = f.history.all().unwrap();
+    assert_eq!(last.len(), 4);
+    assert!(last.iter().any(|e| e.alert.rule_id == "check:CLOUD-004"
+        && e.alert.rule_name == "Instance without an owner"));
+    let (s, _) = ask(Method::PUT, "/checks/HIDS-001", live.clone(), &root).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, _) = ask(Method::PUT, "/checks/NOPE-1", live, &root).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
 
     // Switched off, nothing can be read from it.
     let (s, _) = ask(Method::PUT, "/connectors/cloud", off, &root).await;

@@ -35,6 +35,9 @@ pub struct ChecksConfig {
     /// The tag that names an instance's owner, when the `assets` list does
     /// not.
     pub owner_tag: Option<String>,
+    /// Regions and zones instances may be in, for the check that asks. A
+    /// region stands for its zones.
+    pub approved_locations: BTreeSet<String>,
 
     pub request_timeout_secs: u64,
     pub run_timeout_secs: u64,
@@ -64,6 +67,7 @@ impl Default for ChecksConfig {
             environment: None,
             approved_tags: BTreeSet::new(),
             owner_tag: None,
+            approved_locations: BTreeSet::new(),
             request_timeout_secs: 15,
             run_timeout_secs: 300,
             max_retries: 2,
@@ -305,20 +309,21 @@ impl HidsMcpConfig {
     }
 }
 
-/// Regions or zones: they become part of an address, so only the letters,
-/// digits and hyphens real ones have.
+/// Whether it has only the letters, digits and hyphens a real region or zone
+/// has: some become part of an address.
+fn is_place(s: &str) -> bool {
+    s.len() <= 40
+        && s.contains('-')
+        && s.starts_with(|c: char| c.is_ascii_lowercase())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 fn check_places(name: &str, v: &[String]) -> Result<(), String> {
     if v.is_empty() {
         return Err(format!("{name} is empty: name each one to read"));
     }
-    let ok = |s: &str| {
-        s.len() <= 40
-            && s.contains('-')
-            && s.starts_with(|c: char| c.is_ascii_lowercase())
-            && s.bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    };
-    match v.iter().find(|s| !ok(s)) {
+    match v.iter().find(|s| !is_place(s)) {
         Some(s) => Err(format!("{name}: {s:?} is not one (there are no wildcards)")),
         None => Ok(()),
     }
@@ -457,6 +462,11 @@ impl ChecksConfig {
             && (e.tag.trim().is_empty() || e.values.is_empty())
         {
             return Err("environment needs a tag and at least one value".into());
+        }
+        if let Some(l) = self.approved_locations.iter().find(|l| !is_place(l)) {
+            return Err(format!(
+                "approved_locations: {l:?} is not a region or zone (there are no wildcards)"
+            ));
         }
         let mut ids = BTreeSet::new();
         for c in &self.connectors {

@@ -1,8 +1,9 @@
 // ---- On-demand checks / 按需檢查 (ADR 0048) ----
 // Everything here reads local state. Only "Start" in the run dialog and "Test connection" make the server contact a
 // provider. / 此頁一律讀取本機狀態；只有執行對話框的「開始」與「測試連線」會讓伺服器連線服務商。
-let checksTab = "overview", checksSel = null, checksOverview = null, checksConnectors = [], checksSeq = 0, checksTimer = null;
+let checksTab = "overview", checksSel = null, checksOverview = null, checksConnectors = [], checksAll = { checks: [], refused: [] }, checksSeq = 0, checksTimer = null;
 let checksLimit = 200;
+const CHECK_TABS = ["overview", "findings", "assets", "list", "integrations"];
 
 const CHECK_TITLES = {
   "HIDS-001": "Linux instance without a HIDS agent / Linux 主機沒有 HIDS 代理",
@@ -12,6 +13,15 @@ const CHECK_TITLES = {
   "HIDS-005": "Agents whose state cannot be confirmed / 無法確認狀態的代理",
   "CLOUD-001": "Instance appeared after the baseline / 基準之後出現的主機",
   "CLOUD-002": "Instance gained a public address / 主機新增公開位址",
+  "CLOUD-004": "Instance without an owner / 沒有負責單位的主機",
+  "CLOUD-005": "Instance without an environment tag / 沒有環境標籤的主機",
+  "CLOUD-007": "Instance outside the approved locations / 位於核准區域之外的主機",
+};
+// What a check from a file does with its findings. / 來自檔案的檢查如何處理發現。
+const CHECK_MODES = {
+  test: ["Test / 測試", "accent"],
+  live: ["Live / 正式", "ok"],
+  off: ["Off / 停用", "neutral"],
 };
 // Reasons a finding about a whole scope counts instances under, and the coverage state those have. / 針對整個範圍的發現所列的原因，以及對應主機的覆蓋狀態。
 const CHECK_REASON_BUCKETS = {
@@ -89,6 +99,16 @@ const CHECK_REASONS = {
   agents_unmatched: "The agents do not give the cloud ids of some instances, so nobody can tell whether those are covered / 代理沒有提供部分主機的雲端 ID，因此無法得知這些主機是否受到保護",
   agents_conflicting: "Agents of some instances give cloud identities that contradict each other or the inventory; cloned machines and leftover agents are the usual causes / 部分主機的代理所回報的雲端身分互相矛盾或與清單不符，常見原因是複製的主機與殘留的代理",
   agents_unconfirmed: "Some agents give no usable heartbeat or state, so one that stopped would not be noticed / 部分代理沒有可用的心跳或狀態，停止運作時不會被發現",
+  owner_missing: "Neither its owner tag nor the assets list names anybody / 負責單位標籤與資產清單都沒有指明任何人",
+  owner_known: "Somebody is named for it / 已指明負責單位",
+  environment_missing: "It has no environment tag, so it may or may not be production / 沒有環境標籤，無法得知是否為正式環境",
+  environment_known: "It has an environment tag / 有環境標籤",
+  location_not_approved: "Its region or zone is not on the approved list / 其區域不在核准清單中",
+  location_approved: "It is in an approved location / 位於核准的區域",
+  tag_missing: "It lacks the tag / 缺少所需標籤",
+  tag_not_allowed: "Its tag has a value that is not allowed / 標籤的值不在允許範圍",
+  tag_given: "It has the tag / 有所需標籤",
+  not_asked_about: "The check does not ask about instances like this one / 此檢查不針對這類主機",
   none_affected: "No instance of the scope is affected / 此範圍沒有受影響的主機",
   none_to_check: "The scope has no instance this check asks about / 此範圍沒有此檢查所針對的主機",
   asset_gone: "No longer listed; that proves neither a fix nor removal / 已不在清單中，但不代表已修復或移除",
@@ -135,6 +155,8 @@ const CHECK_FACTS = {
   agent: "Agent / 代理",
   confirmed_by: "Confirmed by / 確認者",
   confirmed_until: "Confirmed until / 確認有效至",
+  location: "Region or zone / 區域",
+  tag: "Tag / 標籤",
   public_addresses: "Public addresses / 公開位址",
   known_public_addresses: "Known public addresses / 已知公開位址",
 };
@@ -158,7 +180,7 @@ const CHECK_CLOSED = {
   terminated: "The provider says it is terminated / 服務商回報已終止",
   confirmed_gone: "An analyst confirmed it was removed / 分析師確認已移除",
   check_changed: "The check changed, and its new version passes; not proven fixed / 檢查已變更且新版本通過，不代表已修復",
-  check_removed: "This version no longer has the check; not proven fixed / 此版本已沒有這項檢查，不代表已修復",
+  check_removed: "This server no longer runs the check; not proven fixed / 此伺服器已不再執行這項檢查，不代表已修復",
   scope_removed: "The scope or its agent inventory is no longer set up; not proven fixed / 此範圍或其代理清單已不在設定中，不代表已修復",
 };
 
@@ -170,7 +192,8 @@ function checkFindingId(a) {
 }
 const checkTag = (map, key) => h("span", { class: "tag " + (map[key] || [key, "neutral"])[1] }, null, (map[key] || [key])[0]);
 const checkReason = (code) => CHECK_REASONS[code] || code;
-const checkTitle = (id) => I18N.join(" · ", id, CHECK_TITLES[id] || "");
+// A check from a content pack brings its own title, shown as it was written. / 內容包中的檢查自帶標題，依原文顯示。
+const checkTitle = (id, title) => I18N.join(" · ", id, CHECK_TITLES[id] || title || (checksAll.checks.find((c) => c.id === id) || {}).title || "");
 // A long value (a scope id) and a label go into two nodes: in one, the splitter would not find the Chinese part.
 // 較長的值（範圍 ID）與標籤分成兩個節點；放在同一節點時，拆分器會找不到中文部分。
 function checkNamed(parent, value, label) {
@@ -181,7 +204,7 @@ const checkOwner = (o) => (o ? o.name : "—");
 
 function checksShowTab() {
   for (const b of document.querySelectorAll("#checkstabs button")) b.classList.toggle("on", b.dataset.tab === checksTab);
-  for (const t of ["overview", "findings", "assets", "integrations"]) show("checks" + t, t === checksTab);
+  for (const t of CHECK_TABS) show("checks" + t, t === checksTab);
 }
 
 function openChecks(tab, id) {
@@ -200,21 +223,25 @@ async function probeChecks() {
 async function loadChecks(subId) {
   const cut = String(subId || "").indexOf("/");
   const tab = cut > 0 ? subId.slice(0, cut) : subId || checksTab;
-  if (["overview", "findings", "assets", "integrations"].includes(tab)) checksTab = tab;
+  if (CHECK_TABS.includes(tab)) checksTab = tab;
   checksSel = cut > 0 ? subId.slice(cut + 1) : null;
   setHash("checksview", checksTab + (checksSel ? "/" + checksSel : ""));
   checksShowTab();
   const seq = ++checksSeq;
   $("checkserror").textContent = "";
   try {
-    const [o, c] = await Promise.all([api("GET", "/checks/overview"), api("GET", "/connectors")]);
+    const [o, c, all] = await Promise.all([api("GET", "/checks/overview"), api("GET", "/connectors"), api("GET", "/checks")]);
     if (seq !== checksSeq) return;
     checksOverview = o;
     checksConnectors = c.connectors;
+    checksAll = all;
+    // The filter lists the built-in checks; add those from files. / 篩選器只列出內建檢查，在此加入來自檔案的檢查。
+    for (const { id } of all.checks) if (![...$("cfcheck").options].some((x) => x.value === id)) h("option", {}, $("cfcheck"), id);
     renderChecksHead();
     if (checksTab === "overview") await renderChecksOverview(seq);
     if (checksTab === "findings") await loadFindings(seq);
     if (checksTab === "assets") await loadAssets(seq);
+    if (checksTab === "list") renderCheckList();
     if (checksTab === "integrations") renderIntegrations();
   } catch (e) {
     if (!(e instanceof AuthError) && seq === checksSeq) $("checkserror").textContent = e.message;
@@ -290,6 +317,8 @@ async function renderChecksOverview(seq) {
     if (!open.length) h("p", { class: "muted" }, box, "None. / 無。");
     const fs = h("div", { class: "check-stats" }, box);
     for (const [k, n] of open) statBox(fs, n, checkTitle(k), () => { $("cfcheck").value = k; $("cfstate").value = "open"; openChecks("findings"); });
+    const trial = Object.values(o.open_test).reduce((n, x) => n + x, 0);
+    if (trial) h("p", { class: "muted" }, box, `${trial} more from checks in test mode, which raise no alerts. / 另有 ${trial} 項來自測試模式的檢查，不會產生告警。`);
     if (o.open_unconfirmed) h("p", { class: "muted" }, box, `${o.open_unconfirmed} of them could not be confirmed by the latest run. / 其中 ${o.open_unconfirmed} 項未能由最近一次執行確認。`);
   }
 
@@ -431,9 +460,11 @@ async function loadFindings(seq) {
   for (const f of data) {
     const tr = makePickRow(tb, f.id === checksSel, () => openChecks("findings", f.id));
     h("td", {}, tr).append(sev(f.severity));
-    h("td", {}, tr, checkTitle(f.check));
+    h("td", {}, tr, checkTitle(f.check, f.title));
     h("td", { title: f.asset_id || f.scope }, tr, f.asset_name || f.asset_id || f.scope);
-    h("td", {}, tr).append(checkTag(CHECK_STATES, f.state));
+    const st = h("td", {}, tr);
+    st.append(checkTag(CHECK_STATES, f.state));
+    if (f.test) st.append(" ", checkTag(CHECK_MODES, "test"));
     const l = h("td", {}, tr);
     l.append(checkTag(CHECK_OUTCOMES, f.latest_outcome));
     if (f.stale) l.append(" ", checkTag(CHECK_RUNS, "stale"));
@@ -467,8 +498,9 @@ async function showFinding(id, seq) {
   const top = h("div", { class: "row", style: "margin-top:0" }, box);
   top.append(sev(f.severity), checkTag(CHECK_STATES, f.state));
   if (f.stale) top.append(checkTag(CHECK_RUNS, "stale"));
+  if (f.test) top.append(checkTag(CHECK_MODES, "test"));
   if (f.synthetic) h("span", { class: "tag neutral" }, top, "Made up / 虛構");
-  h("h3", {}, box, checkTitle(f.check));
+  h("h3", {}, box, checkTitle(f.check, f.title));
   h("p", {}, box, checkReason(f.latest.reason));
   if (f.state === "open" && f.latest.outcome !== "fail") {
     h("div", { class: "banner warn" }, box, "The latest run could not confirm this. It stays open until a comparable run passes. / 最近一次執行無法確認此項；在可比對的執行通過前會保持未解決。");
@@ -500,7 +532,7 @@ async function showFinding(id, seq) {
       try { const r = await api("POST", "/findings/" + encodeURIComponent(id) + "/case"); navigate("casesview", r.case_id); } catch (err) { toast(err.message, "err"); loadChecks("findings/" + id); }
     }, "sm"));
     const gone = f.latest.reason === "asset_gone";
-    if (f.state === "open" && (gone || f.check.startsWith("CLOUD-"))) {
+    if (f.state === "open" && (gone || ["CLOUD-001", "CLOUD-002"].includes(f.check))) {
       row.append(btn(gone ? "Confirm it was removed / 確認已移除" : "Accept this change / 接受此變更", () => acceptFinding(f, gone), "secondary sm"));
     }
   }
@@ -598,7 +630,7 @@ async function loadAssets(seq) {
   for (const f of found) {
     const row = h("div", { class: "row", style: "margin:4px 0" }, box);
     row.append(checkTag(CHECK_STATES, f.state));
-    const l = h("a", {}, row, checkTitle(f.check));
+    const l = h("a", {}, row, checkTitle(f.check, f.title));
     l.onclick = () => openChecks("findings", f.id);
   }
 }
@@ -647,6 +679,42 @@ function confirmAgent(a, g) {
     row.append(ok, btn("Cancel / 取消", close, "secondary"));
     t.focus();
   });
+}
+
+// Every check. Those from files start in test mode, and an analyst switches them. / 所有檢查；來自檔案的檢查以測試模式起始，由分析師切換。
+function renderCheckList() {
+  const { checks, refused } = checksAll;
+  const box = $("checkslist");
+  box.replaceChildren();
+  h("p", { class: "muted" }, box, "Built-in checks are always live. A check from a file starts in test mode: its findings are kept but raise no alert until you switch it to live. / 內建檢查一律為正式。來自檔案的檢查以測試模式起始：發現會保留，但在切換為正式之前不會產生告警。");
+  const t = tableHead(h("table", {}, h("div", { class: "table-wrap" }, box)), ["Severity / 嚴重性", "Check / 檢查", "Source / 來源", "Mode / 模式", "Open / 未解決", ""]);
+  for (const c of checks) {
+    const tr = h("tr", {}, t);
+    h("td", {}, tr).append(sev(c.severity));
+    h("td", { title: c.description || null }, tr, checkTitle(c.id, c.title));
+    h("td", { style: "white-space:normal;overflow-wrap:anywhere" }, tr, c.origin === "built-in" ? "Built in / 內建" : c.origin);
+    const m = h("td", {}, tr);
+    if (c.waits_for) {
+      h("span", { class: "tag neutral" }, m, "Needs a setting / 需要設定");
+      h("span", { class: "muted" }, m, " [checks] " + c.waits_for);
+    }
+    else m.append(checkTag(CHECK_MODES, c.mode));
+    h("td", {}, tr, String(c.open));
+    const act = h("td", {}, tr);
+    if (c.origin === "built-in" || !canWrite()) continue;
+    const go = { test: "Try it / 試行", live: "Go live / 轉為正式", off: "Switch off / 停用" };
+    for (const k of ["live", "test", "off"]) {
+      if (k === c.mode) continue;
+      act.append(btn(go[k], async (e) => {
+        e.currentTarget.disabled = true;
+        try { await api("PUT", "/checks/" + encodeURIComponent(c.id), { mode: k }); } catch (err) { toast(err.message, "err"); }
+        loadChecks("list");
+      }, "secondary sm"), " ");
+    }
+  }
+  if (!refused.length) return;
+  h("h3", {}, box, "Files that could not be used / 無法使用的檔案");
+  for (const r of refused) h("div", { class: "banner warn" }, box, r.origin + ": " + r.error);
 }
 
 function renderIntegrations() {
