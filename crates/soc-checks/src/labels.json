@@ -83,6 +83,7 @@
     "token_not_set": "No token is set for the MCP server, so it was not contacted / 尚未設定 MCP 伺服器的權杖，因此沒有連線",
     "token_command": "The program that prints the token failed, so the MCP server was not contacted / 產生權杖的程式失敗，因此沒有連線到 MCP 伺服器",
     "bridge_down": "The MCP server cannot be reached: is it running? Check the network, VPN and TLS / 無法連線到 MCP 伺服器：是否正在執行？請檢查網路、VPN 與 TLS",
+    "bridge_not_started": "The program of the MCP server does not start: check its path and that it may be run / MCP 伺服器的程式無法啟動：請檢查路徑與執行權限",
     "bridge_timeout": "The MCP server did not answer in time / MCP 伺服器未及時回應",
     "bridge_failed": "The MCP server answered with an error, or not as MCP / MCP 伺服器回應錯誤，或回應不符合 MCP",
     "token_rejected": "The MCP server does not accept the token: wrong or expired / MCP 伺服器不接受此權杖：錯誤或已過期",

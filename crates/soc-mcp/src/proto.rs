@@ -221,13 +221,17 @@ pub struct Conn {
     pub busy: bool,
 }
 
-fn open_transport(cfg: &ServerConfig, secrets: &Arc<dyn Secrets>) -> crate::Result<Transport> {
+fn open_transport(
+    cfg: &ServerConfig,
+    secrets: &Arc<dyn Secrets>,
+    token: Option<crate::http::Token>,
+) -> crate::Result<Transport> {
     let max = cfg.max_response_kb * 1024;
     Ok(if let Some(cmd) = &cfg.command {
         Transport::Stdio(Stdio::spawn(cmd, &cfg.args, cfg, secrets.as_ref(), max)?)
     } else {
         let url = cfg.url.as_deref().expect("checked: command or url");
-        Transport::Http(Http::new(url, cfg, secrets.clone(), max)?)
+        Transport::Http(Http::new(url, cfg, secrets.clone(), max, token)?)
     })
 }
 
@@ -244,8 +248,12 @@ impl Conn {
     /// Starts or reaches the server and agrees on a version: `server/discover`
     /// first, as the 2026-07-28 specification says for clients that speak
     /// both eras, then `initialize` for an older server.
-    pub async fn open(cfg: &ServerConfig, secrets: Arc<dyn Secrets>) -> crate::Result<Self> {
-        let mut transport = open_transport(cfg, &secrets)?;
+    pub(crate) async fn open(
+        cfg: &ServerConfig,
+        secrets: Arc<dyn Secrets>,
+        token: Option<crate::http::Token>,
+    ) -> crate::Result<Self> {
+        let mut transport = open_transport(cfg, &secrets, token)?;
         let wait = match transport {
             // A third of the budget at most: a fresh process and the
             // older handshake must still fit in it.
@@ -262,7 +270,7 @@ impl Conn {
                 // handshake. Its late answer could still arrive, so start
                 // a fresh process for the handshake.
                 drop(transport);
-                transport = open_transport(cfg, &secrets)?;
+                transport = open_transport(cfg, &secrets, None)?;
                 initialize(&mut transport).await.map_err(conn_err)?
             }
             Era::Silent => return Err(McpError::Timeout(cfg.timeout_secs)),

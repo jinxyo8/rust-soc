@@ -272,6 +272,7 @@ The old volume stays until you remove it yourself.
 | No connection to the provider | VPN, proxy, or the internal CA (see above) |
 | HIDS: no token is set | Store it under Settings, Secrets, with the name in the server's `token_secret` (or `env_secrets`); nothing was contacted |
 | HIDS: the program that prints the token failed | Run the `token_command` yourself, as the user and in the container the service runs in |
+| HIDS: the program of the MCP server does not start | The path in `command`, and that this server's user may run it. In a container it must be in the image |
 | HIDS: the MCP server cannot be reached, or did not answer in time | Start the bridge; then the VPN, the address in `url` and the internal CA |
 | HIDS: the MCP server does not accept the token, or does not allow this | Give a new token; or give its account the right to list agents |
 | HIDS: the server does not have the tool, or the tool is not marked read-only | `soc mcp tools <server>` lists its tools. Every name in the server's `tools` must be there and be read-only |

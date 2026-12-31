@@ -920,6 +920,9 @@ async fn a_hids_connection_test_names_what_is_wrong_and_how_far_it_got() {
     };
     let none = json!({});
     let two_tools = json!({"tools": ["list_agents", "gone"]});
+    let odd_argument =
+        json!({"agent_tools": ["list_agents"], "fixed_args": {"list_agents": {"no_such": 1}}});
+    let no_program = json!({"url": null, "token_secret": null, "command": "/no/such/program"});
     let failed_command = json!({"token_secret": null, "token_command": ["false"]});
     let command = json!({"token_secret": null, "token_command": ["echo", CANARY]});
     let not_set = json!({"token_secret": "SOC_NOT_SET"});
@@ -940,6 +943,14 @@ async fn a_hids_connection_test_names_what_is_wrong_and_how_far_it_got() {
             Some((Credentials, Some(TokenCommand))),
         ),
         (closed, &none, "+!..", Some((Unreachable, Some(BridgeDown)))),
+        (
+            "http://not-used".into(),
+            &no_program,
+            "+!..",
+            Some((Unreachable, Some(BridgeNotStarted))),
+        ),
+        // The bridge answered; the config does not fit the tool it listed.
+        (good().await.0, &odd_argument, "++!.", Some((Config, None))),
         (
             answers(401).await,
             &none,
@@ -1013,6 +1024,20 @@ async fn a_hids_connection_test_without_a_token_contacts_nobody() {
     let c = checks(hids(json!({})), s, dir.path());
     assert_eq!(tested(&c, &url).await.0, "!...");
     assert!(log.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_hids_connection_test_runs_the_token_program_once() {
+    let (url, _) = mcp(true, agents).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ran = dir.path().join("ran");
+    let script = format!("echo x >> '{}'; echo {CANARY}", ran.display());
+    let mut s = servers(&url);
+    s["servers"][0]["token_secret"] = Value::Null;
+    s["servers"][0]["token_command"] = json!(["sh", "-c", script]);
+    let c = checks(hids(json!({})), s, dir.path());
+    assert_eq!(tested(&c, &url).await, ("++++".into(), None));
+    assert_eq!(std::fs::read_to_string(&ran).unwrap(), "x\n");
 }
 
 #[tokio::test]

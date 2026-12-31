@@ -63,7 +63,7 @@ impl Stdio {
             cmd.env(var, v);
         }
         let mut child = cmd.spawn().map_err(|e| {
-            McpError::Unreachable(format!("server {}: starting {program}: {e}", cfg.name))
+            McpError::NotStarted(format!("server {}: starting {program}: {e}", cfg.name))
         })?;
         let stdout = child.stdout.take().expect("piped");
         let stdin = child.stdin.take().expect("piped");
