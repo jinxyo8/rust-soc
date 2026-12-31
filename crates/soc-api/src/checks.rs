@@ -29,7 +29,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use soc_auth::Principal;
 use soc_cases::{CaseService, CaseStatus, NewCase};
-use soc_checks::finding::{Check, Finding, FindingState, Severity};
+use soc_checks::finding::{CheckId, Finding, FindingState, Severity};
 use soc_checks::service::{CaseRef, CheckAlert, Workflow};
 use soc_checks::store::Asset;
 use soc_checks::{Checks, ChecksError};
@@ -98,9 +98,9 @@ fn alert(a: &CheckAlert) -> soc_notify::Alert {
     let seen = o.first.sources.iter().map(|s| s.observed_at);
     soc_notify::Alert {
         id: a.id.clone(),
-        rule_id: format!("{}{}", soc_detect::CHECK_RULE_PREFIX, f.check.id()),
-        rule_name: f.check.title().into(),
-        severity: alert_severity(f.check.severity()),
+        rule_id: format!("{}{}", soc_detect::CHECK_RULE_PREFIX, f.check),
+        rule_name: f.title().into(),
+        severity: alert_severity(f.severity()),
         description: Some(if f.synthetic {
             format!("{} (Made-up fixture data.)", o.first.detail)
         } else {
@@ -114,7 +114,10 @@ fn alert(a: &CheckAlert) -> soc_notify::Alert {
         columns: vec!["fact".into(), "value".into()],
         rows,
         sql: String::new(),
-        entity: Some(format!("asset:{}", f.asset_id)),
+        entity: Some(match &f.asset_id {
+            Some(a) => format!("asset:{a}"),
+            None => format!("scope:{}", f.scope),
+        }),
         summary_of: None,
         digest_of: Vec::new(),
         context: None,
@@ -150,16 +153,16 @@ impl Workflow for AlertsAndCases {
                 NewCase {
                     title: format!(
                         "{}: {}",
-                        f.check.title(),
-                        a.name.as_deref().unwrap_or(&f.asset_id)
+                        f.title(),
+                        a.name.as_deref().unwrap_or(f.subject())
                     )
                     .chars()
                     .take(soc_cases::MAX_TITLE)
                     .collect(),
                     description: format!(
                         "Check {} on {}\n{}\nFinding {}",
-                        f.check.id(),
-                        f.asset_id,
+                        f.check,
+                        f.subject(),
                         f.current().first.detail,
                         f.id
                     ),
@@ -517,14 +520,15 @@ impl Owners {
     }
 }
 
-/// A finding with what people need beside it.
+/// A finding with what people need beside it. Its `asset_id` is null when it
+/// is about the scope as a whole.
 fn finding_view(c: &Checks, owners: &Owners, stale: &BTreeSet<String>, f: &Finding) -> Value {
-    let asset = c.asset(&f.asset_id);
+    let asset = f.asset_id.as_ref().and_then(|id| c.asset(id));
     json!({
         "id": f.id,
         "check": f.check,
-        "title": f.check.title(),
-        "severity": f.check.severity(),
+        "title": f.title(),
+        "severity": f.severity(),
         "state": f.state,
         "scope": f.scope,
         "asset_id": f.asset_id,
@@ -553,10 +557,11 @@ struct FindingsQuery {
     check: Option<String>,
     #[serde(default)]
     scope: Option<String>,
-    /// Exactly this asset id.
+    /// Exactly this asset id. Findings about a whole scope have none.
     #[serde(default)]
     asset: Option<String>,
-    /// Text in the asset's id, name, an address or the owner.
+    /// Text in the asset's id, name, an address or the owner, or in the
+    /// scope of a finding about one.
     #[serde(default)]
     q: Option<String>,
     #[serde(default)]
@@ -584,7 +589,7 @@ async fn findings(
         .state
         .map(|v| serde_json::from_value(json!(v)).map_err(|_| bad("state")))
         .transpose()?;
-    let check: Option<Check> = q
+    let check: Option<CheckId> = q
         .check
         .map(|v| serde_json::from_value(json!(v)).map_err(|_| bad("check")))
         .transpose()?;
@@ -594,13 +599,15 @@ async fn findings(
         .findings()
         .into_iter()
         .filter(|f| state.is_none_or(|w| w == f.state))
-        .filter(|f| check.is_none_or(|w| w == f.check))
+        .filter(|f| check.as_ref().is_none_or(|w| w == &f.check))
         .filter(|f| q.scope.as_ref().is_none_or(|w| w == &f.scope))
-        .filter(|f| q.asset.as_ref().is_none_or(|w| w == &f.asset_id))
+        .filter(|f| q.asset.is_none() || q.asset == f.asset_id)
         .filter(|f| {
             text.is_empty()
-                || f.asset_id.to_lowercase().contains(&text)
-                || c.asset(&f.asset_id)
+                || f.subject().to_lowercase().contains(&text)
+                || f.asset_id
+                    .as_ref()
+                    .and_then(|id| c.asset(id))
                     .is_some_and(|a| asset_mentions(&a, owners.of(&a).as_ref(), &text))
         })
         .collect();
@@ -689,7 +696,7 @@ async fn accept(
     s.audit.record(
         "checks.finding.accept",
         Some(&p.username),
-        json!({ "id": id, "check": f.check, "asset": f.asset_id, "state": f.state }),
+        json!({ "id": id, "check": f.check, "asset": f.asset_id, "scope": f.scope, "state": f.state }),
     );
     Ok(to_json(f))
 }

@@ -2880,7 +2880,7 @@
           {
             "name": "asset",
             "in": "query",
-            "description": "Exactly this asset id.",
+            "description": "Exactly this asset id. Findings about a whole scope have none.",
             "required": false,
             "schema": {
               "type": "string"
@@ -2889,7 +2889,7 @@
           {
             "name": "q",
             "in": "query",
-            "description": "Text in the asset's id, name, an address or the owner.",
+            "description": "Text in the asset's id, name, an address or the owner, or in the\nscope of a finding about one.",
             "required": false,
             "schema": {
               "type": "string"

@@ -21,8 +21,9 @@ use crate::model::{Instance, Snapshot};
 use crate::run::Run;
 
 /// Version of `state.json`. A newer one stops the server instead of being
-/// read wrong.
-pub const STATE_SCHEMA: u32 = 1;
+/// read wrong. 2: a finding may be about a scope and name no asset. An older
+/// file needs no change to be read as the current one.
+pub const STATE_SCHEMA: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct State {
@@ -159,7 +160,10 @@ impl Store {
                         v.schema
                     )));
                 }
-                serde_json::from_slice(&b).map_err(std::io::Error::other)?
+                let mut s: State = serde_json::from_slice(&b).map_err(std::io::Error::other)?;
+                // The next save writes what this version writes.
+                s.schema = STATE_SCHEMA;
+                s
             }
         };
         let s = Self {

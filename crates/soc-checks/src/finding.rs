@@ -1,24 +1,56 @@
-//! Findings: what a check concluded about one asset, over time.
+//! Findings: what a check concluded about one asset, or about a scope as a
+//! whole, over time.
 //!
-//! A finding's id comes from the check, the scope, the asset and the part
-//! of it that was checked, so a repeated run updates it. Only a pass from
+//! A finding's id comes from the check, the scope, the asset if it has one
+//! and the part that was checked, so a repeated run updates it. Only a pass from
 //! comparable evidence resolves one. When it fails again it reopens as a new
 //! occurrence, with the earlier ones kept.
+
+use std::borrow::Cow;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub enum Check {
-    #[serde(rename = "HIDS-001")]
-    MissingAgent,
-    #[serde(rename = "HIDS-002")]
-    AgentOffline,
-    #[serde(rename = "CLOUD-001")]
-    NewInstance,
-    #[serde(rename = "CLOUD-002")]
-    PublicAddress,
+/// A check's id, like `HIDS-001`. It is text and not a fixed list, so a
+/// finding stays readable when this version no longer has its check.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct CheckId(Cow<'static, str>);
+
+impl CheckId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for CheckId {
+    type Error = String;
+
+    /// Capital letters and digits in parts joined by hyphens.
+    fn try_from(s: String) -> Result<Self, String> {
+        let part = |p: &str| {
+            !p.is_empty()
+                && p.bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        };
+        if s.len() > 40 || !s.contains('-') || !s.split('-').all(part) {
+            return Err("a check id looks like HIDS-001".into());
+        }
+        Ok(Self(Cow::Owned(s)))
+    }
+}
+
+impl From<CheckId> for String {
+    fn from(c: CheckId) -> Self {
+        c.0.into_owned()
+    }
+}
+
+impl std::fmt::Display for CheckId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,47 +61,55 @@ pub enum Severity {
     High,
 }
 
-impl Check {
-    pub fn id(self) -> &'static str {
-        match self {
-            Check::MissingAgent => "HIDS-001",
-            Check::AgentOffline => "HIDS-002",
-            Check::NewInstance => "CLOUD-001",
-            Check::PublicAddress => "CLOUD-002",
-        }
-    }
+/// A check this version has.
+#[derive(Debug)]
+pub struct CheckDef {
+    pub id: CheckId,
+    /// Raised when what it concludes from the same records changes.
+    pub version: u32,
+    pub title: &'static str,
+    pub severity: Severity,
+    /// It compares instances with an agent inventory.
+    pub needs_agents: bool,
+    /// The part of its subject the check looks at, for the finding's id.
+    dimension: &'static str,
+}
 
-    /// Raised when what the check concludes from the same records changes.
-    pub fn version(self) -> u32 {
-        1
-    }
+macro_rules! checks {
+    ($($name:ident = $id:literal v $version:literal $severity:ident, $agents:literal, $dimension:literal, $title:literal;)*) => {
+        $(pub static $name: CheckDef = CheckDef {
+            id: CheckId(Cow::Borrowed($id)),
+            version: $version,
+            title: $title,
+            severity: Severity::$severity,
+            needs_agents: $agents,
+            dimension: $dimension,
+        };)*
+        /// Every check, in the order a run lists them.
+        pub static BUILT_IN: &[&CheckDef] = &[$(&$name),*];
+    };
+}
 
-    pub fn title(self) -> &'static str {
-        match self {
-            Check::MissingAgent => "Running Linux instance without a HIDS agent",
-            Check::AgentOffline => "HIDS agent offline or silent",
-            Check::NewInstance => "Instance appeared after the baseline",
-            Check::PublicAddress => "Instance gained a public address",
-        }
-    }
+checks! {
+    MISSING_AGENT = "HIDS-001" v 1 High, true, "hids_agent",
+        "Running Linux instance without a HIDS agent";
+    AGENT_OFFLINE = "HIDS-002" v 1 Medium, true, "hids_heartbeat",
+        "HIDS agent offline or silent";
+    // The next three are about a scope: one finding for all its instances.
+    UNMATCHED_AGENTS = "HIDS-003" v 1 Medium, true, "agent_identity",
+        "Agents cannot be matched to instances by cloud id";
+    CONFLICTING_AGENTS = "HIDS-004" v 1 Medium, true, "agent_claims",
+        "Agents with conflicting cloud identities";
+    UNCONFIRMED_AGENTS = "HIDS-005" v 1 Low, true, "agent_state",
+        "Agents whose state cannot be confirmed";
+    NEW_INSTANCE = "CLOUD-001" v 1 Low, false, "existence",
+        "Instance appeared after the baseline";
+    PUBLIC_ADDRESS = "CLOUD-002" v 1 Medium, false, "public_address",
+        "Instance gained a public address";
+}
 
-    pub fn severity(self) -> Severity {
-        match self {
-            Check::MissingAgent => Severity::High,
-            Check::AgentOffline | Check::PublicAddress => Severity::Medium,
-            Check::NewInstance => Severity::Low,
-        }
-    }
-
-    /// The part of the asset the check looks at, for the finding's id.
-    fn dimension(self) -> &'static str {
-        match self {
-            Check::MissingAgent => "hids_agent",
-            Check::AgentOffline => "hids_heartbeat",
-            Check::NewInstance => "existence",
-            Check::PublicAddress => "public_address",
-        }
-    }
+pub fn built_in(id: &CheckId) -> Option<&'static CheckDef> {
+    BUILT_IN.iter().copied().find(|c| &c.id == id)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,7 +166,8 @@ pub enum FindingState {
     Open,
     /// A later comparable run passed, or an analyst accepted the change.
     Resolved,
-    /// The asset is gone for good. Not the same as fixed.
+    /// Closed, but not fixed: its asset is gone for good, or it is no longer
+    /// checked the way it was.
     Retired,
 }
 
@@ -139,6 +180,13 @@ pub enum ClosedHow {
     Terminated,
     /// An analyst confirmed that a vanished instance was removed.
     ConfirmedGone,
+    /// It passed, but by a later version of the check than found it.
+    CheckChanged,
+    /// This version does not have the check.
+    CheckRemoved,
+    /// The scope, or the agent inventory that covered it, is no longer set
+    /// up.
+    ScopeRemoved,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,9 +223,11 @@ const MAX_OCCURRENCES: usize = 50;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
     pub id: String,
-    pub check: Check,
+    pub check: CheckId,
     pub scope: String,
-    pub asset_id: String,
+    /// None when it is about the scope as a whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<String>,
     pub state: FindingState,
     pub updated_at: DateTime<Utc>,
     #[serde(default)]
@@ -201,9 +251,12 @@ pub enum Change {
     Retired,
 }
 
-pub fn finding_id(check: Check, scope: &str, asset_id: &str) -> String {
+/// Never change what goes in: findings are recognized by it across versions.
+pub fn finding_id(check: &CheckDef, scope: &str, asset_id: Option<&str>) -> String {
     let mut h = Sha256::new();
-    for part in [check.id(), scope, asset_id, check.dimension()] {
+    // No asset id is empty.
+    let asset_id = asset_id.unwrap_or_default();
+    for part in [check.id.as_str(), scope, asset_id, check.dimension] {
         h.update((part.len() as u64).to_be_bytes());
         h.update(part.as_bytes());
     }
@@ -233,20 +286,39 @@ fn occurrence(finding: &str, number: u32, e: Evidence) -> Occurrence {
 }
 
 impl Finding {
-    pub fn open(check: Check, scope: &str, asset_id: &str, synthetic: bool, e: Evidence) -> Self {
+    pub fn open(
+        check: &CheckDef,
+        scope: &str,
+        asset_id: Option<&str>,
+        synthetic: bool,
+        e: Evidence,
+    ) -> Self {
         let id = finding_id(check, scope, asset_id);
         Self {
             occurrences: vec![occurrence(&id, 1, e.clone())],
             id,
-            check,
+            check: check.id.clone(),
             scope: scope.into(),
-            asset_id: asset_id.into(),
+            asset_id: asset_id.map(Into::into),
             state: FindingState::Open,
             updated_at: e.at,
             synthetic,
             latest: e,
             previous: None,
         }
+    }
+
+    pub fn title(&self) -> &str {
+        built_in(&self.check).map_or("A check this version does not have", |c| c.title)
+    }
+
+    pub fn severity(&self) -> Severity {
+        built_in(&self.check).map_or(Severity::Low, |c| c.severity)
+    }
+
+    /// What it is about: the asset, or else the scope.
+    pub fn subject(&self) -> &str {
+        self.asset_id.as_deref().unwrap_or(&self.scope)
     }
 
     pub fn current(&self) -> &Occurrence {
@@ -276,6 +348,18 @@ impl Finding {
                 self.occurrences.drain(..excess);
                 self.state = FindingState::Open;
                 Change::Reopened
+            }
+            // Another version of the check may only ask less.
+            (Outcome::Pass, FindingState::Open)
+                if e.check_version != self.current().last.check_version =>
+            {
+                self.close(
+                    FindingState::Retired,
+                    ClosedHow::CheckChanged,
+                    e.at,
+                    Some(e),
+                );
+                Change::Retired
             }
             (Outcome::Pass, FindingState::Open) => {
                 self.close(FindingState::Resolved, ClosedHow::Passed, e.at, Some(e));

@@ -127,10 +127,15 @@ services:
    |---|---|---|
    | HIDS-001 | a running Linux instance past its grace time has no agent | a later run finds a healthy or known agent, or the instance is gone |
    | HIDS-002 | its agent is offline or silent | the agent reports again |
+   | HIDS-003 | instances of a scope that no agent can be matched to, because agents give no cloud instance id | the HIDS reports the ids |
+   | HIDS-004 | instances of a scope whose agents contradict each other or the inventory | the claims agree again |
+   | HIDS-005 | instances of a scope whose agent gives no usable heartbeat or state | every matched agent gives one |
    | CLOUD-001 | an instance that was not in the first full reading | you accept it |
    | CLOUD-002 | it has more public addresses than before | the addresses go, or you accept them |
 
-   "Unknown" is not "fine": it names the missing evidence. A finding never closes because a source could not be read.
+   HIDS-003 to HIDS-005 are one finding for the whole scope, however many instances it has, with a count and the first names per reason. **Show instances** lists them all: that is the list for the HIDS's owner. They cannot be accepted away.
+
+   "Unknown" is not "fine": it names the missing evidence. A finding never closes because a source could not be read. **Retired** means closed but not shown to be fixed: the instance is gone, the check changed or no longer exists, or the scope or its agent inventory was taken out of the config. A restart after such a config change closes them; one that is found again reopens with its history.
 3. **Who follows up:** each finding shows the instance's owner, from the `assets` list or the `owner_tag`. It is also an alert, which can be assigned and put into a case. These alerts send no message and start no playbook or AI.
 4. Ask the owner to fix it, then **run again**. The next complete reading closes the finding; the case keeps the evidence of both runs.
 
@@ -323,10 +328,15 @@ services:
    |---|---|---|
    | HIDS-001 | 已過寬限期且執行中的 Linux 主機沒有代理 | 之後的執行找到其代理，或主機已不存在 |
    | HIDS-002 | 代理離線或沒有心跳 | 代理恢復回報 |
+   | HIDS-003 | 範圍內有主機無法與任何代理比對，因為代理沒有提供雲端執行個體 ID | HIDS 回報這些 ID |
+   | HIDS-004 | 範圍內有主機的代理互相矛盾，或與清單不符 | 代理的說法恢復一致 |
+   | HIDS-005 | 範圍內有主機的代理沒有可用的心跳或狀態 | 每個已對應的代理都提供 |
    | CLOUD-001 | 首次完整讀取時不存在的主機 | 由您接受 |
    | CLOUD-002 | 公開位址比先前多 | 位址消失，或由您接受 |
 
-   「未知」不代表「沒問題」：它會指出缺少哪項證據。來源無法讀取時，發現絕不會因此關閉。
+   HIDS-003 至 HIDS-005 不論涉及多少主機，每個範圍都只有一項發現，並依原因列出數量與前幾台名稱。**顯示主機** 會列出全部主機，可直接交給 HIDS 的負責人。這三項無法以「接受」關閉。
+
+   「未知」不代表「沒問題」：它會指出缺少哪項證據。來源無法讀取時，發現絕不會因此關閉。**已除役** 表示已結束，但沒有證據顯示已修復：主機已不存在、檢查已變更或已移除，或該範圍、其代理清單已從設定中移除。變更設定並重新啟動後會結束這些發現；若再次發現，會帶著歷史紀錄重新開啟。
 3. **由誰跟進：** 每項發現都會顯示主機的負責人，來自 `assets` 清單或 `owner_tag` 標籤。它同時是一則告警，可指派並放入案件。這類告警不會送出訊息，也不會啟動回應劇本或 AI。
 4. 請負責人處理後 **再執行一次**。下一次完整讀取會關閉該發現，案件則保留兩次執行的證據。
 

@@ -135,7 +135,7 @@ pub struct Coverage {
 /// How often each outcome came up in a run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckSummary {
-    pub check: Check,
+    pub check: CheckId,
     pub version: u32,
     pub pass: usize,
     pub fail: usize,
@@ -495,6 +495,97 @@ fn hids_verdicts(
     }
 }
 
+/// The names a scope's evidence lists for one reason.
+const MAX_NAMED: usize = 20;
+
+/// Instances a scope check is about, by the reason each one gave.
+#[derive(Default)]
+struct Affected(BTreeMap<&'static str, (usize, Vec<String>)>);
+
+impl Affected {
+    fn add(&mut self, reason: &'static str, i: &Instance) {
+        let (n, names) = self.0.entry(reason).or_default();
+        *n += 1;
+        if names.len() < MAX_NAMED {
+            names.push(match &i.name {
+                Some(name) => format!("{name} ({})", i.instance_id),
+                None => i.instance_id.clone(),
+            });
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.0.values().map(|(n, _)| n).sum()
+    }
+
+    fn facts(&self, of: usize) -> Vec<Fact> {
+        let mut out = vec![fact("affected", format!("{}/{of}", self.count()))];
+        out.extend(self.0.iter().map(|(reason, (n, names))| {
+            let more = match n - names.len() {
+                0 => String::new(),
+                m => format!(" and {m} more"),
+            };
+            fact(reason, format!("{n}: {}{more}", names.join(", ")))
+        }));
+        out
+    }
+}
+
+/// The check about its whole scope that an instance in this state belongs
+/// to. Every eligible instance without a settled answer has exactly one, so
+/// no gap in the coverage is without a finding.
+fn scope_check(b: Bucket, reason: &str) -> Option<&'static CheckDef> {
+    match b {
+        Bucket::Unresolved if reason != "hint_only" => Some(&CONFLICTING_AGENTS),
+        Bucket::Unresolved | Bucket::Unknown => Some(&UNMATCHED_AGENTS),
+        Bucket::InstalledUnknown => Some(&UNCONFIRMED_AGENTS),
+        _ => None,
+    }
+}
+
+const SCOPE_CHECKS: [&CheckDef; 3] = [&UNMATCHED_AGENTS, &CONFLICTING_AGENTS, &UNCONFIRMED_AGENTS];
+
+/// What a scope check says about `n` of the `of` instances it asks about.
+fn scope_verdict(check: &CheckDef, n: usize, of: usize) -> Verdict {
+    use Outcome::*;
+    if of == 0 {
+        return verdict(
+            NotApplicable,
+            "none_to_check",
+            "The scope has no instance this check asks about.",
+        );
+    }
+    if n == 0 {
+        return verdict(
+            Pass,
+            "none_affected",
+            "No instance of the scope is affected.",
+        );
+    }
+    let (reason, text) = if check.id == UNMATCHED_AGENTS.id {
+        (
+            "agents_unmatched",
+            "eligible instances cannot be matched with an agent, because the agents do not give \
+             their cloud instance ids. Whether these instances are covered is not known until \
+             the HIDS reports the ids.",
+        )
+    } else if check.id == CONFLICTING_AGENTS.id {
+        (
+            "agents_conflicting",
+            "eligible instances have agents whose cloud identities contradict each other or the \
+             inventory. Cloned machines and agents left over from an earlier instance are the \
+             usual causes.",
+        )
+    } else {
+        (
+            "agents_unconfirmed",
+            "instances with an agent have one whose heartbeat or state cannot be used, so an \
+             agent that stopped would not be noticed there.",
+        )
+    };
+    verdict(Fail, reason, format!("{n} of {of} {text}"))
+}
+
 fn agent_ref(connector: &str, a: &Agent) -> AgentRef {
     AgentRef {
         connector: connector.into(),
@@ -605,7 +696,7 @@ fn agent_facts(v: &[AgentRef]) -> Vec<Fact> {
 
 /// Runs the checks a run can answer and records what they say.
 pub fn evaluate(s: &mut State, d: &RunData<'_>) -> (Vec<CheckSummary>, Changes) {
-    let mut summary: BTreeMap<Check, CheckSummary> = BTreeMap::new();
+    let mut summary: BTreeMap<CheckId, CheckSummary> = BTreeMap::new();
     let mut changes = Changes::default();
     let mut ids: BTreeMap<&str, usize> = BTreeMap::new();
     for snap in d.complete.values() {
@@ -640,10 +731,16 @@ pub fn evaluate(s: &mut State, d: &RunData<'_>) -> (Vec<CheckSummary>, Changes) 
             }));
         }
         let mut counts = Counts::default();
-        let mut record = |s: &mut State, check: Check, asset: &str, v: Verdict, facts, sources| {
-            let sum = summary.entry(check).or_insert(CheckSummary {
-                check,
-                version: check.version(),
+        let mut affected: BTreeMap<&CheckId, Affected> = BTreeMap::new();
+        let mut record = |s: &mut State,
+                          check: &'static CheckDef,
+                          asset: Option<&str>,
+                          v: Verdict,
+                          facts,
+                          sources| {
+            let sum = summary.entry(check.id.clone()).or_insert(CheckSummary {
+                check: check.id.clone(),
+                version: check.version,
                 pass: 0,
                 fail: 0,
                 unknown: 0,
@@ -658,7 +755,7 @@ pub fn evaluate(s: &mut State, d: &RunData<'_>) -> (Vec<CheckSummary>, Changes) 
             let e = Evidence {
                 run_id: d.run_id.into(),
                 at: d.now,
-                check_version: check.version(),
+                check_version: check.version,
                 outcome: v.outcome,
                 reason: v.reason.into(),
                 detail: v.detail,
@@ -687,9 +784,9 @@ pub fn evaluate(s: &mut State, d: &RunData<'_>) -> (Vec<CheckSummary>, Changes) 
             match &compared {
                 Ok(None) => {}
                 Err((code, text)) => {
-                    for c in [Check::MissingAgent, Check::AgentOffline] {
+                    for c in [&MISSING_AGENT, &AGENT_OFFLINE] {
                         let v = verdict(Outcome::Unknown, code, text);
-                        record(s, c, &id, v, facts.clone(), both.clone());
+                        record(s, c, Some(&id), v, facts.clone(), both.clone());
                     }
                 }
                 Ok(Some(cmp)) => {
@@ -705,6 +802,9 @@ pub fn evaluate(s: &mut State, d: &RunData<'_>) -> (Vec<CheckSummary>, Changes) 
                         Bucket::Missing | Bucket::Unresolved | Bucket::Unknown => &missing,
                         _ => &offline,
                     };
+                    if let Some(c) = scope_check(bucket, shown.reason) {
+                        affected.entry(&c.id).or_default().add(shown.reason, i);
+                    }
                     s.assets.get_mut(&id).expect("cloned above").hids = Some(HidsStatus {
                         bucket,
                         reason: shown.reason.into(),
@@ -717,13 +817,13 @@ pub fn evaluate(s: &mut State, d: &RunData<'_>) -> (Vec<CheckSummary>, Changes) 
                     f.extend(agent_facts(&agents));
                     record(
                         s,
-                        Check::MissingAgent,
-                        &id,
+                        &MISSING_AGENT,
+                        Some(&id),
                         missing,
                         f.clone(),
                         both.clone(),
                     );
-                    record(s, Check::AgentOffline, &id, offline, f, both.clone());
+                    record(s, &AGENT_OFFLINE, Some(&id), offline, f, both.clone());
                 }
             }
             facts.push(fact(
@@ -736,8 +836,8 @@ pub fn evaluate(s: &mut State, d: &RunData<'_>) -> (Vec<CheckSummary>, Changes) 
             let alone = vec![cloud.clone()];
             record(
                 s,
-                Check::NewInstance,
-                &id,
+                &NEW_INSTANCE,
+                Some(&id),
                 new_instance(&a),
                 facts.clone(),
                 alone.clone(),
@@ -755,7 +855,23 @@ pub fn evaluate(s: &mut State, d: &RunData<'_>) -> (Vec<CheckSummary>, Changes) 
                 s.assets.get_mut(&id).expect("cloned above").known_public =
                     Some(i.public_addresses.clone());
             }
-            record(s, Check::PublicAddress, &id, v, facts, alone);
+            record(s, &PUBLIC_ADDRESS, Some(&id), v, facts, alone);
+        }
+        for c in SCOPE_CHECKS {
+            let (v, facts) = match &compared {
+                Ok(None) => break,
+                Err((code, text)) => (verdict(Outcome::Unknown, code, text), Vec::new()),
+                Ok(Some(_)) => {
+                    let of = if c.id == UNCONFIRMED_AGENTS.id {
+                        counts.verified()
+                    } else {
+                        counts.eligible()
+                    };
+                    let a = affected.remove(&c.id).unwrap_or_default();
+                    (scope_verdict(c, a.count(), of), a.facts(of))
+                }
+            };
+            record(s, c, None, v, facts, both.clone());
         }
         if let Ok(Some(c)) = &compared {
             s.coverage.insert(
@@ -780,9 +896,9 @@ pub fn evaluate(s: &mut State, d: &RunData<'_>) -> (Vec<CheckSummary>, Changes) 
 
 fn apply(
     s: &mut State,
-    check: Check,
+    check: &CheckDef,
     scope: &str,
-    asset: &str,
+    asset: Option<&str>,
     synthetic: bool,
     e: Evidence,
     changes: &mut Changes,
@@ -821,7 +937,7 @@ fn gone(s: &mut State, d: &RunData<'_>, scope: &str, cloud: &Source, changes: &m
         .values_mut()
         .filter(|f| f.scope == scope && f.state == FindingState::Open)
     {
-        let Some(a) = s.assets.get(&f.asset_id) else {
+        let Some(a) = f.asset_id.as_ref().and_then(|id| s.assets.get(id)) else {
             continue;
         };
         let terminated = a.present && a.instance.state == InstanceState::Terminated;
@@ -843,7 +959,8 @@ fn gone(s: &mut State, d: &RunData<'_>, scope: &str, cloud: &Source, changes: &m
         let e = Evidence {
             run_id: d.run_id.into(),
             at: d.now,
-            check_version: f.check.version(),
+            // No check ran on it.
+            check_version: f.latest.check_version,
             outcome: if terminated {
                 Outcome::NotApplicable
             } else {

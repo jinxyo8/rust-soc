@@ -7,8 +7,17 @@ let checksLimit = 200;
 const CHECK_TITLES = {
   "HIDS-001": "Linux instance without a HIDS agent / Linux 主機沒有 HIDS 代理",
   "HIDS-002": "HIDS agent offline or silent / HIDS 代理離線或無回報",
+  "HIDS-003": "Agents cannot be matched by cloud id / 代理無法以雲端 ID 比對",
+  "HIDS-004": "Agents with conflicting cloud identities / 代理的雲端身分互相矛盾",
+  "HIDS-005": "Agents whose state cannot be confirmed / 無法確認狀態的代理",
   "CLOUD-001": "Instance appeared after the baseline / 基準之後出現的主機",
   "CLOUD-002": "Instance gained a public address / 主機新增公開位址",
+};
+// Reasons a finding about a whole scope counts instances under, and the coverage state those have. / 針對整個範圍的發現所列的原因，以及對應主機的覆蓋狀態。
+const CHECK_REASON_BUCKETS = {
+  hint_only: "unresolved", several_agents: "unresolved", agent_id_reused: "unresolved", identity_disagrees: "unresolved", identity_ambiguous: "unresolved",
+  mapping_unproven: "unknown", too_many_unmapped: "unknown",
+  heartbeat_missing: "installed_unknown", heartbeat_in_future: "installed_unknown", agent_state_unknown: "installed_unknown",
 };
 const CHECK_BUCKETS = {
   healthy: ["Healthy / 健康", "ok"],
@@ -74,6 +83,11 @@ const CHECK_REASONS = {
   public_address_added: "More public addresses than before / 公開位址比先前多",
   no_new_address: "No new public address / 沒有新增公開位址",
   first_seen: "First time seen running / 首次看到它執行",
+  agents_unmatched: "The agents do not give the cloud ids of some instances, so nobody can tell whether those are covered / 代理沒有提供部分主機的雲端 ID，因此無法得知這些主機是否受到保護",
+  agents_conflicting: "Agents of some instances give cloud identities that contradict each other or the inventory; cloned machines and leftover agents are the usual causes / 部分主機的代理所回報的雲端身分互相矛盾或與清單不符，常見原因是複製的主機與殘留的代理",
+  agents_unconfirmed: "Some agents give no usable heartbeat or state, so one that stopped would not be noticed / 部分代理沒有可用的心跳或狀態，停止運作時不會被發現",
+  none_affected: "No instance of the scope is affected / 此範圍沒有受影響的主機",
+  none_to_check: "The scope has no instance this check asks about / 此範圍沒有此檢查所針對的主機",
   asset_gone: "No longer listed; that proves neither a fix nor removal / 已不在清單中，但不代表已修復或移除",
 };
 const CHECK_ERRORS = {
@@ -108,6 +122,7 @@ const CHECK_NOTES = {
   nothing_to_compare: "No cloud scope it covers is selected / 未選取它所涵蓋的雲端範圍",
 };
 const CHECK_FACTS = {
+  affected: "Affected instances / 受影響的主機",
   name: "Name / 名稱",
   instance_id: "Instance id / 主機 ID",
   instance_state: "State / 狀態",
@@ -123,6 +138,9 @@ const CHECK_CLOSED = {
   accepted: "Accepted by an analyst / 已由分析師接受",
   terminated: "The provider says it is terminated / 服務商回報已終止",
   confirmed_gone: "An analyst confirmed it was removed / 分析師確認已移除",
+  check_changed: "The check changed, and its new version passes; not proven fixed / 檢查已變更且新版本通過，不代表已修復",
+  check_removed: "This version no longer has the check; not proven fixed / 此版本已沒有這項檢查，不代表已修復",
+  scope_removed: "The scope or its agent inventory is no longer set up; not proven fixed / 此範圍或其代理清單已不在設定中，不代表已修復",
 };
 
 const isCheckAlert = (i) => Boolean(i && i.alert && typeof i.alert.rule_id === "string" && i.alert.rule_id.startsWith("check:"));
@@ -385,13 +403,13 @@ async function loadFindings(seq) {
   const { data, total } = await apiPage("GET", "/findings?" + q);
   if (seq !== checksSeq) return;
   truncBanner("cftrunc", data.length, total, checksLimit, ["findings", "發現"], (n) => { checksLimit = n; loadChecks("findings"); });
-  const tb = tableHead($("cflist"), ["Severity / 嚴重性", "Finding / 發現", "Asset / 資產", "State / 狀態", "Latest result / 最近結果", "Owner / 負責單位", "Case / 案件"]);
+  const tb = tableHead($("cflist"), ["Severity / 嚴重性", "Finding / 發現", "Asset or scope / 資產或範圍", "State / 狀態", "Latest result / 最近結果", "Owner / 負責單位", "Case / 案件"]);
   if (!data.length) h("td", { colspan: 7, class: "muted" }, h("tr", {}, tb), "No findings. / 沒有發現。");
   for (const f of data) {
     const tr = makePickRow(tb, f.id === checksSel, () => openChecks("findings", f.id));
     h("td", {}, tr).append(sev(f.severity));
     h("td", {}, tr, checkTitle(f.check));
-    h("td", { title: f.asset_id }, tr, f.asset_name || f.asset_id);
+    h("td", { title: f.asset_id || f.scope }, tr, f.asset_name || f.asset_id || f.scope);
     h("td", {}, tr).append(checkTag(CHECK_STATES, f.state));
     const l = h("td", {}, tr);
     l.append(checkTag(CHECK_OUTCOMES, f.latest_outcome));
@@ -413,7 +431,7 @@ function evidenceBlock(box, title, e) {
     ["Checked / 檢查時間", when(e.at)],
     ["Check version / 檢查版本", String(e.check_version)],
     ...e.sources.map((s) => ["Read / 讀取", s.scope + " · " + when(s.observed_at)]),
-    ...e.facts.map((f) => [CHECK_FACTS[f.name] || f.name, /^\d{4}-\d\d-\d\dT/.test(f.value) ? when(f.value) : f.value]),
+    ...e.facts.map((f) => [CHECK_FACTS[f.name] || checkReason(f.name), /^\d{4}-\d\d-\d\dT/.test(f.value) ? when(f.value) : f.value]),
     ["Run / 執行", e.run_id],
   ]);
 }
@@ -432,19 +450,26 @@ async function showFinding(id, seq) {
   if (f.state === "open" && f.latest.outcome !== "fail") {
     h("div", { class: "banner warn" }, box, "The latest run could not confirm this. It stays open until a comparable run passes. / 最近一次執行無法確認此項；在可比對的執行通過前會保持未解決。");
   }
+  const whole = !f.asset_id;
   const asset = h("a", {}, null, f.asset_name || f.asset_id);
   asset.onclick = () => openChecks("assets", f.asset_id);
   const cs = f.case ? h("a", {}, null, f.case.id) : "—";
   if (f.case) cs.onclick = () => navigate("casesview", f.case.id);
   kv(box, [
-    ["Asset / 資產", asset],
-    ["Asset id / 資產 ID", f.asset_id],
-    ["Owner / 負責單位", f.owner ? f.owner.name + (f.owner.source === "tag" ? " (tag)" : "") : "Nobody: add it to the assets list / 無：請加入資產清單"],
+    ...(whole ? [["Whole scope / 整個範圍", f.scope]] : [
+      ["Asset / 資產", asset],
+      ["Asset id / 資產 ID", f.asset_id],
+      ["Owner / 負責單位", f.owner ? f.owner.name + (f.owner.source === "tag" ? " (tag)" : "") : "Nobody: add it to the assets list / 無：請加入資產清單"],
+    ]),
     ["Opened / 發現時間", when(f.opened_at)],
     ["Last seen / 最後看到", when(f.last_seen_at)],
     ["Occurrence / 第幾次", String(f.occurrence)],
     ["Case / 案件", cs],
   ]);
+  if (whole && f.state === "open") {
+    const row = h("div", { class: "row" }, box);
+    for (const b of new Set(f.latest.facts.map((x) => CHECK_REASON_BUCKETS[x.name]).filter(Boolean))) row.append(btn(I18N.join(": ", "Show instances / 顯示主機", CHECK_BUCKETS[b][0]), () => { $("casscov").value = b; openChecks("assets"); }, "secondary sm"));
+  }
   if (canWrite()) {
     const row = h("div", { class: "row" }, box);
     row.append(btn(f.case ? "Open case / 開啟案件" : "Create case / 建立案件", async (e) => {

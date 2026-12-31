@@ -76,7 +76,7 @@ pub struct TestOutcome {
 pub struct CheckAlert {
     pub id: String,
     pub finding: Finding,
-    /// The asset's name, for people.
+    /// The asset's name, for people. None for a scope.
     pub name: Option<String>,
 }
 
@@ -276,6 +276,7 @@ impl Builder {
             }),
         };
         checks.recover()?;
+        checks.close_orphans()?;
         checks.file_alerts();
         Ok(checks)
     }
@@ -325,6 +326,36 @@ impl Checks {
             }
         }
         Ok(())
+    }
+
+    /// Closes open findings that no run will look at again, and says why.
+    /// Left open they would count as problems for ever, and nothing showed
+    /// them to be fixed. One that is found again reopens.
+    fn close_orphans(&self) -> Result<()> {
+        let scopes = &self.inner.scopes;
+        let why = |f: &Finding| {
+            if f.state != FindingState::Open {
+                return None;
+            }
+            let Some(check) = built_in(&f.check) else {
+                return Some(ClosedHow::CheckRemoved);
+            };
+            let covered = || scopes.values().any(|h| h.covers(&f.scope));
+            let looked_at = scopes.contains_key(&f.scope) && (!check.needs_agents || covered());
+            (!looked_at).then_some(ClosedHow::ScopeRemoved)
+        };
+        let store = &self.inner.store;
+        if !store.read(|s| s.findings.values().any(|f| why(f).is_some())) {
+            return Ok(());
+        }
+        let now = self.now();
+        Ok(store.update(|s| {
+            for f in s.findings.values_mut() {
+                if let Some(how) = why(f) {
+                    f.close(FindingState::Retired, how, now, None);
+                }
+            }
+        })?)
     }
 
     fn finished(&self, r: &Run) {
@@ -797,10 +828,10 @@ impl Checks {
             let f = s.findings.get(finding)?;
             Some(CheckAlert {
                 id: f.current().alert_id.clone(),
-                name: s
-                    .assets
-                    .get(&f.asset_id)
-                    .and_then(|a| a.instance.name.clone()),
+                name: f
+                    .asset_id
+                    .as_ref()
+                    .and_then(|id| s.assets.get(id)?.instance.name.clone()),
                 finding: f.clone(),
             })
         })
@@ -924,7 +955,7 @@ impl Checks {
             (
                 f.state != FindingState::Open,
                 std::cmp::Reverse(f.updated_at),
-                f.check,
+                f.check.clone(),
                 f.asset_id.clone(),
             )
         });
@@ -976,8 +1007,9 @@ impl Checks {
 
     /// Closes an open finding on an analyst's word. A change becomes the
     /// new normal. Any finding whose instance vanished can be closed as
-    /// removed. A missing or silent agent cannot be accepted away: only a
-    /// run that finds it healthy resolves that.
+    /// removed. A missing or silent agent cannot be accepted away, nor can
+    /// one that cannot be told: only a run that finds it in order resolves
+    /// that.
     pub fn accept(&self, id: &str, by: &str, reason: &str) -> Result<Finding> {
         let reason = reason.trim();
         if reason.is_empty() || reason.chars().count() > 1000 {
@@ -994,27 +1026,26 @@ impl Checks {
             if f.state != FindingState::Open {
                 return Err(ChecksError::Conflict("the finding is not open".into()));
             }
-            let asset = s.assets.get_mut(&f.asset_id);
-            match asset {
-                Some(a) if a.present => match f.check {
-                    Check::NewInstance => {
-                        a.accepted = Some(Decision {
-                            at: now,
-                            by: by.into(),
-                            reason: reason.into(),
-                        })
-                    }
-                    Check::PublicAddress => {
-                        a.known_public = Some(a.instance.public_addresses.clone())
-                    }
-                    Check::MissingAgent | Check::AgentOffline => {
-                        return Err(ChecksError::Conflict(
-                            "the instance is still there: only a run that finds a healthy agent \
-                             resolves this"
-                                .into(),
-                        ));
-                    }
-                },
+            let only_a_run = || {
+                Err(ChecksError::Conflict(
+                    "only a run that finds the agents in order resolves this".into(),
+                ))
+            };
+            let Some(asset) = &f.asset_id else {
+                return only_a_run();
+            };
+            match s.assets.get_mut(asset) {
+                Some(a) if a.present && f.check == NEW_INSTANCE.id => {
+                    a.accepted = Some(Decision {
+                        at: now,
+                        by: by.into(),
+                        reason: reason.into(),
+                    })
+                }
+                Some(a) if a.present && f.check == PUBLIC_ADDRESS.id => {
+                    a.known_public = Some(a.instance.public_addresses.clone())
+                }
+                Some(a) if a.present => return only_a_run(),
                 _ => {
                     f.close_by(
                         FindingState::Retired,
@@ -1038,20 +1069,15 @@ fn checks_for(scopes: &[ScopeInfo]) -> Vec<CheckRef> {
         .iter()
         .filter(|s| s.kind == ScopeKind::Cloud)
         .collect();
-    let mut out = Vec::new();
-    if clouds
+    let agents = clouds
         .iter()
-        .any(|c| scopes.iter().any(|h| h.covers(&c.id)))
-    {
-        out.extend([Check::MissingAgent, Check::AgentOffline]);
-    }
-    if !clouds.is_empty() {
-        out.extend([Check::NewInstance, Check::PublicAddress]);
-    }
-    out.into_iter()
+        .any(|c| scopes.iter().any(|h| h.covers(&c.id)));
+    BUILT_IN
+        .iter()
+        .filter(|c| !clouds.is_empty() && (agents || !c.needs_agents))
         .map(|c| CheckRef {
-            id: c,
-            version: c.version(),
+            id: c.id.clone(),
+            version: c.version,
         })
         .collect()
 }
@@ -1083,7 +1109,11 @@ fn prune(s: &mut State, findings: &[String], before: DateTime<Utc>) {
             s.findings.remove(id);
         }
     }
-    let named: BTreeSet<&String> = s.findings.values().map(|f| &f.asset_id).collect();
+    let named: BTreeSet<&String> = s
+        .findings
+        .values()
+        .filter_map(|f| f.asset_id.as_ref())
+        .collect();
     s.assets.retain(|id, a| {
         a.present || a.missing_since.is_none_or(|t| t >= before) || named.contains(id)
     });

@@ -5777,7 +5777,7 @@ async fn checks_roles_findings_and_cases() {
         r = ask(Method::GET, &path, None, &vic).await.1;
     }
     assert_eq!(r["status"], "complete", "{r}");
-    assert_eq!(r["changes"]["opened"], 2);
+    assert_eq!(r["changes"]["opened"], 3);
 
     let (_, o) = ask(Method::GET, "/checks/overview", None, &vic).await;
     // One instance is claimed by two agents, so there is no share to show.
@@ -5802,15 +5802,32 @@ async fn checks_roles_findings_and_cases() {
     assert_eq!(found["case"], Value::Null);
     let (s, _) = ask(Method::GET, "/findings?check=nope", None, &vic).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+    // A finding about the whole scope names no asset; its scope finds it.
+    let (_, v) = ask(
+        Method::GET,
+        "/findings?check=HIDS-004&q=US-EAST",
+        None,
+        &vic,
+    )
+    .await;
+    assert_eq!(v[0]["scope"], "aws/111122223333/us-east-1", "{v}");
+    assert_eq!(
+        (&v[0]["asset_id"], &v[0]["owner"]),
+        (&Value::Null, &Value::Null)
+    );
 
     // The alert says it comes from a check, and carries no query or event.
     let entries = f.history.all().unwrap();
-    assert_eq!(entries.len(), 2);
-    let a = entries
-        .iter()
-        .map(|e| &e.alert)
-        .find(|a| a.rule_id == "check:HIDS-001")
-        .unwrap();
+    assert_eq!(entries.len(), 3);
+    let of = |rule: &str| {
+        let mut all = entries.iter().map(|e| &e.alert);
+        all.find(|a| a.rule_id == rule).unwrap()
+    };
+    assert_eq!(
+        of("check:HIDS-004").entity.as_deref(),
+        Some("scope:aws/111122223333/us-east-1")
+    );
+    let a = of("check:HIDS-001");
     assert!(a.sql.is_empty());
     assert!(!a.columns.iter().any(|c| c == "uid"));
 
