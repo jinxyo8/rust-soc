@@ -96,9 +96,29 @@ pub struct Instance {
     pub private_addresses: BTreeSet<String>,
     #[serde(default)]
     pub public_addresses: BTreeSet<String>,
+    /// Addresses of its network cards, as [`mac`] writes them.
+    #[serde(default)]
+    pub macs: BTreeSet<String>,
     /// Approved tags only.
     #[serde(default)]
     pub tags: BTreeMap<String, String>,
+}
+
+/// A network card's address as `0a:1b:...`, however it was written.
+pub fn mac(s: &str) -> Option<String> {
+    let hex: String = s
+        .chars()
+        .filter(|c| !matches!(c, ':' | '-' | '.'))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let ok = hex.len() == 12 && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    // Nobody's card.
+    let blank = hex.bytes().all(|b| b == b'0') || hex.bytes().all(|b| b == b'f');
+    (ok && !blank).then(|| {
+        let pairs = hex.as_bytes().chunks(2);
+        let pairs: Vec<_> = pairs.map(|p| String::from_utf8_lossy(p)).collect();
+        pairs.join(":")
+    })
 }
 
 /// `aws/111122223333/us-east-1`.
@@ -145,6 +165,8 @@ pub struct Agent {
     pub hostname: Option<String>,
     #[serde(default)]
     pub addresses: BTreeSet<String>,
+    #[serde(default)]
+    pub macs: BTreeSet<String>,
     #[serde(default)]
     pub cloud: Option<CloudIdentity>,
     pub state: AgentState,
@@ -248,6 +270,7 @@ pub const INSTANCE_FIELDS: &[&str] = &[
     "launch time",
     "OS evidence",
     "private and public addresses",
+    "network card addresses (MAC)",
     "approved tags",
 ];
 
@@ -256,6 +279,28 @@ pub const AGENT_FIELDS: &[&str] = &[
     "cloud identity",
     "hostname",
     "addresses",
+    "network card addresses (MAC)",
     "agent state",
     "last heartbeat",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_card_is_read_however_it_is_written() {
+        for s in ["0A:1B:2C:3D:4E:5F", "0a-1b-2c-3d-4e-5f", "0a1b.2c3d.4e5f"] {
+            assert_eq!(mac(s).as_deref(), Some("0a:1b:2c:3d:4e:5f"), "{s}");
+        }
+        for s in [
+            "",
+            "0a:1b",
+            "00:00:00:00:00:00",
+            "ff:ff:ff:ff:ff:ff",
+            "zz:1b:2c:3d:4e:5f",
+        ] {
+            assert_eq!(mac(s), None, "{s}");
+        }
+    }
+}

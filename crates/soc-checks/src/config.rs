@@ -26,6 +26,8 @@ pub struct ChecksConfig {
     /// When more agents than this (percent) carry no cloud identity, a
     /// missing agent cannot be concluded.
     pub max_unmapped_percent: u8,
+    /// How long an analyst's word that an agent runs on an instance counts.
+    pub confirmation_days: u32,
     /// Only instances whose tag has one of these values are checked.
     pub environment: Option<EnvironmentFilter>,
     /// Tags kept from the cloud inventory; all others are dropped.
@@ -58,6 +60,7 @@ impl Default for ChecksConfig {
             max_evidence_age_secs: 12 * 3600,
             max_source_skew_secs: 600,
             max_unmapped_percent: 5,
+            confirmation_days: 90,
             environment: None,
             approved_tags: BTreeSet::new(),
             owner_tag: None,
@@ -198,6 +201,8 @@ pub struct HidsFields {
     pub hostname: Option<String>,
     /// A list, or a text with commas or spaces between.
     pub addresses: Option<String>,
+    /// Network card addresses (MAC), in the same form.
+    pub macs: Option<String>,
     /// The cloud's own instance id: the only field that proves a match.
     pub instance_id: Option<String>,
     /// `aws` or `gcp`, account or project, region or zone.
@@ -263,6 +268,7 @@ impl HidsMcpConfig {
             &f.heartbeat,
             &f.hostname,
             &f.addresses,
+            &f.macs,
             &f.instance_id,
             &f.provider,
             &f.account,
@@ -433,6 +439,7 @@ impl ChecksConfig {
             0,
             100,
         )?;
+        within("confirmation_days", self.confirmation_days.into(), 1, 365)?;
         within("request_timeout_secs", self.request_timeout_secs, 1, 120)?;
         within("run_timeout_secs", self.run_timeout_secs, 1, 3600)?;
         within("max_retries", self.max_retries.into(), 0, 5)?;

@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use super::*;
 use crate::evaluate::Bucket;
 use crate::finding::*;
+use crate::matching::{By, EndedWhy};
 use crate::overview::OverviewState;
 use crate::service::{CaseRef, CheckAlert, Workflow};
 
@@ -126,6 +127,7 @@ impl World {
             agent_id: id.into(),
             hostname: None,
             addresses: BTreeSet::new(),
+            macs: BTreeSet::new(),
             cloud: on.map(|i| CloudIdentity {
                 provider: Some(Provider::Aws),
                 account: Some("111122223333".into()),
@@ -323,6 +325,182 @@ async fn hosts_nobody_can_match_are_not_shown_as_unprotected() {
     assert_eq!(closed.how, ClosedHow::Passed);
 }
 
+/// The HIDS gives no cloud id, and an analyst says whose agent `a-1` is.
+struct Named {
+    w: World,
+    asset: String,
+}
+
+impl Named {
+    async fn new() -> Self {
+        let w = World::new();
+        let n = Self {
+            asset: format!("{CLOUD}/i-1"),
+            w,
+        };
+        n.w.set_hids(n.agents());
+        n.w.run().await;
+        n
+    }
+
+    fn agents(&self) -> Vec<Agent> {
+        let one = |n: usize| Agent {
+            hostname: Some(format!("HOST-i-{n}")),
+            addresses: [format!("10.0.0.{n}")].into(),
+            ..self.w.agent(&format!("a-{n}"), None)
+        };
+        (1..=5).map(one).collect()
+    }
+
+    fn confirm(&self, agent: &str) -> Result<crate::store::Asset, ChecksError> {
+        let c = &self.w.checks;
+        c.confirm_agent(&self.asset, "hids", agent, "ann", "looked at it")
+    }
+
+    async fn run_with(&self, change: impl FnOnce(&mut Vec<Agent>)) -> (Bucket, Option<EndedWhy>) {
+        let mut a = self.agents();
+        change(&mut a);
+        self.w.set_hids(a);
+        self.w.run().await;
+        let c = self.w.checks.asset(&self.asset).unwrap().confirmation;
+        (
+            self.w.bucket("i-1").0,
+            c.and_then(|c| c.ended).map(|e| e.why),
+        )
+    }
+}
+
+#[tokio::test]
+async fn an_analysts_word_counts_as_the_id_an_agent_does_not_give() {
+    let mut n = Named::new().await;
+    let seen = &n.w.checks.asset(&n.asset).unwrap().hids.unwrap().agents;
+    assert_eq!(seen[0].matched_by, [By::Address, By::Hostname]);
+    n.confirm("a-1").unwrap();
+    assert_eq!(n.w.bucket("i-1").0, Bucket::Unresolved, "from the next run");
+    n.w.restart();
+    assert_eq!(n.run_with(|_| ()).await, (Bucket::Healthy, None));
+    let c = n.w.checks.overview().totals.counts;
+    assert_eq!((c.healthy, c.confirmed, c.unresolved), (1, 1, 4));
+    // The agent's own state still counts.
+    let silent = |a: &mut Vec<Agent>| a[0].state = AgentState::Offline;
+    assert_eq!(n.run_with(silent).await, (Bucket::Offline, None));
+    let f = n.w.finding("HIDS-002", "i-1").unwrap();
+    let said = |name: &str| f.latest.facts.iter().find(|f| f.name == name).unwrap();
+    assert_eq!(said("confirmed_by").value, "ann: looked at it");
+    assert_eq!(f.latest.outcome, Outcome::Fail);
+    // Four agents of five are still nobody's, so the rest is not missing.
+    assert!(!open(&n.w).iter().any(|(c, _)| c == "HIDS-001"));
+    // Renewed while it counts, and taken back.
+    n.confirm("a-1").unwrap();
+    n.w.checks.withdraw_agent(&n.asset, "bob").unwrap();
+    assert!(n.w.checks.withdraw_agent(&n.asset, "bob").is_err());
+    let after = n.run_with(|_| ()).await;
+    assert_eq!(after, (Bucket::Unresolved, Some(EndedWhy::Withdrawn)));
+    let f = n.w.finding("HIDS-002", "i-1").unwrap();
+    assert_eq!(f.state, FindingState::Open, "nothing showed it fixed");
+}
+
+#[tokio::test]
+async fn an_analysts_word_ends_when_either_side_changes_or_in_time() {
+    type Change = fn(&mut Vec<Agent>);
+    let cases: [(Change, Bucket, Option<EndedWhy>); 6] = [
+        (
+            |a| a[0].hostname = Some("other".into()),
+            Bucket::Unresolved,
+            Some(EndedWhy::Changed),
+        ),
+        // Its address went to another machine.
+        (
+            |a| a[0].addresses = ["10.0.0.99".to_string()].into(),
+            Bucket::Unresolved,
+            Some(EndedWhy::Changed),
+        ),
+        // Another address besides is no change.
+        (
+            |a| {
+                a[0].addresses.insert("172.17.0.1".into());
+            },
+            Bucket::Healthy,
+            None,
+        ),
+        // It says itself where it runs: elsewhere.
+        (
+            |a| {
+                a[0].cloud = Some(CloudIdentity {
+                    provider: None,
+                    account: None,
+                    location: None,
+                    instance_id: "i-2".into(),
+                })
+            },
+            Bucket::Unknown,
+            Some(EndedWhy::AgentGivesId),
+        ),
+        // Two machines with this agent id: which one was meant?
+        (
+            |a| {
+                let copy = a[0].clone();
+                a.push(copy);
+            },
+            Bucket::Unresolved,
+            None,
+        ),
+        // Not listed: the word stands, for when it is back.
+        (
+            |a| {
+                a.remove(0);
+            },
+            Bucket::Unknown,
+            None,
+        ),
+    ];
+    for (k, (change, bucket, why)) in cases.into_iter().enumerate() {
+        let n = Named::new().await;
+        n.confirm("a-1").unwrap();
+        assert_eq!(n.run_with(change).await, (bucket, why), "case {k}");
+        let ended = why.is_some();
+        // What ended stays ended, also when the old state is back.
+        let back = n.run_with(|_| ()).await.0;
+        assert_eq!(back == Bucket::Unresolved, ended, "case {k}: {back:?}");
+    }
+    let n = Named::new().await;
+    n.confirm("a-1").unwrap();
+    n.w.clock.advance(TimeDelta::days(90));
+    let after = n.run_with(|_| ()).await;
+    assert_eq!(after, (Bucket::Unresolved, Some(EndedWhy::Expired)));
+}
+
+#[tokio::test]
+async fn only_an_agent_seen_beside_the_instance_can_be_confirmed() {
+    let n = Named::new().await;
+    let c = &n.w.checks;
+    let no = |r: Result<crate::store::Asset, ChecksError>, what: &str| {
+        assert!(matches!(r, Err(ChecksError::Conflict(_))), "{what}");
+    };
+    no(n.confirm("a-2"), "nothing ties it to i-1");
+    no(n.confirm("a-9"), "not in the inventory");
+    let blank = c.confirm_agent(&n.asset, "hids", "a-1", "ann", " ");
+    assert!(matches!(blank, Err(ChecksError::Invalid(_))));
+    let nowhere = c.confirm_agent("aws/x/y/i-1", "hids", "a-1", "ann", "r");
+    assert!(matches!(nowhere, Err(ChecksError::NotFound(_))));
+    // One agent, two instances with its name.
+    let mut v = fleet();
+    v[1].name = v[0].name.clone();
+    n.w.set_cloud(v);
+    n.run_with(|_| ()).await;
+    n.confirm("a-1").unwrap();
+    let two = format!("{CLOUD}/i-2");
+    no(c.confirm_agent(&two, "hids", "a-1", "ann", "r"), "taken");
+    // An agent that gives its cloud id needs no word.
+    let w = World::new();
+    w.run().await;
+    let one = format!("{CLOUD}/i-1");
+    no(
+        w.checks.confirm_agent(&one, "hids", "a-1", "ann", "r"),
+        "has an id",
+    );
+}
+
 /// A finding about a scope follows the same rules as one about an instance:
 /// only a comparable run closes it, and nobody can wave it away.
 #[tokio::test]
@@ -409,7 +587,7 @@ async fn an_older_state_file_keeps_its_findings() {
     assert_eq!((r.changes.opened, r.changes.reopened), (1, 0));
     assert_eq!(w.queue.count(), 3, "the two old ones raise no new alert");
     // The file now says what is in it, so the older version refuses it.
-    w.restart_with(|v| assert_eq!(v["schema"], 2));
+    w.restart_with(|v| assert_eq!(v["schema"], 3));
 }
 
 /// What no run looks at again ends, and not as fixed.
@@ -804,6 +982,17 @@ async fn vanished_is_not_fixed_and_terminated_is_retired() {
     );
 }
 
+/// An agent that gives no cloud id, on i-4's network card.
+fn on_card(w: &World, i: &mut [Instance], id: &str, ips: &[&str]) -> Agent {
+    let card = BTreeSet::from(["0a:00:00:00:00:04".to_string()]);
+    i[3].macs = card.clone();
+    Agent {
+        macs: card,
+        addresses: ips.iter().map(|s| s.to_string()).collect(),
+        ..w.agent(id, None)
+    }
+}
+
 /// What each instance is when one thing about it or its agent changes.
 #[tokio::test]
 async fn doubt_is_unknown_and_never_missing_or_covered() {
@@ -872,6 +1061,66 @@ async fn doubt_is_unknown_and_never_missing_or_covered() {
             Unknown,
         ),
         ("mapping_unproven", |_, _, a| a.clear(), "i-1", Unknown),
+        // Card and address agree, one to one.
+        (
+            "likely_match",
+            |w, i, a| a.push(on_card(w, i, "h", &["10.0.0.4"])),
+            "i-4",
+            Likely,
+        ),
+        // The card alone, or a card two agents have, is a hint.
+        (
+            "hint_only",
+            |w, i, a| a.push(on_card(w, i, "h", &[])),
+            "i-4",
+            Unresolved,
+        ),
+        (
+            "hint_only",
+            |w, i, a| {
+                for id in ["h", "copy"] {
+                    a.push(on_card(w, i, id, &["10.0.0.4"]));
+                }
+            },
+            "i-4",
+            Unresolved,
+        ),
+        // One agent on the cards of two instances.
+        (
+            "hint_only",
+            |w, i, a| {
+                let h = on_card(w, i, "h", &["10.0.0.4"]);
+                i[1].macs = h.macs.clone();
+                a.remove(1);
+                a.push(h);
+            },
+            "i-4",
+            Unresolved,
+        ),
+        // One agent id on two machines.
+        (
+            "hint_only",
+            |w, i, a| {
+                a.push(on_card(w, i, "h", &["10.0.0.4"]));
+                a.push(w.agent("h", None));
+            },
+            "i-4",
+            Unresolved,
+        ),
+        // A copied machine: its agent still names the instance it was made
+        // from. It is not without an agent.
+        (
+            "identity_disagrees",
+            |w, i, a| {
+                let h = on_card(w, i, "h", &["10.0.0.4"]);
+                a.push(Agent {
+                    cloud: w.agent("h", Some("i-98")).cloud,
+                    ..h
+                });
+            },
+            "i-4",
+            Unresolved,
+        ),
         (
             "identity_disagrees",
             |_, _, a| a[0].cloud.as_mut().unwrap().account = Some("999999999999".into()),
@@ -946,7 +1195,7 @@ async fn doubt_is_unknown_and_never_missing_or_covered() {
         assert!(!open(&w).contains(&on("HIDS-001", host)), "{reason}");
         // Whatever is not settled is in the finding of its scope.
         let said = match bucket {
-            Unknown => Some("HIDS-003"),
+            Unknown | Likely => Some("HIDS-003"),
             Unresolved if reason == "hint_only" => Some("HIDS-003"),
             Unresolved => Some("HIDS-004"),
             InstalledUnknown => Some("HIDS-005"),

@@ -126,14 +126,14 @@ pub(crate) fn scope_state(
 /// Why the instances of a compared scope that were not settled allow no share.
 fn not_settled(scope: &str, c: &Counts) -> Vec<Warning> {
     let mut out = Vec::new();
-    if c.unresolved > 0 {
+    if c.unresolved + c.likely > 0 {
         out.push(Warning {
             code: "identity_unresolved",
             scope: scope.into(),
             text: format!(
                 "{} of {} eligible instances may have an agent, but no agent's cloud identity \
                  proves it.",
-                c.unresolved,
+                c.unresolved + c.likely,
                 c.eligible()
             ),
         });

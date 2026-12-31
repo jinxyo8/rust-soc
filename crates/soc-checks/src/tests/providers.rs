@@ -181,7 +181,7 @@ const EC2_LINUX: &str = "<item><instanceId>i-0a</instanceId>\
     <launchTime>2026-12-01T08:00:00.000Z</launchTime><platformDetails>Linux/UNIX</platformDetails>\
     <privateIpAddress>10.0.0.5</privateIpAddress><ipAddress>198.51.100.7</ipAddress>\
     <keyName>CANARY-9f3b</keyName>\
-    <networkInterfaceSet><item><privateIpAddressesSet>\
+    <networkInterfaceSet><item><macAddress>0a:1b:2c:3d:4e:5f</macAddress><privateIpAddressesSet>\
       <item><privateIpAddress>10.0.0.5</privateIpAddress><association><publicIp>198.51.100.7</publicIp></association></item>\
       <item><privateIpAddress>10.0.0.6</privateIpAddress><association><publicIp>198.51.100.8</publicIp></association></item>\
       </privateIpAddressesSet><ipv6AddressesSet><item><ipv6Address>2001:db8::1</ipv6Address></item></ipv6AddressesSet></item></networkInterfaceSet>\
@@ -240,6 +240,7 @@ async fn aws_reads_every_page_and_keeps_only_the_fields_it_names() {
         (InstanceState::Running, OsFamily::Linux)
     );
     assert_eq!(i.private_addresses.len(), 2);
+    assert_eq!(i.macs, ["0a:1b:2c:3d:4e:5f".to_string()].into());
     assert_eq!(i.public_addresses.len(), 3);
     assert_eq!(i.tags.keys().collect::<Vec<_>>(), ["env"]);
 
@@ -523,7 +524,7 @@ fn hids(extra: Value) -> Value {
         "records": "/data/agents", "next_token": "/data/next", "next_token_arg": "cursor",
         "total": "/data/total", "truncated": "/data/truncated",
         "fields": {"agent_id": "/id", "state": "/status", "heartbeat": "/last_seen",
-                   "hostname": "/host", "addresses": "/ips", "instance_id": "/cloud/instance",
+                   "hostname": "/host", "addresses": "/ips", "macs": "/macs", "instance_id": "/cloud/instance",
                    "provider": "/cloud/vendor", "account": "/cloud/account", "location": "/cloud/region"},
         "online": ["online"], "offline": ["offline", "lost"], "heartbeat_format": "unix_s",
     });
@@ -592,7 +593,8 @@ async fn hids_agents_are_read_through_the_mapped_tool() {
                 2,
             ),
             Some("c2") => page(
-                json!([{"id": "8", "status": "asleep", "last_seen": "soon", "ips": "10.0.0.6, 10.0.0.7"}]),
+                json!([{"id": "8", "status": "asleep", "last_seen": "soon", "ips": "10.0.0.6, 10.0.0.7",
+                        "macs": "0A-00-00-00-00-06;00:00:00:00:00:00"}]),
                 None,
                 2,
             ),
@@ -629,6 +631,7 @@ async fn hids_agents_are_read_through_the_mapped_tool() {
         r#""state":"unknown""#,
         r#""heartbeat":null"#,
         r#""10.0.0.7""#,
+        r#""macs":["0a:00:00:00:00:06"]"#,
     ] {
         assert!(kept.replace(": ", ":").contains(want), "{want} in {kept}");
     }

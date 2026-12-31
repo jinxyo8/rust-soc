@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::ChecksConfig;
 use crate::finding::*;
-use crate::matching::{Agents, Match, Seen};
+use crate::matching::{Agents, By, Match, Seen, confirmed, shared};
 use crate::model::*;
 use crate::store::{Asset, State};
 
@@ -32,6 +32,9 @@ pub enum Bucket {
     /// The agent is there; whether it reports cannot be told.
     InstalledUnknown,
     Missing,
+    /// Eligible, and one agent has its network card and private address.
+    /// Not proof, so not covered.
+    Likely,
     /// Eligible, and an agent points at it, but not provably: only a name or
     /// address matches, or the claims contradict each other.
     Unresolved,
@@ -58,6 +61,12 @@ pub struct AgentRef {
     pub hostname: Option<String>,
     pub state: AgentState,
     pub heartbeat: Option<DateTime<Utc>>,
+    /// What ties it to the instance; empty in older files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_by: Vec<By>,
+    /// Addresses and network cards both have.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub shared: BTreeSet<String>,
 }
 
 /// Counts of one cloud scope. Every instance is in exactly one of them.
@@ -70,11 +79,16 @@ pub struct Counts {
     pub offline: usize,
     pub installed_unknown: usize,
     pub missing: usize,
+    #[serde(default)]
+    pub likely: usize,
     /// Not in state files written before this count existed: there these
     /// instances are among `unknown`.
     #[serde(default)]
     pub unresolved: usize,
     pub unknown: usize,
+    /// Those of the matched ones that rest on an analyst's word.
+    #[serde(default)]
+    pub confirmed: usize,
 }
 
 impl Counts {
@@ -87,6 +101,7 @@ impl Counts {
             Bucket::Offline => &mut self.offline,
             Bucket::InstalledUnknown => &mut self.installed_unknown,
             Bucket::Missing => &mut self.missing,
+            Bucket::Likely => &mut self.likely,
             Bucket::Unresolved => &mut self.unresolved,
             Bucket::Unknown => &mut self.unknown,
         } += 1;
@@ -100,6 +115,8 @@ impl Counts {
         self.offline += o.offline;
         self.installed_unknown += o.installed_unknown;
         self.missing += o.missing;
+        self.likely += o.likely;
+        self.confirmed += o.confirmed;
         self.unresolved += o.unresolved;
         self.unknown += o.unknown;
     }
@@ -117,7 +134,7 @@ impl Counts {
     /// Eligible instances of which it is not known whether they have an
     /// agent.
     pub fn open(&self) -> usize {
-        self.unresolved + self.unknown
+        self.likely + self.unresolved + self.unknown
     }
 }
 
@@ -297,7 +314,6 @@ fn health(a: &Agent, cfg: &ChecksConfig, now: DateTime<Utc>) -> (Bucket, Verdict
 
 /// The agent inventories a cloud scope is compared with.
 struct Compared<'a> {
-    agents: Agents<'a>,
     /// All covering scopes, read in this run.
     snapshots: Vec<&'a Snapshot>,
     /// Why absence cannot be concluded, if so.
@@ -327,7 +343,7 @@ impl<'a> RunData<'a> {
     fn compared(
         &self,
         cloud: &Snapshot,
-        ambiguous: &BTreeSet<&str>,
+        agents: &Agents<'a>,
     ) -> Result<Option<Compared<'a>>, (&'static str, String)> {
         let covering = self.covering(&cloud.scope);
         if !covering.iter().any(|s| self.selected.contains(&s.id)) {
@@ -359,30 +375,19 @@ impl<'a> RunData<'a> {
                 ));
             }
         }
-        // Claims count wherever they come from, also from an inventory that
-        // is not declared to cover this scope.
-        let all = self.complete.values().filter_map(|s| match &s.records {
-            Records::Agents(a) => Some((s.connector.as_str(), a.as_slice())),
-            Records::Instances(_) => None,
-        });
-        let agents = Agents::new(all);
         let (mut total, mut unmapped) = (0, 0);
         for s in &snapshots {
             let Records::Agents(a) = &s.records else {
                 continue;
             };
             total += a.len();
-            unmapped += a.iter().filter(|a| a.cloud.is_none()).count();
+            let nowhere = |a: &&'a Agent| agents.cloud(&s.connector, a).is_none();
+            unmapped += a.iter().filter(nowhere).count();
         }
         // A list of agents none of which maps to any instance is more
         // likely mapped wrong than proof that no instance has one.
         let mapped = self.complete.values().any(|s| match &s.records {
-            Records::Instances(v) => v.iter().any(|i| {
-                matches!(
-                    agents.of(i, ambiguous.contains(i.instance_id.as_str())),
-                    Match::Agent(..)
-                )
-            }),
+            Records::Instances(v) => v.iter().any(|i| matches!(agents.of(i), Match::Agent(..))),
             Records::Agents(_) => false,
         });
         let no_absence = if !mapped {
@@ -402,7 +407,6 @@ impl<'a> RunData<'a> {
             None
         };
         Ok(Some(Compared {
-            agents,
             snapshots,
             no_absence,
         }))
@@ -413,7 +417,7 @@ impl<'a> RunData<'a> {
 fn hids_verdicts(
     a: &Asset,
     cmp: &Compared<'_>,
-    ambiguous: bool,
+    agents: &Agents<'_>,
     cfg: &ChecksConfig,
     now: DateTime<Utc>,
 ) -> (Bucket, Verdict, Verdict, Vec<AgentRef>) {
@@ -433,22 +437,45 @@ fn hids_verdicts(
         }
         Eligible::Yes => {}
     }
-    let refs = |v: &[Seen<'_>]| -> Vec<AgentRef> {
-        v.iter().map(|s| agent_ref(s.connector, s.agent)).collect()
-    };
-    match cmp.agents.of(&a.instance, ambiguous) {
-        Match::Agent(agent, connector) => {
+    let refs =
+        |v: &[Seen<'_>]| -> Vec<AgentRef> { v.iter().map(|s| agent_ref(s, &a.instance)).collect() };
+    match agents.of(&a.instance) {
+        Match::Agent(seen, state) => {
+            let agent = Agent {
+                state,
+                ..seen.agent.clone()
+            };
             let (bucket, v) = health(&agent, cfg, now);
-            (
-                bucket,
+            let mut r = agent_ref(&seen, &a.instance);
+            r.state = state;
+            let installed = if r.matched_by.contains(&By::Confirmed) {
+                verdict(
+                    Pass,
+                    "agent_confirmed",
+                    "An analyst confirmed that this agent runs on the instance, and neither has \
+                     changed since.",
+                )
+            } else {
                 verdict(
                     Pass,
                     "agent_installed",
                     "An agent reports this instance's cloud id.",
-                ),
-                v,
-                vec![agent_ref(connector, &agent)],
-            )
+                )
+            };
+            (bucket, installed, v, vec![r])
+        }
+        Match::Likely(seen) => {
+            let mut r = same(
+                Bucket::Likely,
+                Unknown,
+                "likely_match",
+                "One agent has this instance's network card and private address, and no other \
+                 instance has. That makes it likely its agent, and proves nothing: the agent \
+                 does not give its cloud instance id."
+                    .into(),
+            );
+            r.3 = refs(&[seen]);
+            r
         }
         Match::Conflict(code, seen) => {
             let text = match code {
@@ -537,7 +564,7 @@ impl Affected {
 fn scope_check(b: Bucket, reason: &str) -> Option<&'static CheckDef> {
     match b {
         Bucket::Unresolved if reason != "hint_only" => Some(&CONFLICTING_AGENTS),
-        Bucket::Unresolved | Bucket::Unknown => Some(&UNMATCHED_AGENTS),
+        Bucket::Likely | Bucket::Unresolved | Bucket::Unknown => Some(&UNMATCHED_AGENTS),
         Bucket::InstalledUnknown => Some(&UNCONFIRMED_AGENTS),
         _ => None,
     }
@@ -586,9 +613,12 @@ fn scope_verdict(check: &CheckDef, n: usize, of: usize) -> Verdict {
     verdict(Fail, reason, format!("{n} of {of} {text}"))
 }
 
-fn agent_ref(connector: &str, a: &Agent) -> AgentRef {
+fn agent_ref(s: &Seen<'_>, i: &Instance) -> AgentRef {
+    let a = s.agent;
     AgentRef {
-        connector: connector.into(),
+        connector: s.connector.into(),
+        matched_by: s.by(i),
+        shared: shared(i, a),
         agent_id: a.agent_id.clone(),
         hostname: a.hostname.clone(),
         state: a.state,
@@ -698,19 +728,14 @@ fn agent_facts(v: &[AgentRef]) -> Vec<Fact> {
 pub fn evaluate(s: &mut State, d: &RunData<'_>) -> (Vec<CheckSummary>, Changes) {
     let mut summary: BTreeMap<CheckId, CheckSummary> = BTreeMap::new();
     let mut changes = Changes::default();
-    let mut ids: BTreeMap<&str, usize> = BTreeMap::new();
-    for snap in d.complete.values() {
-        if let Records::Instances(v) = &snap.records {
-            for i in v {
-                *ids.entry(&i.instance_id).or_default() += 1;
-            }
-        }
-    }
-    let ambiguous: BTreeSet<&str> = ids
-        .into_iter()
-        .filter(|(_, n)| *n > 1)
-        .map(|(id, _)| id)
-        .collect();
+    let pairs = s.assets.values_mut().filter_map(|a| {
+        let gone = !a.present || a.instance.state == InstanceState::Terminated;
+        Some((&a.instance, !gone, a.confirmation.as_mut()?))
+    });
+    let confirmed = confirmed(pairs, d.complete, d.now);
+    // Claims count wherever they come from, also from an inventory that is
+    // not declared to cover the instance's scope.
+    let agents = Agents::new(d.complete, &confirmed);
 
     for snap in d.complete.values() {
         let Records::Instances(instances) = &snap.records else {
@@ -721,7 +746,7 @@ pub fn evaluate(s: &mut State, d: &RunData<'_>) -> (Vec<CheckSummary>, Changes) 
             run_id: d.run_id.into(),
             observed_at: snap.observed_at,
         };
-        let compared = d.compared(snap, &ambiguous);
+        let compared = d.compared(snap, &agents);
         let mut both = vec![cloud.clone()];
         if let Ok(Some(c)) = &compared {
             both.extend(c.snapshots.iter().map(|h| Source {
@@ -790,16 +815,16 @@ pub fn evaluate(s: &mut State, d: &RunData<'_>) -> (Vec<CheckSummary>, Changes) 
                     }
                 }
                 Ok(Some(cmp)) => {
-                    let (bucket, missing, offline, agents) = hids_verdicts(
-                        &a,
-                        cmp,
-                        ambiguous.contains(i.instance_id.as_str()),
-                        d.cfg,
-                        d.now,
-                    );
+                    let (bucket, missing, offline, agents) =
+                        hids_verdicts(&a, cmp, &agents, d.cfg, d.now);
                     counts.add(bucket);
+                    let word = agents.iter().any(|r| r.matched_by.contains(&By::Confirmed));
+                    let matched = missing.outcome == Outcome::Pass;
+                    counts.confirmed += usize::from(word && matched);
                     let shown = match bucket {
-                        Bucket::Missing | Bucket::Unresolved | Bucket::Unknown => &missing,
+                        Bucket::Missing | Bucket::Likely | Bucket::Unresolved | Bucket::Unknown => {
+                            &missing
+                        }
                         _ => &offline,
                     };
                     if let Some(c) = scope_check(bucket, shown.reason) {
@@ -815,6 +840,10 @@ pub fn evaluate(s: &mut State, d: &RunData<'_>) -> (Vec<CheckSummary>, Changes) 
                     });
                     let mut f = facts.clone();
                     f.extend(agent_facts(&agents));
+                    if let Some(c) = a.confirmation.as_ref().filter(|_| word) {
+                        f.push(fact("confirmed_by", format!("{}: {}", c.by, c.reason)));
+                        f.push(fact("confirmed_until", c.expires_at.to_rfc3339()));
+                    }
                     record(
                         s,
                         &MISSING_AGENT,

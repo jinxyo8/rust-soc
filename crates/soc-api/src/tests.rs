@@ -5738,6 +5738,11 @@ async fn checks_roles_findings_and_cases() {
         ("/runs/x/cancel", json!({})),
         ("/findings/x/case", json!({})),
         ("/findings/x/accept", json!({ "reason": "r" })),
+        (
+            "/assets/confirm-agent",
+            json!({ "asset_id": "x", "connector": "hids", "agent_id": "a", "reason": "r" }),
+        ),
+        ("/assets/withdraw-agent", json!({ "asset_id": "x" })),
     ] {
         let (s, _) = ask(Method::POST, path, Some(body), &vic).await;
         assert_eq!(s, StatusCode::FORBIDDEN, "{path}");
@@ -5858,6 +5863,14 @@ async fn checks_roles_findings_and_cases() {
     let why = Some(json!({ "reason": "fine" }));
     let (s, _) = ask(Method::POST, &format!("/findings/{id}/accept"), why, &ann).await;
     assert_eq!(s, StatusCode::CONFLICT);
+
+    // Agents that give their cloud id need nobody's word.
+    let word = Some(json!({
+        "asset_id": "aws/111122223333/us-east-1/i-0f1x000000000001",
+        "connector": "hids", "agent_id": "agent-web-1", "reason": "looked",
+    }));
+    let (s, v) = ask(Method::POST, "/assets/confirm-agent", word, &ann).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
 
     // Switched off, nothing can be read from it.
     let (s, _) = ask(Method::PUT, "/connectors/cloud", off, &root).await;

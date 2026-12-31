@@ -205,6 +205,8 @@ fn instance(i: Item, scope: &ScopeInfo) -> Instance {
         location: scope.location.clone(),
         private_addresses: nics.iter().filter_map(|n| n.network_ip.clone()).collect(),
         public_addresses: external.filter(|a| !a.is_empty()).cloned().collect(),
+        // Not in the answer.
+        macs: Default::default(),
         instance_id: i.id,
         name: i.name,
         state: match i.status.as_deref() {

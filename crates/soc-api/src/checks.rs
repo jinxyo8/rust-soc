@@ -11,6 +11,8 @@
 //! | GET | `/runs/{id}` | viewer | A run and how each scope went |
 //! | POST | `/runs/{id}/cancel` | analyst | Stop a run; nothing it read is kept |
 //! | GET | `/assets` | viewer | Instances seen in complete snapshots |
+//! | POST | `/assets/confirm-agent` | analyst | Say which agent runs on an instance |
+//! | POST | `/assets/withdraw-agent` | analyst | Take that back |
 //! | GET | `/findings` | viewer | What the checks found, open ones first |
 //! | GET | `/findings/{id}` | viewer | One finding with its evidence and history |
 //! | POST | `/findings/{id}/case` | analyst | Open its case, or make one |
@@ -54,6 +56,8 @@ pub(crate) fn write_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(preview))
         .routes(routes!(start))
         .routes(routes!(cancel))
+        .routes(routes!(confirm_agent))
+        .routes(routes!(withdraw_agent))
         .routes(routes!(open_case))
         .routes(routes!(accept))
 }
@@ -412,7 +416,7 @@ struct AssetsQuery {
     #[serde(default)]
     q: Option<String>,
     /// A coverage state: `healthy`, `offline`, `installed_unknown`,
-    /// `missing`, `unresolved`, `unknown`, `undetermined` or `excluded`.
+    /// `missing`, `likely`, `unresolved`, `unknown`, `undetermined` or `excluded`.
     #[serde(default)]
     coverage: Option<String>,
     #[serde(default)]
@@ -465,6 +469,72 @@ async fn assets(
         })
         .collect();
     Ok((h, Json(json!(page))))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfirmAgent {
+    asset_id: String,
+    connector: String,
+    agent_id: String,
+    reason: String,
+}
+
+/// For an agent that reports no cloud id and that the last run showed beside
+/// the instance. It counts from the next run on, until it expires
+/// (`confirmation_days`) or either side changes.
+#[utoipa::path(
+    post,
+    path = "/assets/confirm-agent",
+    tag = "checks",
+    operation_id = "checks_confirm_agent",
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
+async fn confirm_agent(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Json(b): Json<ConfirmAgent>,
+) -> ApiResult<Value> {
+    let c = service(&s)?.clone();
+    let by = p.username.clone();
+    let what = json!({ "asset": b.asset_id, "connector": b.connector, "agent": b.agent_id });
+    let a =
+        blocking(move || c.confirm_agent(&b.asset_id, &b.connector, &b.agent_id, &by, &b.reason))
+            .await?;
+    s.audit
+        .record("checks.agent.confirm", Some(&p.username), what);
+    Ok(to_json(a.confirmation))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WithdrawAgent {
+    asset_id: String,
+}
+
+#[utoipa::path(
+    post,
+    path = "/assets/withdraw-agent",
+    tag = "checks",
+    operation_id = "checks_withdraw_agent",
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
+async fn withdraw_agent(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Json(b): Json<WithdrawAgent>,
+) -> ApiResult<Value> {
+    let c = service(&s)?.clone();
+    let (id, by) = (b.asset_id.clone(), p.username.clone());
+    let a = blocking(move || c.withdraw_agent(&id, &by)).await?;
+    s.audit.record(
+        "checks.agent.withdraw",
+        Some(&p.username),
+        json!({ "asset": b.asset_id }),
+    );
+    Ok(to_json(a.confirmation))
 }
 
 fn asset_mentions(a: &Asset, owner: Option<&Owner>, text: &str) -> bool {

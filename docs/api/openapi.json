@@ -1122,7 +1122,7 @@
           {
             "name": "coverage",
             "in": "query",
-            "description": "A coverage state: `healthy`, `offline`, `installed_unknown`,\n`missing`, `unresolved`, `unknown`, `undetermined` or `excluded`.",
+            "description": "A coverage state: `healthy`, `offline`, `installed_unknown`,\n`missing`, `likely`, `unresolved`, `unknown`, `undetermined` or `excluded`.",
             "required": false,
             "schema": {
               "type": "string"
@@ -1147,6 +1147,79 @@
             }
           }
         ],
+        "responses": {
+          "2XX": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "4XX": {
+            "description": "Refused, with {\"error\": \"...\"}",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/assets/confirm-agent": {
+      "post": {
+        "tags": [
+          "checks"
+        ],
+        "summary": "For an agent that reports no cloud id and that the last run showed beside\nthe instance. It counts from the next run on, until it expires\n(`confirmation_days`) or either side changes.",
+        "operationId": "checks_confirm_agent",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "2XX": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "4XX": {
+            "description": "Refused, with {\"error\": \"...\"}",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/assets/withdraw-agent": {
+      "post": {
+        "tags": [
+          "checks"
+        ],
+        "operationId": "checks_withdraw_agent",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "required": true
+        },
         "responses": {
           "2XX": {
             "description": "Success",
