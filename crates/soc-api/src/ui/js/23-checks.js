@@ -791,7 +791,7 @@ async function renderChanges(seq) {
   }
 
   h("h3", {}, box, "In common / 共同點");
-  h("p", { class: "muted" }, box, "Groups of at least 5 hosts, by owner, network, age and public address, that are nearly all in one state which is rare elsewhere. This does not say why. / 依負責單位、網路、建立時間與公開位址，找出至少 5 台主機、幾乎都處於同一狀態且該狀態在其他主機中少見的群組。這並未說明原因。");
+  h("p", { class: "muted" }, box, "Groups of at least 5 hosts, by owner, network, age and public address, that are nearly all in one state which is rare elsewhere, and more than luck would explain. This does not say why. / 依負責單位、網路、建立時間與公開位址，找出至少 5 台主機、幾乎都處於同一狀態且該狀態在其他主機中少見、且無法以巧合解釋的群組。這並未說明原因。");
   if (!c.patterns.length) h("p", {}, box, "None found. / 沒有找到。");
   else {
     const t = tableHead(h("table", {}, h("div", { class: "table-wrap" }, box)), ["Hosts with / 具有以下條件的主機", "State / 狀態", "In that state / 處於該狀態", "Elsewhere / 其他主機"]);

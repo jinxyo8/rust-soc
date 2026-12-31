@@ -16,7 +16,9 @@ Status: accepted, 2026-12-31 (v0.12). First part of the HIDS coverage hunt.
 
 **What the hosts in one state have in common.** Six hosts without an agent are one problem if all of them came from last month's image. The page looks for a group by owner, network (the /24 of a private address), launch time and public address, alone or two together, of at least 5 hosts, at least 90% of them in one bad state that is 4 times as rare elsewhere. It names the largest group per state with the counts on both sides, over the later reading and not only what changed. "Not provable" is no such state, since it proves nothing.
 
-This needs no AI. An AI would only be allowed to state what this code can recalculate, and what can be recalculated can be searched for: at no cost, with the same answer each time, and with nothing leaving the server. Whether a model adds anything to it is tried apart from this, on made-up data. The search finds what coincides, and never a cause.
+**Not by luck.** A search through hundreds of groups finds a striking one sooner or later. A group therefore counts only if as many hits in a blind draw of its size are so unlikely that the whole search would name one by luck in at most 1 of 100 cases (hypergeometric tail, times the number of groups of 5 or more and of states tried). So 5 hosts are enough where little else is wrong, and too few where much is. On made-up fleets with 40% of the hosts in a bad state and nothing behind it, 13 of 600 had a "pattern" before this rule and none after it; the hidden pattern in each of more than 200 other fleets was still found. The calculation takes hosts as independent. Hosts that were launched as one group are not, so a pattern can still have a dull reason.
+
+This needs no AI. An AI would only be allowed to state what this code can recalculate, and what can be recalculated can be searched for: at no cost, with the same answer each time, and with nothing leaving the server. In a trial on 8 made-up fleets (2026-12-31) a model found the same 5 of 5 patterns as this search, and in 1 of 9 tries on fleets without one it named a coincidence, where the search named none. The search finds what coincides, and never a cause.
 
 **An address is not an identity.** An agent that gives no cloud id and shares a private address with an instance makes it *unresolved*. When the agent names another machine, the shared address is a coincidence, since private addresses repeat across accounts, and the instance has no agent. This is the rule of ADR 0049, kept on purpose.
 
@@ -42,7 +44,9 @@ This needs no AI. An AI would only be allowed to state what this code can recalc
 
 **同一狀態的主機有何共同點。** 六台主機沒有代理，若都來自上個月的映像檔，就是同一個問題。頁面會依負責單位、網路（私有位址的 /24）、建立時間與公開位址，單獨或兩項組合，找出至少 5 台主機的群組，其中至少 90% 處於同一不良狀態，且該狀態在其他主機中的比例最多為四分之一。每種狀態只列出最大的群組與兩邊的數量，並以較新的讀取為準，不限於有變化的主機。「無法證明」不屬於此類狀態，因為它沒有證明任何事。
 
-這項工作不需要 AI。AI 只會獲准陳述此程式能重新計算的內容，而能重新計算的內容就能搜尋：不需費用、每次答案相同，也沒有任何資料離開伺服器。模型能否再補充什麼，會以虛構資料另行試驗。搜尋只找出巧合之處，絕不說明原因。
+**並非巧合。** 搜尋數百個群組，遲早會找到看似顯著的一組。因此，只有當同樣大小的隨機抽樣出現這麼多命中的機率低到整次搜尋因巧合而指出群組的情形至多為百分之一時，該群組才算數（超幾何分布的尾端機率，乘以所嘗試的 5 台以上群組數與狀態數）。所以在其他問題很少時，5 台主機就足夠；問題很多時則不夠。在 40% 主機狀態不良且背後沒有原因的虛構主機群中，加入此規則前 600 組有 13 組出現「規律」，加入後為 0；另外 200 多組中隱藏的規律仍全部找到。此計算假設主機彼此獨立；同一批建立的主機並非如此，因此規律仍可能只有平凡的原因。
+
+這項工作不需要 AI。AI 只會獲准陳述此程式能重新計算的內容，而能重新計算的內容就能搜尋：不需費用、每次答案相同，也沒有任何資料離開伺服器。在 8 組虛構主機群的試驗中（2026-12-31），模型找到的 5 個規律與此搜尋相同；在沒有規律的主機群 9 次測試中，模型有 1 次指出巧合，而此搜尋沒有。搜尋只找出巧合之處，絕不說明原因。
 
 **位址不是身分。** 若代理沒有提供雲端 ID，但與某主機共用私有位址，該主機為「身分未確認」。若代理指明的是另一台機器，由於私有位址會在不同帳號間重複，共用位址只是巧合，該主機即為沒有代理。這是 ADR 0049 的規則，刻意保留。
 

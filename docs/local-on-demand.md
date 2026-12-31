@@ -161,7 +161,7 @@ Off by default. Set `compare_readings = true` under `[checks]` and restart; **Ch
 
 - agents that went offline, hosts that lost their agent, identities that became unclear, and hosts that are new, gone or healthy again;
 - agents that went silent within 10 minutes of each other;
-- what the hosts in one bad state have in common, such as an owner, a network or a launch date (at least 5 hosts);
+- what the hosts in one bad state have in common, such as an owner, a network or a launch date (at least 5 hosts, and more where much else is wrong, so that luck does not count as a pattern);
 - hosts with more than one open finding.
 
 It reads this server only and changes nothing. When a newer reading cannot be compared, for example because the HIDS failed, the page says so: what changed since then is not known. Ten readings of each scope are kept (`keep_snapshots`). The design is in ADR 0050.
@@ -460,7 +460,7 @@ services:
 
 - 離線的代理、失去代理的主機、變得不明的身分，以及新增、消失或恢復正常的主機；
 - 在 10 分鐘內先後失去回應的代理；
-- 處於同一不良狀態的主機有何共同點，例如負責單位、網路或建立日期（至少 5 台主機）；
+- 處於同一不良狀態的主機有何共同點，例如負責單位、網路或建立日期（至少 5 台主機；其他問題較多時需要更多台，以免把巧合當成規律）；
 - 有多於一項未解決發現的主機。
 
 它只讀取本伺服器，不會變更任何內容。若較新的讀取無法比較，例如 HIDS 讀取失敗，頁面會說明：之後的變化無法得知。每個範圍保留十次讀取（`keep_snapshots`）。設計見 ADR 0050。

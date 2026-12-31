@@ -18,6 +18,8 @@ const LEAST: usize = 5;
 const SHARE: usize = 90;
 /// The state must be this many times as rare elsewhere.
 const TIMES: usize = 4;
+/// How often a search may name a group by luck, when nothing is behind it.
+const CHANCE: f64 = 0.01;
 
 /// The states a pattern can be about, in the order they are listed.
 /// `Unknown` is not one: it says that nothing was proven.
@@ -98,80 +100,33 @@ fn add(t: &mut Tally, s: &Subject) {
     }
 }
 
-struct Search {
-    all: Tally,
-    total: usize,
-    best: [Option<Pattern>; STATES.len()],
+/// Ln of `n!` for each `n` up to `most`.
+fn ln_factorials(most: usize) -> Vec<f64> {
+    let mut out = vec![0.0; most + 1];
+    for n in 1..=most {
+        out[n] = out[n - 1] + (n as f64).ln();
+    }
+    out
 }
 
-impl Search {
-    /// Keeps the group for each state in which it beats the best so far: more
-    /// hosts, then fewer conditions, then fewer hosts that are fine.
-    fn offer(&mut self, hits: &Tally, of: usize, traits: impl Fn() -> Vec<Trait>) {
-        let rest = self.total - of;
-        for (n, &hit) in hits.iter().enumerate() {
-            let other = self.all[n] - hit;
-            // `hit / of >= TIMES * other / rest`, without fractions.
-            let rare = hit * rest >= TIMES * other * of;
-            if hit < LEAST || rest == 0 || hit * 100 < SHARE * of || !rare {
-                continue;
-            }
-            let traits = traits();
-            let rank = |hits: usize, traits: usize, of: usize| {
-                (hits, usize::MAX - traits, usize::MAX - of)
-            };
-            let beaten = self.best[n]
-                .as_ref()
-                .is_some_and(|b| rank(b.hits, b.traits.len(), b.of) >= rank(hit, traits.len(), of));
-            if !beaten {
-                self.best[n] = Some(Pattern {
-                    state: STATES[n],
-                    traits,
-                    hits: hit,
-                    of,
-                    elsewhere_hits: other,
-                    elsewhere_of: rest,
-                });
-            }
-        }
-    }
-
-    /// The hosts launched since, and until, each time one was; `within` the
-    /// other condition, if any.
-    fn ages(&mut self, group: &[&Subject], within: Option<&Trait>) {
-        let mut aged: Vec<(DateTime<Utc>, &Subject)> = (group.iter())
-            .filter_map(|s| Some((s.launched_at?, *s)))
-            .collect();
-        aged.sort_by_key(|(t, _)| *t);
-        type Limit = fn(DateTime<Utc>) -> Trait;
-        for limit in [Trait::LaunchedUntil as Limit, Trait::LaunchedSince as Limit] {
-            let mut hits = Tally::default();
-            for (n, (t, s)) in aged.iter().enumerate() {
-                add(&mut hits, s);
-                // Hosts launched at the same moment are in it together, and
-                // all of them is no limit.
-                if aged.get(n + 1).is_some_and(|(next, _)| next != t) {
-                    self.offer(&hits, n + 1, || {
-                        within.iter().copied().cloned().chain([limit(*t)]).collect()
-                    });
-                }
-            }
-            aged.reverse();
-        }
-    }
+/// How likely `of` hosts picked blindly from `total`, of which `all` are in a
+/// state, hold at least `hits` of these (the hypergeometric tail).
+fn by_chance(ln: &[f64], hits: usize, of: usize, all: usize, total: usize) -> f64 {
+    let choose = |n: usize, k: usize| ln[n] - ln[k] - ln[n - k];
+    let every = choose(total, of);
+    (hits.max((of + all).saturating_sub(total))..=of.min(all))
+        .map(|k| (choose(all, k) + choose(total - all, of - k) - every).exp())
+        .sum()
 }
 
-/// The largest pattern of each state, if it has one.
-pub(crate) fn patterns(hosts: &[Subject]) -> Vec<Pattern> {
-    let mut all = Tally::default();
-    hosts.iter().for_each(|h| add(&mut all, h));
-    let mut s = Search {
-        all,
-        total: hosts.len(),
-        best: Default::default(),
-    };
+/// Takes a group: its hosts in each state, their number, and what makes them
+/// one.
+type Each<'a> = &'a mut dyn FnMut(&Tally, usize, &dyn Fn() -> Vec<Trait>);
+
+/// Calls `each` with every group that is looked at.
+fn groups(hosts: &[Subject], each: Each) {
     let everyone: Vec<&Subject> = hosts.iter().collect();
-    s.ages(&everyone, None);
+    ages(&everyone, None, each);
     let mut one: BTreeMap<String, (Trait, Vec<&Subject>)> = BTreeMap::new();
     let mut two: BTreeMap<String, ([Trait; 2], Tally, usize)> = BTreeMap::new();
     for h in hosts {
@@ -191,13 +146,85 @@ pub(crate) fn patterns(hosts: &[Subject]) -> Vec<Pattern> {
     for (a, group) in one.values() {
         let mut hits = Tally::default();
         group.iter().for_each(|h| add(&mut hits, h));
-        s.offer(&hits, group.len(), || vec![a.clone()]);
-        s.ages(group, Some(a));
+        each(&hits, group.len(), &|| vec![a.clone()]);
+        ages(group, Some(a), each);
     }
     for (pair, hits, of) in two.values() {
-        s.offer(hits, *of, || pair.to_vec());
+        each(hits, *of, &|| pair.to_vec());
     }
-    s.best.into_iter().flatten().collect()
+}
+
+/// The hosts launched since, and until, each time one was; `within` the other
+/// condition, if any.
+fn ages(group: &[&Subject], within: Option<&Trait>, each: Each) {
+    let mut aged: Vec<(DateTime<Utc>, &Subject)> = (group.iter())
+        .filter_map(|s| Some((s.launched_at?, *s)))
+        .collect();
+    aged.sort_by_key(|(t, _)| *t);
+    type Limit = fn(DateTime<Utc>) -> Trait;
+    for limit in [Trait::LaunchedUntil as Limit, Trait::LaunchedSince as Limit] {
+        let mut hits = Tally::default();
+        for (n, (t, s)) in aged.iter().enumerate() {
+            add(&mut hits, s);
+            // Hosts launched at the same moment are in it together, and all
+            // of them is no limit.
+            if aged.get(n + 1).is_some_and(|(next, _)| next != t) {
+                each(&hits, n + 1, &|| {
+                    within.iter().copied().cloned().chain([limit(*t)]).collect()
+                });
+            }
+        }
+        aged.reverse();
+    }
+}
+
+/// The largest pattern of each state, if it has one: more hosts, then fewer
+/// conditions, then fewer hosts that are fine.
+pub(crate) fn patterns(hosts: &[Subject]) -> Vec<Pattern> {
+    let mut all = Tally::default();
+    hosts.iter().for_each(|h| add(&mut all, h));
+    let total = hosts.len();
+    let states = all.iter().filter(|n| **n >= LEAST).count();
+    if states == 0 {
+        return Vec::new();
+    }
+    // Among thousands of groups one looks striking by luck alone, so what is
+    // asked of each grows with their number (Bonferroni).
+    let mut tried = 0;
+    groups(hosts, &mut |_, of, _| tried += usize::from(of >= LEAST));
+    let limit = CHANCE / (tried * states).max(1) as f64;
+    let ln = ln_factorials(total);
+    let mut best: [Option<Pattern>; STATES.len()] = Default::default();
+    groups(hosts, &mut |hits, of, traits| {
+        let rest = total - of;
+        for (n, &hit) in hits.iter().enumerate() {
+            let other = all[n] - hit;
+            // `hit / of >= TIMES * other / rest`, without fractions.
+            let rare = hit * rest >= TIMES * other * of;
+            if hit < LEAST || rest == 0 || hit * 100 < SHARE * of || !rare {
+                continue;
+            }
+            let traits = traits();
+            let rank = |hits: usize, traits: usize, of: usize| {
+                (hits, usize::MAX - traits, usize::MAX - of)
+            };
+            let beaten = best[n]
+                .as_ref()
+                .is_some_and(|b| rank(b.hits, b.traits.len(), b.of) >= rank(hit, traits.len(), of));
+            if beaten || by_chance(&ln, hit, of, all[n], total) > limit {
+                continue;
+            }
+            best[n] = Some(Pattern {
+                state: STATES[n],
+                traits,
+                hits: hit,
+                of,
+                elsewhere_hits: other,
+                elsewhere_of: rest,
+            });
+        }
+    });
+    best.into_iter().flatten().collect()
 }
 
 #[cfg(test)]
@@ -332,6 +359,55 @@ mod tests {
             assert_eq!(patterns(&hosts), []);
         }
         assert_eq!(patterns(&[]), []);
+    }
+
+    /// Where much is wrong at once, some small group is all bad by luck: 13 of
+    /// these 600 fleets had a "pattern" before chance was reckoned with.
+    #[test]
+    fn a_fleet_where_much_is_wrong_has_no_pattern_by_luck() {
+        for (n, owners, networks) in [(50, 5, 6), (300, 30, 60), (1000, 80, 200)] {
+            let mut d = Dice(n as u64);
+            for _ in 0..200 {
+                let mut hosts = fleet(&mut d, n);
+                for h in &mut hosts {
+                    h.owner = Some(format!("team-{}", d.roll(owners)));
+                    h.network = Some(format!("net-{}", d.roll(networks)));
+                }
+                noise(&mut d, &mut hosts, n * 2 / 5);
+                assert_eq!(patterns(&hosts), []);
+            }
+        }
+    }
+
+    /// How small a group still counts depends on how much else is wrong.
+    #[test]
+    fn five_hosts_count_in_a_quiet_fleet_only() {
+        let named = |others: usize| {
+            let mut d = Dice(9);
+            let mut hosts = fleet(&mut d, 50);
+            for h in &mut hosts {
+                h.network = Some(format!("10.0.{}.0/24", 1 + d.roll(5)));
+            }
+            for h in &mut hosts[..5] {
+                h.network = Some("10.0.0.0/24".into());
+                h.state = Bucket::Offline;
+            }
+            hosts[5..5 + others]
+                .iter_mut()
+                .for_each(|h| h.state = Bucket::Offline);
+            patterns(&hosts).len()
+        };
+        assert_eq!((named(0), named(2), named(9)), (1, 1, 0));
+    }
+
+    #[test]
+    fn chance_is_that_of_drawing_blindly() {
+        let ln = ln_factorials(60);
+        // Five of five aces: 1 in C(52, 5) / C(5, 5).
+        let p = by_chance(&ln, 5, 5, 5, 52);
+        assert!((p * 2_598_960.0 - 1.0).abs() < 1e-6, "{p}");
+        // At least none is certain, also when some must be drawn.
+        assert!((by_chance(&ln, 0, 8, 50, 52) - 1.0).abs() < 1e-9);
     }
 
     /// The largest inventory a scope may have.
