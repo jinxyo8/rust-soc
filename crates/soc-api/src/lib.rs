@@ -344,6 +344,14 @@ fn index_source() -> String {
         .replace("__VERSION__", env!("CARGO_PKG_VERSION"))
 }
 
+/// What this server was built from: the version, and the commit where the
+/// build knew it (build.rs), else null.
+/// 本伺服器的建置來源：版本，以及建置時已知的提交（build.rs），未知時為 null。
+fn build_info() -> Value {
+    let commit = Some(env!("SOC_BUILD_COMMIT")).filter(|c| !c.is_empty());
+    json!({ "version": env!("CARGO_PKG_VERSION"), "commit": commit })
+}
+
 /// True for the Chinese half of an "English / 中文" label.
 /// 「English / 中文」標籤中的中文字元。
 fn is_cjk(c: char) -> bool {
@@ -412,7 +420,8 @@ async fn index() -> impl IntoResponse {
     security(())
 )]
 async fn health(State(s): State<AppState>, headers: HeaderMap) -> Json<Value> {
-    let full = (s.health)();
+    let mut full = (s.health)();
+    full["build"] = build_info();
     // Load balancers and uptime checks need the status only. The rest
     // names sources, silent hosts, failing rules and decoys, which would
     // tell an intruder where nobody looks.

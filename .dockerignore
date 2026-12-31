@@ -1,6 +1,12 @@
 target
 data
+# Of .git, only what names the checked-out commit (crates/soc-api/build.rs):
+# never .git/config, which can hold a token, and no history.
+# .git 中只放行記錄目前提交的檔案（crates/soc-api/build.rs）：絕不包含可能存有權杖的 .git/config，也不含歷史。
 .git
+!.git/HEAD
+!.git/packed-refs
+!.git/refs/heads
 # Credentials and local settings must never reach a build layer.
 # 憑證與本機設定絕不可進入建置層。
 **/.env

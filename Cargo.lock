@@ -5121,7 +5121,7 @@ checksum = "199905e6153d6405f9728fe44daace35f8f837bbf830bb6e85fbd5828709a886"
 
 [[package]]
 name = "soc-agent"
-version = "0.9.0"
+version = "0.11.0-dev"
 dependencies = [
  "anyhow",
  "axum",
@@ -5139,7 +5139,7 @@ dependencies = [
 
 [[package]]
 name = "soc-agentmon"
-version = "0.9.0"
+version = "0.11.0-dev"
 dependencies = [
  "chrono",
  "hex",
@@ -5158,7 +5158,7 @@ dependencies = [
 
 [[package]]
 name = "soc-ai"
-version = "0.9.0"
+version = "0.11.0-dev"
 dependencies = [
  "async-trait",
  "chrono",
@@ -5179,7 +5179,7 @@ dependencies = [
 
 [[package]]
 name = "soc-api"
-version = "0.9.0"
+version = "0.11.0-dev"
 dependencies = [
  "async-trait",
  "axum",
@@ -5222,7 +5222,7 @@ dependencies = [
 
 [[package]]
 name = "soc-archive"
-version = "0.9.0"
+version = "0.11.0-dev"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5247,7 +5247,7 @@ dependencies = [
 
 [[package]]
 name = "soc-auth"
-version = "0.9.0"
+version = "0.11.0-dev"
 dependencies = [
  "argon2",
  "axum",
@@ -5273,7 +5273,7 @@ dependencies = [
 
 [[package]]
 name = "soc-cases"
-version = "0.9.0"
+version = "0.11.0-dev"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -5292,7 +5292,7 @@ dependencies = [
 
 [[package]]
 name = "soc-checks"
-version = "0.9.0"
+version = "0.11.0-dev"
 dependencies = [
  "async-trait",
  "axum",
@@ -5320,7 +5320,7 @@ dependencies = [
 
 [[package]]
 name = "soc-content"
-version = "0.9.0"
+version = "0.11.0-dev"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -5337,7 +5337,7 @@ dependencies = [
 
 [[package]]
 name = "soc-coverage"
-version = "0.9.0"
+version = "0.11.0-dev"
 dependencies = [
  "chrono",
  "serde",
@@ -5347,7 +5347,7 @@ dependencies = [
 
 [[package]]
 name = "soc-detect"
-version = "0.9.0"
+version = "0.11.0-dev"
 dependencies = [
  "async-trait",
  "chrono",
@@ -5373,14 +5373,14 @@ dependencies = [
 
 [[package]]
 name = "soc-files"
-version = "0.9.0"
+version = "0.11.0-dev"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "soc-harness"
-version = "0.9.0"
+version = "0.11.0-dev"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -5406,7 +5406,7 @@ dependencies = [
 
 [[package]]
 name = "soc-ingest"
-version = "0.9.0"
+version = "0.11.0-dev"
 dependencies = [
  "async-trait",
  "axum",
@@ -5437,7 +5437,7 @@ dependencies = [
 
 [[package]]
 name = "soc-intel"
-version = "0.9.0"
+version = "0.11.0-dev"
 dependencies = [
  "chrono",
  "csv",
@@ -5455,7 +5455,7 @@ dependencies = [
 
 [[package]]
 name = "soc-investigate"
-version = "0.9.0"
+version = "0.11.0-dev"
 dependencies = [
  "async-trait",
  "chrono",
@@ -5477,7 +5477,7 @@ dependencies = [
 
 [[package]]
 name = "soc-lists"
-version = "0.9.0"
+version = "0.11.0-dev"
 dependencies = [
  "chrono",
  "csv",
@@ -5494,7 +5494,7 @@ dependencies = [
 
 [[package]]
 name = "soc-mcp"
-version = "0.9.0"
+version = "0.11.0-dev"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -5512,7 +5512,7 @@ dependencies = [
 
 [[package]]
 name = "soc-notify"
-version = "0.9.0"
+version = "0.11.0-dev"
 dependencies = [
  "async-trait",
  "axum",
@@ -5533,7 +5533,7 @@ dependencies = [
 
 [[package]]
 name = "soc-pipeline"
-version = "0.9.0"
+version = "0.11.0-dev"
 dependencies = [
  "arrow",
  "async-trait",
@@ -5552,7 +5552,7 @@ dependencies = [
 
 [[package]]
 name = "soc-pipes"
-version = "0.9.0"
+version = "0.11.0-dev"
 dependencies = [
  "async-trait",
  "chrono",
@@ -5570,7 +5570,7 @@ dependencies = [
 
 [[package]]
 name = "soc-query"
-version = "0.9.0"
+version = "0.11.0-dev"
 dependencies = [
  "async-trait",
  "chrono",
@@ -5588,7 +5588,7 @@ dependencies = [
 
 [[package]]
 name = "soc-respond"
-version = "0.9.0"
+version = "0.11.0-dev"
 dependencies = [
  "async-trait",
  "axum",
@@ -5611,7 +5611,7 @@ dependencies = [
 
 [[package]]
 name = "soc-schema"
-version = "0.9.0"
+version = "0.11.0-dev"
 dependencies = [
  "arrow",
  "chrono",
@@ -5624,7 +5624,7 @@ dependencies = [
 
 [[package]]
 name = "soc-script"
-version = "0.9.0"
+version = "0.11.0-dev"
 dependencies = [
  "mlua",
  "serde_json",
@@ -5636,7 +5636,7 @@ dependencies = [
 
 [[package]]
 name = "soc-secrets"
-version = "0.9.0"
+version = "0.11.0-dev"
 dependencies = [
  "base64 0.23.1",
  "chacha20poly1305",
@@ -5654,7 +5654,7 @@ dependencies = [
 
 [[package]]
 name = "soc-server"
-version = "0.9.0"
+version = "0.11.0-dev"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5704,7 +5704,7 @@ dependencies = [
 
 [[package]]
 name = "soc-sigma"
-version = "0.9.0"
+version = "0.11.0-dev"
 dependencies = [
  "chrono",
  "serde",
@@ -5721,7 +5721,7 @@ dependencies = [
 
 [[package]]
 name = "soc-store"
-version = "0.9.0"
+version = "0.11.0-dev"
 dependencies = [
  "async-trait",
  "chrono",
@@ -5741,7 +5741,7 @@ dependencies = [
 
 [[package]]
 name = "soc-wal"
-version = "0.9.0"
+version = "0.11.0-dev"
 dependencies = [
  "crc32fast",
  "tempfile",

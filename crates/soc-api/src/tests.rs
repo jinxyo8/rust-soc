@@ -5681,7 +5681,12 @@ async fn health_details_need_a_sign_in() {
     let only_status = json!({"status": "degraded"});
     assert_eq!(health(None).await, only_status);
     assert_eq!(health(Some("not-a-token".into())).await, only_status);
-    assert_eq!(health(Some(key)).await["decoys"]["rules"], 2);
+    let full = health(Some(key)).await;
+    assert_eq!(full["decoys"]["rules"], 2);
+    // The build is part of the details, and an unknown commit is null, never "".
+    assert_eq!(full["build"]["version"], env!("CARGO_PKG_VERSION"));
+    let commit = &full["build"]["commit"];
+    assert!(commit.is_null() || matches!(commit.as_str().unwrap().len(), 40 | 64));
 }
 
 /// On-demand checks over the shipped fixtures (ADR 0048): who may do what,

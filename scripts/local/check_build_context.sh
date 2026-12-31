@@ -20,9 +20,11 @@ hidden=(
   certs/server.pem certs/server.key certs/client.p12
   my-credentials.json gcp-service-account.json secrets.json
   data/master.key data/secrets.json private/adapter.toml backups/soc.tgz
-  config/pilot.private.toml compose.local.yaml .git/config
+  config/pilot.private.toml compose.local.yaml
+  .git/config .git/logs/HEAD .git/objects/ab/cdef .git/refs/remotes/origin/main
 )
-kept=(Cargo.toml crates/soc-api/src/lib.rs config/soc.docker.toml scripts/docker-entrypoint.sh)
+kept=(Cargo.toml crates/soc-api/src/lib.rs config/soc.docker.toml scripts/docker-entrypoint.sh
+  .git/HEAD .git/packed-refs .git/refs/heads/main)
 for f in "${hidden[@]}" "${kept[@]}"; do
   mkdir -p "$(dirname "$f")"
   echo "$secret" > "$f"
