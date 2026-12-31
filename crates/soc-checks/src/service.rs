@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::aws::Aws;
 use crate::config::{ChecksConfig, ConnectorConfig, ConnectorKind};
-use crate::connector::{Connector, ErrorKind, ReadError};
+use crate::connector::{Connector, CredentialField, ErrorKind, Given, ReadError};
 use crate::evaluate::{AgentRef, RunData, evaluate};
 use crate::file::{self, FileCheck, Mode, Refused};
 use crate::finding::*;
@@ -62,6 +62,10 @@ pub struct ConnectorView {
     pub scopes: Vec<ScopeInfo>,
     /// Requests sent since the server started, runs and tests together.
     pub requests_since_start: u64,
+    /// What it takes for one run in place of the stored credentials.
+    pub credential_fields: &'static [CredentialField],
+    /// The credentials it uses otherwise are stored; not that they work.
+    pub has_credentials: bool,
 }
 
 /// The result of a connection test.
@@ -489,7 +493,7 @@ impl Checks {
                     }
                     Mode::Off => {
                         s.pending_alerts.remove(&f.id);
-                        f.close(FindingState::Retired, ClosedHow::CheckRemoved, now, None);
+                        f.close(FindingState::Retired, ClosedHow::CheckOff, now, None);
                     }
                 }
             }
@@ -524,6 +528,8 @@ impl Checks {
                     synthetic: scopes.iter().any(|s| s.synthetic),
                     scopes,
                     requests_since_start: slot.requests.load(Ordering::Relaxed),
+                    credential_fields: slot.connector.credential_fields(),
+                    has_credentials: slot.connector.has_credentials(),
                 }
             })
             .collect()
@@ -738,7 +744,29 @@ impl Checks {
     /// Starts a run and returns at once; the reading goes on in the
     /// background. Refused while another run reads one of the scopes.
     pub fn start(&self, scopes: &[String], operator: &str) -> Result<Run> {
+        self.start_with(scopes, operator, &BTreeMap::new())
+    }
+
+    /// The same, with credentials for this run by connector. They live in
+    /// memory only and are dropped once everything is read.
+    pub fn start_with(
+        &self,
+        scopes: &[String],
+        operator: &str,
+        given: &BTreeMap<String, Given>,
+    ) -> Result<Run> {
         let scopes = self.select(scopes)?;
+        let mut own = BTreeMap::new();
+        for (id, g) in given {
+            if !scopes.iter().any(|s| &s.connector == id) {
+                return Err(ChecksError::Invalid(
+                    "credentials were given for a connector that this run does not read".into(),
+                ));
+            }
+            let c = self.inner.slots[id].connector.with_credentials(g);
+            let c = c.map_err(|e| ChecksError::Invalid(format!("connector {id}: {e}")))?;
+            own.insert(id.clone(), c);
+        }
         let ids: BTreeSet<String> = scopes.iter().map(|s| s.id.clone()).collect();
         let cancel = CancellationToken::new();
         let run = Run {
@@ -765,6 +793,7 @@ impl Checks {
                     error: None,
                 })
                 .collect(),
+            credentials_for: own.keys().cloned().collect(),
             synthetic: scopes[0].synthetic,
             report: None,
             error: None,
@@ -803,7 +832,7 @@ impl Checks {
         tokio::spawn(async move {
             let task = {
                 let (me, id) = (me.clone(), id.clone());
-                tokio::spawn(async move { me.execute(&id, started, scopes, cancel).await })
+                tokio::spawn(async move { me.execute(&id, started, scopes, own, cancel).await })
             };
             let ended = match task.await {
                 Ok(Ok(run)) => Ok(run),
@@ -838,13 +867,16 @@ impl Checks {
         id: &str,
         started: DateTime<Utc>,
         scopes: Vec<ScopeInfo>,
+        own: BTreeMap<String, Arc<dyn Connector>>,
         cancel: CancellationToken,
     ) -> Result<Run> {
         let deadline = Deadline::new(self.inner.clock.clone(), self.inner.cfg.run_timeout());
         let kept_tags = self.inner.cfg.kept_tags();
         let reads = scopes.iter().map(|scope| {
+            let slot = &self.inner.slots[&scope.connector];
             let reader = Reader {
-                slot: &self.inner.slots[&scope.connector],
+                slot,
+                connector: &**own.get(&scope.connector).unwrap_or(&slot.connector),
                 scope,
                 cfg: &self.inner.cfg,
                 deadline: deadline.clone(),
@@ -854,6 +886,7 @@ impl Checks {
             async move { reader.read().await }
         });
         let read = futures::future::join_all(reads).await;
+        drop(own);
         let (me, id) = (self.clone(), id.to_string());
         tokio::task::spawn_blocking(move || me.publish(&id, started, scopes, read, &cancel))
             .await
@@ -1246,7 +1279,11 @@ impl Checks {
         self.inner.store.update(|s| {
             let taken = s.assets.values().find(|a| {
                 let same = |c: &Confirmation| {
-                    c.active() && c.connector == connector && c.agent_id == agent_id
+                    // One past its time only waits for a run to end it.
+                    c.active()
+                        && now < c.expires_at
+                        && c.connector == connector
+                        && c.agent_id == agent_id
                 };
                 a.id != asset && a.confirmation.as_ref().is_some_and(same)
             });
@@ -1266,7 +1303,14 @@ impl Checks {
                         .into(),
                 )
             })?;
-            if r.matched_by.is_empty() || r.matched_by.contains(&By::CloudId) {
+            if r.matched_by.is_empty() {
+                return Err(ChecksError::Conflict(
+                    "the last run did not keep what ties this agent to the instance; run the \
+                     checks again first"
+                        .into(),
+                ));
+            }
+            if r.matched_by.contains(&By::CloudId) {
                 return Err(ChecksError::Conflict(
                     "this agent reports a cloud id, which decides".into(),
                 ));

@@ -90,6 +90,22 @@ function checksShowTab() {
   for (const t of CHECK_TABS) show("checks" + t, t === checksTab);
 }
 
+// The assets in one coverage state, of one scope or all. / 指定覆蓋狀態的資產，可限定單一範圍。
+function showAssets(coverage, scope) {
+  $("casscov").value = coverage;
+  assetScopes(scope);
+  openChecks("assets");
+}
+
+// The filter lists the configured cloud scopes and the one picked. / 篩選器列出已設定的雲端範圍與目前所選的範圍。
+function assetScopes(picked) {
+  const sel = $("cassscope"), known = checksConnectors.flatMap((c) => c.scopes).filter((s) => s.kind === "cloud").map((s) => s.id);
+  sel.replaceChildren();
+  h("option", { value: "" }, sel, "All scopes / 所有範圍");
+  for (const id of new Set([...known, picked].filter(Boolean))) h("option", { value: id }, sel, id);
+  sel.value = picked;
+}
+
 function openChecks(tab, id) {
   navigate("checksview", tab + (id ? "/" + id : ""));
 }
@@ -191,7 +207,7 @@ async function renderChecksOverview(seq) {
     const stats = h("div", { class: "check-stats" }, box);
     for (const k of ["healthy", "offline", "installed_unknown", "missing", "likely", "unresolved", "unknown", "undetermined", "excluded"]) {
       if (c[k] || ["healthy", "offline", "missing", "unresolved"].includes(k)) {
-        statBox(stats, c[k], CHECK_BUCKETS[k][0], () => { $("casscov").value = k; openChecks("assets"); });
+        statBox(stats, c[k], CHECK_BUCKETS[k][0], () => showAssets(k, ""));
       }
     }
     h("p", { class: "muted" }, box, "Eligible: running Linux past its grace time. Not in scope and scope unclear are counted apart. / 適用：已過寬限期且執行中的 Linux。「不在範圍」與「範圍不明」另外計數。");
@@ -258,6 +274,7 @@ async function showRun(id) {
     kv(body, [
       ["Result / 結果", checkTag(CHECK_RUNS, r.status)],
       ["By / 執行者", r.operator],
+      ...(r.credentials_for ? [["Keys for this run only / 僅用於本次執行的金鑰", r.credentials_for.join(", ")]] : []),
       ["Started / 開始", when(r.started_at)],
       ["Finished / 結束", r.finished_at ? when(r.finished_at) : "—"],
       ["Changes / 變更", runChanges(r)],
@@ -287,6 +304,44 @@ async function showRun(id) {
   }, true);
 }
 
+const CREDENTIAL_NAMES = {
+  access_key_id: "Access key ID / 存取金鑰 ID",
+  secret_access_key: "Secret access key / 私密存取金鑰",
+  session_token: "Session token, if there is one / 工作階段權杖（如有）",
+  access_token: "Access token / 存取權杖",
+};
+
+// Credentials for the run about to start, per connector that takes some. / 為即將開始的執行輸入憑證，僅列出可接受憑證的連接器。
+function runKeys(body, chosen) {
+  const parts = [];
+  for (const c of checksConnectors) {
+    if (!c.enabled || !c.credential_fields.length) continue;
+    const box = h("details", { class: "subcard", open: !c.has_credentials }, body);
+    checkNamed(h("summary", {}, box), c.id, "Keys for this run only / 僅用於本次執行的金鑰");
+    h("p", { class: "muted" }, box, c.has_credentials
+      ? "Leave empty to use the stored ones. Keys typed here stay in memory until the run ends and are never saved. / 留空則使用已儲存的金鑰。在此輸入的金鑰只在執行結束前保留於記憶體中，絕不儲存。"
+      : "None are stored, so this run needs them. Keys typed here stay in memory until the run ends and are never saved. / 尚未儲存金鑰，因此本次執行需要輸入。在此輸入的金鑰只在執行結束前保留於記憶體中，絕不儲存。");
+    const inputs = c.credential_fields.map((f) => {
+      const l = h("label", { class: "f" }, box, CREDENTIAL_NAMES[f.name]);
+      return [f.name, h("input", { type: "password", autocomplete: "off", spellcheck: "false" }, l)];
+    });
+    parts.push({ c, box, inputs });
+  }
+  const used = ({ c }) => c.scopes.some((s) => chosen.has(s.id));
+  return {
+    show() { for (const p of parts) p.box.hidden = !used(p); },
+    // Only what was typed; the server says what is missing. / 只送出已輸入的內容，缺少的欄位由伺服器說明。
+    given() {
+      const out = {};
+      for (const p of parts.filter(used)) {
+        const v = p.inputs.map(([k, i]) => [k, i.value.trim()]).filter(([, x]) => x);
+        if (v.length) out[p.c.id] = Object.fromEntries(v);
+      }
+      return out;
+    },
+  };
+}
+
 // Pick scopes, see exactly what would be read, then start. / 選擇範圍、查看將讀取的內容，再開始。
 function openRunDialog() {
   openModal("Run checks / 執行檢查", (body, close) => {
@@ -295,16 +350,18 @@ function openRunDialog() {
     const chosen = new Set(scopes.map((s) => s.id));
     const list = h("div", { class: "check-scopes" }, body);
     const plan = h("div", {}, body);
+    const keys = runKeys(body, chosen);
     const msg = h("div", { class: "err", role: "alert" }, body);
     const row = h("div", { class: "row" }, body);
     const go = btn("Start / 開始", async () => {
       go.disabled = true;
-      try { await api("POST", "/runs", { scopes: [...chosen] }); close(); openChecks("overview"); } catch (e) { msg.textContent = e.message; go.disabled = false; }
+      try { await api("POST", "/runs", { scopes: [...chosen], credentials: keys.given() }); close(); openChecks("overview"); } catch (e) { msg.textContent = e.message; go.disabled = false; }
     });
     row.append(go, btn("Close / 關閉", close, "secondary"));
     let seq = 0;
     const preview = async () => {
       const mine = ++seq;
+      keys.show();
       msg.textContent = "";
       go.disabled = true;
       plan.replaceChildren();
@@ -414,7 +471,7 @@ async function showFinding(id, seq) {
   ]);
   if (whole && f.state === "open") {
     const row = h("div", { class: "row" }, box);
-    for (const b of new Set(f.latest.facts.map((x) => CHECK_REASON_BUCKETS[x.name]).filter(Boolean))) row.append(btn(I18N.join(": ", "Show instances / 顯示主機", CHECK_BUCKETS[b][0]), () => { $("casscov").value = b; openChecks("assets"); }, "secondary sm"));
+    for (const b of new Set(f.latest.facts.map((x) => CHECK_REASON_BUCKETS[x.name]).filter(Boolean))) row.append(btn(I18N.join(": ", "Show instances / 顯示主機", CHECK_BUCKETS[b][0]), () => showAssets(b, f.scope), "secondary sm"));
   }
   if (canWrite()) {
     const row = h("div", { class: "row" }, box);
@@ -462,6 +519,8 @@ function acceptFinding(f, gone) {
 
 async function loadAssets(seq) {
   const q = new URLSearchParams({ limit: String(checksLimit) });
+  assetScopes($("cassscope").value);
+  if ($("cassscope").value) q.set("scope", $("cassscope").value);
   if ($("casscov").value) q.set("coverage", $("casscov").value);
   if ($("casssearch").value.trim()) q.set("q", $("casssearch").value.trim());
   const { data, total } = await apiPage("GET", "/assets?" + q);
@@ -535,16 +594,20 @@ function checkAgent(box, a, g) {
   if (by.length) pairs.push(["Matched by / 比對依據", I18N.join(", ", ...by.map((x) => CHECK_MATCHED[x] || x))]);
   if (g.shared && g.shared.length) pairs.push(["In common / 共同之處", g.shared.join(", ")]);
   kv(d, pairs);
-  const c = a.confirmation, mine = c && !c.ended && c.connector === g.connector && c.agent_id === g.agent_id;
+  const c = a.confirmation, mine = c && !c.ended && !pastTime(c) && c.connector === g.connector && c.agent_id === g.agent_id;
   if (!canWrite() || !by.length || by.includes("cloud_id") || mine) return;
   h("div", { class: "row" }, d).append(btn("This is its agent / 這是它的代理", () => confirmAgent(a, g), "secondary sm"));
 }
+
+// Past its time; the next run ends it. / 已到期，下一次執行時會結束。
+const pastTime = (c) => new Date(c.expires_at) <= new Date();
 
 function checkConfirmation(box, a) {
   const c = a.confirmation;
   h("strong", {}, box, "An analyst's word / 分析師的確認");
   const pairs = [["Agent / 代理", `${c.agent_id} · ${c.connector}`], ["By / 由", c.by], ["Reason / 理由", c.reason], ["At / 時間", when(c.at)]];
   if (c.ended) pairs.push(["Ended / 失效時間", when(c.ended.at)], ["Why / 原因", CHECK_ENDED[c.ended.why] || c.ended.why]);
+  else if (pastTime(c)) pairs.push(["Expired / 已到期", when(c.expires_at)], ["", "The next run no longer counts it. / 下一次執行將不再採用。"]);
   else pairs.push(["Until / 有效至", when(c.expires_at)]);
   kv(box, pairs);
   if (c.ended || !canWrite()) return;
@@ -656,4 +719,4 @@ for (const b of document.querySelectorAll("#checkstabs button")) b.onclick = () 
 $("checksrun").onclick = openRunDialog;
 $("checksrefresh").onclick = () => loadChecks(checksTab + (checksSel ? "/" + checksSel : ""));
 for (const id of ["cfstate", "cfcheck", "cfsearch"]) $(id).onchange = () => openChecks("findings");
-for (const id of ["casscov", "casssearch"]) $(id).onchange = () => openChecks("assets");
+for (const id of ["casscov", "cassscope", "casssearch"]) $(id).onchange = () => openChecks("assets");

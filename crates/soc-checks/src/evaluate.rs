@@ -597,9 +597,9 @@ fn scope_verdict(check: &CheckDef, n: usize, of: usize) -> Verdict {
     let (reason, text) = if check.id == UNMATCHED_AGENTS.id {
         (
             "agents_unmatched",
-            "eligible instances cannot be matched with an agent, because the agents do not give \
-             their cloud instance ids. Whether these instances are covered is not known until \
-             the HIDS reports the ids.",
+            "eligible instances cannot be matched with an agent: the agents give no cloud \
+             instance id, or none that is in this inventory. Whether these instances are covered \
+             is not known until the HIDS reports the ids of the hosts it covers.",
         )
     } else if check.id == CONFLICTING_AGENTS.id {
         (

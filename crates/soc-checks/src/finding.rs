@@ -185,8 +185,10 @@ pub enum ClosedHow {
     ConfirmedGone,
     /// It passed, but by a later version of the check than found it.
     CheckChanged,
-    /// This server does not run the check any more.
+    /// This server does not have the check any more.
     CheckRemoved,
+    /// An analyst switched the check off.
+    CheckOff,
     /// The scope, or the agent inventory that covered it, is no longer set
     /// up.
     ScopeRemoved,

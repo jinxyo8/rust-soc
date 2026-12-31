@@ -2,6 +2,9 @@
 //! time and says what came back; the runner owns paging, retries, limits,
 //! deadlines and counting, so every connector gets the same ones.
 
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -79,10 +82,84 @@ pub struct Page {
     pub total: Option<u64>,
 }
 
+/// Longest credential taken; temporary ones run to a few thousand bytes.
+const MAX_CREDENTIAL: usize = 16 * 1024;
+
+/// A field of the credentials a connector takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct CredentialField {
+    pub name: &'static str,
+    pub required: bool,
+}
+
+/// Credentials somebody gives for one run, by field. They are in memory
+/// until the run ends and are written nowhere.
+#[derive(Clone, Default, Deserialize)]
+#[serde(transparent)]
+pub struct Given(BTreeMap<String, String>);
+
+/// Tells that there are some, and never what they are.
+impl fmt::Debug for Given {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Given({} fields)", self.0.len())
+    }
+}
+
+impl<const N: usize> From<[(&str, &str); N]> for Given {
+    fn from(v: [(&str, &str); N]) -> Self {
+        Self(v.map(|(k, v)| (k.into(), v.into())).into())
+    }
+}
+
+impl Given {
+    /// The value of each field, in order. The message names fields of ours
+    /// and quotes nothing that was given.
+    pub fn values(&self, fields: &[CredentialField]) -> Result<Vec<Option<String>>, String> {
+        let names = || fields.iter().map(|f| f.name).collect::<Vec<_>>().join(", ");
+        if self.0.keys().any(|k| !fields.iter().any(|f| f.name == k)) {
+            return Err(format!("the credentials of this connector are {}", names()));
+        }
+        let value = |f: &CredentialField| {
+            let v = self.0.get(f.name).map_or("", |v| v.trim());
+            if v.is_empty() {
+                return match f.required {
+                    true => Err(format!("{} is missing", f.name)),
+                    false => Ok(None),
+                };
+            }
+            if v.len() > MAX_CREDENTIAL || !v.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err(format!(
+                    "{} is not a credential: it is too long, or holds a space or other sign",
+                    f.name
+                ));
+            }
+            Ok(Some(v.to_string()))
+        };
+        fields.iter().map(value).collect()
+    }
+}
+
 #[async_trait]
 pub trait Connector: Send + Sync {
     /// The scopes this connector serves. Reads nothing from the provider.
     fn scopes(&self) -> Vec<ScopeInfo>;
+
+    /// What [`Connector::with_credentials`] takes; empty when it takes none.
+    fn credential_fields(&self) -> &'static [CredentialField] {
+        &[]
+    }
+
+    /// Whether the credentials it would use by itself are there. Says
+    /// nothing about whether they still work.
+    fn has_credentials(&self) -> bool {
+        true
+    }
+
+    /// The same connector with credentials given for one run in place of
+    /// the stored ones.
+    fn with_credentials(&self, _: &Given) -> Result<Arc<dyn Connector>, String> {
+        Err("this connector takes no credentials for one run".into())
+    }
 
     /// True when [`Connector::identify`] makes a request.
     fn identifies(&self) -> bool {

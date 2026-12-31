@@ -515,6 +515,9 @@ async fn only_an_agent_seen_beside_the_instance_can_be_confirmed() {
     n.confirm("a-1").unwrap();
     let two = format!("{CLOUD}/i-2");
     no(c.confirm_agent(&two, "hids", "a-1", "ann", "r"), "taken");
+    // A word past its time holds nothing back, also before a run ends it.
+    n.w.clock.advance(TimeDelta::days(90));
+    c.confirm_agent(&two, "hids", "a-1", "ann", "r").unwrap();
     // An agent that gives its cloud id needs no word.
     let w = World::new();
     w.run().await;
@@ -523,6 +526,27 @@ async fn only_an_agent_seen_beside_the_instance_can_be_confirmed() {
         w.checks.confirm_agent(&one, "hids", "a-1", "ann", "r"),
         "has an id",
     );
+}
+
+/// State of a version that did not keep how an agent was matched.
+#[tokio::test]
+async fn an_agent_of_an_older_reading_needs_a_new_run_first() {
+    fn forget(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(m) => {
+                m.remove("matched_by");
+                m.values_mut().for_each(forget);
+            }
+            serde_json::Value::Array(a) => a.iter_mut().for_each(forget),
+            _ => {}
+        }
+    }
+    let mut n = Named::new().await;
+    n.w.restart_with(forget);
+    let e = n.confirm("a-1").unwrap_err().to_string();
+    assert!(e.contains("run the checks again first"), "{e}");
+    n.w.run().await;
+    n.confirm("a-1").unwrap();
 }
 
 /// A finding about a scope follows the same rules as one about an instance:

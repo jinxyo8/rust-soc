@@ -45,7 +45,7 @@
     "public_address_added": "More public addresses than before / 公開位址比先前多",
     "no_new_address": "No new public address / 沒有新增公開位址",
     "first_seen": "First time seen running / 首次看到它執行",
-    "agents_unmatched": "The agents do not give the cloud ids of some instances, so nobody can tell whether those are covered / 代理沒有提供部分主機的雲端 ID，因此無法得知這些主機是否受到保護",
+    "agents_unmatched": "Agents give no cloud id, or none that matches these instances, so nobody can tell whether they are covered / 代理沒有提供雲端 ID，或提供的 ID 與這些主機都不相符，因此無法得知它們是否受到保護",
     "agents_conflicting": "Agents of some instances give cloud identities that contradict each other or the inventory; cloned machines and leftover agents are the usual causes / 部分主機的代理所回報的雲端身分互相矛盾或與清單不符，常見原因是複製的主機與殘留的代理",
     "agents_unconfirmed": "Some agents give no usable heartbeat or state, so one that stopped would not be noticed / 部分代理沒有可用的心跳或狀態，停止運作時不會被發現",
     "owner_missing": "Neither its owner tag nor the assets list names anybody / 負責單位標籤與資產清單都沒有指明任何人",
@@ -115,7 +115,8 @@
     "terminated": "The provider says it is terminated / 服務商回報已終止",
     "confirmed_gone": "An analyst confirmed it was removed / 分析師確認已移除",
     "check_changed": "The check changed, and its new version passes; not proven fixed / 檢查已變更且新版本通過，不代表已修復",
-    "check_removed": "This server no longer runs the check; not proven fixed / 此伺服器已不再執行這項檢查，不代表已修復",
+    "check_removed": "This server no longer has the check; not proven fixed / 此伺服器已沒有這項檢查，不代表已修復",
+    "check_off": "The check was switched off; not proven fixed / 檢查已停用，不代表已修復",
     "scope_removed": "The scope or its agent inventory is no longer set up; not proven fixed / 此範圍或其代理清單已不在設定中，不代表已修復"
   }
 }

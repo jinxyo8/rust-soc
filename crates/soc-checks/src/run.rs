@@ -65,6 +65,9 @@ pub struct Run {
     #[serde(default)]
     pub changes: Changes,
     pub scopes: Vec<ScopeResult>,
+    /// Connectors that read with credentials given for this run only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credentials_for: Vec<String>,
     /// Made-up data.
     #[serde(default)]
     pub synthetic: bool,

@@ -7,7 +7,7 @@
 //! | POST | `/connectors/{id}/test` | admin | One bounded read; creates nothing |
 //! | GET | `/runs` | viewer | Recent runs |
 //! | POST | `/runs/preview` | analyst | What a run would read; contacts nothing |
-//! | POST | `/runs` | analyst | Start a run |
+//! | POST | `/runs` | analyst | Start a run, if wanted with credentials for it alone |
 //! | GET | `/runs/{id}` | viewer | A run and how each scope went |
 //! | GET | `/runs/{id}/report` | viewer | The run as one page to keep, as it was when the run ended |
 //! | POST | `/runs/{id}/cancel` | analyst | Stop a run; nothing it read is kept |
@@ -25,7 +25,7 @@
 //! Only `POST /runs` and the connection test reach a provider. Every other
 //! route answers from local state.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -35,6 +35,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use soc_auth::Principal;
 use soc_cases::{CaseService, CaseStatus, NewCase};
+use soc_checks::connector::Given;
 use soc_checks::file::Mode;
 use soc_checks::finding::{CheckId, Finding, FindingState, Severity};
 use soc_checks::model::Instance;
@@ -333,6 +334,25 @@ struct RunBody {
     scopes: Vec<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartBody {
+    scopes: Vec<String>,
+    /// For this run only, by connector and field (`credential_fields` of
+    /// `GET /connectors`). Kept in memory until it ends.
+    #[serde(default, deserialize_with = "credentials")]
+    credentials: BTreeMap<String, Given>,
+}
+
+/// Refuses with a text of its own: serde's would quote what was sent.
+fn credentials<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, Given>, D::Error> {
+    serde_json::from_value(Value::deserialize(d)?).map_err(|_| {
+        serde::de::Error::custom("credentials must be {\"<connector>\": {\"<field>\": \"<text>\"}}")
+    })
+}
+
 #[utoipa::path(
     post,
     path = "/runs/preview",
@@ -356,13 +376,13 @@ async fn preview(State(s): State<AppState>, Json(b): Json<RunBody>) -> ApiResult
 async fn start(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
-    Json(b): Json<RunBody>,
+    Json(b): Json<StartBody>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let run = service(&s)?.start(&b.scopes, &p.username)?;
+    let run = service(&s)?.start_with(&b.scopes, &p.username, &b.credentials)?;
     s.audit.record(
         "checks.run.start",
         Some(&p.username),
-        json!({ "id": run.id, "scopes": b.scopes }),
+        json!({ "id": run.id, "scopes": b.scopes, "credentials_for": run.credentials_for }),
     );
     Ok((StatusCode::ACCEPTED, to_json(run)))
 }

@@ -13,7 +13,7 @@ Status: accepted, 2026-12-31 (v0.11). This records the direction and its first p
 - **A check id is text.** It was a fixed list in the code, so a state file that named a check this version lacks could not be read. Ids are capital letters and digits joined by hyphens, `HIDS-001`. A finding's own id is made as before, so findings, alerts and cases of earlier runs stay the same ones.
 - **A finding is about an instance or about a scope.** Some problems are not an instance's: when a HIDS gives no cloud ids, a finding on each of 400 instances would say one thing 400 times to someone who cannot fix it there. A finding about a scope has no `asset_id`. It lists the count and the first 20 instances per reason, and the instances themselves are found by their coverage state.
 - **Three checks close the gap in the coverage numbers.** HIDS-003 (agents cannot be matched by cloud id), HIDS-004 (agents with conflicting identities) and HIDS-005 (state cannot be confirmed). Every eligible instance is now healthy, or in a finding of its own (HIDS-001, HIDS-002), or in one of its scope. They follow the same rules: an incomplete inventory changes nothing, a scope with no eligible instance is *not applicable*, and nobody can accept them away.
-- **An ending says what it rests on.** *Resolved* is kept for a later comparable run that passed, or an analyst who accepted a change. A finding that passes only because the check changed is *retired* with `check_changed`. When the server starts and an open finding's check no longer exists, or its scope or the agent inventory it needs is no longer in the config, it is retired with `check_removed` or `scope_removed`. Before, the first was called fixed and the others stayed open for ever. Found again, they reopen as a new occurrence.
+- **An ending says what it rests on.** *Resolved* is kept for a later comparable run that passed, or an analyst who accepted a change. A finding that passes only because the check changed is *retired* with `check_changed`. When the server starts and an open finding's check no longer exists, or its scope or the agent inventory it needs is no longer in the config, it is retired with `check_removed` or `scope_removed`; when an analyst switches its check off, with `check_off`. Before, the first was called fixed and the others stayed open for ever. Found again, they reopen as a new occurrence.
 
 **Whose agent it is.** Only a cloud instance id proves that, and some HIDS products do not collect it. Two weaker kinds of evidence are kept apart from it instead of being mixed in.
 
@@ -24,7 +24,7 @@ Status: accepted, 2026-12-31 (v0.11). This records the direction and its first p
 
 - *Data, no program.* A file names no address, holds no expression, and sees only fields a run keeps anyway. Unknown keys refuse it, so a typo cannot quietly loosen a check.
 - *What differs between companies stays in the config.* A check whose setting is missing waits for it and does not run; it would fail every instance otherwise. A tag it asks for must be in `approved_tags`: a pack cannot widen what is kept.
-- *Test mode first.* Findings of a new check are kept and marked, and raise no alert and no count until an analyst switches it to live. The choice survives updates, as for pack rules (ADR 0037).
+- *Test mode first.* Findings of a new check are kept and marked, and raise no alert and no count until an analyst switches it to live. An analyst who makes a case of one wants it followed up, so that does write its alert. The choice survives updates, as for pack rules (ADR 0037).
 - *A changed check is noticed.* Evidence carries a fingerprint of what was asked, settings included. A finding that passes after the file or the approved list changed is retired with `check_changed`, also when the author forgot to raise the version.
 - *A finding keeps its title and severity*, so it can be read after its file is gone.
 
@@ -43,9 +43,17 @@ Status: accepted, 2026-12-31 (v0.11). This records the direction and its first p
 - *English and Chinese side by side.* Whoever gets it cannot switch the language. The words are those of the web page, from one list.
 - *Nothing in it runs or loads.* No script, no link, no outside font; names from the inventories are escaped.
 
+**Keys for one run.** A stored credential is there for whoever gets the data volume and the master key, also on the days nobody runs a check. `POST /runs` can carry credentials for its connectors instead.
+
+- *In memory, until everything is read.* They are in no file, log, audit record or error text; a refusal names the field and does not quote it. The run and its audit record say which connectors used them.
+- *They change who asks, not what is asked.* Address, account, regions and operations stay those of the config, and keys of another AWS account still read nothing.
+- *Only for the clouds.* Their command line tools make keys that end within hours. A HIDS server's token is a setting of the MCP client that all its users share.
+
+**A schedule is the computer's, not the server's.** Whether a run by hand or a daily one fits is the operator's choice. A small script starts a run with an analyst's API key and waits for its end, and an example shows launchd starting it. The server still reads nothing by itself, and a scheduled run is an ordinary one with a name in the audit log. The script can also take one-run keys from a CLI that is signed in, so a daily run needs no stored cloud key.
+
 **Not taken.** A PDF writer: a browser prints the page to PDF. An expression language for checks: each kind of requirement has its own reasons and its own way to be unknown, and a general one would leave both to the author. Loading unsigned files from a folder: a pack is one command more, and says who wrote it. Confirming all likely matches at once: that would turn "likely" into "verified" with one click and no look. Host names or addresses alone as a likely match: both are reused. One finding per instance for the problems of a scope (noise, and the wrong reader). A share of instances below which a scope finding stays silent: one unmatched production host is still one nobody can vouch for, and there is one finding either way. Playbooks that run without approval: nothing here has earned that yet. Closing a proposal by itself when its finding closes: whoever decides should see that it was asked. Closing findings of a scope that is only switched off: its config is still there, so its evidence is old, not gone.
 
-**Compatibility.** `checks/state.json` has schema 4. An older file is read as it is; a version that knows only an older schema refuses the new one with a message instead of reading it wrong. In the API, `asset_id` of a finding can be `null`, and `how` of a closed occurrence has three more values. The first run after the update can open up to three more findings, and so alerts, per cloud scope. A response can have the status `unknown`; a version before 0.11 does not start on a `responses.json` that holds one.
+**Compatibility.** `checks/state.json` has schema 4. An older file is read as it is; a version that knows only an older schema refuses the new one with a message instead of reading it wrong. In the API, `asset_id` of a finding can be `null`, and `how` of a closed occurrence has four more values. The first run after the update can open up to three more findings, and so alerts, per cloud scope. A response can have the status `unknown`; a version before 0.11 does not start on a `responses.json` that holds one.
 
 ## 繁體中文
 
@@ -58,7 +66,7 @@ Status: accepted, 2026-12-31 (v0.11). This records the direction and its first p
 - **檢查 ID 是文字。** 過去它是程式中的固定清單，因此只要狀態檔提到此版本沒有的檢查，就無法讀取。ID 由大寫字母與數字組成，以連字號相連，例如 `HIDS-001`。發現本身的 ID 產生方式不變，因此先前執行的發現、告警與案件都維持原樣。
 - **發現可以針對一台主機，也可以針對一個範圍。** 有些問題不屬於單一主機：當 HIDS 沒有提供雲端 ID 時，若在 400 台主機上各建立一項發現，等於把同一件事說 400 次，而且對象無法在主機上修正它。針對範圍的發現沒有 `asset_id`。它依原因列出數量與前 20 台主機，完整的主機清單則可依覆蓋狀態查詢。
 - **三項新檢查補上覆蓋數字的缺口。** HIDS-003（代理無法以雲端 ID 比對）、HIDS-004（代理的身分互相矛盾）與 HIDS-005（無法確認狀態）。現在每台適用主機不是健康，就是在自己的發現中（HIDS-001、HIDS-002），或在其範圍的發現中。它們遵守相同規則：清單不完整時不改變任何狀態；範圍內沒有適用主機時為「不適用」；任何人都無法以「接受」關閉。
-- **結束時會說明依據。** 「已解決」只用於後續可比對的執行已通過，或分析師接受了變更。若只是因為檢查本身變更才通過，則以 `check_changed` 標為「已除役」。伺服器啟動時，若未解決發現的檢查已不存在，或其範圍、所需的代理清單已不在設定中，則以 `check_removed` 或 `scope_removed` 標為「已除役」。過去前者會被稱為已修復，後兩者則會永遠未解決。再次發現時，會以新的一次重新開啟。
+- **結束時會說明依據。** 「已解決」只用於後續可比對的執行已通過，或分析師接受了變更。若只是因為檢查本身變更才通過，則以 `check_changed` 標為「已除役」。伺服器啟動時，若未解決發現的檢查已不存在，或其範圍、所需的代理清單已不在設定中，則以 `check_removed` 或 `scope_removed` 標為「已除役」；若分析師停用其檢查，則為 `check_off`。過去前者會被稱為已修復，後兩者則會永遠未解決。再次發現時，會以新的一次重新開啟。
 
 **這是誰的代理。** 只有雲端執行個體 ID 能證明，而部分 HIDS 產品並不收集它。兩種較弱的依據會與它分開，不會混在一起。
 
@@ -69,7 +77,7 @@ Status: accepted, 2026-12-31 (v0.11). This records the direction and its first p
 
 - *是資料，不是程式。* 檔案不含任何位址或運算式，只看得到執行時本來就會保留的欄位。含有未知鍵值的檔案會被拒絕，因此打錯字不會悄悄放寬檢查。
 - *各公司不同的內容留在設定檔。* 缺少所需設定的檢查會等待而不執行，否則每台主機都會未通過。它所要求的標籤必須在 `approved_tags` 中：內容包無法擴大保留的內容。
-- *先以測試模式執行。* 新檢查的發現會保留並加上標示，在分析師切換為正式之前不會產生告警，也不列入計數。此選擇在更新後仍會保留，與內容包規則相同（ADR 0037）。
+- *先以測試模式執行。* 新檢查的發現會保留並加上標示，在分析師切換為正式之前不會產生告警，也不列入計數。若分析師為其中一項建立案件，表示需要跟進，因此會寫入該項的告警。此選擇在更新後仍會保留，與內容包規則相同（ADR 0037）。
 - *檢查有變更時會被察覺。* 證據帶有所問內容（包含設定）的指紋。若發現是在檔案或核准清單變更後才通過，即使作者忘了增加版本，也會以 `check_changed` 標為「已除役」。
 - *發現會保留標題與嚴重性*，因此檔案不在之後仍可閱讀。
 
@@ -88,6 +96,14 @@ Status: accepted, 2026-12-31 (v0.11). This records the direction and its first p
 - *英文與中文並列。* 收到的人無法切換語言。用語與網頁相同，來自同一份清單。
 - *其中沒有任何會執行或載入的內容。* 沒有腳本、連結或外部字型；來自清單的名稱都經過跳脫處理。
 
+**只用於一次執行的金鑰。** 只要取得資料磁碟區與主金鑰，就能使用已儲存的憑證，即使在沒有人執行檢查的日子也一樣。`POST /runs` 可改為附帶其連接器的憑證。
+
+- *只在讀取完成前保留於記憶體中。* 它們不會出現在任何檔案、日誌、稽核紀錄或錯誤訊息中；拒絕時只指出欄位名稱，不引用內容。執行紀錄與稽核紀錄會記下哪些連接器使用了它們。
+- *改變的是由誰詢問，而不是詢問什麼。* 位址、帳號、區域與操作仍以設定檔為準；若金鑰屬於其他 AWS 帳號，仍然讀不到任何內容。
+- *僅適用於雲端。* 雲端的命令列工具可產生數小時內到期的金鑰。HIDS 伺服器的權杖則是 MCP 用戶端的設定，由所有使用者共用。
+
+**排程屬於電腦，而不屬於伺服器。** 要手動執行或每日執行，由操作者決定。一個小腳本會以 analyst 的 API 金鑰啟動執行並等待結束，另有範例示範如何由 launchd 啟動它。伺服器仍不會自行讀取任何內容；排程的執行與一般執行相同，稽核日誌中也有執行者名稱。腳本也能向已登入的 CLI 取得單次金鑰，因此每日執行不需要儲存雲端金鑰。
+
 **未採用。** 產生 PDF 的功能：瀏覽器即可將頁面列印成 PDF。為檢查設計運算式語言：每種條件都有自己的原因，也有自己的「未知」情況，通用語言會把兩者都留給作者處理。從資料夾載入未簽章的檔案：製作內容包只多一個指令，而且能說明作者是誰。一次確認所有可能相符的主機：那等於一鍵把「可能」變成「已驗證」，卻沒有人看過。僅以主機名稱或位址作為可能相符的依據：兩者都會被重複使用。 為這些問題在每台主機上各建立一項發現（造成雜訊，且對象錯誤）。設定一個比例，低於該比例時不產生範圍發現：只要有一台正式環境主機無法比對，就仍有一台沒有人能保證，而且無論如何都只有一項發現。不經核准就執行的劇本：目前還沒有任何動作值得這樣的信任。發現關閉時自動關閉提議：做決定的人應該看得到曾經有過這項提議。關閉僅被停用之範圍的發現：其設定仍在，證據只是過舊，並非不存在。
 
-**相容性。** `checks/state.json` 的結構版本為 4。舊檔案可直接讀取；只認得較舊版本的程式會以訊息拒絕新檔案，而不會錯誤讀取。在 API 中，發現的 `asset_id` 可能為 `null`，已結束紀錄的 `how` 多了三個值。更新後的第一次執行，每個雲端範圍最多可能多出三項發現，因此也會多出告警。回應的狀態可能為 `unknown`；若 `responses.json` 含有此狀態，0.11 之前的版本將無法啟動。
+**相容性。** `checks/state.json` 的結構版本為 4。舊檔案可直接讀取；只認得較舊版本的程式會以訊息拒絕新檔案，而不會錯誤讀取。在 API 中，發現的 `asset_id` 可能為 `null`，已結束紀錄的 `how` 多了四個值。更新後的第一次執行，每個雲端範圍最多可能多出三項發現，因此也會多出告警。回應的狀態可能為 `unknown`；若 `responses.json` 含有此狀態，0.11 之前的版本將無法啟動。

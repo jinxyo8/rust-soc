@@ -5783,6 +5783,24 @@ async fn checks_roles_findings_and_cases() {
     let (_, v) = ask(Method::GET, "/findings", None, &vic).await;
     assert_eq!(v, json!([]), "a test creates nothing");
 
+    // Credentials for one run: made-up data takes none, and no refusal
+    // repeats what was sent.
+    let secret = "CANARY-77ab";
+    for given in [
+        json!({ "cloud": { "access_key_id": secret } }),
+        json!({ secret: {} }),
+        json!({ "cloud": secret }),
+        json!(secret),
+    ] {
+        let mut b = scopes.clone();
+        b["credentials"] = given;
+        let (s, v) = ask(Method::POST, "/runs", Some(b), &ann).await;
+        assert!(s.is_client_error(), "{s} {v}");
+        assert!(!v.to_string().contains(secret), "{v}");
+    }
+    let (_, v) = ask(Method::GET, "/runs", None, &vic).await;
+    assert_eq!(v, json!([]));
+
     let (s, r) = ask(Method::POST, "/runs", Some(scopes), &ann).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{r}");
     let path = format!("/runs/{}", r["id"].as_str().unwrap());

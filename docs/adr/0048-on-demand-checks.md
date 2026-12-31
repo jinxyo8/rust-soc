@@ -8,7 +8,7 @@ Status: accepted, 2026-12-30 (v0.10, stage 1). Not yet tried against a real clou
 
 **What.**
 
-- **A run is the only thing that reads.** An operator picks scopes (an AWS account and region, a Google Cloud project and zone, a HIDS group), sees what will be sent, and starts. Opening a page, a restart or a wake from sleep reads local state. There is no schedule. A connection test is one small read that keeps nothing.
+- **A run is the only thing that reads.** An operator picks scopes (an AWS account and region, a Google Cloud project and zone, a HIDS group), sees what will be sent, and starts. Opening a page, a restart or a wake from sleep reads local state. The server has no schedule. A connection test is one small read that keeps nothing.
 - **Connectors are small and fixed** (crate `soc-checks`, trait `Connector`). One makes one request at a time; the runner owns paging, retries and limits, so all get the same: 2 requests at once, 15 s each, 2 more tries for passing failures, 5 minutes a run, 200 pages, 50,000 records. A page token seen twice, a wrong total or a cut-off answer makes the scope *incomplete*. Refused credentials are not tried again. Redirects are never followed.
 - **Normalized fields only.** A connector drops everything else before it returns; tags not approved are dropped too. Errors are our own sentences with a kind, never a provider's text, which can quote a request.
 - **Complete or nothing.** A scope is stored when every page was read, and then as a whole. After a failure the last complete reading stays, with its age.
@@ -31,7 +31,7 @@ Status: accepted, 2026-12-30 (v0.10, stage 1). Not yet tried against a real clou
 
 **內容。**
 
-- **只有「執行」會讀取資料。** 操作者選擇範圍（AWS 帳號與區域、Google Cloud 專案與可用區、HIDS 群組），先看到將送出的內容，再開始執行。開啟頁面、重啟或從睡眠喚醒都只讀取本機狀態。沒有排程。測試連線只做一次小量讀取，不保留任何內容。
+- **只有「執行」會讀取資料。** 操作者選擇範圍（AWS 帳號與區域、Google Cloud 專案與可用區、HIDS 群組），先看到將送出的內容，再開始執行。開啟頁面、重啟或從睡眠喚醒都只讀取本機狀態。伺服器沒有排程。測試連線只做一次小量讀取，不保留任何內容。
 - **連接器小而固定**（crate `soc-checks`，trait `Connector`）。連接器一次只送一個請求；分頁、重試與限制由執行器負責，因此所有連接器都相同：同時 2 個請求、每個 15 秒、暫時性失敗再試 2 次、每次執行 5 分鐘、200 頁、50,000 筆。分頁權杖重複、總數不符或回應被截斷時，該範圍即為「不完整」。憑證被拒絕時不再重試，也絕不跟隨重新導向。
 - **只保留正規化欄位。** 連接器在回傳前就捨棄其他內容；未核准的標籤同樣捨棄。錯誤訊息是我們自己的句子與類別，絕不含服務商的文字，因為那可能引用請求內容。
 - **完整，否則不存。** 所有頁面都讀完才會整份儲存。失敗後仍保留上一次完整讀取及其時間。
