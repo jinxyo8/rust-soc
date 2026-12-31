@@ -28,9 +28,16 @@ Status: accepted, 2026-12-31 (v0.11). This records the direction and its first p
 - *A changed check is noticed.* Evidence carries a fingerprint of what was asked, settings included. A finding that passes after the file or the approved list changed is retired with `check_changed`, also when the author forgot to raise the version.
 - *A finding keeps its title and severity*, so it can be read after its file is gone.
 
-**Not taken.** An expression language for checks: each kind of requirement has its own reasons and its own way to be unknown, and a general one would leave both to the author. Loading unsigned files from a folder: a pack is one command more, and says who wrote it. Confirming all likely matches at once: that would turn "likely" into "verified" with one click and no look. Host names or addresses alone as a likely match: both are reused. One finding per instance for the problems of a scope (noise, and the wrong reader). A share of instances below which a scope finding stays silent: one unmatched production host is still one nobody can vouch for, and there is one finding either way. Closing findings of a scope that is only switched off: its config is still there, so its evidence is old, not gone.
+**From a finding to a response.** The last link was missing: playbooks skipped every check. The approval they wait for, the plan they show and their audit records are used as they are (ADR 0012).
 
-**Compatibility.** `checks/state.json` has schema 4. An older file is read as it is; a version that knows only an older schema refuses the new one with a message instead of reading it wrong. In the API, `asset_id` of a finding can be `null`, and `how` of a closed occurrence has three more values. The first run after the update can open up to three more findings, and so alerts, per cloud scope.
+- *Only a playbook that names the check.* `when = { rule_ids = ["check:CLOUD-002"] }`. A playbook for "any high alert" was written with attacks in mind, so it still skips checks. The server logs a warning when a playbook names a check it does not have.
+- *Proposed when the alert is written*, once for each occurrence of a finding, and also on a server whose alert rules are off. An offer that cannot be saved is made again after the next run. A finding whose alert is older than the playbook gets none by itself; an analyst can propose it.
+- *Looked at again before it runs.* An alert about an event stays true; a finding may be fixed by the time someone approves. Proposing and approving are refused when the finding is closed, or when no current, complete reading shows it. The analyst then runs the check again, or rejects the response.
+- *"Unknown" for a step that was cut off*, by a time limit, a signal or a restart. "Failed" invites a second try, and the first may have worked. Later steps do not run and nothing is retried.
+
+**Not taken.** An expression language for checks: each kind of requirement has its own reasons and its own way to be unknown, and a general one would leave both to the author. Loading unsigned files from a folder: a pack is one command more, and says who wrote it. Confirming all likely matches at once: that would turn "likely" into "verified" with one click and no look. Host names or addresses alone as a likely match: both are reused. One finding per instance for the problems of a scope (noise, and the wrong reader). A share of instances below which a scope finding stays silent: one unmatched production host is still one nobody can vouch for, and there is one finding either way. Playbooks that run without approval: nothing here has earned that yet. Closing a proposal by itself when its finding closes: whoever decides should see that it was asked. Closing findings of a scope that is only switched off: its config is still there, so its evidence is old, not gone.
+
+**Compatibility.** `checks/state.json` has schema 4. An older file is read as it is; a version that knows only an older schema refuses the new one with a message instead of reading it wrong. In the API, `asset_id` of a finding can be `null`, and `how` of a closed occurrence has three more values. The first run after the update can open up to three more findings, and so alerts, per cloud scope. A response can have the status `unknown`; a version before 0.11 does not start on a `responses.json` that holds one.
 
 ## 繁體中文
 
@@ -58,6 +65,13 @@ Status: accepted, 2026-12-31 (v0.11). This records the direction and its first p
 - *檢查有變更時會被察覺。* 證據帶有所問內容（包含設定）的指紋。若發現是在檔案或核准清單變更後才通過，即使作者忘了增加版本，也會以 `check_changed` 標為「已除役」。
 - *發現會保留標題與嚴重性*，因此檔案不在之後仍可閱讀。
 
-**未採用。** 為檢查設計運算式語言：每種條件都有自己的原因，也有自己的「未知」情況，通用語言會把兩者都留給作者處理。從資料夾載入未簽章的檔案：製作內容包只多一個指令，而且能說明作者是誰。一次確認所有可能相符的主機：那等於一鍵把「可能」變成「已驗證」，卻沒有人看過。僅以主機名稱或位址作為可能相符的依據：兩者都會被重複使用。 為這些問題在每台主機上各建立一項發現（造成雜訊，且對象錯誤）。設定一個比例，低於該比例時不產生範圍發現：只要有一台正式環境主機無法比對，就仍有一台沒有人能保證，而且無論如何都只有一項發現。關閉僅被停用之範圍的發現：其設定仍在，證據只是過舊，並非不存在。
+**從發現到回應。** 過去缺少最後一環：回應劇本會略過所有檢查。劇本所等待的核准、所顯示的計畫與稽核紀錄都照原樣沿用（ADR 0012）。
 
-**相容性。** `checks/state.json` 的結構版本為 4。舊檔案可直接讀取；只認得較舊版本的程式會以訊息拒絕新檔案，而不會錯誤讀取。在 API 中，發現的 `asset_id` 可能為 `null`，已結束紀錄的 `how` 多了三個值。更新後的第一次執行，每個雲端範圍最多可能多出三項發現，因此也會多出告警。
+- *只有指名該檢查的劇本。* 例如 `when = { rule_ids = ["check:CLOUD-002"] }`。針對「任何高嚴重性告警」的劇本是為攻擊而寫，因此仍會略過檢查。若劇本指名了伺服器沒有的檢查，伺服器會記錄警告。
+- *在寫入告警時提議*，每項發現的每次出現只提議一次，即使伺服器的告警規則已關閉也一樣。無法儲存的提議會在下次執行後重新提出。若發現的告警早於劇本，則不會自動提議；分析師可自行提議。
+- *執行前再確認一次。* 關於事件的告警永遠成立；發現則可能在有人核准前就已修復。若發現已關閉，或沒有最新且完整的讀取結果顯示它，提議與核准都會被拒絕。分析師可重新執行檢查，或拒絕該回應。
+- *被中斷的步驟為「結果不明」*，無論原因是時間限制、訊號或重新啟動。「失敗」會讓人想再試一次，但第一次可能已經生效。之後的步驟不會執行，也不會自動重試。
+
+**未採用。** 為檢查設計運算式語言：每種條件都有自己的原因，也有自己的「未知」情況，通用語言會把兩者都留給作者處理。從資料夾載入未簽章的檔案：製作內容包只多一個指令，而且能說明作者是誰。一次確認所有可能相符的主機：那等於一鍵把「可能」變成「已驗證」，卻沒有人看過。僅以主機名稱或位址作為可能相符的依據：兩者都會被重複使用。 為這些問題在每台主機上各建立一項發現（造成雜訊，且對象錯誤）。設定一個比例，低於該比例時不產生範圍發現：只要有一台正式環境主機無法比對，就仍有一台沒有人能保證，而且無論如何都只有一項發現。不經核准就執行的劇本：目前還沒有任何動作值得這樣的信任。發現關閉時自動關閉提議：做決定的人應該看得到曾經有過這項提議。關閉僅被停用之範圍的發現：其設定仍在，證據只是過舊，並非不存在。
+
+**相容性。** `checks/state.json` 的結構版本為 4。舊檔案可直接讀取；只認得較舊版本的程式會以訊息拒絕新檔案，而不會錯誤讀取。在 API 中，發現的 `asset_id` 可能為 `null`，已結束紀錄的 `how` 多了三個值。更新後的第一次執行，每個雲端範圍最多可能多出三項發現，因此也會多出告警。回應的狀態可能為 `unknown`；若 `responses.json` 含有此狀態，0.11 之前的版本將無法啟動。

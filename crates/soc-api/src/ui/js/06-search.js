@@ -26,7 +26,7 @@ $("starters").onchange = () => {
 function updateAskHint() {
   const hint = $("askhint");
   if (!aiEnabled) {
-    hint.textContent = "AI ask mode is off (configure under Settings, or write SQL / Pipe directly). / AI 提問未啟用（可在設定中配置，或直接編寫 SQL / 管線）。";
+    hint.textContent = "AI ask mode is off (configure under Settings, or write SQL or a pipe directly). / AI 提問未啟用（可在設定中配置，或直接編寫 SQL 或管線）。";
   } else {
     hint.textContent = "The AI writes SQL. Review or edit it, then run it. / AI 產生 SQL，請檢查或修改後再執行。";
   }

@@ -1050,9 +1050,20 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         soc_api::checks::AlertsAndCases {
             history: alerts.history().clone(),
             cases: cases.clone(),
+            responder: responder.clone(),
         },
         lists.clone(),
     )?;
+    let known = checks.as_ref().map(|c| c.list().0).unwrap_or_default();
+    for (playbook, check) in cfg.playbook_checks() {
+        if !known.iter().any(|v| v.id.as_str() == check) {
+            tracing::warn!(
+                playbook,
+                check,
+                "this server has no such check, so nothing proposes the playbook for it"
+            );
+        }
+    }
     let state = AppState {
         hunter,
         engine,

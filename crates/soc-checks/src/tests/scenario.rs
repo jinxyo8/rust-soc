@@ -22,6 +22,9 @@ struct Queue {
     cases: Mutex<HashMap<String, CaseRef>>,
     opened: AtomicUsize,
     broken: std::sync::atomic::AtomicBool,
+    /// Alert ids offered to the playbooks, or a server that cannot keep them.
+    offered: Mutex<Vec<String>>,
+    offers_broken: std::sync::atomic::AtomicBool,
 }
 
 impl Workflow for Queue {
@@ -49,6 +52,14 @@ impl Workflow for Queue {
         };
         self.cases.lock().unwrap().insert(a.id.clone(), c);
         Ok(id)
+    }
+    fn offer(&self, a: &CheckAlert) -> std::io::Result<()> {
+        if self.offers_broken.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("disk full"));
+        }
+        assert!(self.alerts.lock().unwrap().contains(&a.id), "alert first");
+        self.offered.lock().unwrap().push(a.id.clone());
+        Ok(())
     }
 }
 
@@ -911,6 +922,65 @@ async fn an_alert_that_could_not_be_written_is_written_later_once() {
     assert_eq!(w.queue.count(), 3);
     w.restart();
     assert_eq!(w.queue.count(), 3);
+}
+
+#[tokio::test]
+async fn each_alert_is_offered_to_the_playbooks() {
+    let mut w = World::new();
+    w.queue.offers_broken.store(true, Ordering::SeqCst);
+    w.run().await;
+    // The alerts are there, and what could not be offered still waits.
+    assert_eq!(w.queue.count(), 3);
+    w.queue.offers_broken.store(false, Ordering::SeqCst);
+    w.restart();
+    assert_eq!(
+        *w.queue.offered.lock().unwrap(),
+        *w.queue.alerts.lock().unwrap()
+    );
+    w.run().await;
+    w.restart();
+    assert_eq!(w.queue.offered.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn only_an_open_finding_with_a_current_reading_still_stands() {
+    let w = World::new();
+    w.run().await;
+    let alert = w
+        .finding("HIDS-001", "i-4")
+        .unwrap()
+        .current()
+        .alert_id
+        .clone();
+    let refused = |why: &str| {
+        let e = w.checks.still_stands(&alert).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+    };
+    w.checks.still_stands(&alert).unwrap();
+    // A failed read since then, an old one, and one that cannot tell.
+    w.hids.set(vec![err(ErrorKind::Denied)]);
+    w.run().await;
+    refused("run the check again");
+    w.set_hids(w.agents());
+    w.run().await;
+    w.checks.still_stands(&alert).unwrap();
+    w.clock
+        .advance(w.checks.config().max_age() + TimeDelta::seconds(1));
+    refused("run the check again");
+    w.set_hids(w.agents());
+    w.run().await;
+    w.checks.still_stands(&alert).unwrap();
+    // Fixed, and then broken again under another alert.
+    let mut v = w.agents();
+    v.push(w.agent("a-4", Some("i-4")));
+    w.set_hids(v);
+    w.run().await;
+    refused("not open any more");
+    w.set_hids(w.agents());
+    w.run().await;
+    refused("not open any more");
+    let again = w.finding("HIDS-001", "i-4").unwrap();
+    w.checks.still_stands(&again.current().alert_id).unwrap();
 }
 
 #[tokio::test]

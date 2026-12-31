@@ -624,6 +624,17 @@ impl Config {
         }
         Ok(c)
     }
+
+    /// The on-demand checks that playbooks name: (playbook, check).
+    pub fn playbook_checks(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.playbooks.iter().flat_map(|p| {
+            let ids = p.when.iter().flat_map(|w| &w.rule_ids);
+            ids.filter_map(|id| {
+                let check = id.strip_prefix(soc_detect::CHECK_RULE_PREFIX)?;
+                Some((p.name.as_str(), check))
+            })
+        })
+    }
 }
 
 #[cfg(test)]
@@ -640,6 +651,27 @@ mod tests {
         assert!(c.alerts.enabled);
         assert!(c.auth.require_mfa);
         assert!(!c.notify.is_empty());
+    }
+
+    #[test]
+    fn playbooks_name_checks_by_rule_id() {
+        let c = Config::from_toml(
+            r#"
+[[playbooks]]
+name = "exposed"
+when = { rule_ids = ["check:CLOUD-002", "a-rule"] }
+steps = [{ action = "open_case" }]
+
+[[playbooks]]
+name = "by-hand"
+steps = [{ action = "open_case" }]
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            c.playbook_checks().collect::<Vec<_>>(),
+            [("exposed", "CLOUD-002")]
+        );
     }
 
     #[test]

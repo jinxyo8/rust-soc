@@ -118,7 +118,8 @@ async fn fixture_with(
     let playbooks: Vec<soc_respond::Playbook> = serde_json::from_value(json!([
         { "name": "triage-root", "when": { "rule_name_contains": "root" },
           "steps": [ { "action": "open_case" }, { "action": "case_comment", "text": "Started by playbook" }, { "action": "notify", "channel": "ops" } ] },
-        { "name": "tell-ops", "steps": [ { "action": "notify", "channel": "ops" } ] }
+        { "name": "tell-ops", "steps": [ { "action": "notify", "channel": "ops" } ] },
+        { "name": "cover-host", "when": { "rule_ids": ["check:HIDS-001"] }, "steps": [ { "action": "open_case" } ] }
     ]))
     .unwrap();
     let responder = soc_respond::Responder::new(
@@ -1902,7 +1903,7 @@ async fn playbooks_run_only_after_an_analyst_approves() {
 
     let (s, pb) = call(&f.app, Method::GET, "/api/v1/playbooks", None, vic).await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(pb.as_array().unwrap().len(), 2);
+    assert_eq!(pb.as_array().unwrap().len(), 3);
     // Viewers cannot propose or approve.
     let (s, _) = call(
         &f.app,
@@ -5709,6 +5710,7 @@ async fn checks_roles_findings_and_cases() {
         .workflow(Arc::new(crate::checks::AlertsAndCases {
             history: f.history.clone(),
             cases: f.state.cases.clone(),
+            responder: f.state.responder.clone(),
         }))
         .files(
             soc_checks::file::BUNDLED
@@ -5845,11 +5847,25 @@ async fn checks_roles_findings_and_cases() {
     assert!(a.sql.is_empty());
     assert!(!a.columns.iter().any(|c| c == "uid"));
 
+    // Only the playbook that names the check is proposed for it, and it is
+    // approved while the finding stands.
+    let (_, v) = ask(Method::GET, "/responses", None, &vic).await;
+    assert_eq!(v.as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(
+        (&v[0]["playbook"], &v[0]["alert_id"], &v[0]["status"]),
+        (&json!("cover-host"), &json!(a.id), &json!("pending"))
+    );
+    let approve = format!("/responses/{}/approve", v[0]["id"].as_str().unwrap());
+    let (s, _) = ask(Method::POST, &approve, None, &vic).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, v) = ask(Method::POST, &approve, None, &ann).await;
+    assert_eq!((s, &v["status"]), (StatusCode::OK, &json!("done")), "{v}");
+
     // One case, however often it is asked for.
     let id = found["id"].as_str().unwrap();
     let path = format!("/findings/{id}/case");
     let (s, c1) = ask(Method::POST, &path, None, &ann).await;
-    assert_eq!((s, &c1["linked"]), (StatusCode::OK, &json!(true)), "{c1}");
+    assert_eq!((s, &c1["linked"]), (StatusCode::OK, &json!(false)), "{c1}");
     let (_, c2) = ask(Method::POST, &path, None, &ann).await;
     assert_eq!(
         (&c2["case_id"], &c2["linked"]),
@@ -5918,4 +5934,19 @@ async fn checks_roles_findings_and_cases() {
     let one = Some(json!({ "scopes": ["aws/111122223333/us-east-1"] }));
     let (s, _) = ask(Method::POST, "/runs", one, &ann).await;
     assert_eq!(s, StatusCode::CONFLICT);
+
+    // With the checks off, nothing tells whether a finding still stands.
+    let tell = |id: &str| Some(json!({ "alert_id": id, "playbook": "tell-ops" }));
+    let id = &last[0].alert.id;
+    let (s, r) = ask(Method::POST, "/responses", tell(id), &ann).await;
+    assert_eq!(s, StatusCode::CREATED, "{r}");
+    let app = router(AppState {
+        checks: None,
+        ..f.state.clone()
+    });
+    let approve = format!("/api/v1/responses/{}/approve", r["id"].as_str().unwrap());
+    for (path, body) in [("/api/v1/responses", tell(id)), (&approve, None)] {
+        let (s, v) = call(&app, Method::POST, path, body, Some(&ann)).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{path}: {v}");
+    }
 }

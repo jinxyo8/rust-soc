@@ -17,11 +17,12 @@ A playbook can carry a `when` filter: rule ids, a rule origin prefix such as `si
 - An approval moves the run from pending to running under a lock, so a run never executes twice.
 - Steps run in order and stop at the first failure. Each step's result (ok, and what happened) is kept with the run.
 - Cases are opened and commented on in the approver's name. A notification's description says which playbook sent it and who approved it.
-- If the server stops mid-run, the run is marked failed on the next start rather than run again, because some steps may already have happened.
+- If the server stops mid-run, the run is marked `unknown` on the next start rather than run again, because some steps may already have happened. (Changed 2026-12-31: it was `failed`, which says that nothing happened. See ADR 0049.)
+- Each step's start is saved before the step begins, so the record names the step that was cut off. A step whose start cannot be saved does not begin.
 
 **Finishing what was approved.** The steps of an approved run execute in their own task, so a client that disconnects or a proxy that times out cannot cut a run off part-way. The audit log gets two records: `response.approve` (who approved what, with the plan) when the decision is made, before any step runs, and `response.finished` (status and each step's result) when the steps finish, written even if storing the results fails. A crash between the two still leaves the decision on record. A run that is still executing is never pruned. If its record is missing when the steps finish, it is stored again rather than lost.
 
-**Proposals expire.** A run nobody decides on within 7 days is marked `expired`, with that reason, so a noisy rule cannot pile up pending runs without limit.
+**Proposals expire.** A run nobody decides on within 7 days is marked `expired`, with that reason, so a noisy rule cannot pile up pending runs without limit. Reading, proposing, approving and rejecting all look at the time first; until 2026-12-31 only the scan for new alerts did, so on a server without alert rules nothing expired.
 
 **Matching each alert once.** The responder reads the alert history, which `soc-detect` writes, and keeps a position: the newest `fired_at` it has seen, plus the ids at that instant. Each alert is matched once, across restarts. On first start, alerts already in the history get no proposals. If the history is empty, there is nothing to skip, so every alert that appears afterwards is matched, including one stamped just before the first scan. The history file is read on a blocking thread, off the async runtime, and only from where the last scan stopped: `AlertHistory::read_since` returns the complete lines after a position and finishes the old file first when the history rotated in between. After a restart the first scan reads the file once; the saved cursor keeps alerts from being matched twice. This keeps `soc-detect` free of response logic.
 
@@ -46,11 +47,12 @@ A playbook can carry a `when` filter: rule ids, a rule origin prefix such as `si
 - 批准时在锁内将运行从“待批准”转为“运行中”，因此一次运行绝不会被执行两次。
 - 步骤按顺序执行，遇到第一个失败即停止。每一步的结果（是否成功、发生了什么）都与运行一起保存。
 - 案件以批准人的名义创建和评论；通知的描述会注明来自哪个剧本、由谁批准。
-- 如果服务器在运行过程中停止，下次启动时该运行会被标记为失败，而不会再次执行，因为部分步骤可能已经完成。
+- 如果服务器在运行过程中停止，下次启动时该运行会被标记为 `unknown`（结果不明），而不会再次执行，因为部分步骤可能已经完成。（2026-12-31 变更：此前标记为 `failed`，等于说什么都没有发生。见 ADR 0049。）
+- 每个步骤在开始之前都会先保存，因此记录会指出被中断的是哪一步。无法保存开始记录的步骤不会执行。
 
 **执行完已批准的运行。** 已批准运行的步骤在独立的任务中执行，因此客户端断开或代理超时都不会让运行中途停止。审计日志有两条记录：做出决定时、任何步骤执行之前写入 `response.approve`（谁批准了什么，以及执行计划）；步骤完成时写入 `response.finished`（状态和每一步的结果），即使保存结果失败也会写入。即使两者之间发生崩溃，批准决定也已留档。仍在执行的运行绝不会被清理；如果步骤完成时找不到其记录，会重新保存而不会丢失。
 
-**提议会过期。** 7 天内无人处理的运行会被标记为 `expired` 并注明原因，因此噪声较大的规则不会无限累积待批准的运行。
+**提议会过期。** 7 天内无人处理的运行会被标记为 `expired` 并注明原因，因此噪声较大的规则不会无限累积待批准的运行。读取、提议、批准和拒绝都会先检查时间；2026-12-31 之前只有扫描新告警时才检查，因此在没有告警规则的服务器上提议不会过期。
 
 **每条告警只匹配一次。** 响应器读取由 `soc-detect` 写入的告警历史，并记录一个位置：已看到的最新 `fired_at`，以及该时刻的告警 ID。每条告警只匹配一次，重启后也是如此。首次启动时，历史中已有的告警不会产生提议；如果历史为空，就没有需要跳过的内容，之后出现的每条告警都会被匹配，包括时间戳略早于首次扫描的告警。告警历史文件在阻塞线程中读取，不占用异步运行时，并且只从上次扫描停止的位置读起：`AlertHistory::read_since` 返回某个位置之后的完整行，若期间发生过轮转，会先读完旧文件。重启后首次扫描会完整读取一次文件，已保存的游标保证告警不会被重复匹配。这样 `soc-detect` 中不需要任何响应逻辑。
 

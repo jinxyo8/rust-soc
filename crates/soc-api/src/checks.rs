@@ -40,6 +40,7 @@ use soc_checks::service::{CaseRef, CheckAlert, Workflow};
 use soc_checks::store::Asset;
 use soc_checks::{Checks, ChecksError};
 use soc_detect::{AlertHistory, HistoryEntry};
+use soc_respond::Responder;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{ApiError, ApiResult, AppState};
@@ -78,6 +79,7 @@ pub(crate) fn admin_routes() -> OpenApiRouter<AppState> {
 pub struct AlertsAndCases {
     pub history: AlertHistory,
     pub cases: CaseService,
+    pub responder: Responder,
 }
 
 fn alert_severity(s: Severity) -> soc_notify::Severity {
@@ -184,6 +186,22 @@ impl Workflow for AlertsAndCases {
             ),
         };
         case.map(|c| c.id).map_err(|e| e.to_string())
+    }
+
+    fn offer(&self, a: &CheckAlert) -> std::io::Result<()> {
+        let proposed = (self.responder.offer(&alert(a))).map_err(std::io::Error::other)?;
+        // Read-only lookups run before anyone approves (ADR 0044).
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            for run in proposed {
+                let responder = self.responder.clone();
+                rt.spawn(async move {
+                    if let Err(e) = responder.enrich_run(&run.id).await {
+                        tracing::warn!(error = %e, run = %run.id, "enrichment failed");
+                    }
+                });
+            }
+        }
+        Ok(())
     }
 }
 

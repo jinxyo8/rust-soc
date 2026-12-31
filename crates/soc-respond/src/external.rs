@@ -13,6 +13,8 @@
 //! - succeeds when it exits with 0. Its output is the step's detail: a JSON
 //!   object's `detail` (and `"ok": false` fails the step), else the text.
 //!   On failure, the end of stderr is shown;
+//! - may or may not have taken effect when it is stopped by the time limit or
+//!   a signal, so the step is then neither done nor failed but unknown;
 //! - ends the step when it exits; its process group is then killed, and
 //!   killed too when it runs longer than `timeout_secs` (best effort: a
 //!   process that leaves the group, e.g. with `setsid`, keeps running).
@@ -63,6 +65,15 @@ fn default_timeout() -> u64 {
     30
 }
 
+/// How a program ended, with the step's detail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ended {
+    Done(String),
+    Failed(String),
+    /// It started and was cut off, so it may have taken effect.
+    Unknown(String),
+}
+
 /// Finds a secret by name.
 pub type SecretLookup = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
@@ -100,19 +111,8 @@ impl ExternalAction {
         self.command.join(" ")
     }
 
-    /// Runs the program for one step. Returns (ok, detail).
-    pub async fn run(&self, input: &RunInput<'_>, secrets: &SecretLookup) -> (bool, String) {
-        match self.spawn_and_wait(input, secrets).await {
-            Ok(r) => r,
-            Err(e) => (false, e),
-        }
-    }
-
-    async fn spawn_and_wait(
-        &self,
-        input: &RunInput<'_>,
-        secrets: &SecretLookup,
-    ) -> Result<(bool, String), String> {
+    /// Runs the program for one step.
+    pub async fn run(&self, input: &RunInput<'_>, secrets: &SecretLookup) -> Ended {
         let mut cmd = tokio::process::Command::new(&self.command[0]);
         cmd.args(&self.command[1..])
             .env_clear()
@@ -142,9 +142,10 @@ impl ExternalAction {
         // Its own process group, so a timeout stops what it started too.
         #[cfg(unix)]
         cmd.process_group(0);
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("cannot start `{}`: {e}", self.command[0]))?;
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => return Ended::Failed(format!("cannot start `{}`: {e}", self.command[0])),
+        };
         let pid = child.id();
 
         let body = serde_json::to_vec(&input.to_json()).expect("input serializes");
@@ -186,19 +187,19 @@ impl ExternalAction {
         };
         let status = match tokio::time::timeout(Duration::from_secs(self.timeout_secs), work).await
         {
-            Ok(s) => s,
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return Ended::Unknown(format!("waiting for the program: {e}")),
             Err(_) => {
                 kill_group(pid);
-                return Err(format!(
-                    "stopped after {} s (timeout_secs)",
+                return Ended::Unknown(format!(
+                    "stopped after {} s (timeout_secs); it may have taken effect",
                     self.timeout_secs
                 ));
             }
         };
-        let status = status.map_err(|e| format!("waiting for the program: {e}"))?;
         let out = String::from_utf8_lossy(&out);
         let err = String::from_utf8_lossy(&err);
-        Ok(outcome(status.success(), status.code(), &out, &err))
+        outcome(status.success(), status.code(), &out, &err)
     }
 }
 
@@ -256,7 +257,7 @@ impl RunInput<'_> {
 }
 
 /// The step's result from the exit status and output.
-fn outcome(success: bool, code: Option<i32>, out: &str, err: &str) -> (bool, String) {
+fn outcome(success: bool, code: Option<i32>, out: &str, err: &str) -> Ended {
     let out = out.trim();
     let reported = serde_json::from_str::<Value>(out)
         .ok()
@@ -277,19 +278,22 @@ fn outcome(success: bool, code: Option<i32>, out: &str, err: &str) -> (bool, Str
         } else {
             detail
         };
-        return (true, cap(&detail, false));
+        return Ended::Done(cap(&detail, false));
     }
-    let how = match code {
-        _ if success => "reported a failure".to_string(),
-        Some(c) => format!("exited with {c}"),
-        None => "was stopped by a signal".to_string(),
+    let (ended, how): (fn(String) -> Ended, String) = match code {
+        _ if success => (Ended::Failed, "reported a failure".into()),
+        Some(c) => (Ended::Failed, format!("exited with {c}")),
+        None => (
+            Ended::Unknown,
+            "was stopped by a signal and may have taken effect".into(),
+        ),
     };
     let why = said
         .or_else(|| (!err.trim().is_empty()).then(|| cap(err.trim(), true)))
         .or_else(|| (!out.is_empty()).then(|| cap(out, true)));
     match why {
-        Some(w) => (false, format!("{how}: {}", cap(&w, true))),
-        None => (false, how),
+        Some(w) => ended(format!("{how}: {}", cap(&w, true))),
+        None => ended(how),
     }
 }
 
@@ -312,10 +316,10 @@ mod tests {
 
     #[test]
     fn outcomes() {
-        assert_eq!(outcome(true, Some(0), "", ""), (true, "done".into()));
+        assert_eq!(outcome(true, Some(0), "", ""), Ended::Done("done".into()));
         assert_eq!(
             outcome(true, Some(0), r#"{"detail":"blocked 1.2.3.4"}"#, ""),
-            (true, "blocked 1.2.3.4".into())
+            Ended::Done("blocked 1.2.3.4".into())
         );
         assert_eq!(
             outcome(
@@ -324,18 +328,20 @@ mod tests {
                 r#"{"ok":false,"detail":"already blocked"}"#,
                 ""
             ),
-            (false, "reported a failure: already blocked".into())
+            Ended::Failed("reported a failure: already blocked".into())
         );
         assert_eq!(
             outcome(false, Some(2), "partial", "Traceback...\nKeyError: 'ip'"),
-            (false, "exited with 2: Traceback...\nKeyError: 'ip'".into())
+            Ended::Failed("exited with 2: Traceback...\nKeyError: 'ip'".into())
         );
         assert_eq!(
             outcome(false, None, "", ""),
-            (false, "was stopped by a signal".into())
+            Ended::Unknown("was stopped by a signal and may have taken effect".into())
         );
         let long = "x".repeat(5000);
-        let (_, d) = outcome(true, Some(0), &long, "");
+        let Ended::Done(d) = outcome(true, Some(0), &long, "") else {
+            panic!("it ended well")
+        };
         assert_eq!(d.chars().count(), MAX_DETAIL + 1);
     }
 

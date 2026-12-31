@@ -374,7 +374,7 @@
   .sev.info { color: var(--muted); }
   .tag.ok, .tag.done { color: var(--ok); border-color: rgba(27,135,86,0.45); background: var(--ok-soft); }
   .tag.err, .tag.failed, .tag.rejected, .tag.new { color: var(--err); border-color: rgba(198,40,40,0.45); background: var(--err-soft); }
-  .tag.warn, .tag.pending, .tag.running, .tag.acknowledged, .tag.in_progress { color: var(--warn); border-color: rgba(199,119,20,0.5); background: var(--warn-soft); }
+  .tag.warn, .tag.unknown, .tag.pending, .tag.running, .tag.acknowledged, .tag.in_progress { color: var(--warn); border-color: rgba(199,119,20,0.5); background: var(--warn-soft); }
   .tag.accent, .tag.open { color: var(--accent); border-color: rgba(36,87,197,0.4); background: var(--accent-soft); }
   .tag.decoy { color: var(--c4); border-color: var(--c4); background: rgba(176, 58, 122, 0.12); }
   .tag.hunt { color: var(--c5); border-color: var(--c5); background: rgba(122, 92, 197, 0.12); }

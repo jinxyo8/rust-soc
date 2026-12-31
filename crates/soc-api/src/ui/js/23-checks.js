@@ -509,6 +509,8 @@ async function showFinding(id, seq) {
   const asset = h("a", {}, null, f.asset_name || f.asset_id);
   asset.onclick = () => openChecks("assets", f.asset_id);
   const cs = f.case ? h("a", {}, null, f.case.id) : "—";
+  const al = h("a", {}, null, "Open, with its responses / 開啟，含其回應");
+  al.onclick = () => { $("fstatus").value = ""; navigate("alertsview", f.occurrences.at(-1).alert_id); };
   if (f.case) cs.onclick = () => navigate("casesview", f.case.id);
   kv(box, [
     ...(whole ? [["Whole scope / 整個範圍", f.scope]] : [
@@ -519,6 +521,7 @@ async function showFinding(id, seq) {
     ["Opened / 發現時間", when(f.opened_at)],
     ["Last seen / 最後看到", when(f.last_seen_at)],
     ["Occurrence / 第幾次", String(f.occurrence)],
+    ...(f.test ? [] : [["Alert / 告警", al]]),
     ["Case / 案件", cs],
   ]);
   if (whole && f.state === "open") {

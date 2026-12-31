@@ -104,6 +104,11 @@ pub trait Workflow: Send + Sync {
         join: Option<&str>,
         by: &str,
     ) -> std::result::Result<String, String>;
+    /// Proposes the playbooks that name the alert's check, each once for an
+    /// alert. They wait for an analyst; nothing runs from here.
+    fn offer(&self, _: &CheckAlert) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// A check as shown to people.
@@ -997,8 +1002,9 @@ impl Checks {
         })
     }
 
-    /// Writes the alerts that findings still wait for. One that cannot be
-    /// written now is tried again after the next run and at the next start.
+    /// Writes the alerts that findings still wait for, and offers each to the
+    /// playbooks. What cannot be written now is tried again after the next
+    /// run and at the next start.
     fn file_alerts(&self) {
         let Some(w) = &self.inner.workflow else {
             return;
@@ -1011,7 +1017,7 @@ impl Checks {
                 filed.push((id, None));
                 continue;
             };
-            match w.raise(&a) {
+            match w.raise(&a).and_then(|()| w.offer(&a)) {
                 Ok(()) => filed.push((id, Some(a.id))),
                 Err(e) => tracing::error!(finding = %id, error = %e, "writing a check's alert"),
             }
@@ -1127,6 +1133,36 @@ impl Checks {
             .store
             .read(|s| s.findings.get(id).cloned())
             .ok_or_else(|| ChecksError::NotFound(format!("finding {id}")))
+    }
+
+    /// Whether the finding behind an alert is still open and rests on a
+    /// current reading. Asked before anything is done about it: what was
+    /// wrong when the alert was raised may be fixed by now.
+    pub fn still_stands(&self, alert_id: &str) -> Result<()> {
+        let now = self.now();
+        let cfg = &self.inner.cfg;
+        self.inner.store.read(|s| {
+            let f = (s.findings.values())
+                .find(|f| f.current().alert_id == alert_id && f.state == FindingState::Open);
+            let Some(f) = f else {
+                return Err(ChecksError::Conflict(
+                    "this finding is not open any more, so there is nothing to respond to; \
+                     reject the response"
+                        .into(),
+                ));
+            };
+            let current = |x: &Source| {
+                now - x.observed_at <= cfg.max_age()
+                    && overview::scope_state(s, &x.scope, cfg, now) == ScopeState::Complete
+            };
+            if f.latest.outcome != Outcome::Fail || !f.latest.sources.iter().all(current) {
+                return Err(ChecksError::Conflict(format!(
+                    "no current reading of {} shows this finding; run the check again first",
+                    f.scope
+                )));
+            }
+            Ok(())
+        })
     }
 
     /// The case of the finding's current occurrence.

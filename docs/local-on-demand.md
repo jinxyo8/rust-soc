@@ -136,7 +136,18 @@ services:
    HIDS-003 to HIDS-005 are one finding for the whole scope, however many instances it has, with a count and the first names per reason. **Show instances** lists them all: that is the list for the HIDS's owner. They cannot be accepted away.
 
    "Unknown" is not "fine": it names the missing evidence. A finding never closes because a source could not be read. **Retired** means closed but not shown to be fixed: the instance is gone, the check changed or no longer exists, or the scope or its agent inventory was taken out of the config. A restart after such a config change closes them; one that is found again reopens with its history.
-3. **Who follows up:** each finding shows the instance's owner, from the `assets` list or the `owner_tag`. It is also an alert, which can be assigned and put into a case. These alerts send no message and start no playbook or AI.
+3. **Who follows up:** each finding shows the instance's owner, from the `assets` list or the `owner_tag`. It is also an alert, which can be assigned and put into a case. These alerts send no message and start no AI, and a playbook only when it names the check.
+
+   For work that follows every time, such as opening a case for the team that installs agents, add a playbook to the config and restart:
+
+   ```toml
+   [[playbooks]]
+   name = "missing-agent"
+   when = { rule_ids = ["check:HIDS-001"] }
+   steps = [{ action = "open_case", title = "Install the HIDS agent" }]
+   ```
+
+   Each new finding of that check then gets a proposal, listed at the top of the **Alerts** page. Nothing happens until an analyst approves it, and approving is refused when the finding is closed or its last complete reading is older than `max_evidence_age_secs`. A proposal nobody decides on ends after 7 days. **Result unknown** means that a step was cut off and may have taken effect: look before you propose it again.
 4. Ask the owner to fix it, then **run again**. The next complete reading closes the finding; the case keeps the evidence of both runs.
 
 Try it with one account, one region and one HIDS group first. Before trusting a "no agent" answer, compare ten of them by hand with the HIDS console.
@@ -377,7 +388,18 @@ services:
    HIDS-003 至 HIDS-005 不論涉及多少主機，每個範圍都只有一項發現，並依原因列出數量與前幾台名稱。**顯示主機** 會列出全部主機，可直接交給 HIDS 的負責人。這三項無法以「接受」關閉。
 
    「未知」不代表「沒問題」：它會指出缺少哪項證據。來源無法讀取時，發現絕不會因此關閉。**已除役** 表示已結束，但沒有證據顯示已修復：主機已不存在、檢查已變更或已移除，或該範圍、其代理清單已從設定中移除。變更設定並重新啟動後會結束這些發現；若再次發現，會帶著歷史紀錄重新開啟。
-3. **由誰跟進：** 每項發現都會顯示主機的負責人，來自 `assets` 清單或 `owner_tag` 標籤。它同時是一則告警，可指派並放入案件。這類告警不會送出訊息，也不會啟動回應劇本或 AI。
+3. **由誰跟進：** 每項發現都會顯示主機的負責人，來自 `assets` 清單或 `owner_tag` 標籤。它同時是一則告警，可指派並放入案件。這類告警不會送出訊息，也不會啟動 AI；只有指名該檢查的回應劇本才會提議執行。
+
+   若每次都需要相同的後續工作，例如為負責安裝代理的團隊建立案件，可在設定檔加入劇本並重新啟動：
+
+   ```toml
+   [[playbooks]]
+   name = "missing-agent"
+   when = { rule_ids = ["check:HIDS-001"] }
+   steps = [{ action = "open_case", title = "安裝 HIDS 代理" }]
+   ```
+
+   之後該檢查的每項新發現都會有一項提議，列在 **告警** 頁面上方。在分析師核准之前不會執行任何動作；若發現已關閉，或最近一次完整讀取早於 `max_evidence_age_secs`，核准會被拒絕。無人決定的提議會在 7 天後結束。**結果不明** 表示某個步驟被中斷，但可能已經生效：請先確認，再重新提議。
 4. 請負責人處理後 **再執行一次**。下一次完整讀取會關閉該發現，案件則保留兩次執行的證據。
 
 請先以一個帳號、一個區域與一個 HIDS 群組試用。在採信「無代理」的結果之前，先人工與 HIDS 主控台比對其中十台。
