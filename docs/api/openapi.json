@@ -4250,6 +4250,46 @@
         }
       }
     },
+    "/api/v1/runs/{id}/report": {
+      "get": {
+        "tags": [
+          "checks"
+        ],
+        "operationId": "checks_get_run_report",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "A page in English and Chinese",
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "4XX": {
+            "description": "Refused, with {\"error\": \"...\"}",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/saved-searches": {
       "get": {
         "tags": [

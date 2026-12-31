@@ -35,7 +35,15 @@ Status: accepted, 2026-12-31 (v0.11). This records the direction and its first p
 - *Looked at again before it runs.* An alert about an event stays true; a finding may be fixed by the time someone approves. Proposing and approving are refused when the finding is closed, or when no current, complete reading shows it. The analyst then runs the check again, or rejects the response.
 - *"Unknown" for a step that was cut off*, by a time limit, a signal or a restart. "Failed" invites a second try, and the first may have worked. Later steps do not run and nothing is retried.
 
-**Not taken.** An expression language for checks: each kind of requirement has its own reasons and its own way to be unknown, and a general one would leave both to the author. Loading unsigned files from a folder: a pack is one command more, and says who wrote it. Confirming all likely matches at once: that would turn "likely" into "verified" with one click and no look. Host names or addresses alone as a likely match: both are reused. One finding per instance for the problems of a scope (noise, and the wrong reader). A share of instances below which a scope finding stays silent: one unmatched production host is still one nobody can vouch for, and there is one finding either way. Playbooks that run without approval: nothing here has earned that yet. Closing a proposal by itself when its finding closes: whoever decides should see that it was asked. Closing findings of a scope that is only switched off: its config is still there, so its evidence is old, not gone.
+**A report of each run.** What a run found has to be shown to people without a sign-in: the team that installs agents, an auditor. Each run writes one HTML page when it ends, `GET /runs/{id}/report`.
+
+- *Written once.* Findings change with every later run, so a report made on request would say something else next week. The page is a file beside the state, and goes when its run does (`keep_runs`).
+- *Known to be the same one.* The run and its audit record hold the page's SHA-256. A file that no longer matches is refused.
+- *It says first what was not read*, and it never shows a share while an instance is not settled, as on the overview.
+- *English and Chinese side by side.* Whoever gets it cannot switch the language. The words are those of the web page, from one list.
+- *Nothing in it runs or loads.* No script, no link, no outside font; names from the inventories are escaped.
+
+**Not taken.** A PDF writer: a browser prints the page to PDF. An expression language for checks: each kind of requirement has its own reasons and its own way to be unknown, and a general one would leave both to the author. Loading unsigned files from a folder: a pack is one command more, and says who wrote it. Confirming all likely matches at once: that would turn "likely" into "verified" with one click and no look. Host names or addresses alone as a likely match: both are reused. One finding per instance for the problems of a scope (noise, and the wrong reader). A share of instances below which a scope finding stays silent: one unmatched production host is still one nobody can vouch for, and there is one finding either way. Playbooks that run without approval: nothing here has earned that yet. Closing a proposal by itself when its finding closes: whoever decides should see that it was asked. Closing findings of a scope that is only switched off: its config is still there, so its evidence is old, not gone.
 
 **Compatibility.** `checks/state.json` has schema 4. An older file is read as it is; a version that knows only an older schema refuses the new one with a message instead of reading it wrong. In the API, `asset_id` of a finding can be `null`, and `how` of a closed occurrence has three more values. The first run after the update can open up to three more findings, and so alerts, per cloud scope. A response can have the status `unknown`; a version before 0.11 does not start on a `responses.json` that holds one.
 
@@ -72,6 +80,14 @@ Status: accepted, 2026-12-31 (v0.11). This records the direction and its first p
 - *執行前再確認一次。* 關於事件的告警永遠成立；發現則可能在有人核准前就已修復。若發現已關閉，或沒有最新且完整的讀取結果顯示它，提議與核准都會被拒絕。分析師可重新執行檢查，或拒絕該回應。
 - *被中斷的步驟為「結果不明」*，無論原因是時間限制、訊號或重新啟動。「失敗」會讓人想再試一次，但第一次可能已經生效。之後的步驟不會執行，也不會自動重試。
 
-**未採用。** 為檢查設計運算式語言：每種條件都有自己的原因，也有自己的「未知」情況，通用語言會把兩者都留給作者處理。從資料夾載入未簽章的檔案：製作內容包只多一個指令，而且能說明作者是誰。一次確認所有可能相符的主機：那等於一鍵把「可能」變成「已驗證」，卻沒有人看過。僅以主機名稱或位址作為可能相符的依據：兩者都會被重複使用。 為這些問題在每台主機上各建立一項發現（造成雜訊，且對象錯誤）。設定一個比例，低於該比例時不產生範圍發現：只要有一台正式環境主機無法比對，就仍有一台沒有人能保證，而且無論如何都只有一項發現。不經核准就執行的劇本：目前還沒有任何動作值得這樣的信任。發現關閉時自動關閉提議：做決定的人應該看得到曾經有過這項提議。關閉僅被停用之範圍的發現：其設定仍在，證據只是過舊，並非不存在。
+**每次執行的報告。** 執行的結果必須能給沒有帳號的人看，例如安裝代理的團隊或稽核人員。每次執行結束時會寫入一頁 HTML：`GET /runs/{id}/report`。
+
+- *只寫一次。* 發現會隨後續執行而改變，因此臨時產生的報告下週就會不同。此頁面是與狀態檔並存的檔案，並隨其執行紀錄一起移除（`keep_runs`）。
+- *可確認是同一份。* 執行紀錄與稽核紀錄都保存該頁的 SHA-256；不相符的檔案會被拒絕。
+- *先說明哪些內容沒有讀到*；只要還有主機沒有定論，就不會顯示百分比，與總覽相同。
+- *英文與中文並列。* 收到的人無法切換語言。用語與網頁相同，來自同一份清單。
+- *其中沒有任何會執行或載入的內容。* 沒有腳本、連結或外部字型；來自清單的名稱都經過跳脫處理。
+
+**未採用。** 產生 PDF 的功能：瀏覽器即可將頁面列印成 PDF。為檢查設計運算式語言：每種條件都有自己的原因，也有自己的「未知」情況，通用語言會把兩者都留給作者處理。從資料夾載入未簽章的檔案：製作內容包只多一個指令，而且能說明作者是誰。一次確認所有可能相符的主機：那等於一鍵把「可能」變成「已驗證」，卻沒有人看過。僅以主機名稱或位址作為可能相符的依據：兩者都會被重複使用。 為這些問題在每台主機上各建立一項發現（造成雜訊，且對象錯誤）。設定一個比例，低於該比例時不產生範圍發現：只要有一台正式環境主機無法比對，就仍有一台沒有人能保證，而且無論如何都只有一項發現。不經核准就執行的劇本：目前還沒有任何動作值得這樣的信任。發現關閉時自動關閉提議：做決定的人應該看得到曾經有過這項提議。關閉僅被停用之範圍的發現：其設定仍在，證據只是過舊，並非不存在。
 
 **相容性。** `checks/state.json` 的結構版本為 4。舊檔案可直接讀取；只認得較舊版本的程式會以訊息拒絕新檔案，而不會錯誤讀取。在 API 中，發現的 `asset_id` 可能為 `null`，已結束紀錄的 `how` 多了三個值。更新後的第一次執行，每個雲端範圍最多可能多出三項發現，因此也會多出告警。回應的狀態可能為 `unknown`；若 `responses.json` 含有此狀態，0.11 之前的版本將無法啟動。

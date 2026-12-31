@@ -9,6 +9,7 @@
 //! | POST | `/runs/preview` | analyst | What a run would read; contacts nothing |
 //! | POST | `/runs` | analyst | Start a run |
 //! | GET | `/runs/{id}` | viewer | A run and how each scope went |
+//! | GET | `/runs/{id}/report` | viewer | The run as one page to keep, as it was when the run ended |
 //! | POST | `/runs/{id}/cancel` | analyst | Stop a run; nothing it read is kept |
 //! | GET | `/assets` | viewer | Instances seen in complete snapshots |
 //! | POST | `/assets/confirm-agent` | analyst | Say which agent runs on an instance |
@@ -27,7 +28,8 @@
 use std::collections::BTreeSet;
 
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::Html;
 use axum::{Extension, Json};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -50,6 +52,7 @@ pub(crate) fn read_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(connectors))
         .routes(routes!(runs))
         .routes(routes!(run))
+        .routes(routes!(report))
         .routes(routes!(assets))
         .routes(routes!(findings))
         .routes(routes!(finding))
@@ -394,6 +397,37 @@ async fn runs(State(s): State<AppState>, Query(q): Query<RunsQuery>) -> ApiResul
 )]
 async fn run(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
     Ok(to_json(service(&s)?.run(&id)?))
+}
+
+#[utoipa::path(
+    get,
+    path = "/runs/{id}/report",
+    tag = "checks",
+    operation_id = "checks_get_run_report",
+    params(("id" = String, Path)),
+    responses((status = 200, description = "A page in English and Chinese", content_type = "text/html", body = String), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
+async fn report(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<(HeaderMap, Html<String>), ApiError> {
+    let checks = service(&s)?.clone();
+    let run = id.clone();
+    let html = blocking(move || checks.report(&run)).await?;
+    let mut headers = HeaderMap::new();
+    let mut set = |name, value: &str| {
+        let value = HeaderValue::from_str(value).expect("a run id is plain text");
+        headers.insert(name, value);
+    };
+    // The page holds no script; this keeps it so in a browser too.
+    set(
+        header::CONTENT_SECURITY_POLICY,
+        "sandbox; default-src 'none'; style-src 'unsafe-inline'",
+    );
+    set(header::CACHE_CONTROL, "no-store");
+    let file = format!("attachment; filename=\"rust-soc-run-{id}.html\"");
+    set(header::CONTENT_DISPOSITION, &file);
+    Ok((headers, Html(html)))
 }
 
 #[utoipa::path(

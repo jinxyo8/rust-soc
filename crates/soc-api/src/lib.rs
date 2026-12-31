@@ -324,6 +324,9 @@ const UI_JS: &str = concat!(
     include_str!("ui/js/20-coverage.js"),
     include_str!("ui/js/21-rule-lifecycle.js"),
     include_str!("ui/js/22-case-workflow.js"),
+    "const CHECK_LABELS = ",
+    include_str!("../../soc-checks/src/labels.json"),
+    ";\n",
     include_str!("ui/js/23-checks.js"),
 );
 

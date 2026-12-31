@@ -26,6 +26,7 @@ use crate::matching::{By, Confirmation, Ended, EndedWhy};
 use crate::model::*;
 use crate::overview::{self, Overview, ScopeState};
 use crate::reader::{CONCURRENT_REQUESTS, Deadline, Reader, Slot};
+use crate::report;
 use crate::run::*;
 use crate::store::{Asset, Attempt, Decision, SnapshotRef, State, Store, mode_in};
 
@@ -765,6 +766,7 @@ impl Checks {
                 })
                 .collect(),
             synthetic: scopes[0].synthetic,
+            report: None,
             error: None,
         };
         {
@@ -947,8 +949,21 @@ impl Checks {
             };
             r.scopes = results;
             r.finished_at = Some(now);
-            let run = r.clone();
+            let mut run = r.clone();
             note_attempts(s, &run);
+            let html = report::render(&report::Source {
+                state: s,
+                run: &run,
+                scopes: &self.inner.scopes,
+                cfg: &self.inner.cfg,
+                owner: &*self.inner.owner,
+            });
+            // The result matters more than its report.
+            run.report = (self.inner.store.write_report(id, &html)).unwrap_or_else(|e| {
+                tracing::error!(run = id, error = %e, "writing the run's report");
+                None
+            });
+            run_mut(s, id).report = run.report.clone();
             let excess = s.runs.len().saturating_sub(self.inner.cfg.keep_runs);
             let mut dropped = 0;
             s.runs.retain(|r| {
@@ -1071,6 +1086,18 @@ impl Checks {
             .store
             .read(|s| s.runs.iter().find(|r| r.id == id).cloned())
             .ok_or_else(|| ChecksError::NotFound(format!("run {id}")))
+    }
+
+    /// The page a run wrote when it ended.
+    pub fn report(&self, id: &str) -> Result<String> {
+        let none =
+            || ChecksError::NotFound(format!("report: run {id} has not ended, or kept nothing"));
+        let sha256 = self.run(id)?.report.ok_or_else(none)?;
+        let read = self.inner.store.read_report(id, &sha256);
+        read.map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => none(),
+            _ => ChecksError::Conflict(e.to_string()),
+        })
     }
 
     /// Newest first.

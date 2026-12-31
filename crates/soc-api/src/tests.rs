@@ -5706,7 +5706,9 @@ async fn checks_roles_findings_and_cases() {
     let (s, _) = call(&f.app, Method::GET, "/api/v1/findings", None, None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 
-    let checks = soc_checks::Builder::new(cfg, soc_checks::store::Store::in_memory())
+    let dir = tempfile::tempdir().unwrap();
+    let checks = soc_checks::Builder::open(cfg, dir.path())
+        .unwrap()
         .workflow(Arc::new(crate::checks::AlertsAndCases {
             history: f.history.clone(),
             cases: f.state.cases.clone(),
@@ -5794,6 +5796,23 @@ async fn checks_roles_findings_and_cases() {
     }
     assert_eq!(r["status"], "complete", "{r}");
     assert_eq!(r["changes"]["opened"], 3);
+    // Its report is a page without scripts, for whoever may read findings.
+    let page = |who: Option<&str>| {
+        let mut req = Request::get(format!("/api/v1{path}/report"));
+        if let Some(who) = who {
+            req = req.header("authorization", format!("Bearer {who}"));
+        }
+        f.app.clone().oneshot(req.body(Body::empty()).unwrap())
+    };
+    let r = page(Some(&vic)).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["content-type"], "text/html; charset=utf-8");
+    let csp = r.headers()["content-security-policy"].to_str().unwrap();
+    assert!(csp.starts_with("sandbox; default-src 'none'"), "{csp}");
+    let html = to_bytes(r.into_body(), 1 << 20).await.unwrap();
+    let html = String::from_utf8(html.to_vec()).unwrap();
+    assert!(html.contains("batch-1") && html.contains("data-team"));
+    assert_eq!(page(None).await.unwrap().status(), StatusCode::UNAUTHORIZED);
 
     let (_, o) = ask(Method::GET, "/checks/overview", None, &vic).await;
     // One instance is claimed by two agents, so there is no share to show.

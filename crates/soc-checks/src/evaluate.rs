@@ -722,7 +722,9 @@ fn agent_facts(v: &[AgentRef]) -> Vec<Fact> {
                     a.agent_id,
                     a.connector,
                     state_word(&a.state),
-                    a.heartbeat.map_or("not given".into(), |t| t.to_rfc3339())
+                    a.heartbeat.map_or("not given".into(), |t| {
+                        t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                    })
                 ),
             )
         })

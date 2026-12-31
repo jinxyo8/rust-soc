@@ -943,6 +943,70 @@ async fn each_alert_is_offered_to_the_playbooks() {
 }
 
 #[tokio::test]
+async fn a_report_keeps_what_its_run_found() {
+    let mut w = World::new();
+    let mut v = fleet();
+    v[3].name = Some("<script>x</script>".into());
+    w.set_cloud(v);
+    let r1 = w.run().await;
+    let first = w.checks.report(&r1.id).unwrap();
+    for part in [
+        "Every selected source was read in full.",
+        "所有選取的來源皆已完整讀取。",
+        "HIDS-001",
+        "Linux 主機沒有 HIDS 代理",
+        "new in this run",
+        // One is claimed by two agents, so there is no share.
+        "at least 3 of 5",
+        "&lt;script&gt;x&lt;/script&gt;",
+    ] {
+        assert!(first.contains(part), "{part}");
+    }
+    assert!(!first.contains("<script"), "names are text");
+    // The next run writes its own and leaves this one as it is.
+    let mut v = w.agents();
+    v.push(w.agent("a-4", Some("i-4")));
+    w.set_hids(v);
+    let r2 = w.run().await;
+    let second = w.checks.report(&r2.id).unwrap();
+    assert!(second.contains("Closed by this run") && second.contains("A later run passed"));
+    assert!(!second.contains("new in this run"));
+    assert_eq!(w.checks.report(&r1.id).unwrap(), first);
+    // A source that failed is said first, and its findings stay unconfirmed.
+    w.hids.set(vec![err(ErrorKind::Denied)]);
+    let r3 = w.run().await;
+    let third = w.checks.report(&r3.id).unwrap();
+    for part in [
+        "1 of 2 sources could not be read in full",
+        "Access denied",
+        "not confirmed by this run",
+        "Not compared with an agent inventory in this run",
+    ] {
+        assert!(third.contains(part), "{part}");
+    }
+    // One that was changed is not passed off as the run's.
+    let file = |id: &str| w.dir.path().join(format!("checks/reports/{id}.html"));
+    std::fs::write(file(&r2.id), "all is well").unwrap();
+    let e = w.checks.report(&r2.id).unwrap_err();
+    assert!(e.to_string().contains("not the one the run wrote"), "{e}");
+    assert!(matches!(
+        w.checks.report("nope"),
+        Err(ChecksError::NotFound(_))
+    ));
+    // Reports go with their runs.
+    let old = file(&r1.id);
+    w.restart_set(ChecksConfig {
+        keep_runs: 1,
+        ..cfg()
+    });
+    assert!(old.exists());
+    w.run().await;
+    assert!(!old.exists());
+    let left = std::fs::read_dir(w.dir.path().join("checks/reports")).unwrap();
+    assert_eq!(left.count(), 1);
+}
+
+#[tokio::test]
 async fn only_an_open_finding_with_a_current_reading_still_stands() {
     let w = World::new();
     w.run().await;

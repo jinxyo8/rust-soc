@@ -1178,7 +1178,7 @@ fn open_checks(
                 "checks.run.finished",
                 Some(&r.operator),
                 json!({ "id": r.id, "status": r.status, "error": r.error.as_ref().map(|e| e.kind),
-                        "changes": r.changes, "scopes": r.scopes.iter().map(|s| json!({
+                        "changes": r.changes, "report_sha256": r.report, "scopes": r.scopes.iter().map(|s| json!({
                             "scope": s.scope, "status": s.status, "requests": s.requests,
                             "retries": s.retries, "pages": s.pages, "records": s.records,
                             "elapsed_ms": s.elapsed_ms, "error": s.error.as_ref().map(|e| e.kind),

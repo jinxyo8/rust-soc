@@ -9,6 +9,7 @@
 //! - [`matching`] and [`evaluate`]: the checks, and [`file`] those that are
 //!   files. [`finding`]: what they concluded, over time. [`overview`]: how far that can be trusted now.
 //! - [`store`]: durable state.
+//! - `report`: a run as a page to keep.
 //! - [`service`]: runs, and the answers from local state.
 
 pub mod aws;
@@ -25,6 +26,7 @@ pub mod matching;
 pub mod model;
 pub mod overview;
 pub mod reader;
+mod report;
 pub mod run;
 pub mod service;
 pub mod store;

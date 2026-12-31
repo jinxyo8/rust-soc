@@ -5,18 +5,8 @@ let checksTab = "overview", checksSel = null, checksOverview = null, checksConne
 let checksLimit = 200;
 const CHECK_TABS = ["overview", "findings", "assets", "list", "integrations"];
 
-const CHECK_TITLES = {
-  "HIDS-001": "Linux instance without a HIDS agent / Linux 主機沒有 HIDS 代理",
-  "HIDS-002": "HIDS agent offline or silent / HIDS 代理離線或無回報",
-  "HIDS-003": "Agents cannot be matched by cloud id / 代理無法以雲端 ID 比對",
-  "HIDS-004": "Agents with conflicting cloud identities / 代理的雲端身分互相矛盾",
-  "HIDS-005": "Agents whose state cannot be confirmed / 無法確認狀態的代理",
-  "CLOUD-001": "Instance appeared after the baseline / 基準之後出現的主機",
-  "CLOUD-002": "Instance gained a public address / 主機新增公開位址",
-  "CLOUD-004": "Instance without an owner / 沒有負責單位的主機",
-  "CLOUD-005": "Instance without an environment tag / 沒有環境標籤的主機",
-  "CLOUD-007": "Instance outside the approved locations / 位於核准區域之外的主機",
-};
+// Shared with the run report, so both say the same. / 與執行報告共用，兩者用語一致。
+const { titles: CHECK_TITLES, reasons: CHECK_REASONS, errors: CHECK_ERRORS, notes: CHECK_NOTES, facts: CHECK_FACTS, closed: CHECK_CLOSED } = CHECK_LABELS;
 // What a check from a file does with its findings. / 來自檔案的檢查如何處理發現。
 const CHECK_MODES = {
   test: ["Test / 測試", "accent"],
@@ -62,104 +52,6 @@ const CHECK_RUNS = {
   never_read: ["Never read / 從未讀取", "neutral"],
   stale: ["Stale / 已過期", "warn"],
 };
-const CHECK_REASONS = {
-  no_agent: "No covering agent inventory lists its cloud id / 涵蓋它的代理清單都沒有它的雲端 ID",
-  agent_installed: "An agent reports its cloud id / 有代理回報它的雲端 ID",
-  agent_confirmed: "An analyst confirmed which agent runs on it / 分析師已確認其代理",
-  likely_match: "One agent has its network card and private address, and no other instance has; likely, not proven / 恰有一個代理的網路卡與私有位址都相符，且沒有其他主機相同：可能是它，但未經證明",
-  agent_online: "Agent online, heartbeat recent / 代理在線且心跳正常",
-  agent_offline: "The HIDS says the agent is offline / HIDS 回報代理離線",
-  heartbeat_stale: "The last heartbeat is too old / 最後心跳過舊",
-  heartbeat_missing: "No heartbeat given / 沒有提供心跳時間",
-  heartbeat_in_future: "Heartbeat in the future: a clock is wrong / 心跳時間在未來，時鐘有誤",
-  agent_state_unknown: "The HIDS does not say if it is online / HIDS 未說明是否在線",
-  several_agents: "Several agents claim this instance / 多個代理宣稱是此主機",
-  agent_id_reused: "One agent id claims several instances / 同一代理 ID 宣稱多台主機",
-  identity_disagrees: "The agent's cloud identity contradicts the inventory / 代理的雲端身分與清單矛盾",
-  identity_ambiguous: "Two instances have this id and the agent names no account / 兩台主機有相同 ID，代理未提供帳號",
-  hint_only: "Only a hostname or address matches; the cloud id is missing / 只有主機名稱或位址相符，缺少雲端 ID",
-  mapping_unproven: "No agent maps to any instance, so absence proves nothing / 沒有任何代理對應到主機，無法據此判定缺少",
-  too_many_unmapped: "Too many agents have no cloud id / 過多代理沒有雲端 ID",
-  hids_incomplete: "An agent inventory was not read in full / 代理清單未完整讀取",
-  sources_apart: "The inventories were read too far apart / 兩份清單讀取時間相差過大",
-  not_running: "Not running / 未在執行",
-  not_linux: "Not Linux / 不是 Linux",
-  other_environment: "Another environment / 其他環境",
-  in_grace: "Within the time it has to get an agent / 仍在安裝寬限期內",
-  state_unknown: "Its state is not known / 執行狀態不明",
-  os_unknown: "Its operating system is not known / 作業系統不明",
-  environment_unknown: "It has no environment tag / 沒有環境標籤",
-  new_instance: "Not in the baseline and not accepted / 不在基準中且尚未接受",
-  in_baseline: "In the baseline / 在基準中",
-  accepted: "Accepted by an analyst / 已由分析師接受",
-  terminated: "Terminated / 已終止",
-  public_address_added: "More public addresses than before / 公開位址比先前多",
-  no_new_address: "No new public address / 沒有新增公開位址",
-  first_seen: "First time seen running / 首次看到它執行",
-  agents_unmatched: "The agents do not give the cloud ids of some instances, so nobody can tell whether those are covered / 代理沒有提供部分主機的雲端 ID，因此無法得知這些主機是否受到保護",
-  agents_conflicting: "Agents of some instances give cloud identities that contradict each other or the inventory; cloned machines and leftover agents are the usual causes / 部分主機的代理所回報的雲端身分互相矛盾或與清單不符，常見原因是複製的主機與殘留的代理",
-  agents_unconfirmed: "Some agents give no usable heartbeat or state, so one that stopped would not be noticed / 部分代理沒有可用的心跳或狀態，停止運作時不會被發現",
-  owner_missing: "Neither its owner tag nor the assets list names anybody / 負責單位標籤與資產清單都沒有指明任何人",
-  owner_known: "Somebody is named for it / 已指明負責單位",
-  environment_missing: "It has no environment tag, so it may or may not be production / 沒有環境標籤，無法得知是否為正式環境",
-  environment_known: "It has an environment tag / 有環境標籤",
-  location_not_approved: "Its region or zone is not on the approved list / 其區域不在核准清單中",
-  location_approved: "It is in an approved location / 位於核准的區域",
-  tag_missing: "It lacks the tag / 缺少所需標籤",
-  tag_not_allowed: "Its tag has a value that is not allowed / 標籤的值不在允許範圍",
-  tag_given: "It has the tag / 有所需標籤",
-  not_asked_about: "The check does not ask about instances like this one / 此檢查不針對這類主機",
-  none_affected: "No instance of the scope is affected / 此範圍沒有受影響的主機",
-  none_to_check: "The scope has no instance this check asks about / 此範圍沒有此檢查所針對的主機",
-  asset_gone: "No longer listed; that proves neither a fix nor removal / 已不在清單中，但不代表已修復或移除",
-};
-const CHECK_ERRORS = {
-  denied: "Access denied / 存取被拒",
-  credentials: "Credentials missing or expired / 憑證缺少或過期",
-  rate_limited: "Rate limited / 請求過於頻繁",
-  timeout: "Timed out / 逾時",
-  unreachable: "Not reachable (network, VPN or TLS) / 無法連線（網路、VPN 或 TLS）",
-  provider: "The provider failed / 服務商發生錯誤",
-  bad_response: "Unexpected answer / 非預期的回應",
-  wrong_account: "Credentials of another account / 憑證屬於其他帳號",
-  limit: "Larger than the limit / 超過上限",
-  deadline: "Out of time / 超過時限",
-  canceled: "Canceled / 已取消",
-  interrupted: "The server stopped / 伺服器曾停止",
-  config: "Setup problem / 設定問題",
-  internal: "Internal error / 內部錯誤",
-};
-const CHECK_NOTES = {
-  never_read: "This source was never read / 此來源從未讀取",
-  evidence_expired: "The evidence is older than the freshness limit / 證據已超過有效時間",
-  source_failed: "The last try did not finish / 上次讀取未完成",
-  cloud_not_current: "The cloud inventory is missing, incomplete or old / 雲端清單缺少、不完整或過期",
-  hids_not_current: "The agent inventory is off, missing, incomplete or old / 代理清單已停用、缺少、不完整或過期",
-  no_hids: "No agent inventory covers it, so agents are not checked / 沒有代理清單涵蓋它，因此不檢查代理",
-  not_compared: "The latest cloud inventory was not compared with the agents / 最新的雲端清單尚未與代理比對",
-  identity_unresolved: "Agents point at some instances, but no cloud identity proves it / 有代理指向部分主機，但沒有雲端身分可證明",
-  absence_unproven: "Some instances have no known agent, and the agent inventory does not prove they have none / 部分主機沒有已知代理，但代理清單無法證明它們沒有",
-  hids_not_selected: "No agent inventory that covers it is selected, so agents are not checked / 未選取涵蓋它的代理清單，因此不檢查代理",
-  hids_partly_selected: "Another agent inventory covers it too; without it agent checks end as unknown / 另有代理清單涵蓋它；未選取時代理檢查結果為未知",
-  baseline: "First complete reading: it becomes the baseline and reports no changes / 首次完整讀取：作為基準，不回報變更",
-  nothing_to_compare: "No cloud scope it covers is selected / 未選取它所涵蓋的雲端範圍",
-};
-const CHECK_FACTS = {
-  affected: "Affected instances / 受影響的主機",
-  name: "Name / 名稱",
-  instance_id: "Instance id / 主機 ID",
-  instance_state: "State / 狀態",
-  os: "Operating system / 作業系統",
-  first_seen: "First seen / 首次看到",
-  launched_at: "Launched / 啟動時間",
-  agent: "Agent / 代理",
-  confirmed_by: "Confirmed by / 確認者",
-  confirmed_until: "Confirmed until / 確認有效至",
-  location: "Region or zone / 區域",
-  tag: "Tag / 標籤",
-  public_addresses: "Public addresses / 公開位址",
-  known_public_addresses: "Known public addresses / 已知公開位址",
-};
 // What ties an agent to an instance, and why an analyst's word about it ended. / 代理與主機之間的關聯依據，以及分析師確認失效的原因。
 const CHECK_MATCHED = {
   cloud_id: "cloud id / 雲端 ID",
@@ -173,15 +65,6 @@ const CHECK_ENDED = {
   changed: "The agent or the instance changed / 代理或主機已變更",
   agent_gives_id: "The agent reports a cloud id now, which decides / 代理現在會回報雲端 ID，以此為準",
   withdrawn: "Withdrawn / 已撤回",
-};
-const CHECK_CLOSED = {
-  passed: "A later run passed / 後續執行已通過",
-  accepted: "Accepted by an analyst / 已由分析師接受",
-  terminated: "The provider says it is terminated / 服務商回報已終止",
-  confirmed_gone: "An analyst confirmed it was removed / 分析師確認已移除",
-  check_changed: "The check changed, and its new version passes; not proven fixed / 檢查已變更且新版本通過，不代表已修復",
-  check_removed: "This server no longer runs the check; not proven fixed / 此伺服器已不再執行這項檢查，不代表已修復",
-  scope_removed: "The scope or its agent inventory is no longer set up; not proven fixed / 此範圍或其代理清單已不在設定中，不代表已修復",
 };
 
 const isCheckAlert = (i) => Boolean(i && i.alert && typeof i.alert.rule_id === "string" && i.alert.rule_id.startsWith("check:"));
@@ -396,6 +279,11 @@ async function showRun(id) {
         for (const n of [x.pass, x.fail, x.unknown, x.not_applicable]) h("td", {}, tr, String(n));
       }
     }
+    if (r.report) h("div", { class: "row" }, body).append(btn("Download report / 下載報告", async () => {
+      const g = await fetch("/api/v1/runs/" + encodeURIComponent(r.id) + "/report", { credentials: "same-origin", headers: { "X-SOC-Request": "1" } });
+      if (!g.ok) { toast((await g.json().catch(() => ({}))).error || g.statusText, "err"); return; }
+      downloadBlob("rust-soc-run-" + r.id + ".html", "text/html", await g.text());
+    }, "secondary sm"));
   }, true);
 }
 

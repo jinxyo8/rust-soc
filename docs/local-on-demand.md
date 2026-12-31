@@ -149,6 +149,7 @@ services:
 
    Each new finding of that check then gets a proposal, listed at the top of the **Alerts** page. Nothing happens until an analyst approves it, and approving is refused when the finding is closed or its last complete reading is older than `max_evidence_age_secs`. A proposal nobody decides on ends after 7 days. **Result unknown** means that a step was cut off and may have taken effect: look before you propose it again.
 4. Ask the owner to fix it, then **run again**. The next complete reading closes the finding; the case keeps the evidence of both runs.
+5. **Hand it on.** Under **Recent runs**, a run has **Download report**: one page in English and Chinese with what was read, the coverage and the open findings with owner and evidence, as they were when the run ended. It opens in any browser and prints to PDF. It holds the names and addresses of your hosts, so send it only to people who may see them. The page's SHA-256 is in the audit log (`checks.run.finished`), which shows later that a copy is unchanged.
 
 Try it with one account, one region and one HIDS group first. Before trusting a "no agent" answer, compare ten of them by hand with the HIDS console.
 
@@ -401,6 +402,7 @@ services:
 
    之後該檢查的每項新發現都會有一項提議，列在 **告警** 頁面上方。在分析師核准之前不會執行任何動作；若發現已關閉，或最近一次完整讀取早於 `max_evidence_age_secs`，核准會被拒絕。無人決定的提議會在 7 天後結束。**結果不明** 表示某個步驟被中斷，但可能已經生效：請先確認，再重新提議。
 4. 請負責人處理後 **再執行一次**。下一次完整讀取會關閉該發現，案件則保留兩次執行的證據。
+5. **轉交結果。** 在 **最近的執行** 中開啟一次執行，即可看到 **下載報告**：一頁中英並列的內容，列出讀取的來源、覆蓋情形，以及執行結束當時未解決的發現（附負責單位與證據）。可用任何瀏覽器開啟，並列印成 PDF。報告含有主機的名稱與位址，請只交給可以看到這些資料的人。該頁的 SHA-256 記錄於稽核日誌（`checks.run.finished`），日後可用來確認副本未經更改。
 
 請先以一個帳號、一個區域與一個 HIDS 群組試用。在採信「無代理」的結果之前，先人工與 HIDS 主控台比對其中十台。
 

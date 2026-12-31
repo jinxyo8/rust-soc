@@ -409,7 +409,8 @@ async fn a_canceled_run_stops_calling_and_keeps_nothing() {
     ));
     c.cancel(&r.id).unwrap();
     let r = done(&c, &r.id).await;
-    assert_eq!(r.status, RunStatus::Canceled);
+    assert_eq!((r.status, &r.report), (RunStatus::Canceled, &None));
+    assert!(matches!(c.report(&r.id), Err(ChecksError::NotFound(_))));
     assert_eq!(
         r.scopes[0].error.as_ref().unwrap().kind,
         ErrorKind::Canceled
