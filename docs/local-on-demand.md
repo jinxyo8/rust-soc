@@ -147,7 +147,7 @@ services:
    steps = [{ action = "open_case", title = "Install the HIDS agent" }]
    ```
 
-   Each new finding of that check then gets a proposal, listed at the top of the **Alerts** page. Nothing happens until an analyst approves it, and approving is refused when the finding is closed or the newest readings do not show it: they are older than `max_evidence_age_secs`, only one of the two inventories was read since, or the check changed. The same is asked again before each step, so a finding that was fixed meanwhile stops the rest. A proposal nobody decides on ends after 7 days. **Result unknown** means that a step was cut off, or a message got no clear answer, and it may have taken effect: look what happened first. Proposing it again asks you to confirm that you did.
+   Each new finding of that check then gets a proposal, listed at the top of the **Alerts** page. Nothing happens until an analyst approves it, and approving is refused when the finding is closed or the newest readings do not show it: they are older than `max_evidence_age_secs`, only one of the two inventories was read since, or the check changed. The same is asked again before each step, so a finding that was fixed meanwhile stops the rest. A proposal nobody decides on ends after 7 days. **Result unknown** means that a step was cut off, or a message got no clear answer, and it may have taken effect: look what happened first. Proposing it again asks you to confirm that you did. An `enrich` step is the exception to "nothing happens": its lookups run when the response is proposed, and send addresses and names from the finding, which are those of your own hosts, to the services in `[enrich]`. Leave that step out of such a playbook if they should not get them.
 4. Ask the owner to fix it, then **run again**. The next complete reading closes the finding; the case keeps the evidence of both runs.
 5. **Hand it on.** Under **Recent runs**, a run has **Download report**: one page in English and Chinese with what was read, the coverage and the open findings with owner and evidence, as they were when the run ended. It opens in any browser and prints to PDF. It holds the names and addresses of your hosts, so send it only to people who may see them. The page's SHA-256 is in the audit log (`checks.run.finished`), which shows later that a copy is unchanged.
 
@@ -427,7 +427,7 @@ services:
    steps = [{ action = "open_case", title = "安裝 HIDS 代理" }]
    ```
 
-   之後該檢查的每項新發現都會有一項提議，列在 **告警** 頁面上方。在分析師核准之前不會執行任何動作；若發現已關閉，或最新的讀取結果沒有顯示它（早於 `max_evidence_age_secs`、之後只讀取了兩份清單其中之一，或檢查已變更），核准會被拒絕。每個步驟開始前都會再確認一次，因此若發現在途中已修復，其餘步驟就不會執行。無人決定的提議會在 7 天後結束。**結果不明** 表示某個步驟被中斷，或訊息沒有得到明確回覆，但可能已經生效：請先查看發生了什麼；再次提議時會請您確認已查看。
+   之後該檢查的每項新發現都會有一項提議，列在 **告警** 頁面上方。在分析師核准之前不會執行任何動作；若發現已關閉，或最新的讀取結果沒有顯示它（早於 `max_evidence_age_secs`、之後只讀取了兩份清單其中之一，或檢查已變更），核准會被拒絕。每個步驟開始前都會再確認一次，因此若發現在途中已修復，其餘步驟就不會執行。無人決定的提議會在 7 天後結束。**結果不明** 表示某個步驟被中斷，或訊息沒有得到明確回覆，但可能已經生效：請先查看發生了什麼；再次提議時會請您確認已查看。`enrich` 步驟是「不會執行任何動作」的例外：它在提議時就會查詢，並將發現中的位址與名稱（也就是您自己主機的資料）送到 `[enrich]` 中的服務。若不應讓這些服務取得，請不要在這類劇本中加入此步驟。
 4. 請負責人處理後 **再執行一次**。下一次完整讀取會關閉該發現，案件則保留兩次執行的證據。
 5. **轉交結果。** 在 **最近的執行** 中開啟一次執行，即可看到 **下載報告**：一頁中英並列的內容，列出讀取的來源、覆蓋情形，以及執行結束當時未解決的發現（附負責單位與證據）。可用任何瀏覽器開啟，並列印成 PDF。報告含有主機的名稱與位址，請只交給可以看到這些資料的人。該頁的 SHA-256 記錄於稽核日誌（`checks.run.finished`），日後可用來確認副本未經更改。
 
