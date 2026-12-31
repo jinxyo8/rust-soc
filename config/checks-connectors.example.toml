@@ -55,6 +55,7 @@ state = "/status"
 heartbeat = "/last_seen"
 hostname = "/hostname"
 addresses = "/addresses"
+# macs = "/macs"                  # optional: with an address, shows likely matches / 選填：與位址併用可顯示可能的對應
 # The cloud's own instance id is the only field that proves a match.
 # 只有雲端本身的執行個體 ID 能證明對應關係。
 instance_id = "/cloud/instance_id"

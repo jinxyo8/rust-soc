@@ -174,6 +174,7 @@ fn instance(id: &str) -> Instance {
         },
         private_addresses: [format!("10.0.0.{}", id.trim_start_matches("i-"))].into(),
         public_addresses: BTreeSet::new(),
+        macs: BTreeSet::new(),
         tags: BTreeMap::new(),
     }
 }

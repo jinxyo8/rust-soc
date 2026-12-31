@@ -16,11 +16,12 @@ use tokio_util::sync::CancellationToken;
 use crate::aws::Aws;
 use crate::config::{ChecksConfig, ConnectorConfig, ConnectorKind};
 use crate::connector::{Connector, ErrorKind, ReadError};
-use crate::evaluate::{RunData, evaluate};
+use crate::evaluate::{AgentRef, RunData, evaluate};
 use crate::finding::*;
 use crate::fixture::Fixture;
 use crate::gcp::Gcp;
 use crate::hids::HidsMcp;
+use crate::matching::{By, Confirmation, Ended, EndedWhy};
 use crate::model::*;
 use crate::overview::{self, Overview, ScopeState};
 use crate::reader::{CONCURRENT_REQUESTS, Deadline, Reader, Slot};
@@ -1005,18 +1006,93 @@ impl Checks {
             .map_err(ChecksError::Conflict)
     }
 
+    /// Keeps an analyst's word that an agent runs on an instance, for an
+    /// agent the last comparison showed beside it and that reports no cloud
+    /// id. It counts from the next run on, while both sides look as they do
+    /// now.
+    pub fn confirm_agent(
+        &self,
+        asset: &str,
+        connector: &str,
+        agent_id: &str,
+        by: &str,
+        reason: &str,
+    ) -> Result<Asset> {
+        let reason = reason_given(reason)?;
+        let now = self.now();
+        let days = i64::from(self.inner.cfg.confirmation_days);
+        self.inner.store.update(|s| {
+            let taken = s.assets.values().find(|a| {
+                let same = |c: &Confirmation| {
+                    c.active() && c.connector == connector && c.agent_id == agent_id
+                };
+                a.id != asset && a.confirmation.as_ref().is_some_and(same)
+            });
+            if let Some(other) = taken {
+                return Err(ChecksError::Conflict(format!(
+                    "this agent is confirmed for {}; withdraw that first",
+                    other.id
+                )));
+            }
+            let a = s
+                .assets
+                .get_mut(asset)
+                .ok_or_else(|| ChecksError::NotFound(format!("asset {asset}")))?;
+            let r = candidate(a, connector, agent_id).ok_or_else(|| {
+                ChecksError::Conflict(
+                    "the last run did not show this agent as a possible one of this instance"
+                        .into(),
+                )
+            })?;
+            if r.matched_by.is_empty() || r.matched_by.contains(&By::CloudId) {
+                return Err(ChecksError::Conflict(
+                    "this agent reports a cloud id, which decides".into(),
+                ));
+            }
+            a.confirmation = Some(Confirmation {
+                connector: connector.into(),
+                agent_id: agent_id.into(),
+                at: now,
+                by: by.into(),
+                reason: reason.into(),
+                expires_at: now + chrono::TimeDelta::days(days),
+                hostname: r.hostname.clone(),
+                name: a.instance.name.clone(),
+                shared: r.shared.clone(),
+                ended: None,
+            });
+            Ok(a.clone())
+        })?
+    }
+
+    /// Takes such a word back, from the next run on.
+    pub fn withdraw_agent(&self, asset: &str, by: &str) -> Result<Asset> {
+        let now = self.now();
+        self.inner.store.update(|s| {
+            let a = s
+                .assets
+                .get_mut(asset)
+                .ok_or_else(|| ChecksError::NotFound(format!("asset {asset}")))?;
+            let c = a.confirmation.as_mut().filter(|c| c.active());
+            let c = c.ok_or_else(|| {
+                ChecksError::Conflict("no agent is confirmed for this instance".into())
+            })?;
+            c.ended = Some(Ended {
+                at: now,
+                why: EndedWhy::Withdrawn,
+                by: Some(by.into()),
+            });
+            Ok(a.clone())
+        })?
+    }
+
     /// Closes an open finding on an analyst's word. A change becomes the
     /// new normal. Any finding whose instance vanished can be closed as
     /// removed. A missing or silent agent cannot be accepted away, nor can
     /// one that cannot be told: only a run that finds it in order resolves
     /// that.
     pub fn accept(&self, id: &str, by: &str, reason: &str) -> Result<Finding> {
-        let reason = reason.trim();
-        if reason.is_empty() || reason.chars().count() > 1000 {
-            return Err(ChecksError::Invalid(
-                "give a reason of 1 to 1000 characters".into(),
-            ));
-        }
+        let reason = reason_given(reason)?;
         let now = self.now();
         self.inner.store.update(|s| {
             let f = s
@@ -1061,6 +1137,22 @@ impl Checks {
             Ok(f.clone())
         })?
     }
+}
+
+/// The agent among those the last comparison showed for an asset.
+fn candidate<'a>(a: &'a Asset, connector: &str, agent_id: &str) -> Option<&'a AgentRef> {
+    let mut all = a.hids.iter().flat_map(|h| &h.agents);
+    all.find(|r| r.connector == connector && r.agent_id == agent_id)
+}
+
+fn reason_given(reason: &str) -> Result<&str> {
+    let reason = reason.trim();
+    if reason.is_empty() || reason.chars().count() > 1000 {
+        return Err(ChecksError::Invalid(
+            "give a reason of 1 to 1000 characters".into(),
+        ));
+    }
+    Ok(reason)
 }
 
 /// The checks a run over `scopes` evaluates.
@@ -1181,6 +1273,7 @@ fn publish_snapshot(s: &mut State, snap: &Snapshot, keep: usize) {
             accepted: None,
             known_public: None,
             hids: None,
+            confirmation: None,
         });
         a.instance = i.clone();
         a.last_seen = snap.observed_at;

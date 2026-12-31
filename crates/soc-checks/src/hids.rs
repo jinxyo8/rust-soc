@@ -38,6 +38,20 @@ fn text(v: &Value) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+/// A list of texts, or one text with commas or spaces between.
+fn list(r: &Value, pointer: &Option<String>) -> Vec<String> {
+    match pointer.as_deref().and_then(|p| at(r, p)) {
+        Some(Value::Array(a)) => a.iter().filter_map(text).collect(),
+        Some(v) => text(v)
+            .iter()
+            .flat_map(|s| s.split([',', ' ', ';']))
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
 fn bad(detail: &str) -> ReadError {
     ReadError::new(ErrorKind::BadResponse, detail)
 }
@@ -68,16 +82,8 @@ impl HidsMcp {
         Some(Agent {
             agent_id: text(at(r, &f.agent_id)?)?,
             hostname: get(&f.hostname),
-            addresses: match f.addresses.as_deref().and_then(|p| at(r, p)) {
-                Some(Value::Array(a)) => a.iter().filter_map(text).collect(),
-                Some(v) => text(v)
-                    .iter()
-                    .flat_map(|s| s.split([',', ' ', ';']))
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .collect(),
-                None => BTreeSet::new(),
-            },
+            addresses: list(r, &f.addresses).into_iter().collect(),
+            macs: list(r, &f.macs).iter().filter_map(|m| mac(m)).collect(),
             cloud: get(&f.instance_id).map(|instance_id| CloudIdentity {
                 provider: get(&f.provider).and_then(|p| Provider::parse(&p)),
                 account: get(&f.account),

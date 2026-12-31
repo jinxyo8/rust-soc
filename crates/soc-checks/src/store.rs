@@ -17,13 +17,15 @@ use sha2::{Digest, Sha256};
 use crate::connector::ReadError;
 use crate::evaluate::{Coverage, HidsStatus};
 use crate::finding::Finding;
+use crate::matching::Confirmation;
 use crate::model::{Instance, Snapshot};
 use crate::run::Run;
 
 /// Version of `state.json`. A newer one stops the server instead of being
-/// read wrong. 2: a finding may be about a scope and name no asset. An older
-/// file needs no change to be read as the current one.
-pub const STATE_SCHEMA: u32 = 2;
+/// read wrong. 2: a finding may be about a scope and name no asset. 3: an
+/// asset may have a confirmed agent. An older file needs no change to be read
+/// as the current one.
+pub const STATE_SCHEMA: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct State {
@@ -122,6 +124,9 @@ pub struct Asset {
     /// Its HIDS coverage, from the last run that could compare.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hids: Option<HidsStatus>,
+    /// The agent an analyst said runs on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<Confirmation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

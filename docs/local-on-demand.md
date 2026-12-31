@@ -141,6 +141,15 @@ services:
 
 Try it with one account, one region and one HIDS group first. Before trusting a "no agent" answer, compare ten of them by hand with the HIDS console.
 
+### When the HIDS gives no cloud instance id
+
+Only the cloud's own instance id proves which agent runs on which instance, and some HIDS products do not collect it. Best is to give it to them: on AWS and Google Cloud a host can ask its metadata service for its id at install time and set it as a HIDS tag or label, which the adapter then returns as `instance_id`. That settles every host at once and lasts.
+
+Until then there are two smaller helps:
+
+- **Likely match.** With `macs` mapped in `[checks.connectors.fields]`, an agent that has both the network card (MAC) and a private address of exactly one instance is shown as *likely*. It is counted apart, never as covered, and it never makes another instance "missing". Google Cloud's inventory names no network cards, so this works for AWS only.
+- **An analyst's word.** Open the instance under **Assets**, compare an agent listed there with the HIDS console or the host, and choose **This is its agent** with how you know. From the next run on it counts as verified, and the page says how many rest on such a word. It ends after `confirmation_days` (90), when the agent's hostname, the instance's name or what they had in common changes, or when the agent starts to report a cloud id. **Withdraw** ends it at once. Meant for a few hosts, not for a whole fleet.
+
 ### What is kept
 
 Only the normalized fields named in the run dialog, never a provider's raw answer: 10 complete readings per scope, 200 runs, and findings without a case for 180 days after they end (`keep_snapshots`, `keep_runs`, `keep_resolved_days`). Tags outside `approved_tags` are dropped. Everything is in the data volume.
@@ -341,6 +350,15 @@ services:
 4. 請負責人處理後 **再執行一次**。下一次完整讀取會關閉該發現，案件則保留兩次執行的證據。
 
 請先以一個帳號、一個區域與一個 HIDS 群組試用。在採信「無代理」的結果之前，先人工與 HIDS 主控台比對其中十台。
+
+### HIDS 沒有提供雲端執行個體 ID 時
+
+只有雲端本身的執行個體 ID 能證明哪個代理在哪台主機上，而部分 HIDS 產品並不收集它。最好的做法是把它提供給 HIDS：在 AWS 與 Google Cloud 上，主機可在安裝時向中繼資料服務查詢自己的 ID，並設為 HIDS 的標籤，再由轉接程式以 `instance_id` 回傳。這能一次解決所有主機，而且長期有效。
+
+在此之前，有兩項較小的輔助：
+
+- **可能相符。** 在 `[checks.connectors.fields]` 對應 `macs` 後，若某代理的網路卡（MAC）與私有位址都只與一台主機相符，就會顯示為「可能相符」。它會另外計數，絕不算作已覆蓋，也絕不會使其他主機變成「缺少代理」。Google Cloud 的清單不提供網路卡位址，因此只適用於 AWS。
+- **分析師的確認。** 在 **資產** 中開啟該主機，將列出的代理與 HIDS 主控台或主機本身比對，再選擇 **這是它的代理** 並說明如何得知。自下一次執行起它會算作已驗證，頁面也會說明有多少台以此為依據。經過 `confirmation_days`（90 天）、代理的主機名稱、主機名稱或兩者的共同之處有變更，或代理開始回報雲端 ID 時，確認即失效；**撤回** 則會立即結束。此功能適合少數主機，不適合整個環境。
 
 ### 保留的內容
 

@@ -15,9 +15,14 @@ Status: accepted, 2026-12-31 (v0.11). This records the direction and its first p
 - **Three checks close the gap in the coverage numbers.** HIDS-003 (agents cannot be matched by cloud id), HIDS-004 (agents with conflicting identities) and HIDS-005 (state cannot be confirmed). Every eligible instance is now healthy, or in a finding of its own (HIDS-001, HIDS-002), or in one of its scope. They follow the same rules: an incomplete inventory changes nothing, a scope with no eligible instance is *not applicable*, and nobody can accept them away.
 - **An ending says what it rests on.** *Resolved* is kept for a later comparable run that passed, or an analyst who accepted a change. A finding that passes only because the check changed is *retired* with `check_changed`. When the server starts and an open finding's check no longer exists, or its scope or the agent inventory it needs is no longer in the config, it is retired with `check_removed` or `scope_removed`. Before, the first was called fixed and the others stayed open for ever. Found again, they reopen as a new occurrence.
 
-**Not taken.** One finding per instance for these problems (noise, and the wrong reader). A share of instances below which a scope finding stays silent: one unmatched production host is still one nobody can vouch for, and there is one finding either way. Closing findings of a scope that is only switched off: its config is still there, so its evidence is old, not gone.
+**Whose agent it is.** Only a cloud instance id proves that, and some HIDS products do not collect it. Two weaker kinds of evidence are kept apart from it instead of being mixed in.
 
-**Compatibility.** `checks/state.json` has schema 2. An older file is read as it is; a version that knows only schema 1 refuses the new one with a message instead of reading it wrong. In the API, `asset_id` of a finding can be `null`, and `how` of a closed occurrence has three more values. The first run after the update can open up to three more findings, and so alerts, per cloud scope.
+- *Likely match*: one agent has the instance's network card and a private address of it, and neither side has them in common with anyone else. It has its own count, is not covered, and proves no other instance to be without an agent. An agent on an instance's card that reports another instance's id, as a copied machine does, makes that instance *unresolved* and no longer *missing*.
+- *Confirmed*: an analyst says that this agent runs on that instance, and how they know. It stands in for the cloud id, so all rules for contradicting ids apply to it, and the overview tells how many of the verified ones rest on it. It is bound to what both sides looked like, ends after 90 days or when either changes, and does not come back by itself.
+
+**Not taken.** Confirming all likely matches at once: that would turn "likely" into "verified" with one click and no look. Host names or addresses alone as a likely match: both are reused. One finding per instance for the problems of a scope (noise, and the wrong reader). A share of instances below which a scope finding stays silent: one unmatched production host is still one nobody can vouch for, and there is one finding either way. Closing findings of a scope that is only switched off: its config is still there, so its evidence is old, not gone.
+
+**Compatibility.** `checks/state.json` has schema 3. An older file is read as it is; a version that knows only an older schema refuses the new one with a message instead of reading it wrong. In the API, `asset_id` of a finding can be `null`, and `how` of a closed occurrence has three more values. The first run after the update can open up to three more findings, and so alerts, per cloud scope.
 
 ## 繁體中文
 
@@ -32,6 +37,11 @@ Status: accepted, 2026-12-31 (v0.11). This records the direction and its first p
 - **三項新檢查補上覆蓋數字的缺口。** HIDS-003（代理無法以雲端 ID 比對）、HIDS-004（代理的身分互相矛盾）與 HIDS-005（無法確認狀態）。現在每台適用主機不是健康，就是在自己的發現中（HIDS-001、HIDS-002），或在其範圍的發現中。它們遵守相同規則：清單不完整時不改變任何狀態；範圍內沒有適用主機時為「不適用」；任何人都無法以「接受」關閉。
 - **結束時會說明依據。** 「已解決」只用於後續可比對的執行已通過，或分析師接受了變更。若只是因為檢查本身變更才通過，則以 `check_changed` 標為「已除役」。伺服器啟動時，若未解決發現的檢查已不存在，或其範圍、所需的代理清單已不在設定中，則以 `check_removed` 或 `scope_removed` 標為「已除役」。過去前者會被稱為已修復，後兩者則會永遠未解決。再次發現時，會以新的一次重新開啟。
 
-**未採用。** 為這些問題在每台主機上各建立一項發現（造成雜訊，且對象錯誤）。設定一個比例，低於該比例時不產生範圍發現：只要有一台正式環境主機無法比對，就仍有一台沒有人能保證，而且無論如何都只有一項發現。關閉僅被停用之範圍的發現：其設定仍在，證據只是過舊，並非不存在。
+**這是誰的代理。** 只有雲端執行個體 ID 能證明，而部分 HIDS 產品並不收集它。兩種較弱的依據會與它分開，不會混在一起。
 
-**相容性。** `checks/state.json` 的結構版本為 2。舊檔案可直接讀取；只認得版本 1 的程式會以訊息拒絕新檔案，而不會錯誤讀取。在 API 中，發現的 `asset_id` 可能為 `null`，已結束紀錄的 `how` 多了三個值。更新後的第一次執行，每個雲端範圍最多可能多出三項發現，因此也會多出告警。
+- *可能相符*：恰有一個代理擁有該主機的網路卡與某個私有位址，且雙方都沒有與其他對象相同之處。它有自己的計數，不算已覆蓋，也不能證明其他主機沒有代理。若代理在某主機的網路卡上，卻回報另一台主機的 ID（例如複製的機器），該主機會是「身分未確認」，不再是「缺少代理」。
+- *已確認*：分析師說明此代理執行於該主機，以及如何得知。它代替雲端 ID，因此所有關於 ID 矛盾的規則同樣適用；總覽會說明已驗證的主機中有多少以此為依據。它與雙方當時的樣貌綁定，90 天後或任一方變更時即失效，且不會自動恢復。
+
+**未採用。** 一次確認所有可能相符的主機：那等於一鍵把「可能」變成「已驗證」，卻沒有人看過。僅以主機名稱或位址作為可能相符的依據：兩者都會被重複使用。 為這些問題在每台主機上各建立一項發現（造成雜訊，且對象錯誤）。設定一個比例，低於該比例時不產生範圍發現：只要有一台正式環境主機無法比對，就仍有一台沒有人能保證，而且無論如何都只有一項發現。關閉僅被停用之範圍的發現：其設定仍在，證據只是過舊，並非不存在。
+
+**相容性。** `checks/state.json` 的結構版本為 3。舊檔案可直接讀取；只認得較舊版本的程式會以訊息拒絕新檔案，而不會錯誤讀取。在 API 中，發現的 `asset_id` 可能為 `null`，已結束紀錄的 `how` 多了三個值。更新後的第一次執行，每個雲端範圍最多可能多出三項發現，因此也會多出告警。

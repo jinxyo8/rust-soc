@@ -60,6 +60,8 @@ struct FileInstance {
     #[serde(default)]
     public_addresses: BTreeSet<String>,
     #[serde(default)]
+    macs: BTreeSet<String>,
+    #[serde(default)]
     tags: BTreeMap<String, String>,
 }
 
@@ -71,6 +73,8 @@ struct FileAgent {
     hostname: Option<String>,
     #[serde(default)]
     addresses: BTreeSet<String>,
+    #[serde(default)]
+    macs: BTreeSet<String>,
     #[serde(default)]
     cloud: Option<CloudIdentity>,
     state: AgentState,
@@ -171,6 +175,7 @@ impl Fixture {
                             os: i.os,
                             private_addresses: i.private_addresses,
                             public_addresses: i.public_addresses,
+                            macs: i.macs.iter().filter_map(|m| mac(m)).collect(),
                             tags: i.tags,
                         })
                     })
@@ -184,6 +189,7 @@ impl Fixture {
                             agent_id: a.agent_id,
                             hostname: a.hostname,
                             addresses: a.addresses,
+                            macs: a.macs.iter().filter_map(|m| mac(m)).collect(),
                             cloud: a.cloud,
                             state: a.state,
                             heartbeat: at(a.heartbeat)?,

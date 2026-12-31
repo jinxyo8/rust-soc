@@ -15,7 +15,7 @@ const CHECK_TITLES = {
 };
 // Reasons a finding about a whole scope counts instances under, and the coverage state those have. / 針對整個範圍的發現所列的原因，以及對應主機的覆蓋狀態。
 const CHECK_REASON_BUCKETS = {
-  hint_only: "unresolved", several_agents: "unresolved", agent_id_reused: "unresolved", identity_disagrees: "unresolved", identity_ambiguous: "unresolved",
+  likely_match: "likely", hint_only: "unresolved", several_agents: "unresolved", agent_id_reused: "unresolved", identity_disagrees: "unresolved", identity_ambiguous: "unresolved",
   mapping_unproven: "unknown", too_many_unmapped: "unknown",
   heartbeat_missing: "installed_unknown", heartbeat_in_future: "installed_unknown", agent_state_unknown: "installed_unknown",
 };
@@ -24,6 +24,7 @@ const CHECK_BUCKETS = {
   offline: ["Agent offline / 代理離線", "warn"],
   installed_unknown: ["Installed, state unknown / 已安裝，狀態未知", "warn"],
   missing: ["No agent / 無代理", "err"],
+  likely: ["Likely match / 可能相符", "accent"],
   unresolved: ["Identity unresolved / 身分未確認", "accent"],
   unknown: ["Not provable / 無法證明", "accent"],
   undetermined: ["Scope unclear / 範圍不明", "accent"],
@@ -54,6 +55,8 @@ const CHECK_RUNS = {
 const CHECK_REASONS = {
   no_agent: "No covering agent inventory lists its cloud id / 涵蓋它的代理清單都沒有它的雲端 ID",
   agent_installed: "An agent reports its cloud id / 有代理回報它的雲端 ID",
+  agent_confirmed: "An analyst confirmed which agent runs on it / 分析師已確認其代理",
+  likely_match: "One agent has its network card and private address, and no other instance has; likely, not proven / 恰有一個代理的網路卡與私有位址都相符，且沒有其他主機相同：可能是它，但未經證明",
   agent_online: "Agent online, heartbeat recent / 代理在線且心跳正常",
   agent_offline: "The HIDS says the agent is offline / HIDS 回報代理離線",
   heartbeat_stale: "The last heartbeat is too old / 最後心跳過舊",
@@ -130,8 +133,24 @@ const CHECK_FACTS = {
   first_seen: "First seen / 首次看到",
   launched_at: "Launched / 啟動時間",
   agent: "Agent / 代理",
+  confirmed_by: "Confirmed by / 確認者",
+  confirmed_until: "Confirmed until / 確認有效至",
   public_addresses: "Public addresses / 公開位址",
   known_public_addresses: "Known public addresses / 已知公開位址",
+};
+// What ties an agent to an instance, and why an analyst's word about it ended. / 代理與主機之間的關聯依據，以及分析師確認失效的原因。
+const CHECK_MATCHED = {
+  cloud_id: "cloud id / 雲端 ID",
+  confirmed: "confirmed by an analyst / 分析師確認",
+  mac: "same network card / 相同網路卡",
+  address: "same address / 相同位址",
+  hostname: "same name / 相同名稱",
+};
+const CHECK_ENDED = {
+  expired: "It expired / 已到期",
+  changed: "The agent or the instance changed / 代理或主機已變更",
+  agent_gives_id: "The agent reports a cloud id now, which decides / 代理現在會回報雲端 ID，以此為準",
+  withdrawn: "Withdrawn / 已撤回",
 };
 const CHECK_CLOSED = {
   passed: "A later run passed / 後續執行已通過",
@@ -225,7 +244,7 @@ function statBox(parent, value, label, onPick) {
 // The headline. A share is shown only when every eligible instance is settled: "0%" must mean that none has an agent,
 // never that nothing could be matched. / 標題數字：只有在每台適用主機都有定論時才顯示百分比；「0%」必須代表都沒有代理，而不是無法比對。
 function checksShare(line, o) {
-  const t = o.totals, open = t.counts.unresolved + t.counts.unknown, n = t.eligible, v = t.verified;
+  const t = o.totals, open = t.counts.likely + t.counts.unresolved + t.counts.unknown, n = t.eligible, v = t.verified;
   if (!o.coverage.length) { h("span", {}, line, "The inventories were not compared yet. / 尚未比對清單。"); return; }
   const old = o.coverage.filter((c) => c.stale).map((c) => c.observed_at).sort()[0];
   if (old) checkNamed(h("span", { class: "check-old" }, line), when(old), "Old result: run again for a current answer / 舊結果，請重新執行以取得目前狀態");
@@ -250,13 +269,17 @@ async function renderChecksOverview(seq) {
     const t = o.totals, c = t.counts;
     h("h3", {}, box, "HIDS coverage / HIDS 覆蓋");
     checksShare(h("p", { class: "check-share" }, box), o);
+    const extra = [];
+    if (c.likely) extra.push(`${c.likely} more likely have one: network card and private address agree, which is not proof. / 另有 ${c.likely} 台可能有代理：網路卡與私有位址相符，但不構成證明。`);
+    if (c.confirmed) extra.push(`${c.confirmed} of the verified ones rest on an analyst's word. / 已確認的主機中有 ${c.confirmed} 台以分析師的確認為依據。`);
+    for (const x of extra) h("p", { class: "muted" }, box, x);
     if (t.percent === null && t.withheld.length) {
       const w = h("div", { class: "banner warn" }, box);
       h("div", {}, w, "No percentage, because: / 不顯示百分比，原因：");
       for (const x of t.withheld) checkNamed(h("div", {}, w), x.scope, CHECK_NOTES[x.code]);
     }
     const stats = h("div", { class: "check-stats" }, box);
-    for (const k of ["healthy", "offline", "installed_unknown", "missing", "unresolved", "unknown", "undetermined", "excluded"]) {
+    for (const k of ["healthy", "offline", "installed_unknown", "missing", "likely", "unresolved", "unknown", "undetermined", "excluded"]) {
       if (c[k] || ["healthy", "offline", "missing", "unresolved"].includes(k)) {
         statBox(stats, c[k], CHECK_BUCKETS[k][0], () => { $("casscov").value = k; openChecks("assets"); });
       }
@@ -551,6 +574,7 @@ async function loadAssets(seq) {
     ["Operating system / 作業系統", i.os.family + (i.os.field ? ` (${i.os.field}: ${i.os.value})` : "")],
     ["Private addresses / 私有位址", i.private_addresses.join(", ") || "—"],
     ["Public addresses / 公開位址", i.public_addresses.join(", ") || "—"],
+    ["Network cards / 網路卡", (i.macs || []).join(", ") || "—"],
     ["Launched / 啟動時間", when(i.launched_at) || "—"],
     ["First seen / 首次看到", when(a.first_seen)],
     ["Last seen / 最後看到", when(a.last_seen)],
@@ -565,8 +589,10 @@ async function loadAssets(seq) {
     row.append(checkTag(CHECK_BUCKETS, a.hids.bucket));
     if (a.stale) row.append(checkTag(CHECK_RUNS, "stale"));
     h("span", {}, row, checkReason(a.hids.reason));
-    kv(box, [["Read / 讀取", when(a.hids.observed_at)], ...a.hids.agents.map((g) => ["Agent / 代理", `${g.agent_id} · ${g.connector} · ${g.state}` + (g.heartbeat ? " · " + when(g.heartbeat) : "")])]);
+    kv(box, [["Read / 讀取", when(a.hids.observed_at)]]);
+    for (const g of a.hids.agents) checkAgent(box, a, g);
   }
+  if (a.confirmation) checkConfirmation(box, a);
   h("strong", {}, box, "Findings / 發現");
   if (!found.length) h("p", { class: "muted" }, box, "None. / 無。");
   for (const f of found) {
@@ -575,6 +601,52 @@ async function loadAssets(seq) {
     const l = h("a", {}, row, checkTitle(f.check));
     l.onclick = () => openChecks("findings", f.id);
   }
+}
+
+// One agent beside an instance: what ties it, and the way to say it is the one. / 主機旁的一個代理：關聯依據，以及確認它的方式。
+function checkAgent(box, a, g) {
+  const by = g.matched_by || [], d = h("div", { class: "subcard" }, box);
+  const pairs = [["Agent / 代理", `${g.agent_id} · ${g.connector} · ${g.state}`]];
+  if (g.hostname) pairs.push(["Hostname / 主機名稱", g.hostname]);
+  if (g.heartbeat) pairs.push(["Last heartbeat / 最後心跳", when(g.heartbeat)]);
+  if (by.length) pairs.push(["Matched by / 比對依據", I18N.join(", ", ...by.map((x) => CHECK_MATCHED[x] || x))]);
+  if (g.shared && g.shared.length) pairs.push(["In common / 共同之處", g.shared.join(", ")]);
+  kv(d, pairs);
+  const c = a.confirmation, mine = c && !c.ended && c.connector === g.connector && c.agent_id === g.agent_id;
+  if (!canWrite() || !by.length || by.includes("cloud_id") || mine) return;
+  h("div", { class: "row" }, d).append(btn("This is its agent / 這是它的代理", () => confirmAgent(a, g), "secondary sm"));
+}
+
+function checkConfirmation(box, a) {
+  const c = a.confirmation;
+  h("strong", {}, box, "An analyst's word / 分析師的確認");
+  const pairs = [["Agent / 代理", `${c.agent_id} · ${c.connector}`], ["By / 由", c.by], ["Reason / 理由", c.reason], ["At / 時間", when(c.at)]];
+  if (c.ended) pairs.push(["Ended / 失效時間", when(c.ended.at)], ["Why / 原因", CHECK_ENDED[c.ended.why] || c.ended.why]);
+  else pairs.push(["Until / 有效至", when(c.expires_at)]);
+  kv(box, pairs);
+  if (c.ended || !canWrite()) return;
+  h("div", { class: "row" }, box).append(btn("Withdraw / 撤回", async (e) => {
+    e.currentTarget.disabled = true;
+    try { await api("POST", "/assets/withdraw-agent", { asset_id: a.id }); } catch (err) { toast(err.message, "err"); }
+    loadChecks("assets/" + a.id);
+  }, "secondary sm"));
+}
+
+function confirmAgent(a, g) {
+  openModal("This is its agent / 這是它的代理", (body, close) => {
+    h("p", {}, body, "Confirm only what you checked elsewhere, such as in the HIDS console or on the host. From the next run on, this instance counts as having this agent, marked as your word. It ends in time, or when the agent or the instance changes. / 請只確認您已在別處查證的內容，例如在 HIDS 主控台或主機上。自下一次執行起，此主機會視為擁有此代理，並標示為您的確認。確認到期，或代理、主機有變更時即失效。");
+    kv(body, [["Instance / 主機", a.instance.name ? `${a.instance.name} (${a.instance.instance_id})` : a.instance.instance_id], ["Agent / 代理", g.agent_id]]);
+    const l = h("label", { class: "f" }, body, "How you know / 如何得知");
+    const t = h("textarea", { rows: 3, maxlength: 1000, required: true }, l);
+    const msg = h("div", { class: "err", role: "alert" }, body);
+    const row = h("div", { class: "row" }, body);
+    const ok = btn("Confirm / 確認", async () => {
+      ok.disabled = true;
+      try { await api("POST", "/assets/confirm-agent", { asset_id: a.id, connector: g.connector, agent_id: g.agent_id, reason: t.value }); close(); loadChecks("assets/" + a.id); } catch (e) { msg.textContent = e.message; ok.disabled = false; }
+    });
+    row.append(ok, btn("Cancel / 取消", close, "secondary"));
+    t.focus();
+  });
 }
 
 function renderIntegrations() {

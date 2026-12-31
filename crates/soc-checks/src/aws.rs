@@ -259,6 +259,7 @@ fn refusal(a: &http::Answer) -> ReadError {
 fn instance(i: &Xml, scope: &ScopeInfo) -> Option<Instance> {
     let mut private = BTreeSet::new();
     let mut public = BTreeSet::new();
+    let mut macs = BTreeSet::new();
     let put = |set: &mut BTreeSet<String>, v: Option<&str>| {
         if let Some(v) = v {
             set.insert(v.to_string());
@@ -272,6 +273,7 @@ fn instance(i: &Xml, scope: &ScopeInfo) -> Option<Instance> {
         .into_iter()
         .flatten()
     {
+        macs.extend(n.text("macAddress").and_then(mac));
         for a in n
             .child("privateIpAddressesSet")
             .map(Xml::items)
@@ -326,6 +328,7 @@ fn instance(i: &Xml, scope: &ScopeInfo) -> Option<Instance> {
         os: os(i.text("platformDetails"), i.text("platform")),
         private_addresses: private,
         public_addresses: public,
+        macs,
         tags,
     })
 }
