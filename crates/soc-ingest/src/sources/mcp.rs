@@ -379,7 +379,11 @@ impl McpSource {
                 .map_err(|e| match e {
                     // A mistake or a tool rust-soc will not call stops
                     // the source rather than retrying forever.
-                    soc_mcp::McpError::Config(m) | soc_mcp::McpError::Refused(m) => {
+                    soc_mcp::McpError::Config(m)
+                    | soc_mcp::McpError::NoToken(m)
+                    | soc_mcp::McpError::NoTool(m)
+                    | soc_mcp::McpError::Protocol(m)
+                    | soc_mcp::McpError::Refused(m) => {
                         IngestError::Config(format!("MCP {}: {m}", self.opts.server))
                     }
                     e => IngestError::Other(format!("MCP {}: {e}", self.opts.server)),

@@ -47,6 +47,23 @@ pub use proto::{LEGACY_VERSIONS, PROTOCOL_VERSION};
 pub enum McpError {
     #[error("config: {0}")]
     Config(String),
+    /// The secret with the server's token is not set; nothing was sent.
+    #[error("config: {0}")]
+    NoToken(String),
+    /// `token_command` gave no token; nothing was sent.
+    #[error("{0}")]
+    TokenCommand(String),
+    /// The server does not have a tool the config allows.
+    #[error("config: {0}")]
+    NoTool(String),
+    /// The server speaks another version of MCP, or asks for what rust-soc
+    /// never gives.
+    #[error("refused: {0}")]
+    Protocol(String),
+    /// Nothing answers at the server's address, or its program does not start.
+    #[error("{0}")]
+    Unreachable(String),
+    /// The connection or what came over it failed.
     #[error("{0}")]
     Transport(String),
     /// A JSON-RPC error from the server.
@@ -591,7 +608,7 @@ pub struct ToolResult {
 impl ToolResult {
     fn from_value(v: &Value) -> Result<Self> {
         if v.get("resultType").and_then(Value::as_str) == Some("input_required") {
-            return Err(McpError::Refused(
+            return Err(McpError::Protocol(
                 "the server asked for input (sampling, elicitation or roots), which rust-soc never gives"
                     .into(),
             ));
@@ -732,6 +749,34 @@ impl Server {
 
     pub fn config(&self) -> &ServerConfig {
         &self.cfg
+    }
+
+    /// Whether the secrets it signs in with are set; not that they work.
+    /// Asks nobody, and runs no `token_command`.
+    pub fn has_token(&self) -> bool {
+        (self.cfg.token_secret.iter())
+            .chain(self.cfg.env_secrets.values())
+            .all(|name| self.secrets.get(name).is_some_and(|v| !v.is_empty()))
+    }
+
+    /// Whether there is a token to sign in with, without contacting the
+    /// server. Runs `token_command` when that is what gives it.
+    pub async fn token_ready(&self) -> Result<()> {
+        if !self.has_token() {
+            return Err(McpError::NoToken(format!(
+                "server {}: a secret it needs is not set",
+                self.cfg.name
+            )));
+        }
+        if self.cfg.token_command.is_empty() {
+            return Ok(());
+        }
+        http::run_token_command(&self.cfg.token_command)
+            .await
+            .map(|_| ())
+            .map_err(|e| {
+                McpError::TokenCommand(format!("server {}: token_command: {e}", self.cfg.name))
+            })
     }
 
     /// Sends one request within `timeout_secs`, waiting for the connection,
@@ -880,6 +925,13 @@ impl Server {
         Ok(self.vetted().await?.1)
     }
 
+    /// [`tools`](Self::tools), asked of the server now and not remembered
+    /// from an earlier check.
+    pub async fn tools_now(&self) -> Result<Vec<ToolInfo>> {
+        *self.tools.lock().await = None;
+        self.tools().await
+    }
+
     async fn vetted(&self) -> Result<(u64, Vec<ToolInfo>)> {
         let mut g = self.tools.lock().await;
         let live = self.generations.load(Ordering::SeqCst);
@@ -894,7 +946,7 @@ impl Server {
         let mut picked = Vec::new();
         for name in &self.cfg.tools {
             let t = all.iter().find(|t| &t.name == name).ok_or_else(|| {
-                McpError::Config(format!(
+                McpError::NoTool(format!(
                     "server {}: it has no tool {name} (it has: {})",
                     self.cfg.name,
                     all.iter()

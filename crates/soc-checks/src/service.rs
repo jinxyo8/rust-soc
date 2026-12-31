@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::aws::Aws;
 use crate::config::{ChecksConfig, ConnectorConfig, ConnectorKind};
-use crate::connector::{Connector, CredentialField, ErrorKind, Given, ReadError};
+use crate::connector::{Connector, CredentialField, ErrorKind, Given, Passed, ReadError, Stage};
 use crate::evaluate::{AgentRef, RunData, evaluate, settings};
 use crate::file::{self, FileCheck, Mode, Refused};
 use crate::finding::*;
@@ -76,8 +76,26 @@ pub struct TestOutcome {
     pub ok: bool,
     pub requests: u32,
     pub elapsed_ms: u64,
+    /// How far it got; empty for a connector without stages.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<StageOutcome>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ReadError>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct StageOutcome {
+    pub stage: Stage,
+    pub state: StageState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageState {
+    Ok,
+    Failed,
+    /// The test ended before it.
+    NotTested,
 }
 
 /// The alert that stands for one occurrence of a finding.
@@ -569,6 +587,7 @@ impl Checks {
         }
         .ok_or_else(|| ChecksError::NotFound(format!("scope in connector {id}")))?;
         let began = tokio::time::Instant::now();
+        let passed = Passed::default();
         let res = {
             let _permit = slot
                 .permits
@@ -576,21 +595,36 @@ impl Checks {
                 .await
                 .expect("the semaphore is never closed");
             slot.requests.fetch_add(1, Ordering::Relaxed);
-            tokio::time::timeout(self.inner.cfg.request_timeout(), slot.connector.test(scope))
+            let test = slot.connector.test(scope, &passed);
+            tokio::time::timeout(self.inner.cfg.request_timeout(), test)
                 .await
                 .unwrap_or_else(|_| {
-                    Err(ReadError::new(
+                    let mut e = ReadError::new(
                         ErrorKind::Timeout,
                         format!("no answer within {} s", self.inner.cfg.request_timeout_secs),
-                    ))
+                    );
+                    let at = slot.connector.stages().get(passed.count());
+                    e.cause = at.map(|s| s.timed_out());
+                    Err(e)
                 })
         };
+        let stages = slot.connector.stages().iter().enumerate();
+        let stages = stages.map(|(n, stage)| StageOutcome {
+            stage: *stage,
+            state: match n.cmp(&passed.count()) {
+                _ if res.is_ok() => StageState::Ok,
+                std::cmp::Ordering::Less => StageState::Ok,
+                std::cmp::Ordering::Equal => StageState::Failed,
+                std::cmp::Ordering::Greater => StageState::NotTested,
+            },
+        });
         Ok(TestOutcome {
             connector: id.to_string(),
             scope: scope.id.clone(),
             ok: res.is_ok(),
             requests: 1,
             elapsed_ms: began.elapsed().as_millis() as u64,
+            stages: stages.collect(),
             error: res.err(),
         })
     }

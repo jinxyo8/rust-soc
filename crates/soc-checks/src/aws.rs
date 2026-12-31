@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use soc_secrets::Secrets;
 
 use crate::config::AwsConfig;
-use crate::connector::{Connector, CredentialField, ErrorKind, Given, Page, ReadError};
+use crate::connector::{Connector, CredentialField, ErrorKind, Given, Page, Passed, ReadError};
 use crate::http;
 use crate::model::*;
 
@@ -255,7 +255,7 @@ impl Connector for Aws {
 
     /// The smallest page there is: it shows the network, the credentials
     /// and the permission at once.
-    async fn test(&self, scope: &ScopeInfo) -> Result<(), ReadError> {
+    async fn test(&self, scope: &ScopeInfo, _: &Passed) -> Result<(), ReadError> {
         self.describe(scope, None, 5).await.map(|_| ())
     }
 }

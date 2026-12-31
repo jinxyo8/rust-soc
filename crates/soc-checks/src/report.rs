@@ -288,8 +288,12 @@ impl Source<'_> {
                 s.requests.to_string(),
                 s.records.to_string(),
                 problem.map_or(String::new(), |e| {
-                    let kind = serde_json::to_value(e.kind).unwrap_or_default();
-                    label("errors", kind.as_str().unwrap_or_default())
+                    let name = |v: serde_json::Result<serde_json::Value>| v.unwrap_or_default();
+                    let (table, key) = match e.cause {
+                        Some(c) => ("causes", name(serde_json::to_value(c))),
+                        None => ("errors", name(serde_json::to_value(e.kind))),
+                    };
+                    label(table, key.as_str().unwrap_or_default())
                 }),
             ]
         });

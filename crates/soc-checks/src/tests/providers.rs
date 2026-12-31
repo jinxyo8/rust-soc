@@ -3,6 +3,7 @@
 //! on disk. No test here contacts a real provider.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::AtomicBool;
 
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::IntoResponse;
@@ -10,7 +11,8 @@ use serde_json::{Value, json};
 use soc_secrets::Secrets;
 
 use super::*;
-use crate::connector::Given;
+use crate::connector::{Cause, Given};
+use crate::service::StageState;
 
 /// In every credential here, and in the text of every refusal.
 const CANARY: &str = "CANARY-9f3b";
@@ -53,6 +55,7 @@ impl Asked {
     }
 }
 
+/// Status 0 never answers.
 struct Reply(u16, Vec<(&'static str, String)>, String);
 
 fn ok(body: impl ToString) -> Reply {
@@ -76,6 +79,9 @@ async fn provider(f: impl Fn(&Asked) -> Reply + Send + Sync + 'static) -> (Strin
                 };
                 seen.lock().unwrap().push(asked.clone());
                 let Reply(status, headers, body) = f(&asked);
+                if status == 0 {
+                    std::future::pending::<()>().await;
+                }
                 let mut r = body.into_response();
                 *r.status_mut() = StatusCode::from_u16(status).unwrap();
                 for (k, v) in headers {
@@ -101,8 +107,13 @@ fn queue(v: Vec<Reply>) -> impl Fn() -> Reply + Send + Sync {
 }
 
 fn checks(connector: Value, mcp: Value, dir: &std::path::Path) -> Checks {
+    checks_within(15, connector, mcp, dir)
+}
+
+fn checks_within(secs: u64, connector: Value, mcp: Value, dir: &std::path::Path) -> Checks {
     let cfg: ChecksConfig = serde_json::from_value(json!({
         "enabled": true, "approved_tags": ["env"], "connectors": [connector],
+        "request_timeout_secs": secs,
     }))
     .unwrap();
     let secrets: Arc<dyn Secrets> = Arc::new(Keys);
@@ -687,7 +698,19 @@ async fn mcp(
     read_only: bool,
     call: impl Fn(&Value) -> Reply + Send + Sync + 'static,
 ) -> (String, Log) {
+    mcp_behind(|| None, read_only, call).await
+}
+
+/// The same; what `gate` gives is the answer to any request.
+async fn mcp_behind(
+    gate: impl Fn() -> Option<Reply> + Send + Sync + 'static,
+    read_only: bool,
+    call: impl Fn(&Value) -> Reply + Send + Sync + 'static,
+) -> (String, Log) {
     provider(move |a| {
+        if let Some(r) = gate() {
+            return r;
+        }
         let m: Value = serde_json::from_str(&a.body).unwrap();
         let result = match m["method"].as_str().unwrap() {
             "server/discover" => json!({"resultType": "complete", "supportedVersions": ["2026-07-28"],
@@ -844,6 +867,224 @@ async fn a_hids_tool_that_may_write_is_never_called() {
     let c = checks(hids(json!({})), servers(&url), dir.path());
     let r = read(&c, AGENTS, dir.path()).await;
     failed(&c, &r, ErrorKind::Config, 1);
+}
+
+/// One connection test: how far it got (`+` works, `!` failed, `.` not
+/// tested), the kind and the cause. Checks that nothing private is in it.
+async fn tested(c: &Checks, url: &str) -> (String, Option<(ErrorKind, Option<Cause>)>) {
+    let t = c.test("agents", None).await.unwrap();
+    let text = serde_json::to_string(&t).unwrap();
+    let port = url.rsplit(':').next().unwrap();
+    for private in [CANARY, "SOC_HIDS_TOKEN", "SOC_NOT_SET", "127.0.0.1", port] {
+        assert!(!text.contains(private), "{private} in {text}");
+    }
+    let marks = t.stages.iter().map(|s| match s.state {
+        StageState::Ok => '+',
+        StageState::Failed => '!',
+        StageState::NotTested => '.',
+    });
+    assert_eq!(t.ok, t.error.is_none());
+    (marks.collect(), t.error.map(|e| (e.kind, e.cause)))
+}
+
+fn agents(_: &Value) -> Reply {
+    page(json!([{"id": "7", "status": "online"}]), None, 1)
+}
+
+/// A server whose every answer has this status.
+async fn answers(status: u16) -> String {
+    provider(move |_| Reply(status, vec![], CANARY.into()))
+        .await
+        .0
+}
+
+#[tokio::test]
+async fn a_hids_connection_test_names_what_is_wrong_and_how_far_it_got() {
+    use Cause::*;
+    let with = |url: &str, change: Value| {
+        let mut s = servers(url);
+        let entry = s["servers"][0].as_object_mut().unwrap();
+        entry.extend(change.as_object().unwrap().clone());
+        s
+    };
+    let good = || mcp(true, agents);
+    let failing = |status: u16| mcp(true, move |_| Reply(status, vec![], CANARY.into()));
+    let is_error = |_: &Value| {
+        ok(json!({"resultType": "complete", "isError": true,
+                  "content": [{"type": "text", "text": CANARY}]}))
+    };
+    // Nothing listens there any more.
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", l.local_addr().unwrap())
+    };
+    let none = json!({});
+    let two_tools = json!({"tools": ["list_agents", "gone"]});
+    let failed_command = json!({"token_secret": null, "token_command": ["false"]});
+    let command = json!({"token_secret": null, "token_command": ["echo", CANARY]});
+    let not_set = json!({"token_secret": "SOC_NOT_SET"});
+    use ErrorKind::*;
+    let cases = [
+        (good().await.0, &none, "++++", None),
+        (good().await.0, &command, "++++", None),
+        (
+            good().await.0,
+            &not_set,
+            "!...",
+            Some((Credentials, Some(TokenNotSet))),
+        ),
+        (
+            good().await.0,
+            &failed_command,
+            "!...",
+            Some((Credentials, Some(TokenCommand))),
+        ),
+        (closed, &none, "+!..", Some((Unreachable, Some(BridgeDown)))),
+        (
+            answers(401).await,
+            &none,
+            "+!..",
+            Some((Credentials, Some(TokenRejected))),
+        ),
+        (
+            answers(403).await,
+            &none,
+            "+!..",
+            Some((Denied, Some(TokenDenied))),
+        ),
+        (
+            answers(500).await,
+            &none,
+            "+!..",
+            Some((Provider, Some(BridgeFailed))),
+        ),
+        (
+            answers(200).await,
+            &none,
+            "+!..",
+            Some((Unreachable, Some(BridgeFailed))),
+        ),
+        (
+            good().await.0,
+            &two_tools,
+            "++!.",
+            Some((Config, Some(ToolMissing))),
+        ),
+        (
+            mcp(false, |_| panic!("called")).await.0,
+            &none,
+            "++!.",
+            Some((Config, Some(ToolRefused))),
+        ),
+        (
+            failing(401).await.0,
+            &none,
+            "+++!",
+            Some((Credentials, Some(TokenRejected))),
+        ),
+        (
+            mcp(true, is_error).await.0,
+            &none,
+            "+++!",
+            Some((Provider, Some(UpstreamFailed))),
+        ),
+        // The answer is there but is not what the config describes.
+        (
+            mcp(true, |_| ok(json!({"other": CANARY}))).await.0,
+            &none,
+            "+++!",
+            Some((BadResponse, None)),
+        ),
+    ];
+    for (url, change, stages, error) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let c = checks(hids(json!({})), with(&url, change.clone()), dir.path());
+        assert_eq!(tested(&c, &url).await, (stages.into(), error), "{change}");
+        assert_eq!(c.connectors()[0].has_credentials, change != &not_set);
+    }
+}
+
+#[tokio::test]
+async fn a_hids_connection_test_without_a_token_contacts_nobody() {
+    let (url, log) = mcp(true, agents).await;
+    let mut s = servers(&url);
+    s["servers"][0]["token_secret"] = "SOC_NOT_SET".into();
+    let dir = tempfile::tempdir().unwrap();
+    let c = checks(hids(json!({})), s, dir.path());
+    assert_eq!(tested(&c, &url).await.0, "!...");
+    assert!(log.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_hids_connection_test_that_runs_out_of_time_says_where() {
+    let silent = || Reply(0, vec![], String::new());
+    let slow = json!({"token_secret": null, "token_command": ["sleep", "30"]});
+    let cases = [
+        (mcp(true, agents).await.0, slow, "!...", Cause::TokenCommand),
+        (
+            provider(move |_| silent()).await.0,
+            json!({}),
+            "+!..",
+            Cause::BridgeTimeout,
+        ),
+        (
+            mcp(true, move |_| silent()).await.0,
+            json!({}),
+            "+++!",
+            Cause::AnswerTimeout,
+        ),
+    ];
+    let tests = cases
+        .into_iter()
+        .map(|(url, change, stages, cause)| async move {
+            let mut s = servers(&url);
+            let entry = s["servers"][0].as_object_mut().unwrap();
+            entry.extend(change.as_object().unwrap().clone());
+            let dir = tempfile::tempdir().unwrap();
+            let c = checks_within(1, hids(json!({})), s, dir.path());
+            let error = Some((ErrorKind::Timeout, Some(cause)));
+            assert_eq!(tested(&c, &url).await, (stages.into(), error));
+        });
+    futures::future::join_all(tests).await;
+}
+
+/// What a run keeps names the cause too, and a version that does not know
+/// causes still reads it.
+#[tokio::test]
+async fn a_run_keeps_the_cause() {
+    let (url, _) = mcp(false, |_| panic!("called")).await;
+    let dir = tempfile::tempdir().unwrap();
+    let c = checks(hids(json!({})), servers(&url), dir.path());
+    let r = read(&c, AGENTS, dir.path()).await;
+    let e = r.scopes[0].error.clone().unwrap();
+    assert_eq!(
+        (e.kind, e.cause),
+        (ErrorKind::Config, Some(Cause::ToolRefused))
+    );
+    let v = serde_json::to_value(&e).unwrap();
+    assert_eq!(
+        (&v["kind"], &v["cause"]),
+        (&json!("config"), &json!("tool_refused"))
+    );
+    // One saved by 0.11 has none.
+    let old: ReadError = serde_json::from_value(json!({"kind": "config", "detail": "x"})).unwrap();
+    assert_eq!(old.cause, None);
+}
+
+#[tokio::test]
+async fn a_hids_connection_test_does_not_trust_an_earlier_one() {
+    let down = Arc::new(AtomicBool::new(false));
+    let off = down.clone();
+    let gate = move || (off.load(Ordering::SeqCst)).then(|| Reply(502, vec![], CANARY.into()));
+    let (url, log) = mcp_behind(gate, true, agents).await;
+    let dir = tempfile::tempdir().unwrap();
+    let c = checks(hids(json!({})), servers(&url), dir.path());
+    assert_eq!(tested(&c, &url).await, ("++++".into(), None));
+    let before = log.lock().unwrap().len();
+    down.store(true, Ordering::SeqCst);
+    let broken = Some((ErrorKind::Provider, Some(Cause::BridgeFailed)));
+    assert_eq!(tested(&c, &url).await, ("+!..".into(), broken));
+    assert!(log.lock().unwrap().len() > before, "it asked again");
 }
 
 // --- Config ---
