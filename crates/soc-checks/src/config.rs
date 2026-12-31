@@ -39,6 +39,9 @@ pub struct ChecksConfig {
     /// region stands for its zones.
     pub approved_locations: BTreeSet<String>,
 
+    /// Offers the comparison of two saved readings (ADR 0050).
+    pub compare_readings: bool,
+
     pub request_timeout_secs: u64,
     pub run_timeout_secs: u64,
     /// Extra tries of a request that failed for a passing reason.
@@ -68,6 +71,7 @@ impl Default for ChecksConfig {
             approved_tags: BTreeSet::new(),
             owner_tag: None,
             approved_locations: BTreeSet::new(),
+            compare_readings: false,
             request_timeout_secs: 15,
             run_timeout_secs: 300,
             max_retries: 2,

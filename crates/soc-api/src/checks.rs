@@ -19,6 +19,7 @@
 //! | POST | `/findings/{id}/case` | analyst | Open its case, or make one |
 //! | POST | `/findings/{id}/accept` | analyst | Accept a change, or confirm a removed instance |
 //! | GET | `/checks/overview` | viewer | Coverage, freshness and warnings |
+//! | GET | `/checks/changes` | viewer | What changed between two saved readings of a scope |
 //! | GET | `/checks` | viewer | Every check, how it runs and what it waits for |
 //! | PUT | `/checks/{id}` | analyst | Switch a check from a file to test mode, live or off |
 //!
@@ -58,6 +59,7 @@ pub(crate) fn read_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(findings))
         .routes(routes!(finding))
         .routes(routes!(overview))
+        .routes(routes!(changes))
         .routes(routes!(list))
 }
 
@@ -255,7 +257,10 @@ async fn blocking<R: Send + 'static>(
 )]
 async fn connectors(State(s): State<AppState>) -> Json<Value> {
     Json(match &s.checks {
-        Some(c) => json!({ "enabled": true, "connectors": c.connectors() }),
+        Some(c) => json!({
+            "enabled": true, "connectors": c.connectors(),
+            "compare_readings": c.config().compare_readings,
+        }),
         None => json!({ "enabled": false, "connectors": [] }),
     })
 }
@@ -870,6 +875,37 @@ async fn accept(
 )]
 async fn overview(State(s): State<AppState>) -> ApiResult<Value> {
     Ok(to_json(service(&s)?.overview()))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChangesQuery {
+    scope: String,
+    /// Run ids; without them the newest reading that can be compared and the
+    /// one before it.
+    before: Option<String>,
+    after: Option<String>,
+}
+
+/// What changed in a cloud scope between two saved readings. Reads local
+/// files only and changes nothing. Needs `[checks] compare_readings = true`.
+#[utoipa::path(
+    get,
+    path = "/checks/changes",
+    tag = "checks",
+    operation_id = "checks_changes",
+    params(
+        ("scope" = String, Query, description = "A cloud scope, from `GET /connectors`"),
+        ("before" = Option<String>, Query, description = "Run id of the older reading"),
+        ("after" = Option<String>, Query, description = "Run id of the newer reading"),
+    ),
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
+async fn changes(State(s): State<AppState>, Query(q): Query<ChangesQuery>) -> ApiResult<Value> {
+    let c = service(&s)?.clone();
+    let report =
+        blocking(move || c.compare(&q.scope, q.before.as_deref(), q.after.as_deref())).await?;
+    Ok(to_json(report))
 }
 
 /// `refused` names the check files that could not be used, and why.

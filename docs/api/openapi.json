@@ -2333,6 +2333,64 @@
         }
       }
     },
+    "/api/v1/checks/changes": {
+      "get": {
+        "tags": [
+          "checks"
+        ],
+        "summary": "What changed in a cloud scope between two saved readings. Reads local\nfiles only and changes nothing. Needs `[checks] compare_readings = true`.",
+        "operationId": "checks_changes",
+        "parameters": [
+          {
+            "name": "scope",
+            "in": "query",
+            "description": "A cloud scope, from `GET /connectors`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Run id of the older reading",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Run id of the newer reading",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "2XX": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "4XX": {
+            "description": "Refused, with {\"error\": \"...\"}",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/checks/overview": {
       "get": {
         "tags": [

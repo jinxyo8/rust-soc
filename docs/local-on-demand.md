@@ -155,6 +155,16 @@ services:
 
 Try it with one account, one region and one HIDS group first. Before trusting a "no agent" answer, compare ten of them by hand with the HIDS console.
 
+### What changed since the last reading
+
+Off by default. Set `compare_readings = true` under `[checks]` and restart; **Checks** then has a page **Changes**. It compares two saved readings of a cloud scope, by default the newest two in which every covering agent inventory was read in full, and lists:
+
+- agents that went offline, hosts that lost their agent, identities that became unclear, and hosts that are new, gone or healthy again;
+- agents that went silent within 10 minutes of each other;
+- hosts with more than one open finding.
+
+It reads this server only and changes nothing. When a newer reading cannot be compared, for example because the HIDS failed, the page says so: what changed since then is not known. Ten readings of each scope are kept (`keep_snapshots`). The design is in ADR 0050.
+
 ### On a schedule
 
 A run by hand is the default, and enough for a first look. For a run every working day, let the Mac start it: `scripts/local/run_checks.py` starts one run, waits for its end and says how it went, and `scripts/local/com.example.rust-soc-checks.plist` is an example for launchd, the Mac's own scheduler.
@@ -441,6 +451,16 @@ services:
 5. **轉交結果。** 在 **最近的執行** 中開啟一次執行，即可看到 **下載報告**：一頁中英並列的內容，列出讀取的來源、覆蓋情形，以及執行結束當時未解決的發現（附負責單位與證據）。可用任何瀏覽器開啟，並列印成 PDF。報告含有主機的名稱與位址，請只交給可以看到這些資料的人。該頁的 SHA-256 記錄於稽核日誌（`checks.run.finished`），日後可用來確認副本未經更改。
 
 請先以一個帳號、一個區域與一個 HIDS 群組試用。在採信「無代理」的結果之前，先人工與 HIDS 主控台比對其中十台。
+
+### 自上次讀取後的變化
+
+預設關閉。在 `[checks]` 下設定 `compare_readings = true` 並重新啟動後，**檢查** 會多出 **變化** 頁面。它比較同一雲端範圍的兩次已儲存讀取，預設為最近兩次「所有涵蓋它的代理清單都完整讀取」的讀取，並列出：
+
+- 離線的代理、失去代理的主機、變得不明的身分，以及新增、消失或恢復正常的主機；
+- 在 10 分鐘內先後失去回應的代理；
+- 有多於一項未解決發現的主機。
+
+它只讀取本伺服器，不會變更任何內容。若較新的讀取無法比較，例如 HIDS 讀取失敗，頁面會說明：之後的變化無法得知。每個範圍保留十次讀取（`keep_snapshots`）。設計見 ADR 0050。
 
 ### 定時執行
 

@@ -8,11 +8,13 @@
 //! - [`reader`]: reads one scope to its end, with the same limits for all.
 //! - [`matching`] and [`evaluate`]: the checks, and [`file`] those that are
 //!   files. [`finding`]: what they concluded, over time. [`overview`]: how far that can be trusted now.
+//! - [`compare`]: what changed between two saved readings.
 //! - [`store`]: durable state.
 //! - `report`: a run as a page to keep.
 //! - [`service`]: runs, and the answers from local state.
 
 pub mod aws;
+pub mod compare;
 pub mod config;
 pub mod connector;
 pub mod evaluate;
