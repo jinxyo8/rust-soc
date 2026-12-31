@@ -688,6 +688,14 @@ const CHECK_CHANGES = {
   other: ["State changed / 狀態變更", "neutral"],
   now_healthy: ["Healthy now / 現在正常", "ok"],
 };
+// A condition of a pattern: its label, and a value of the inventory if it has one. / 規律的條件：標籤，以及清單中的值（如有）。
+const checkTrait = ({ what, value }) => ({
+  owner: ["Owner / 負責單位", value],
+  network: ["Network / 網路", value],
+  public_address: [value ? "Has a public address / 有公開位址" : "No public address / 沒有公開位址", ""],
+  launched_since: ["Launched since / 建立時間不早於", when(value)],
+  launched_until: ["Launched until / 建立時間不晚於", when(value)],
+})[what] || [what, String(value)];
 let changesPick = { scope: "", before: "", after: "" };
 
 function checkFindingLinks(parent, links) {
@@ -780,6 +788,24 @@ async function renderChanges(seq) {
     p.append(` · ${when(g.from)} – ${when(g.to)} · `);
     g.hosts.slice(0, 20).forEach((x, i) => { if (i) p.append(", "); checkHostLink(p, x); });
     if (g.count > 20) p.append(" …");
+  }
+
+  h("h3", {}, box, "In common / 共同點");
+  h("p", { class: "muted" }, box, "Groups of at least 5 hosts, by owner, network, age and public address, that are nearly all in one state which is rare elsewhere. This does not say why. / 依負責單位、網路、建立時間與公開位址，找出至少 5 台主機、幾乎都處於同一狀態且該狀態在其他主機中少見的群組。這並未說明原因。");
+  if (!c.patterns.length) h("p", {}, box, "None found. / 沒有找到。");
+  else {
+    const t = tableHead(h("table", {}, h("div", { class: "table-wrap" }, box)), ["Hosts with / 具有以下條件的主機", "State / 狀態", "In that state / 處於該狀態", "Elsewhere / 其他主機"]);
+    for (const x of c.patterns) {
+      const tr = h("tr", {}, t), td = h("td", {}, tr);
+      for (const y of x.traits) {
+        const [label, value] = checkTrait(y), d = h("div", {}, td);
+        h("span", {}, d, label);
+        if (value) d.append(" " + value);
+      }
+      h("td", {}, tr).append(checkTag(CHECK_BUCKETS, x.state));
+      h("td", {}, tr, `${x.hits} of ${x.of} / ${x.of} 台中 ${x.hits} 台`);
+      h("td", {}, tr, `${x.elsewhere_hits} of ${x.elsewhere_of} / ${x.elsewhere_of} 台中 ${x.elsewhere_hits} 台`);
+    }
   }
 
   h("h3", {}, box, "Several open findings / 多項未解決的發現");

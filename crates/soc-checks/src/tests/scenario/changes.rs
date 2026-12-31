@@ -282,3 +282,36 @@ async fn a_comparison_needs_the_switch_a_scope_and_an_older_reading_first() {
         assert!(matches!(e, Err(ChecksError::NotFound(_))), "{e:?}");
     }
 }
+
+/// Hosts that did not change count too, and an instance that needs no agent
+/// does not.
+#[tokio::test]
+async fn what_the_hosts_without_an_agent_have_in_common_is_named() {
+    use crate::pattern::Trait;
+    let w = World::with(ChecksConfig {
+        compare_readings: true,
+        owner_tag: Some("Owner".into()),
+        ..cfg()
+    });
+    let ids: Vec<String> = (10..25).map(|n| format!("i-{n}")).collect();
+    let mut fleet: Vec<Instance> = ids.iter().map(|i| instance(i)).collect();
+    for (n, i) in fleet.iter_mut().enumerate() {
+        let team = if n < 6 { "data" } else { "web" };
+        i.tags.insert("Owner".into(), team.into());
+    }
+    // Of the same team, but stopped.
+    fleet[5].state = InstanceState::Stopped;
+    w.set_cloud(fleet);
+    let agent = |i: &String| w.agent(&format!("a-{i}"), Some(i));
+    w.set_hids(ids[6..].iter().map(agent).collect());
+    w.run().await;
+    w.clock.advance(TimeDelta::minutes(10));
+    w.run().await;
+    let c = compared(&w);
+    assert_eq!(c.changes, []);
+    let p = &c.patterns[0];
+    assert_eq!(p.traits, [Trait::Owner("data".into())]);
+    assert_eq!((p.state, p.hits, p.of), (Bucket::Missing, 5, 5));
+    assert_eq!((p.elsewhere_hits, p.elsewhere_of), (0, 9));
+    assert_eq!(c.patterns.len(), 1);
+}

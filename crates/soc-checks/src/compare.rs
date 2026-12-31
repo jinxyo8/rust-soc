@@ -18,6 +18,7 @@ use crate::evaluate::{Bucket, Counts, HidsStatus, RunData, judge};
 use crate::file::Mode;
 use crate::finding::{CheckId, FindingState, Severity};
 use crate::model::*;
+use crate::pattern::{Pattern, Subject, patterns};
 use crate::store::{Asset, State};
 
 /// Agents whose last heartbeats are this close went silent together.
@@ -142,6 +143,9 @@ pub struct Comparison {
     pub unchanged: usize,
     pub changes: Vec<HostChange>,
     pub silent_together: Vec<SilentTogether>,
+    /// What hosts in one bad state have in common in the later reading,
+    /// whether they changed or not.
+    pub patterns: Vec<Pattern>,
     /// Hosts with more than one open finding: how many, and the first.
     pub several_findings_count: usize,
     pub several_findings: Vec<SeveralFindings>,
@@ -258,6 +262,8 @@ struct Judged {
     side: Side,
     /// Instances that are not terminated.
     hosts: BTreeMap<String, (Host, Standing)>,
+    /// Those that need an agent.
+    subjects: Vec<Subject>,
     terminated: BTreeSet<String>,
 }
 
@@ -267,6 +273,7 @@ fn judged(
     known: &Known,
     scopes: &BTreeMap<String, ScopeInfo>,
     cfg: &ChecksConfig,
+    owner: &dyn Fn(&Instance) -> Option<String>,
 ) -> Result<Judged, String> {
     let cloud = &snapshots[scope];
     let Records::Instances(instances) = &cloud.records else {
@@ -316,12 +323,17 @@ fn judged(
     };
     let (counts, mut standing) = judge(&data, cloud, &mut assets)?;
     let mut hosts = BTreeMap::new();
+    let mut subjects = Vec::new();
     let mut terminated = BTreeSet::new();
     for i in instances {
         let id = i.asset_id();
         if i.state == InstanceState::Terminated {
             terminated.insert(id);
         } else if let Some(s) = standing.remove(&id) {
+            if !matches!(s.bucket, Bucket::Excluded | Bucket::Undetermined) {
+                let tag = || i.tags.get(cfg.owner_tag.as_ref()?).cloned();
+                subjects.push(Subject::new(s.bucket, i, owner(i).or_else(tag)));
+            }
             let host = Host {
                 asset_id: id.clone(),
                 name: i.name.clone(),
@@ -336,6 +348,7 @@ fn judged(
             counts,
         },
         hosts,
+        subjects,
         terminated,
     })
 }
@@ -388,9 +401,10 @@ pub(crate) fn compare(
     known: Known,
     scopes: &BTreeMap<String, ScopeInfo>,
     cfg: &ChecksConfig,
+    owner: &dyn Fn(&Instance) -> Option<String>,
 ) -> Result<Comparison, String> {
-    let old = judged(scope, before, &known, scopes, cfg)?;
-    let new = judged(scope, after, &known, scopes, cfg)?;
+    let old = judged(scope, before, &known, scopes, cfg, owner)?;
+    let new = judged(scope, after, &known, scopes, cfg, owner)?;
     let mut open = known.open;
     let mut changes = Vec::new();
     let mut unchanged = 0;
@@ -450,6 +464,7 @@ pub(crate) fn compare(
         unchanged,
         changes,
         silent_together,
+        patterns: patterns(&new.subjects),
         several_findings_count,
         several_findings: several,
         scope_findings: known.scope_findings,

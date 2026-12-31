@@ -1261,7 +1261,15 @@ impl Checks {
                     known.scopes.iter().map(one).collect()
                 };
                 let (old, new) = (load(b)?, load(a)?);
-                let c = compare::compare(scope, &old, &new, known, &inner.scopes, &inner.cfg);
+                let c = compare::compare(
+                    scope,
+                    &old,
+                    &new,
+                    known,
+                    &inner.scopes,
+                    &inner.cfg,
+                    &*inner.owner,
+                );
                 Some(c.map_err(ChecksError::Conflict)?)
             }
             _ => None,

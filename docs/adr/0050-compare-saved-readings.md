@@ -1,6 +1,6 @@
 # ADR 0050: What changed between two saved readings / 兩次已儲存讀取之間的變化
 
-Status: accepted, 2026-12-31 (v0.12). First part of the HIDS coverage hunt; whether an AI is added to it is decided by a trial on made-up data.
+Status: accepted, 2026-12-31 (v0.12). First part of the HIDS coverage hunt.
 
 ## English
 
@@ -13,6 +13,10 @@ Status: accepted, 2026-12-31 (v0.12). First part of the HIDS coverage hunt; whet
 - **Only what both runs read in full is compared.** Every agent inventory that covers the scope must be in both. A newer reading that lacks one is named above the result, because silence about it would read as "nothing changed since".
 - **"Together" means last heartbeats within ten minutes**, among agents that went offline since the earlier reading. The page says that this is no cause.
 - **Gone is not removed.** Only the provider's word that an instance is terminated says so.
+
+**What the hosts in one state have in common.** Six hosts without an agent are one problem if all of them came from last month's image. The page looks for a group by owner, network (the /24 of a private address), launch time and public address, alone or two together, of at least 5 hosts, at least 90% of them in one bad state that is 4 times as rare elsewhere. It names the largest group per state with the counts on both sides, over the later reading and not only what changed. "Not provable" is no such state, since it proves nothing.
+
+This was meant for an AI. But an AI would only have been allowed to state what this code can recalculate, and what can be recalculated can be searched for: at no cost, with the same answer each time, and with nothing leaving the server. The search finds what coincides, and never a cause.
 
 **An address is not an identity.** An agent that gives no cloud id and shares a private address with an instance makes it *unresolved*. When the agent names another machine, the shared address is a coincidence, since private addresses repeat across accounts, and the instance has no agent. This is the rule of ADR 0049, kept on purpose.
 
@@ -35,6 +39,10 @@ Status: accepted, 2026-12-31 (v0.12). First part of the HIDS coverage hunt; whet
 - **只比較兩次執行都完整讀取的內容。** 涵蓋該範圍的每份代理清單都必須同時存在於兩次讀取。若較新的讀取缺少其中一份，會在結果上方指出，因為不提及會被解讀為「之後沒有變化」。
 - **「同時」指最後心跳相距在十分鐘內**，且僅限於自先前讀取後離線的代理。頁面會說明這並不是原因。
 - **消失不等於已移除。** 只有服務商表示主機已終止時才算。
+
+**同一狀態的主機有何共同點。** 六台主機沒有代理，若都來自上個月的映像檔，就是同一個問題。頁面會依負責單位、網路（私有位址的 /24）、建立時間與公開位址，單獨或兩項組合，找出至少 5 台主機的群組，其中至少 90% 處於同一不良狀態，且該狀態在其他主機中的比例最多為四分之一。每種狀態只列出最大的群組與兩邊的數量，並以較新的讀取為準，不限於有變化的主機。「無法證明」不屬於此類狀態，因為它沒有證明任何事。
+
+這原本是要交給 AI 的工作。但 AI 只獲准陳述此程式能重新計算的內容，而能重新計算的內容就能搜尋：不需費用、每次答案相同，也沒有任何資料離開伺服器。搜尋只找出巧合之處，絕不說明原因。
 
 **位址不是身分。** 若代理沒有提供雲端 ID，但與某主機共用私有位址，該主機為「身分未確認」。若代理指明的是另一台機器，由於私有位址會在不同帳號間重複，共用位址只是巧合，該主機即為沒有代理。這是 ADR 0049 的規則，刻意保留。
 

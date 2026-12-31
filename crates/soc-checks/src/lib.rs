@@ -8,7 +8,8 @@
 //! - [`reader`]: reads one scope to its end, with the same limits for all.
 //! - [`matching`] and [`evaluate`]: the checks, and [`file`] those that are
 //!   files. [`finding`]: what they concluded, over time. [`overview`]: how far that can be trusted now.
-//! - [`compare`]: what changed between two saved readings.
+//! - [`compare`]: what changed between two saved readings, and [`pattern`]:
+//!   what hosts in one state have in common.
 //! - [`store`]: durable state.
 //! - `report`: a run as a page to keep.
 //! - [`service`]: runs, and the answers from local state.
@@ -27,6 +28,7 @@ mod http;
 pub mod matching;
 pub mod model;
 pub mod overview;
+pub mod pattern;
 pub mod reader;
 mod report;
 pub mod run;
