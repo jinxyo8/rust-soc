@@ -66,7 +66,8 @@ pub struct Totals {
     pub eligible: usize,
     pub verified: usize,
     /// Verified agents among eligible instances. None while any scope is
-    /// missing or stale: a share of part of the fleet would mislead.
+    /// missing or stale, or any eligible instance could not be settled: 0 %
+    /// would read as "nothing is protected" when the truth is "not known".
     pub percent: Option<f64>,
     /// Why there is no share, as `code scope`.
     pub withheld: Vec<Warning>,
@@ -120,6 +121,36 @@ pub(crate) fn scope_state(
         (_, Some(l)) if now - l.observed_at > cfg.max_age() => ScopeState::Stale,
         _ => ScopeState::Complete,
     }
+}
+
+/// Why the instances of a compared scope that were not settled allow no share.
+fn not_settled(scope: &str, c: &Counts) -> Vec<Warning> {
+    let mut out = Vec::new();
+    if c.unresolved > 0 {
+        out.push(Warning {
+            code: "identity_unresolved",
+            scope: scope.into(),
+            text: format!(
+                "{} of {} eligible instances may have an agent, but no agent's cloud identity \
+                 proves it.",
+                c.unresolved,
+                c.eligible()
+            ),
+        });
+    }
+    if c.unknown > 0 {
+        out.push(Warning {
+            code: "absence_unproven",
+            scope: scope.into(),
+            text: format!(
+                "{} of {} eligible instances have no known agent, and the agent inventory does \
+                 not prove that they have none.",
+                c.unknown,
+                c.eligible()
+            ),
+        });
+    }
+    out
 }
 
 pub(crate) fn overview(
@@ -233,6 +264,10 @@ pub(crate) fn overview(
                 stale: !why.is_empty() || now - c.observed_at > cfg.max_age(),
                 coverage: c.clone(),
             });
+            // Old counts already have a reason above.
+            if why.is_empty() {
+                why.extend(not_settled(&v.scope, &c.counts));
+            }
             if counts {
                 totals.counts.plus(&c.counts);
             }

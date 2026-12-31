@@ -218,18 +218,95 @@ async fn the_first_run_reports_coverage_and_no_changes() {
             c.healthy,
             c.offline,
             c.missing,
+            c.unresolved,
             c.unknown,
             c.excluded,
             c.undetermined
         ),
-        (2, 1, 1, 1, 1, 0)
+        (2, 1, 1, 1, 0, 1, 0)
     );
     assert_eq!((o.totals.verified, o.totals.eligible), (3, 5));
-    assert_eq!(o.totals.percent, Some(60.0));
+    // i-5 is claimed twice: "60 %" would call it unprotected.
+    assert_eq!(o.totals.percent, None);
+    let why = &o.totals.withheld;
+    assert_eq!((why.len(), why[0].code), (1, "identity_unresolved"));
+    assert_eq!(why[0].scope, CLOUD);
+    assert!(why[0].text.starts_with("1 of 5 "), "{}", why[0].text);
+    assert!(!o.coverage[0].stale, "the counts themselves are current");
     assert!(o.warnings.is_empty());
-    assert_eq!(w.bucket("i-5"), (Bucket::Unknown, "several_agents".into()));
+    assert_eq!(
+        w.bucket("i-5"),
+        (Bucket::Unresolved, "several_agents".into())
+    );
     assert_eq!(w.bucket("i-6"), (Bucket::Excluded, "not_running".into()));
     assert_eq!(w.queue.count(), 2);
+}
+
+/// The pilot's case: the HIDS lists agents, but gives no cloud id for any.
+#[tokio::test]
+async fn hosts_nobody_can_match_are_not_shown_as_unprotected() {
+    let w = World::new();
+    w.set_hids(
+        (1..=5)
+            .map(|n| Agent {
+                hostname: Some(format!("host-i-{n}")),
+                ..w.agent(&format!("a-{n}"), None)
+            })
+            .collect(),
+    );
+    assert_eq!(w.run().await.status, RunStatus::Complete);
+    let o = w.checks.overview();
+    assert_eq!((o.totals.counts.unresolved, o.totals.eligible), (5, 5));
+    assert_eq!((o.totals.verified, o.totals.percent), (0, None));
+    assert_eq!(o.totals.withheld[0].code, "identity_unresolved");
+    assert!(open(&w).is_empty(), "nothing is called missing either");
+    // No agent at all points at them: that proves nothing as well.
+    w.set_hids(vec![w.agent("z", Some("i-99"))]);
+    w.run().await;
+    let o = w.checks.overview();
+    assert_eq!((o.totals.counts.unknown, o.totals.percent), (5, None));
+    assert_eq!(o.totals.withheld[0].code, "absence_unproven");
+}
+
+/// A share is shown once every eligible instance is settled, and 0 % then
+/// means that none has an agent.
+#[tokio::test]
+async fn a_share_needs_every_instance_settled() {
+    let w = World::new();
+    let mut a = w.agents();
+    a.pop();
+    w.set_hids(a);
+    w.run().await;
+    let o = w.checks.overview();
+    assert_eq!(o.totals.percent, Some(80.0));
+    assert!(o.totals.withheld.is_empty());
+    // The only agent sits on the stopped instance: the mapping works, and
+    // no running one is in the list.
+    w.set_hids(vec![w.agent("a-6", Some("i-6"))]);
+    w.run().await;
+    let o = w.checks.overview();
+    assert_eq!((o.totals.counts.missing, o.totals.percent), (5, Some(0.0)));
+}
+
+/// Results saved before `unresolved` was counted apart still load, and show
+/// no share either.
+#[tokio::test]
+async fn counts_saved_without_unresolved_still_load() {
+    let mut w = World::new();
+    w.run().await;
+    let file = w.dir.path().join("checks/state.json");
+    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let counts = v["coverage"][CLOUD]["counts"].as_object_mut().unwrap();
+    let n = counts.remove("unresolved").unwrap();
+    counts.insert("unknown".into(), n);
+    std::fs::write(&file, v.to_string()).unwrap();
+    w.restart();
+    let o = w.checks.overview();
+    assert_eq!(
+        (o.totals.counts.unresolved, o.totals.counts.unknown),
+        (0, 1)
+    );
+    assert_eq!((o.totals.eligible, o.totals.percent), (5, None));
 }
 
 #[tokio::test]
@@ -521,7 +598,7 @@ async fn doubt_is_unknown_and_never_missing_or_covered() {
                 })
             },
             "i-4",
-            Unknown,
+            Unresolved,
         ),
         (
             "hint_only",
@@ -532,7 +609,7 @@ async fn doubt_is_unknown_and_never_missing_or_covered() {
                 })
             },
             "i-4",
-            Unknown,
+            Unresolved,
         ),
         (
             "too_many_unmapped",
@@ -551,13 +628,13 @@ async fn doubt_is_unknown_and_never_missing_or_covered() {
             "identity_disagrees",
             |_, _, a| a[0].cloud.as_mut().unwrap().account = Some("999999999999".into()),
             "i-1",
-            Unknown,
+            Unresolved,
         ),
         (
             "agent_id_reused",
             |w, _, a| a.push(w.agent("a-1", Some("i-4"))),
             "i-1",
-            Unknown,
+            Unresolved,
         ),
         // The same agent listed twice is one agent; the newer entry counts.
         (

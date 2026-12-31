@@ -32,7 +32,11 @@ pub enum Bucket {
     /// The agent is there; whether it reports cannot be told.
     InstalledUnknown,
     Missing,
-    /// Eligible, but whether it has an agent cannot be told.
+    /// Eligible, and an agent points at it, but not provably: only a name or
+    /// address matches, or the claims contradict each other.
+    Unresolved,
+    /// Eligible, no agent points at it, and the inventories do not prove
+    /// that it has none.
     Unknown,
 }
 
@@ -66,6 +70,10 @@ pub struct Counts {
     pub offline: usize,
     pub installed_unknown: usize,
     pub missing: usize,
+    /// Not in state files written before this count existed: there these
+    /// instances are among `unknown`.
+    #[serde(default)]
+    pub unresolved: usize,
     pub unknown: usize,
 }
 
@@ -79,6 +87,7 @@ impl Counts {
             Bucket::Offline => &mut self.offline,
             Bucket::InstalledUnknown => &mut self.installed_unknown,
             Bucket::Missing => &mut self.missing,
+            Bucket::Unresolved => &mut self.unresolved,
             Bucket::Unknown => &mut self.unknown,
         } += 1;
     }
@@ -91,6 +100,7 @@ impl Counts {
         self.offline += o.offline;
         self.installed_unknown += o.installed_unknown;
         self.missing += o.missing;
+        self.unresolved += o.unresolved;
         self.unknown += o.unknown;
     }
 
@@ -101,7 +111,13 @@ impl Counts {
 
     /// The denominator: running production Linux past its grace time.
     pub fn eligible(&self) -> usize {
-        self.verified() + self.missing + self.unknown
+        self.verified() + self.missing + self.open()
+    }
+
+    /// Eligible instances of which it is not known whether they have an
+    /// agent.
+    pub fn open(&self) -> usize {
+        self.unresolved + self.unknown
     }
 }
 
@@ -443,13 +459,13 @@ fn hids_verdicts(
                 }
                 _ => "The agent's cloud identity contradicts the inventory.",
             };
-            let mut r = same(Bucket::Unknown, Unknown, code, text.into());
+            let mut r = same(Bucket::Unresolved, Unknown, code, text.into());
             r.3 = refs(&seen);
             r
         }
         Match::Hint(seen) => {
             let mut r = same(
-                Bucket::Unknown,
+                Bucket::Unresolved,
                 Unknown,
                 "hint_only",
                 "Only a hostname or address points at an agent, which does not prove it is this \
@@ -685,10 +701,9 @@ pub fn evaluate(s: &mut State, d: &RunData<'_>) -> (Vec<CheckSummary>, Changes) 
                         d.now,
                     );
                     counts.add(bucket);
-                    let shown = if bucket == Bucket::Unknown || bucket == Bucket::Missing {
-                        &missing
-                    } else {
-                        &offline
+                    let shown = match bucket {
+                        Bucket::Missing | Bucket::Unresolved | Bucket::Unknown => &missing,
+                        _ => &offline,
                     };
                     s.assets.get_mut(&id).expect("cloned above").hids = Some(HidsStatus {
                         bucket,

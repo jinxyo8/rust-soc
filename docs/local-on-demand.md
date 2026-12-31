@@ -120,7 +120,7 @@ services:
 
 ### A check, from run to case
 
-1. **Overview** says how far today's picture can be trusted: when each scope was last read in full, and the share of eligible instances with verified coverage. It gives no percentage when a part is missing or older than `max_evidence_age_secs`.
+1. **Overview** says how far today's picture can be trusted: when each scope was last read in full, and the share of eligible instances with verified coverage. It gives no percentage when a part is missing or older than `max_evidence_age_secs`, or while any eligible instance is not settled. It then says "at least 3 of 5", or that coverage cannot be shown. So "0%" always means that no eligible instance has an agent, never that nothing could be matched. **Identity unresolved** counts instances an agent points at without proof (only a name or address matches, or two agents claim it); **not provable** counts those with no known agent where the agent list does not prove there is none.
 2. **Findings** lists what is wrong:
 
    | Check | Means | Ends when |
@@ -175,7 +175,7 @@ The old volume stays until you remove it yourself.
 | No connection to the provider | VPN, proxy, or the internal CA (see above) |
 | The tool cannot be used | `soc mcp tools <server>`: the tool is missing or not marked read-only |
 | Read N of M records, cut off, same page twice | The source did not give the whole list; raise its page size or fix the adapter. The last complete reading stays |
-| Many instances "Unknown", mapping not proven | The HIDS gives no cloud instance ids, or not for more than `max_unmapped_percent` of agents. Host names and addresses are shown as hints only |
+| Many instances "Identity unresolved" or "Not provable", and no percentage | The HIDS gives no cloud instance ids, or not for more than `max_unmapped_percent` of agents. Host names and addresses are shown as hints only |
 | "Sources apart" | The cloud and HIDS were read too far apart in time; select both in one run |
 | The run ended as interrupted or out of time | The computer slept, or the service stopped; run again |
 | The log warns "other machines can reach the API" | The server only sees its own address inside the container; `docker compose ps` shows that the port is published on `127.0.0.1` |
@@ -316,7 +316,7 @@ services:
 
 ### 從執行檢查到建立案件
 
-1. **總覽** 說明目前的結果可信到什麼程度：每個範圍上次完整讀取的時間，以及適用主機中經驗證覆蓋的比例。只要有部分證據缺少，或超過 `max_evidence_age_secs`，就不顯示百分比。
+1. **總覽** 說明目前的結果可信到什麼程度：每個範圍上次完整讀取的時間，以及適用主機中經驗證覆蓋的比例。只要有部分證據缺少、超過 `max_evidence_age_secs`，或仍有適用主機沒有定論，就不顯示百分比，改為顯示「5 台中至少 3 台」或說明無法顯示覆蓋率。因此「0%」一定代表沒有任何適用主機有代理，絕不代表無法比對。**身分未確認** 是有代理指向、但缺乏證明的主機（只有名稱或位址相符，或有兩個代理宣稱是它）；**無法證明** 是沒有已知代理、但代理清單也無法證明沒有的主機。
 2. **發現** 列出問題：
 
    | 檢查 | 意義 | 何時結束 |
@@ -371,7 +371,7 @@ docker compose -p rust-soc-live-restored -f compose.local.yaml up -d
 | 無法連線服務商 | 檢查 VPN、代理伺服器或內部 CA（見上文） |
 | 工具無法使用 | 執行 `soc mcp tools <伺服器>`：工具不存在，或未標示為唯讀 |
 | 只讀到 M 筆中的 N 筆、被截斷、同一頁出現兩次 | 來源沒有提供完整清單；請加大每頁筆數或修正轉接程式。上一次完整讀取仍會保留 |
-| 許多主機為「未知」，對應關係未經證明 | HIDS 沒有提供雲端執行個體 ID，或超過 `max_unmapped_percent` 的代理沒有。主機名稱與位址只作為提示 |
+| 許多主機為「身分未確認」或「無法證明」，且沒有百分比 | HIDS 沒有提供雲端執行個體 ID，或超過 `max_unmapped_percent` 的代理沒有。主機名稱與位址只作為提示 |
 | 來源讀取時間相差過大 | 雲端與 HIDS 的讀取時間相距太久；請在同一次執行中選取兩者 |
 | 執行因中斷或逾時結束 | 電腦曾睡眠或服務曾停止；請重新執行 |
 | 日誌警告 "other machines can reach the API" | 伺服器只看得到容器內的位址；`docker compose ps` 會顯示連接埠只在 `127.0.0.1` 上公開 |

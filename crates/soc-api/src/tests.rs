@@ -5780,7 +5780,12 @@ async fn checks_roles_findings_and_cases() {
     assert_eq!(r["changes"]["opened"], 2);
 
     let (_, o) = ask(Method::GET, "/checks/overview", None, &vic).await;
-    assert_eq!(o["totals"]["percent"], 60.0, "{o}");
+    // One instance is claimed by two agents, so there is no share to show.
+    assert_eq!(o["totals"]["percent"], Value::Null, "{o}");
+    assert_eq!(o["totals"]["withheld"][0]["code"], "identity_unresolved");
+    let (_, v) = ask(Method::GET, "/assets?coverage=unresolved", None, &vic).await;
+    assert_eq!(v.as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v[0]["hids"]["reason"], "several_agents");
     let (_, v) = ask(
         Method::GET,
         "/findings?check=HIDS-001&state=open",
