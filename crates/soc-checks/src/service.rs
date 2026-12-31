@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use crate::aws::Aws;
 use crate::config::{ChecksConfig, ConnectorConfig, ConnectorKind};
 use crate::connector::{Connector, CredentialField, ErrorKind, Given, ReadError};
-use crate::evaluate::{AgentRef, RunData, evaluate};
+use crate::evaluate::{AgentRef, RunData, evaluate, settings};
 use crate::file::{self, FileCheck, Mode, Refused};
 use crate::finding::*;
 use crate::fixture::Fixture;
@@ -1209,24 +1209,11 @@ impl Checks {
                     "this finding is not open any more, so there is nothing to respond to".into(),
                 ));
             };
-            let e = &f.latest;
-            let (needs_agents, same_check) = match built_in(&f.check) {
-                Some(c) => (c.needs_agents, c.version == e.check_version),
-                None => (
-                    false,
-                    self.running(&s.modes).any(|c| {
-                        c.def.id == f.check
-                            && c.def.version == e.check_version
-                            && Some(&c.definition) == e.definition.as_ref()
-                    }),
-                ),
-            };
-            let read = |h: &ScopeInfo| e.sources.iter().any(|x| x.scope == h.id);
-            let covering = (self.inner.scopes.values()).filter(|h| h.covers(&f.scope));
-            let current = same_check
-                && self.newest(s, &e.sources, now)
-                && (!needs_agents || covering.into_iter().all(read));
-            if e.outcome != Outcome::Fail || !current {
+            let needs_agents = built_in(&f.check).is_some_and(|c| c.needs_agents);
+            let read = |h: &ScopeInfo| f.latest.sources.iter().any(|x| x.scope == h.id);
+            let mut covering = (self.inner.scopes.values()).filter(|h| h.covers(&f.scope));
+            let current = self.current(s, f, now) && (!needs_agents || covering.all(read));
+            if f.latest.outcome != Outcome::Fail || !current {
                 return Err(ChecksError::Conflict(format!(
                     "the newest readings of {} do not show this finding; run the check again \
                      first, with {}",
@@ -1252,28 +1239,29 @@ impl Checks {
         }
     }
 
-    /// Whether `sources` are the newest readings of scopes that are switched
-    /// on, and recent. A newer one that was not part of the comparison may
-    /// already say something else.
-    fn newest(&self, s: &State, sources: &[Source], now: DateTime<Utc>) -> bool {
-        let i = &self.inner;
-        let current = |x: &Source| {
-            let on = (i.scopes.get(&x.scope)).is_some_and(|c| !s.disabled.contains(&c.connector));
-            let last = s.snapshots.get(&x.scope).and_then(|v| v.last());
-            on && last.is_some_and(|l| l.run_id == x.run_id)
-                && now - x.observed_at <= i.cfg.max_age()
-                && overview::scope_state(s, &x.scope, &i.cfg, now) == ScopeState::Complete
+    /// Whether a finding was last looked at by its check as it is now, with
+    /// the settings as they are now, in the newest readings of everything it
+    /// rests on.
+    fn current(&self, s: &State, f: &Finding, now: DateTime<Utc>) -> bool {
+        let (i, e) = (&self.inner, &f.latest);
+        let same_check = match built_in(&f.check) {
+            Some(c) => c.version == e.check_version && settings(c, &i.cfg, &i.scopes) == e.settings,
+            None => self.running(&s.modes).any(|c| {
+                c.def.id == f.check
+                    && c.def.version == e.check_version
+                    && Some(&c.definition) == e.definition.as_ref()
+            }),
         };
-        !sources.is_empty() && sources.iter().all(current)
+        same_check && overview::newest(s, &e.sources, &i.scopes, &i.cfg, now)
     }
 
-    /// Whether an open finding was last looked at in readings that are not
-    /// the newest any more.
+    /// Whether what was last said of an open finding may be out of date: there
+    /// are newer readings, or the check or its settings changed.
     pub fn is_stale(&self, f: &Finding) -> bool {
         let now = self.now();
         self.inner
             .store
-            .read(|s| f.state == FindingState::Open && !self.newest(s, &f.latest.sources, now))
+            .read(|s| f.state == FindingState::Open && !self.current(s, f, now))
     }
 
     /// The case of the finding's current occurrence.

@@ -88,6 +88,12 @@ impl Wide {
         }
     }
 
+    fn finding(&self, check: &str, scope: &str, id: &str) -> Option<Finding> {
+        let asset = format!("{scope}/{id}");
+        let mut all = self.checks.findings().into_iter();
+        all.find(|f| f.check.as_str() == check && f.asset_id.as_ref() == Some(&asset))
+    }
+
     fn hids_of(&self, scope: &str, id: &str) -> (Bucket, String) {
         let a = self.checks.asset(&format!("{scope}/{id}")).unwrap();
         let h = a.hids.unwrap();
@@ -292,4 +298,233 @@ async fn a_finding_of_a_changed_check_has_to_be_found_again() {
     w.checks.still_stands(&alert).unwrap();
     w.restart_with(|v| v["findings"][&old.id]["latest"]["check_version"] = 0.into());
     w.checks.still_stands(&alert).unwrap_err();
+}
+
+/// An inventory that is not declared to cover an account is searched all the
+/// same, so what the checks say rests on it too: where it has the agent, and
+/// where it has none.
+#[tokio::test]
+async fn a_finding_rests_on_every_agent_inventory_that_was_searched() {
+    let w = Wide::new();
+    let names = ["i-1", "i-2", "i-3"];
+    w.clouds[0].set(vec![instances(names.map(|n| at(CLOUD, n)).into())]);
+    // The agent of i-2 is in the other account's inventory, and i-3 has none.
+    let set = |state| {
+        let two = Agent {
+            state,
+            ..w.agent("b-2", Some("i-2"))
+        };
+        w.hids[1].set(vec![agents(vec![w.agent("b-7", Some("i-7")), two])]);
+    };
+    set(AgentState::Offline);
+    let all = [CLOUD, HIDS, CLOUD_B, HIDS_B];
+    run(&w.checks, &all).await;
+    let found = |check, id| w.finding(check, CLOUD, id).unwrap();
+    let offline = found("HIDS-002", "i-2");
+    let missing = found("HIDS-001", "i-3");
+    let current = || {
+        let o = w.checks.overview();
+        let c = o.coverage.iter().find(|c| c.coverage.scope == CLOUD);
+        let not_compared =
+            |x: &crate::overview::Warning| x.code == "not_compared" && x.scope == CLOUD;
+        let old = c.unwrap().stale;
+        assert_eq!(o.totals.withheld.iter().any(not_compared), old);
+        let stand = [&offline, &missing].map(|f| {
+            let ok = w.checks.still_stands(&f.current().alert_id).is_ok();
+            let f = w.checks.finding(&f.id).unwrap();
+            let open = f.state == FindingState::Open;
+            assert_eq!(ok, open && !w.checks.is_stale(&f));
+            ok
+        });
+        (stand, !old)
+    };
+    assert_eq!(current(), ([true, true], true));
+    let scopes = |f: &Finding| -> Vec<String> {
+        let v = f.latest.sources.iter().map(|s| s.scope.clone());
+        v.collect()
+    };
+    assert_eq!(scopes(&offline), [CLOUD, HIDS_B, HIDS]);
+    assert_eq!(scopes(&missing), [CLOUD, HIDS_B, HIDS]);
+
+    // It runs again by now, and only its inventory is read.
+    set(AgentState::Online);
+    run(&w.checks, &[HIDS_B]).await;
+    assert_eq!(found("HIDS-002", "i-2").state, FindingState::Open);
+    assert_eq!(current(), ([false, false], false));
+    run(&w.checks, &all).await;
+    assert_eq!(found("HIDS-002", "i-2").state, FindingState::Resolved);
+    assert_eq!(current(), ([false, true], true));
+
+    // Without that inventory, what it said is no longer known.
+    w.checks.set_enabled("hids-b", false).unwrap();
+    assert_eq!(current(), ([false, false], false));
+    // A run without it does not rest on it.
+    run(&w.checks, &[CLOUD, HIDS]).await;
+    assert_eq!(scopes(&found("HIDS-001", "i-3")), [CLOUD, HIDS]);
+    assert_eq!(current(), ([false, true], true));
+}
+
+/// Another cloud inventory counts where it had a say: it showed that the ids
+/// of the agents work, or has an instance of the same id.
+#[tokio::test]
+async fn a_finding_rests_on_the_other_clouds_that_had_a_say() {
+    let w = Wide::new();
+    w.clouds[1].set(vec![instances(vec![
+        at(CLOUD_B, "i-7"),
+        at(CLOUD_B, "i-8"),
+    ])]);
+    w.clouds[0].set(vec![instances(vec![at(CLOUD, "i-7"), at(CLOUD, "i-9")])]);
+    w.hids[0].set(vec![agents(vec![
+        w.agent("a-7", Some("i-7")),
+        w.agent("a-9", Some("i-9")),
+    ])]);
+    w.hids[1].set(vec![agents(vec![w.agent("b-8", Some("i-8"))])]);
+    run(&w.checks, &[CLOUD, HIDS, CLOUD_B, HIDS_B, GCP]).await;
+    let clash = |scope| {
+        let mut v = w.checks.findings().into_iter();
+        let f = v.find(|f| f.check.as_str() == "HIDS-004" && f.scope == scope);
+        f.unwrap()
+    };
+    let (one, other) = (clash(CLOUD), clash(CLOUD_B));
+    let stands = |f: &Finding| w.checks.still_stands(&f.current().alert_id).is_ok();
+    assert!(stands(&one) && stands(&other));
+    // The project had no say in it.
+    run(&w.checks, &[GCP]).await;
+    assert!(stands(&one) && stands(&other));
+    // The second i-7 is gone.
+    w.clouds[1].set(vec![instances(vec![at(CLOUD_B, "i-8")])]);
+    run(&w.checks, &[CLOUD_B]).await;
+    assert!(!stands(&one) && !stands(&other));
+}
+
+/// One inventory for two regions: the only agent it has is in the other one,
+/// which is all that shows that its ids work.
+#[tokio::test]
+async fn a_missing_agent_rests_on_the_scope_that_proved_the_ids() {
+    const WEST: &str = "aws/111122223333/eu-west-1";
+    let clock = TestClock::new();
+    let (cloud, hids) = (Mock::cloud(), Mock::hids());
+    let west = Mock::new(scope_info(WEST, "west", ScopeKind::Cloud));
+    let c = Builder::new(cfg(), Store::in_memory())
+        .connector("cloud", "mock", cloud.clone())
+        .connector("west", "mock", west.clone())
+        .connector("hids", "mock", hids.clone())
+        .clock(clock.clock())
+        .build()
+        .unwrap();
+    cloud.set(vec![instances(vec![instance("i-1")])]);
+    west.set(vec![instances(vec![at(WEST, "i-8"), at(WEST, "i-9")])]);
+    hids.set(vec![agents(vec![Wide::new().agent("a-9", Some("i-9"))])]);
+    run(&c, &[CLOUD, WEST, HIDS]).await;
+    let stands = |id: &str| {
+        let mut v = c.findings().into_iter();
+        let f = v.find(|f| f.check.as_str() == "HIDS-001" && f.subject().ends_with(id));
+        c.still_stands(&f.unwrap().current().alert_id).is_ok()
+    };
+    assert!(stands("i-1") && stands("i-8"));
+    run(&c, &[WEST]).await;
+    assert!(!stands("i-1") && !stands("i-8"));
+    // The other way round it is proven where it is.
+    run(&c, &[CLOUD, WEST, HIDS]).await;
+    run(&c, &[CLOUD]).await;
+    assert!(!stands("i-1") && stands("i-8"));
+}
+
+/// What was found with other settings has to be found again, with the same
+/// version of the check.
+#[tokio::test]
+async fn a_finding_by_other_settings_has_to_be_found_again() {
+    let mut w = World::new();
+    w.set_cloud(fleet().into_iter().take(4).collect());
+    let mut quiet = w.agent("a-3", Some("i-3"));
+    quiet.heartbeat = Some(w.clock.now() - TimeDelta::hours(5));
+    let agent = |id, on| w.agent(id, Some(on));
+    w.set_hids(vec![agent("a-1", "i-1"), agent("a-2", "i-2"), quiet]);
+    let limit = |minutes| ChecksConfig {
+        heartbeat_stale_minutes: minutes,
+        ..cfg()
+    };
+    w.restart_set(limit(60));
+    w.run().await;
+    let version = |f: &Finding| f.latest.check_version;
+    let offline = w.finding("HIDS-002", "i-3").unwrap();
+    let missing = w.finding("HIDS-001", "i-4").unwrap();
+    let ids = [&offline, &missing].map(|f| f.current().alert_id.clone());
+    let stand = |w: &World| ids.each_ref().map(|a| w.checks.still_stands(a).is_ok());
+    let old = |w: &World| {
+        let o = w.checks.overview();
+        assert_eq!(o.totals.percent.is_none(), o.coverage[0].stale);
+        o.coverage[0].stale
+    };
+    assert_eq!((stand(&w), old(&w)), ([true, true], false));
+    w.restart();
+    assert_eq!((stand(&w), old(&w)), ([true, true], false));
+
+    // Five hours are fine from now on. The missing agent is one either way.
+    w.restart_set(limit(600));
+    assert_eq!((stand(&w), old(&w)), ([false, true], true));
+    let e = w.checks.still_stands(&ids[0]).unwrap_err().to_string();
+    assert!(e.contains("run the check again first"), "{e}");
+    let f = w.finding("HIDS-002", "i-3").unwrap();
+    assert!(f.state == FindingState::Open && w.checks.is_stale(&f));
+    w.restart_set(limit(120));
+    assert_eq!((stand(&w), old(&w)), ([false, true], true));
+    w.run().await;
+    assert_eq!((stand(&w), old(&w)), ([true, true], false));
+    let again = w.finding("HIDS-002", "i-3").unwrap();
+    assert_eq!(version(&again), version(&offline));
+
+    // The grace time decides who must have an agent at all.
+    w.restart_set(ChecksConfig {
+        enrollment_grace_hours: 48,
+        ..limit(120)
+    });
+    assert_eq!((stand(&w), old(&w)), ([false, false], true));
+    w.run().await;
+    assert_eq!((stand(&w), old(&w)), ([true, true], false));
+
+    // Evidence of a version that did not keep its settings.
+    w.restart_set(limit(120));
+    w.run().await;
+    let id = missing.id.clone();
+    w.restart_with(|v| {
+        let latest = v["findings"][&id]["latest"].as_object_mut().unwrap();
+        latest.remove("settings").unwrap();
+    });
+    assert_eq!(stand(&w), [true, false]);
+}
+
+/// How the agents are read is a setting too, and one that a check does not
+/// use is none of its own.
+#[test]
+fn a_check_goes_by_its_own_settings_only() {
+    use crate::finding::{AGENT_OFFLINE, BUILT_IN, MISSING_AGENT, NEW_INSTANCE};
+    let covers = |v: &str| {
+        let mut s = scope_info(HIDS, "agents", ScopeKind::Hids);
+        s.covers = vec![v.into()];
+        BTreeMap::from([(s.id.clone(), s)])
+    };
+    let with = |offline: &str| ChecksConfig {
+        connectors: vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "agents", "kind": "hids_mcp", "server": "hids", "tool": "list_agents",
+                "group": "production", "covers": ["aws"], "records": "/agents",
+                "fields": {"agent_id": "/id"}, "offline": [offline],
+            }))
+            .unwrap(),
+        ],
+        ..cfg()
+    };
+    let (cfg, scopes) = (with("off"), covers("aws"));
+    let of = |c: &CheckDef| crate::evaluate::settings(c, &cfg, &scopes);
+    for c in BUILT_IN {
+        assert_eq!(of(c).is_some(), c.needs_agents, "{}", c.id);
+        assert_eq!(crate::evaluate::settings(c, &with("off"), &scopes), of(c));
+        let same = crate::evaluate::settings(c, &with("dead"), &scopes) == of(c);
+        assert_eq!(same, !c.needs_agents, "{}", c.id);
+        let same = crate::evaluate::settings(c, &cfg, &covers("gcp")) == of(c);
+        assert_eq!(same, !c.needs_agents, "{}", c.id);
+    }
+    assert_ne!(of(&AGENT_OFFLINE), of(&MISSING_AGENT));
+    assert_eq!(of(&NEW_INSTANCE), None);
 }

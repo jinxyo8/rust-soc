@@ -9,9 +9,9 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use crate::config::ChecksConfig;
-use crate::evaluate::{Counts, Coverage};
+use crate::evaluate::{Counts, Coverage, coverage_settings};
 use crate::file::Mode;
-use crate::finding::{CheckId, FindingState, Outcome};
+use crate::finding::{CheckId, FindingState, Outcome, Source};
 use crate::model::{ScopeInfo, ScopeKind};
 use crate::run::RunStatus;
 use crate::store::{Attempt, SnapshotRef, State};
@@ -127,6 +127,26 @@ pub(crate) fn scope_state(
     }
 }
 
+/// Whether `sources` are the newest readings of scopes that are switched on,
+/// and recent. A newer one that was not part of the comparison may already
+/// say something else.
+pub(crate) fn newest(
+    s: &State,
+    sources: &[Source],
+    scopes: &BTreeMap<String, ScopeInfo>,
+    cfg: &ChecksConfig,
+    now: DateTime<Utc>,
+) -> bool {
+    let current = |x: &Source| {
+        let on = (scopes.get(&x.scope)).is_some_and(|c| !s.disabled.contains(&c.connector));
+        let last = s.snapshots.get(&x.scope).and_then(|v| v.last());
+        on && last.is_some_and(|l| l.run_id == x.run_id)
+            && now - x.observed_at <= cfg.max_age()
+            && scope_state(s, &x.scope, cfg, now) == ScopeState::Complete
+    };
+    !sources.is_empty() && sources.iter().all(current)
+}
+
 /// Why the instances of a compared scope that were not settled allow no share.
 fn not_settled(scope: &str, c: &Counts) -> Vec<Warning> {
     let mut out = Vec::new();
@@ -233,6 +253,7 @@ pub(crate) fn overview(
     let real = on.iter().any(|v| !v.synthetic);
     let mut totals = Totals::default();
     let mut coverage = Vec::new();
+    let settings = coverage_settings(cfg, scopes);
     for v in on.iter().filter(|v| v.kind == ScopeKind::Cloud) {
         let covering: Vec<&ScopeView> = views
             .iter()
@@ -264,20 +285,15 @@ pub(crate) fn overview(
             }
         }
         let c = s.coverage.get(&v.scope);
-        // The newest reading of every inventory, and no other inventory,
-        // must be what was compared.
-        let compared = c.is_some_and(|c| {
-            let newest =
-                |v: &ScopeView| (v.last_complete.as_ref()).is_some_and(|l| l.run_id == c.run_id);
-            let same = |h: &&ScopeView| newest(h) && c.hids_scopes.contains(&h.scope);
-            newest(v) && covering.iter().all(same) && covering.len() == c.hids_scopes.len()
-        });
+        // What covers the scope is among the settings.
+        let compared =
+            c.is_some_and(|c| c.settings == settings && newest(s, &c.sources, scopes, cfg, now));
         if why.is_empty() && !compared {
             why.push(warn(
                 "not_compared",
                 &v.scope,
                 "The latest readings of the cloud and agent inventories were not compared with \
-                 each other: read them together in one run."
+                 each other, by the settings as they are now: read them together in one run."
                     .into(),
             ));
         }

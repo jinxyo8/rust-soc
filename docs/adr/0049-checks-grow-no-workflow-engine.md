@@ -24,21 +24,21 @@ Status: accepted, 2026-12-31 (v0.11). This records the direction and its first p
 
 - *Each inventory proves its own ids.* One of its agents must map to an instance it is declared to cover, of the same provider. Otherwise all its agents may be mapped wrong. What another inventory shows says nothing about this one, so reading a further account in the same run changes no verdict here. With two inventories for one scope, each that lists agents has to show it.
 - *A host of unknown kind is not left out silently.* When the inventory does not say whether an instance is running production Linux, it is in no percentage, so there is no percentage while there are such instances: the page gives their number instead. A finding about the scope does not close on the word that they do not count: if they would be affected, its check is *unknown*.
-- *Coverage is of one comparison.* It counts as current only while the newest reading of the cloud and of every inventory that covers it come from the same run.
+- *Coverage is of one comparison.* It counts as current only while its run is the newest reading of every inventory that had a say in it, and so do the findings about agents. Those are the cloud, every agent inventory the run read, and any other cloud scope that proved the ids or has an instance with the same id or network card. An agent inventory that is not declared to cover the account is searched all the same, so it had a say also where nothing was found in it.
 
 **Checks as files.** A new check of a simple kind should need no release. A check can be a YAML file that says which instances it asks about and the one thing they must have: an owner, an environment tag, an approved location, or a tag. CLOUD-004, 005 and 007 are written this way and bundled; others come in signed content packs (ADR 0046), in the folder `checks/`.
 
 - *Data, no program.* A file names no address, holds no expression, and sees only fields a run keeps anyway. Unknown keys refuse it, so a typo cannot quietly loosen a check.
 - *What differs between companies stays in the config.* A check whose setting is missing waits for it and does not run; it would fail every instance otherwise. A tag it asks for must be in `approved_tags`: a pack cannot widen what is kept.
 - *Test mode first.* Findings of a new check are kept and marked, and raise no alert and no count until an analyst switches it to live. An analyst who makes a case of one wants it followed up, so that does write its alert. The choice survives updates, as for pack rules (ADR 0037).
-- *A changed check is noticed.* Evidence carries a fingerprint of what was asked, settings included. A finding that passes after the file or the approved list changed is retired with `check_changed`, also when the author forgot to raise the version.
+- *A changed check is noticed.* Evidence carries a fingerprint of what was asked, settings included. A finding that passes after the file or the approved list changed is retired with `check_changed`, also when the author forgot to raise the version. The built-in checks keep a fingerprint of the settings they go by: the environment, the grace time, the limits on unmapped agents and on the time between readings, how each agent inventory is read and what it covers, and for HIDS-002 and HIDS-005 the heartbeat limit. After a change of one, what they found and the coverage count as old until the next run.
 - *A finding keeps its title and severity*, so it can be read after its file is gone.
 
 **From a finding to a response.** The last link was missing: playbooks skipped every check. The approval they wait for, the plan they show and their audit records are used as they are (ADR 0012).
 
 - *Only a playbook that names the check.* `when = { rule_ids = ["check:CLOUD-002"] }`. A playbook for "any high alert" was written with attacks in mind, so it still skips checks. The server logs a warning when a playbook names a check it does not have.
 - *Proposed when the alert is written*, once for each occurrence of a finding, and also on a server whose alert rules are off. An offer that cannot be saved is made again after the next run. A finding whose alert is older than the playbook gets none by itself; an analyst can propose it.
-- *Looked at again before it runs, and before each step.* An alert about an event stays true; a finding may be fixed by the time someone approves, or while the first step waits for a slow program. Proposing, approving and starting a step are refused unless the finding is open, and the newest reading of every inventory its check needs shows it, by the check as it is now. A newer reading of one side alone (only the cloud, only the HIDS) was not compared with the other, so it ends that too. The analyst then runs the check again, or rejects the response.
+- *Looked at again before it runs, and before each step.* An alert about an event stays true; a finding may be fixed by the time someone approves, or while the first step waits for a slow program. Proposing, approving and starting a step are refused unless the finding is open, and the newest reading of every inventory its check needs shows it, by the check and its settings as they are now. A newer reading of one side alone (only the cloud, only the HIDS) was not compared with the other, so it ends that too. The analyst then runs the check again, or rejects the response.
 - *"Unknown" for a step that was cut off*, by a time limit, a signal or a restart. "Failed" invites a second try, and the first may have worked. Later steps do not run and nothing is retried.
 - *The same for a message without a clear answer.* When the connection breaks or times out after a notification was sent, or the receiver answers 5xx, the step is *unknown* and is not sent again; only without a connection, or on "too many requests", is it tried again. PagerDuty is the exception, as it drops repeats of one alert. The ordinary notification of an alert is still retried: there, twice is better than never.
 - *Doing it again takes a look first.* A playbook whose last run on an alert ended *unknown* is proposed again only by someone who says that they checked what it did.
@@ -86,21 +86,21 @@ Status: accepted, 2026-12-31 (v0.11). This records the direction and its first p
 
 - *每份清單都要證明自己的 ID。* 其中必須有一個代理能對應到它所宣告涵蓋、且屬於相同服務商的主機；否則它的所有代理都可能對應錯誤。其他清單的結果無法說明這一份，因此在同一次執行中多讀取一個帳號，不會改變此處的任何結論。若一個範圍有兩份清單，凡是列有代理的清單都必須各自證明。
 - *類型不明的主機不會被悄悄略過。* 若清單未說明某台主機是否為執行中的正式環境 Linux，它就不列入任何百分比；因此只要有這類主機，就不顯示百分比，改為列出其數量。針對範圍的發現也不會因為「它們不算」而關閉：若它們會受影響，檢查結果即為「未知」。
-- *覆蓋情形來自同一次比對。* 只有當雲端與涵蓋它的每份清單，其最新讀取結果都來自同一次執行時，才視為目前的狀態。
+- *覆蓋情形來自同一次比對。* 只有當對結果有影響的每份清單，其最新讀取結果都來自該次執行時，才視為目前的狀態；關於代理的發現也是如此。這些清單包括該雲端、該次執行讀取的每份代理清單，以及證明了 ID、或有主機具有相同 ID 或網路卡的其他雲端範圍。未宣告涵蓋該帳號的代理清單同樣會被搜尋，因此即使在其中一無所獲，它也對結果有影響。
 
 **以檔案撰寫檢查。** 簡單類型的新檢查不應需要等待新版本。檢查可以是一個 YAML 檔案，說明它針對哪些主機，以及主機必須具備的一項條件：負責單位、環境標籤、核准的區域，或某個標籤。CLOUD-004、005 與 007 即以此方式撰寫並內附；其他檢查可透過已簽章的內容包（ADR 0046）提供，放在 `checks/` 資料夾中。
 
 - *是資料，不是程式。* 檔案不含任何位址或運算式，只看得到執行時本來就會保留的欄位。含有未知鍵值的檔案會被拒絕，因此打錯字不會悄悄放寬檢查。
 - *各公司不同的內容留在設定檔。* 缺少所需設定的檢查會等待而不執行，否則每台主機都會未通過。它所要求的標籤必須在 `approved_tags` 中：內容包無法擴大保留的內容。
 - *先以測試模式執行。* 新檢查的發現會保留並加上標示，在分析師切換為正式之前不會產生告警，也不列入計數。若分析師為其中一項建立案件，表示需要跟進，因此會寫入該項的告警。此選擇在更新後仍會保留，與內容包規則相同（ADR 0037）。
-- *檢查有變更時會被察覺。* 證據帶有所問內容（包含設定）的指紋。若發現是在檔案或核准清單變更後才通過，即使作者忘了增加版本，也會以 `check_changed` 標為「已除役」。
+- *檢查有變更時會被察覺。* 證據帶有所問內容（包含設定）的指紋。若發現是在檔案或核准清單變更後才通過，即使作者忘了增加版本，也會以 `check_changed` 標為「已除役」。內建檢查則保留其所依設定的指紋：環境、寬限時間、未對應代理的上限與讀取時間差的上限、每份代理清單的讀取方式與涵蓋範圍，HIDS-002 與 HIDS-005 另含心跳時限。其中任何一項變更後，先前的發現與覆蓋情形都視為過期，直到下次執行。
 - *發現會保留標題與嚴重性*，因此檔案不在之後仍可閱讀。
 
 **從發現到回應。** 過去缺少最後一環：回應劇本會略過所有檢查。劇本所等待的核准、所顯示的計畫與稽核紀錄都照原樣沿用（ADR 0012）。
 
 - *只有指名該檢查的劇本。* 例如 `when = { rule_ids = ["check:CLOUD-002"] }`。針對「任何高嚴重性告警」的劇本是為攻擊而寫，因此仍會略過檢查。若劇本指名了伺服器沒有的檢查，伺服器會記錄警告。
 - *在寫入告警時提議*，每項發現的每次出現只提議一次，即使伺服器的告警規則已關閉也一樣。無法儲存的提議會在下次執行後重新提出。若發現的告警早於劇本，則不會自動提議；分析師可自行提議。
-- *執行前與每個步驟前都再確認一次。* 關於事件的告警永遠成立；發現則可能在有人核准前，或在第一個步驟等待緩慢的程式時就已修復。只有在發現仍未關閉，且其檢查所需的每份清單的最新讀取結果，依目前的檢查內容仍顯示它時，才能提議、核准或開始一個步驟。若只有單方有較新的讀取結果（只有雲端，或只有 HIDS），由於尚未與另一方比對，也會停止。分析師可重新執行檢查，或拒絕該回應。
+- *執行前與每個步驟前都再確認一次。* 關於事件的告警永遠成立；發現則可能在有人核准前，或在第一個步驟等待緩慢的程式時就已修復。只有在發現仍未關閉，且其檢查所需的每份清單的最新讀取結果，依目前的檢查內容與設定仍顯示它時，才能提議、核准或開始一個步驟。若只有單方有較新的讀取結果（只有雲端，或只有 HIDS），由於尚未與另一方比對，也會停止。分析師可重新執行檢查，或拒絕該回應。
 - *被中斷的步驟為「結果不明」*，無論原因是時間限制、訊號或重新啟動。「失敗」會讓人想再試一次，但第一次可能已經生效。之後的步驟不會執行，也不會自動重試。
 - *沒有明確回覆的訊息也是如此。* 若通知送出後連線中斷或逾時，或接收端回應 5xx，該步驟為「結果不明」，不會再次送出；只有在無法連線，或收到「請求過多」時才會重試。PagerDuty 例外，因為它會略過同一告警的重複通知。告警本身的一般通知仍會重試：在那裡，收到兩次好過完全沒收到。
 - *再做一次之前要先查看。* 若劇本上次在某告警的執行結果不明，只有表明已查看其結果的人才能再次提議。

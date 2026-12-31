@@ -136,7 +136,7 @@ pub fn fact(name: &str, value: impl Into<String>) -> Fact {
     }
 }
 
-/// An inventory a conclusion rests on.
+/// An inventory a conclusion rests on, also by what was not in it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Source {
     pub scope: String,
@@ -154,6 +154,10 @@ pub struct Evidence {
     /// Fingerprint of a check from a file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub definition: Option<String>,
+    /// Fingerprint of the configuration a built-in check went by, if it goes
+    /// by any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<String>,
     pub outcome: Outcome,
     /// Why, as a fixed code.
     pub reason: String,
