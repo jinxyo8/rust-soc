@@ -582,7 +582,9 @@ create_key_file = true       # create the key file on first start / 首次启动
 
 # Response playbooks. A run is proposed when `when` matches a fired alert (or
 # by an analyst) and does nothing until an analyst approves it.
+# On-demand checks are skipped unless `rule_ids` names one: "check:CLOUD-002".
 # 响应剧本。告警符合 `when` 时（或由分析员）提议运行，经分析员批准后才执行。
+# 除非 `rule_ids` 写明（例如 "check:CLOUD-002"），否则会跳过按需检查。
 # [[playbooks]]
 # name = "root-response"
 # description = "Open a case, note it, tell on-call"

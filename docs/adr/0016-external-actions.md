@@ -14,7 +14,7 @@ Status: accepted, 2026-11-28
 - **stdin:** one JSON object with `run_id`, `playbook`, `approved_by`, `params` (step params with `{rule_name}` and the other placeholders filled) and `alert` (the fired alert, with its columns and rows).
 - **Environment:** empty except `PATH`, `SOC_RUN_ID`, `SOC_PLAYBOOK`, the action's `env`, and the `secrets` it names. Secrets are read from the secret store, or the environment, at run time. One that is not set is left out and logged, so a dry run works without it. Nothing else from the server's environment is passed: not the master key, not API keys.
 - **Result:** exit code 0 is success. Stdout becomes the step's detail: a JSON object's `detail` field (with `"ok": false` to report a failure), or the text itself. On failure, the end of stderr is shown. Details are capped at 2,000 characters, and at most 64 KB of each stream is read.
-- **Time:** `timeout_secs` (default 30, at most 600). The program runs in its own process group. On timeout, and when it exits, the whole group is killed. This is cleanup, not containment: a process that leaves the group (`setsid`, a daemon) keeps running, as the server's user. The program's exit ends the step; its input is written and its output read for one more second, so a process left holding the pipes cannot turn a finished step into a timeout.
+- **Time:** `timeout_secs` (default 30, at most 600). The program runs in its own process group. On timeout, and when it exits, the whole group is killed. This is cleanup, not containment: a process that leaves the group (`setsid`, a daemon) keeps running, as the server's user. A program stopped by the time limit or by a signal may have done its work or part of it, so its step is `unknown`, not failed, and so is the run (since 2026-12-31). The program's exit ends the step; its input is written and its output read for one more second, so a process left holding the pipes cannot turn a finished step into a timeout.
 
 A failed step stops the run, like any other step. The approval request waits up to 20 seconds for the steps, less than a reverse proxy's usual 60-second timeout; after that it returns the run as `running`, the steps finish in the background, and the alert page refreshes until the run ends. Long tasks should still hand off to their own system and return.
 
@@ -34,7 +34,7 @@ A failed step stops the run, like any other step. The approval request waits up 
 - **stdin：** 一个 JSON 对象，包含 `run_id`、`playbook`、`approved_by`、`params`（步骤参数，`{rule_name}` 等占位符已填充）和 `alert`（触发的告警，含列和行）。
 - **环境变量：** 除 `PATH`、`SOC_RUN_ID`、`SOC_PLAYBOOK`、该动作的 `env` 及其列出的 `secrets` 外为空。密钥在运行时从密钥存储或环境变量中读取；未设置的密钥会被跳过并记录日志，因此不需要密钥的演练也能运行。服务端环境中的其他内容都不会传入：既不传主密钥，也不传 API 密钥。
 - **结果：** 退出码 0 表示成功。stdout 成为该步骤的详情：JSON 对象的 `detail` 字段（`"ok": false` 表示失败），或文本本身。失败时显示 stderr 的末尾部分。详情最多 2000 个字符，每个输出流最多读取 64 KB。
-- **时间：** `timeout_secs`（默认 30，最多 600）。程序在自己的进程组中运行。超时时以及程序退出时，整个进程组都会被终止。这只是清理，不是隔离：离开进程组的进程（`setsid`、守护进程）会以服务端用户的身份继续运行。程序退出即结束该步骤；之后输入最多再写一秒、输出最多再读一秒，因此残留进程占着管道也不会让已完成的步骤变成超时。
+- **时间：** `timeout_secs`（默认 30，最多 600）。程序在自己的进程组中运行。超时时以及程序退出时，整个进程组都会被终止。这只是清理，不是隔离：离开进程组的进程（`setsid`、守护进程）会以服务端用户的身份继续运行。因时间限制或信号而停止的程序可能已完成全部或部分工作，因此其步骤为 `unknown`（结果不明）而不是失败，整个运行也是如此（自 2026-12-31 起）。程序退出即结束该步骤；之后输入最多再写一秒、输出最多再读一秒，因此残留进程占着管道也不会让已完成的步骤变成超时。
 
 步骤失败会停止整个运行，与其他步骤相同。批准请求最多等待 20 秒（短于反向代理常见的 60 秒超时）；超过后以 `running` 状态返回该运行，步骤在后台继续执行，告警页面会刷新直到运行结束。耗时较长的任务仍应交给它们自己的系统处理，然后立即返回。
 

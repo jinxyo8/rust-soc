@@ -1,8 +1,8 @@
-//! What the checks remember: `checks/state.json` in the data folder and one
-//! file per complete snapshot. Nothing here goes into the event store.
+//! What the checks remember: `checks/state.json` in the data folder, one
+//! file per complete snapshot and one per run's report. Nothing here goes into the event store.
 //!
 //! The state file is replaced as a whole and synced, so a stop leaves the
-//! state of before or after a run and never part of one. Snapshot files are
+//! state of before or after a run and never part of one. The other files are
 //! written first and named by the state afterwards; one the state does not
 //! name is a leftover and is removed at the next start.
 
@@ -248,31 +248,53 @@ impl Store {
         serde_json::from_slice(&std::fs::read(p)?).map_err(std::io::Error::other)
     }
 
-    /// Removes snapshot files the state does not name. Best effort: a file
-    /// left behind costs only space.
+    fn report_path(&self, run_id: &str) -> Option<PathBuf> {
+        let dir = self.dir.as_ref()?;
+        Some(dir.join("reports").join(format!("{run_id}.html")))
+    }
+
+    /// Writes a run's report and returns its SHA-256, which goes into the
+    /// state; None when nothing is kept on disk.
+    pub fn write_report(&self, run_id: &str, html: &str) -> std::io::Result<Option<String>> {
+        let Some(p) = self.report_path(run_id) else {
+            return Ok(None);
+        };
+        soc_files::replace(&p, html.as_bytes())?;
+        Ok(Some(hex::encode(Sha256::digest(html))))
+    }
+
+    /// A run's report, if the file is the one that was written.
+    pub fn read_report(&self, run_id: &str, sha256: &str) -> std::io::Result<String> {
+        let p = (self.report_path(run_id)).ok_or(std::io::ErrorKind::NotFound)?;
+        let html = std::fs::read(p)?;
+        if hex::encode(Sha256::digest(&html)) != sha256 {
+            return Err(std::io::Error::other(format!(
+                "the report of run {run_id} is not the one the run wrote"
+            )));
+        }
+        String::from_utf8(html).map_err(std::io::Error::other)
+    }
+
+    /// Removes snapshot and report files the state does not name. Best
+    /// effort: a file left behind costs only space.
     pub fn remove_leftovers(&self) {
         let Some(dir) = &self.dir else { return };
         let named: BTreeSet<PathBuf> = self.read(|s| {
-            s.snapshots
-                .iter()
-                .flat_map(|(scope, refs)| {
-                    refs.iter()
-                        .filter_map(|r| self.snapshot_path(scope, &r.run_id))
-                })
-                .collect()
+            let snapshots = s.snapshots.iter().flat_map(|(scope, refs)| {
+                refs.iter()
+                    .filter_map(|r| self.snapshot_path(scope, &r.run_id))
+            });
+            let kept = s.runs.iter().filter(|r| r.report.is_some());
+            let reports = kept.filter_map(|r| self.report_path(&r.id));
+            snapshots.chain(reports).collect()
         });
-        let Ok(scopes) = std::fs::read_dir(dir.join("snapshots")) else {
-            return;
-        };
-        for f in scopes
-            .flatten()
-            .filter_map(|d| std::fs::read_dir(d.path()).ok())
-            .flat_map(|d| d.flatten())
-        {
+        let files = |d: PathBuf| std::fs::read_dir(d).into_iter().flatten().flatten();
+        let snapshots = files(dir.join("snapshots")).flat_map(|d| files(d.path()));
+        for f in snapshots.chain(files(dir.join("reports"))) {
             if !named.contains(&f.path())
                 && let Err(e) = std::fs::remove_file(f.path())
             {
-                tracing::warn!(error = %e, "removing an old inventory snapshot");
+                tracing::warn!(error = %e, "removing an old snapshot or report");
             }
         }
     }

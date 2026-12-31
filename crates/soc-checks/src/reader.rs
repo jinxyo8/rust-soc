@@ -82,6 +82,8 @@ pub fn canceled() -> ReadError {
 
 pub struct Reader<'a> {
     pub slot: &'a Slot,
+    /// The slot's own, or the same with credentials for this run.
+    pub connector: &'a dyn Connector,
     pub scope: &'a ScopeInfo,
     pub cfg: &'a ChecksConfig,
     pub deadline: Deadline,
@@ -132,8 +134,8 @@ impl Reader<'_> {
     }
 
     async fn pages(&self, r: &mut ScopeResult) -> Result<Records, ReadError> {
-        if self.slot.connector.identifies() {
-            self.with_retries(r, || self.slot.connector.identify(self.scope))
+        if self.connector.identifies() {
+            self.with_retries(r, || self.connector.identify(self.scope))
                 .await?;
         }
         let mut all = match self.scope.kind {
@@ -150,7 +152,7 @@ impl Reader<'_> {
                 ));
             }
             let mut page: Page = self
-                .with_retries(r, || self.slot.connector.page(self.scope, token.as_deref()))
+                .with_retries(r, || self.connector.page(self.scope, token.as_deref()))
                 .await?;
             r.pages += 1;
             r.records += page.records.len();

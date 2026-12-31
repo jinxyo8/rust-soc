@@ -5,7 +5,8 @@
 //! alert fires that a playbook's `when` matches, a run is *proposed*; an
 //! analyst can also propose any playbook for any alert. Nothing happens until
 //! an analyst approves the run. Then the steps run in order and each result is
-//! kept with the run, along with who proposed, approved or rejected it.
+//! kept with the run, along with who proposed, approved or rejected it. A step
+//! that was cut off is kept as unknown, and nothing is tried again by itself.
 //!
 //! Steps that act on outside systems (disabling users, blocking IPs) run
 //! external programs an admin listed in `[[actions]]` (see [`external`]),
@@ -13,7 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -32,7 +33,7 @@ mod tests;
 
 pub use cond::Condition;
 pub use enrich::{EnrichConfig, Enricher, Finding};
-pub use external::{ExternalAction, SecretLookup};
+pub use external::{Ended, ExternalAction, SecretLookup};
 
 #[derive(Debug, thiserror::Error)]
 pub enum RespondError {
@@ -188,6 +189,12 @@ impl Playbook {
 impl Playbook {
     fn matches(&self, rule_origin: Option<&str>, a: &Alert) -> bool {
         let Some(m) = &self.when else { return false };
+        // An on-demand check speaks of our own coverage, not of an attack: a
+        // playbook written for alerts in general is not meant for it.
+        if a.rule_id.starts_with(soc_detect::CHECK_RULE_PREFIX) && !m.rule_ids.contains(&a.rule_id)
+        {
+            return false;
+        }
         (m.rule_ids.is_empty() || m.rule_ids.contains(&a.rule_id))
             && m.origin_prefix
                 .as_deref()
@@ -210,6 +217,9 @@ pub enum RunStatus {
     Done,
     /// A step failed; later steps did not run.
     Failed,
+    /// A step was cut off, so it may or may not have taken effect; later
+    /// steps did not run.
+    Unknown,
     Rejected,
     /// Nobody decided within the pending time limit.
     Expired,
@@ -219,6 +229,9 @@ pub enum RunStatus {
 pub struct StepResult {
     pub step: String,
     pub ok: bool,
+    /// Cut off: neither done nor failed for certain. `ok` is false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unknown: bool,
     pub detail: String,
     pub at: DateTime<Utc>,
 }
@@ -246,8 +259,12 @@ pub struct Run {
     pub decided: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Saved as each step ends.
     #[serde(default)]
     pub results: Vec<StepResult>,
+    /// The step that has started and not ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doing: Option<String>,
     /// What the playbook's `enrich` steps found, before approval (ADR 0044).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub enrichment: Vec<Finding>,
@@ -317,7 +334,12 @@ pub struct Responder {
     approve_wait: Duration,
     /// Lookups for `enrich` steps; none without `[enrich]`.
     enricher: Option<Arc<Enricher>>,
+    guard: Arc<OnceLock<Guard>>,
 }
+
+/// Whether the finding behind an on-demand check's alert, by the alert's id,
+/// still stands; if not, why.
+type Guard = Box<dyn Fn(&str) -> std::result::Result<(), String> + Send + Sync>;
 
 /// `approve` waits this long for the steps by default: less than a reverse
 /// proxy's usual read timeout (60 s).
@@ -380,9 +402,26 @@ impl Responder {
         // A run cut off by a restart may have done some steps; say so rather
         // than run it again.
         db.update(|db| {
-            for r in db.runs.iter_mut().filter(|r| r.status == RunStatus::Running) {
-                r.status = RunStatus::Failed;
-                r.results.push(result("run", false, "the server stopped while this response was running; check what was done before running it again".into()));
+            for r in db
+                .runs
+                .iter_mut()
+                .filter(|r| r.status == RunStatus::Running)
+            {
+                r.status = RunStatus::Unknown;
+                r.results.push(match r.doing.take() {
+                    Some(step) => unknown(
+                        &step,
+                        "the server stopped during this step, which may have taken effect; \
+                         check before running it again"
+                            .into(),
+                    ),
+                    None => unknown(
+                        "run",
+                        "the server stopped while this response was running; check what was \
+                         done before running it again"
+                            .into(),
+                    ),
+                });
             }
             Ok::<_, RespondError>(())
         })??;
@@ -402,7 +441,34 @@ impl Responder {
             secrets: Arc::new(|_| None),
             approve_wait: DEFAULT_APPROVE_WAIT,
             enricher: None,
+            guard: Arc::default(),
         })
+    }
+
+    /// Asked before anything is done about the alert of an on-demand check:
+    /// when a response is proposed, when it is approved and before each of
+    /// its steps, because a step can take long enough for the finding to be
+    /// fixed. Set once, after the checks are up, as they in turn offer their
+    /// alerts to this responder. Without it such responses are refused.
+    pub fn set_guard(
+        &self,
+        f: impl Fn(&str) -> std::result::Result<(), String> + Send + Sync + 'static,
+    ) {
+        let _ = self.guard.set(Box::new(f));
+    }
+
+    /// Any other alert is a record of what happened, and passes.
+    fn still_stands(&self, a: &Alert) -> std::result::Result<(), String> {
+        if !a.rule_id.starts_with(soc_detect::CHECK_RULE_PREFIX) {
+            return Ok(());
+        }
+        match self.guard.get() {
+            Some(f) => f(&a.id),
+            None => Err(
+                "on-demand checks are off, so nothing shows whether this finding still stands"
+                    .into(),
+            ),
+        }
     }
 
     /// Lookups for `enrich` steps (ADR 0044).
@@ -526,35 +592,35 @@ impl Responder {
     }
 
     pub fn runs(&self, f: &RunFilter) -> Vec<Run> {
-        let mut v: Vec<Run> = self
-            .db
-            .get()
-            .runs
-            .into_iter()
-            .filter(|r| f.status.is_none_or(|s| r.status == s))
-            .filter(|r| f.alert_id.as_deref().is_none_or(|a| r.alert_id == a))
-            .collect();
+        self.expire_or_log();
+        let mut v: Vec<Run> = self.db.read(|db| {
+            db.runs
+                .iter()
+                .filter(|r| f.status.is_none_or(|s| r.status == s))
+                .filter(|r| f.alert_id.as_deref().is_none_or(|a| r.alert_id == a))
+                .cloned()
+                .collect()
+        });
         v.sort_by_key(|r| std::cmp::Reverse(r.proposed));
         v.truncate(f.limit.clamp(1, 1000));
         v
     }
 
     pub fn run(&self, id: &str) -> Result<Run> {
+        self.expire_or_log();
         self.db
-            .get()
-            .runs
-            .into_iter()
-            .find(|r| r.id == id)
+            .read(|db| db.runs.iter().find(|r| r.id == id).cloned())
             .ok_or_else(|| RespondError::NotFound(format!("response {id}")))
     }
 
     pub fn pending_count(&self) -> usize {
-        self.db
-            .get()
-            .runs
-            .iter()
-            .filter(|r| r.status == RunStatus::Pending)
-            .count()
+        self.expire_or_log();
+        self.db.read(|db| {
+            db.runs
+                .iter()
+                .filter(|r| r.status == RunStatus::Pending)
+                .count()
+        })
     }
 
     /// A playbook's steps with the programs they start, to tell whether they
@@ -662,6 +728,7 @@ impl Responder {
             decided: None,
             reason: None,
             results: Vec::new(),
+            doing: None,
             enrichment: Vec::new(),
             enriched_at: None,
         }
@@ -669,25 +736,82 @@ impl Responder {
 
     /// An analyst proposes a playbook for an alert.
     pub fn propose(&self, alert_id: &str, playbook: &str, by: &str) -> Result<Run> {
+        self.propose_after(alert_id, playbook, by, false)
+    }
+
+    /// As [`propose`](Self::propose). `checked`: the analyst looked up what
+    /// an earlier run with an unknown result did, and wants another one.
+    pub fn propose_after(
+        &self,
+        alert_id: &str,
+        playbook: &str,
+        by: &str,
+        checked: bool,
+    ) -> Result<Run> {
+        self.expire()?;
         let p = self
             .playbooks
             .iter()
             .find(|p| p.name == playbook)
             .ok_or_else(|| RespondError::NotFound(format!("playbook {playbook}")))?;
         let entry = self.find_alert(alert_id)?;
+        (self.still_stands(&entry.alert)).map_err(RespondError::Conflict)?;
         let run = self.new_run(p, &entry.alert, by);
         self.db.update(|db| {
-            if db.runs.iter().any(|r| {
-                r.alert_id == alert_id && r.playbook == playbook && r.status == RunStatus::Pending
-            }) {
-                return Err(RespondError::Conflict(format!(
-                    "`{playbook}` is already waiting for approval on this alert"
-                )));
+            let earlier = || {
+                let mine = |r: &&Run| r.alert_id == alert_id && r.playbook == playbook;
+                db.runs.iter().filter(mine)
+            };
+            let refuse = |why: &str| Err(RespondError::Conflict(format!("`{playbook}` {why}")));
+            if earlier().any(|r| r.status == RunStatus::Pending) {
+                return refuse("is already waiting for approval on this alert");
+            }
+            if earlier().any(|r| r.status == RunStatus::Running) {
+                return refuse("is running on this alert; wait for its result");
+            }
+            let last = (earlier())
+                .filter(|r| {
+                    use RunStatus::*;
+                    matches!(r.status, Done | Failed | Unknown)
+                })
+                .max_by_key(|r| r.decided);
+            if !checked && last.is_some_and(|r| r.status == RunStatus::Unknown) {
+                return refuse(
+                    "last ended with an unknown result on this alert: it may have taken effect. \
+                     Look up what it did, then propose it again and say that you checked",
+                );
             }
             db.runs.push(run.clone());
             Ok(())
         })??;
         Ok(run)
+    }
+
+    /// Proposes the playbooks that name an on-demand check, for the alert of
+    /// one of its findings (ADR 0049). Whoever writes the alert calls this,
+    /// so it does not depend on scans. A playbook that was ever proposed for
+    /// the alert is not proposed again. Returns the new proposals.
+    pub fn offer(&self, a: &Alert) -> Result<Vec<Run>> {
+        let origin = (self.origins)(&a.rule_id);
+        let missing = |db: &Db| -> Vec<&Playbook> {
+            (self.playbooks.iter())
+                .filter(|p| p.matches(origin.as_deref(), a))
+                .filter(|p| !(db.runs.iter()).any(|r| r.alert_id == a.id && r.playbook == p.name))
+                .collect()
+        };
+        if self.db.read(|db| missing(db).is_empty()) {
+            return Ok(Vec::new());
+        }
+        let proposed = self.db.update(|db| {
+            let new: Vec<Run> = (missing(db).into_iter())
+                .map(|p| self.new_run(p, a, "auto"))
+                .collect();
+            db.runs.extend(new.iter().cloned());
+            prune(&mut db.runs);
+            Ok::<_, RespondError>(new)
+        })??;
+        log_proposed(&proposed);
+        Ok(proposed)
     }
 
     fn find_alert(&self, id: &str) -> Result<HistoryEntry> {
@@ -743,7 +867,7 @@ impl Responder {
         }
         let mut proposed = Vec::new();
         // A rule in test mode proposes no response (ADR 0037), and an
-        // on-demand check never does (ADR 0048).
+        // on-demand check's alert is offered when it is written.
         for e in fresh.iter().filter(|e| {
             !e.alert.test && !e.alert.rule_id.starts_with(soc_detect::CHECK_RULE_PREFIX)
         }) {
@@ -779,13 +903,12 @@ impl Responder {
             prune(&mut db.runs);
             Ok::<_, RespondError>(())
         })??;
-        for r in &proposed {
-            tracing::info!(playbook = %r.playbook, alert = %r.alert_id, "response proposed; waiting for approval");
-        }
+        log_proposed(&proposed);
         Ok(proposed)
     }
 
     pub fn reject(&self, id: &str, by: &str, reason: Option<String>) -> Result<Run> {
+        self.expire()?;
         self.db.update(|db| {
             let r = db
                 .runs
@@ -812,7 +935,15 @@ impl Responder {
     /// finished run, or the run as `Running` when the steps take longer than
     /// the approve wait (they still finish and are recorded).
     pub async fn approve(&self, id: &str, by: &str) -> Result<Run> {
+        self.expire()?;
         self.check_steps(id)?;
+        let run = self.run(id)?;
+        // Without its alert it fails below, with that as the reason.
+        if run.status == RunStatus::Pending
+            && let Ok(entry) = self.find_alert(&run.alert_id)
+        {
+            (self.still_stands(&entry.alert)).map_err(RespondError::Conflict)?;
+        }
         // Pending to running under the lock, so a run is never run twice.
         let run = self.db.update(|db| {
             let r = db
@@ -879,6 +1010,7 @@ impl Responder {
             match db.runs.iter_mut().find(|r| r.id == run.id) {
                 Some(r) => {
                     r.results = run.results.clone();
+                    r.doing = None;
                     r.status = run.status;
                 }
                 None => db.runs.push(run.clone()),
@@ -888,25 +1020,36 @@ impl Responder {
         Ok(())
     }
 
+    /// Saves what is done and what starts now, so that a crash leaves on
+    /// record which step it cut off.
+    fn starting(&self, run_id: &str, step: &str, done: &[StepResult]) -> Result<()> {
+        self.db.update(|db| {
+            if let Some(r) = db.runs.iter_mut().find(|r| r.id == run_id) {
+                r.results = done.to_vec();
+                r.doing = Some(step.to_string());
+            }
+            Ok::<_, RespondError>(())
+        })?
+    }
+
+    /// Reads show no proposal as open that is past its time. A failed write
+    /// does not fail the read: approving tries again, and refuses.
+    fn expire_or_log(&self) {
+        if let Err(e) = self.expire() {
+            tracing::warn!(error = %e, "expiring old response proposals");
+        }
+    }
+
     /// Pending runs nobody decided on in time expire.
     fn expire(&self) -> Result<()> {
         let cutoff = Utc::now() - self.pending_ttl;
-        if !self
-            .db
-            .get()
-            .runs
-            .iter()
-            .any(|r| r.status == RunStatus::Pending && r.proposed < cutoff)
-        {
+        let late = |r: &Run| r.status == RunStatus::Pending && r.proposed < cutoff;
+        if !self.db.read(|db| db.runs.iter().any(late)) {
             return Ok(());
         }
         let days = self.pending_ttl.num_days();
         self.db.update(|db| {
-            for r in db
-                .runs
-                .iter_mut()
-                .filter(|r| r.status == RunStatus::Pending && r.proposed < cutoff)
-            {
+            for r in db.runs.iter_mut().filter(|r| late(r)) {
                 r.status = RunStatus::Expired;
                 r.reason = Some(format!("not decided within {days} days"));
             }
@@ -934,6 +1077,23 @@ impl Responder {
                     format!("skipped: `{}` is not true", c.text()),
                 ));
                 continue;
+            }
+            // The steps before this one and the lookups took their time.
+            if let Err(why) = self.still_stands(a) {
+                out.push(result(
+                    &step.describe(),
+                    false,
+                    format!("not started: {why}"),
+                ));
+                break;
+            }
+            if let Err(e) = self.starting(run_id, &step.describe(), &out) {
+                out.push(result(
+                    &step.describe(),
+                    false,
+                    format!("not started, because its start could not be saved: {e}"),
+                ));
+                break;
             }
             let (ok, detail) = match step {
                 Step::Enrich { providers } => {
@@ -992,10 +1152,19 @@ impl Responder {
                             Some(d) => format!("Playbook {} (approved by {by}). {d}", p.name),
                             None => format!("Playbook {} (approved by {by}).", p.name),
                         });
-                        let d = soc_notify::deliver(n.as_ref(), &sent, &self.retry).await;
-                        match d.error {
-                            None if d.ok => (true, format!("sent after {} attempt(s)", d.attempts)),
-                            e => (false, e.unwrap_or_else(|| "not delivered".into())),
+                        let (d, perhaps) =
+                            soc_notify::deliver_once(n.as_ref(), &sent, &self.retry).await;
+                        let why = d.error.unwrap_or_else(|| "not delivered".into());
+                        if perhaps {
+                            out.push(unknown(
+                                &step.describe(),
+                                format!("{why}; look at the channel before sending it again"),
+                            ));
+                            break;
+                        }
+                        match d.ok {
+                            true => (true, format!("sent after {} attempt(s)", d.attempts)),
+                            false => (false, why),
                         }
                     }
                 },
@@ -1032,7 +1201,14 @@ impl Responder {
                             params: fill_params(params, a),
                             alert: a,
                         };
-                        action.run(&input, &self.secrets).await
+                        match action.run(&input, &self.secrets).await {
+                            Ended::Done(d) => (true, d),
+                            Ended::Failed(d) => (false, d),
+                            Ended::Unknown(d) => {
+                                out.push(unknown(&step.describe(), d));
+                                break;
+                            }
+                        }
                     }
                 },
                 Step::CaseComment { text } => {
@@ -1090,7 +1266,10 @@ impl Responder {
 
 /// A run with its step results and final status.
 fn completed(mut run: Run, results: Vec<StepResult>) -> Run {
-    run.status = if results.iter().all(|r| r.ok) {
+    run.doing = None;
+    run.status = if results.iter().any(|r| r.unknown) {
+        RunStatus::Unknown
+    } else if results.iter().all(|r| r.ok) {
         RunStatus::Done
     } else {
         RunStatus::Failed
@@ -1103,8 +1282,23 @@ fn result(step: &str, ok: bool, detail: String) -> StepResult {
     StepResult {
         step: step.to_string(),
         ok,
+        unknown: false,
         detail,
         at: Utc::now(),
+    }
+}
+
+/// A step that was cut off.
+fn unknown(step: &str, detail: String) -> StepResult {
+    StepResult {
+        unknown: true,
+        ..result(step, false, detail)
+    }
+}
+
+fn log_proposed(runs: &[Run]) {
+    for r in runs {
+        tracing::info!(playbook = %r.playbook, alert = %r.alert_id, "response proposed; waiting for approval");
     }
 }
 
@@ -1176,7 +1370,11 @@ impl<T: Serialize + DeserializeOwned + Default + Clone> JsonFile<T> {
     }
 
     fn get(&self) -> T {
-        self.value.lock().expect("json file lock").clone()
+        self.read(T::clone)
+    }
+
+    fn read<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        f(&self.value.lock().expect("json file lock"))
     }
 
     /// Changes the value and saves it; kept only if `f` and the write succeed.

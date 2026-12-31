@@ -5,11 +5,13 @@
 //! | GET | `/playbooks` | Playbooks from the config |
 //! | GET | `/responses?status=&alert_id=&limit=` | Runs, newest first |
 //! | GET | `/responses/{id}` | One run |
-//! | POST | `/responses` | Propose `{ "alert_id", "playbook" }`; it waits for approval |
+//! | POST | `/responses` | Propose `{ "alert_id", "playbook", "after_unknown"? }`; it waits for approval |
 //! | POST | `/responses/{id}/approve` | Approve and run it (the finished run, or `running` after 20 s) |
 //! | POST | `/responses/{id}/reject` | Reject it `{ "reason"? }` |
 //!
-//! Viewers read; analysts propose, approve and reject.
+//! Viewers read; analysts propose, approve and reject. A response to an
+//! on-demand check is proposed, approved and carried on with only while its
+//! finding is open and rests on the newest readings (ADR 0049).
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -87,6 +89,10 @@ async fn read(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Ru
 struct ProposeBody {
     alert_id: String,
     playbook: String,
+    /// The last run of the playbook on this alert ended with an unknown
+    /// result, and the analyst looked up what it did.
+    #[serde(default)]
+    after_unknown: bool,
 }
 
 #[utoipa::path(
@@ -102,14 +108,16 @@ async fn propose(
     Extension(p): Extension<Principal>,
     Json(b): Json<ProposeBody>,
 ) -> Result<(StatusCode, Json<Run>), ApiError> {
-    let run = s.responder.propose(&b.alert_id, &b.playbook, &p.username)?;
+    let run =
+        (s.responder).propose_after(&b.alert_id, &b.playbook, &p.username, b.after_unknown)?;
     // Lookups run before anyone approves (ADR 0044); a failed lookup is
     // noted on the run, never a reason to refuse it.
     let run = s.responder.enrich_run(&run.id).await.unwrap_or(run);
     s.audit.record(
         "response.propose",
         Some(&p.username),
-        json!({ "id": run.id, "playbook": run.playbook, "alert_id": run.alert_id }),
+        json!({ "id": run.id, "playbook": run.playbook, "alert_id": run.alert_id,
+                "after_unknown": b.after_unknown }),
     );
     Ok((StatusCode::CREATED, Json(run)))
 }

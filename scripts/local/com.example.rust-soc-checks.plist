@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  An example: the on-demand checks on working days at 09:00, on a Mac.
+  How to use it: docs/local-on-demand.md, "On a schedule". Replace /Users/me.
+  範例：在 Mac 上於工作日 09:00 執行按需檢查。用法見 docs/local-on-demand.md「定時執行」。請替換 /Users/me。
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.example.rust-soc-checks</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>/Users/me/rust-soc/scripts/local/run_checks.py</string>
+    <string>--reports</string>
+    <string>/Users/me/rust-soc-private/reports</string>
+  </array>
+  <!-- A time the Mac slept through is made up for once, when it wakes. / 睡眠期間錯過的時間，會在喚醒後補執行一次。 -->
+  <key>StartCalendarInterval</key>
+  <array>
+    <dict><key>Weekday</key><integer>1</integer><key>Hour</key><integer>9</integer><key>Minute</key><integer>0</integer></dict>
+    <dict><key>Weekday</key><integer>2</integer><key>Hour</key><integer>9</integer><key>Minute</key><integer>0</integer></dict>
+    <dict><key>Weekday</key><integer>3</integer><key>Hour</key><integer>9</integer><key>Minute</key><integer>0</integer></dict>
+    <dict><key>Weekday</key><integer>4</integer><key>Hour</key><integer>9</integer><key>Minute</key><integer>0</integer></dict>
+    <dict><key>Weekday</key><integer>5</integer><key>Hour</key><integer>9</integer><key>Minute</key><integer>0</integer></dict>
+  </array>
+  <!-- The Homebrew folders are for the aws and gcloud programs. / Homebrew 資料夾供 aws 與 gcloud 使用。 -->
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>/Users/me/Library/Logs/rust-soc-checks.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/me/Library/Logs/rust-soc-checks.log</string>
+</dict>
+</plist>

@@ -11,6 +11,7 @@ use crate::overview::OverviewState;
 use crate::service::{CaseRef, CheckAlert, Workflow};
 
 mod files;
+mod newest;
 
 const BOTH: &[&str] = &[CLOUD, HIDS];
 
@@ -22,6 +23,9 @@ struct Queue {
     cases: Mutex<HashMap<String, CaseRef>>,
     opened: AtomicUsize,
     broken: std::sync::atomic::AtomicBool,
+    /// Alert ids offered to the playbooks, or a server that cannot keep them.
+    offered: Mutex<Vec<String>>,
+    offers_broken: std::sync::atomic::AtomicBool,
 }
 
 impl Workflow for Queue {
@@ -49,6 +53,14 @@ impl Workflow for Queue {
         };
         self.cases.lock().unwrap().insert(a.id.clone(), c);
         Ok(id)
+    }
+    fn offer(&self, a: &CheckAlert) -> std::io::Result<()> {
+        if self.offers_broken.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other("disk full"));
+        }
+        assert!(self.alerts.lock().unwrap().contains(&a.id), "alert first");
+        self.offered.lock().unwrap().push(a.id.clone());
+        Ok(())
     }
 }
 
@@ -504,6 +516,9 @@ async fn only_an_agent_seen_beside_the_instance_can_be_confirmed() {
     n.confirm("a-1").unwrap();
     let two = format!("{CLOUD}/i-2");
     no(c.confirm_agent(&two, "hids", "a-1", "ann", "r"), "taken");
+    // A word past its time holds nothing back, also before a run ends it.
+    n.w.clock.advance(TimeDelta::days(90));
+    c.confirm_agent(&two, "hids", "a-1", "ann", "r").unwrap();
     // An agent that gives its cloud id needs no word.
     let w = World::new();
     w.run().await;
@@ -512,6 +527,27 @@ async fn only_an_agent_seen_beside_the_instance_can_be_confirmed() {
         w.checks.confirm_agent(&one, "hids", "a-1", "ann", "r"),
         "has an id",
     );
+}
+
+/// State of a version that did not keep how an agent was matched.
+#[tokio::test]
+async fn an_agent_of_an_older_reading_needs_a_new_run_first() {
+    fn forget(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(m) => {
+                m.remove("matched_by");
+                m.values_mut().for_each(forget);
+            }
+            serde_json::Value::Array(a) => a.iter_mut().for_each(forget),
+            _ => {}
+        }
+    }
+    let mut n = Named::new().await;
+    n.w.restart_with(forget);
+    let e = n.confirm("a-1").unwrap_err().to_string();
+    assert!(e.contains("run the checks again first"), "{e}");
+    n.w.run().await;
+    n.confirm("a-1").unwrap();
 }
 
 /// A finding about a scope follows the same rules as one about an instance:
@@ -911,6 +947,129 @@ async fn an_alert_that_could_not_be_written_is_written_later_once() {
     assert_eq!(w.queue.count(), 3);
     w.restart();
     assert_eq!(w.queue.count(), 3);
+}
+
+#[tokio::test]
+async fn each_alert_is_offered_to_the_playbooks() {
+    let mut w = World::new();
+    w.queue.offers_broken.store(true, Ordering::SeqCst);
+    w.run().await;
+    // The alerts are there, and what could not be offered still waits.
+    assert_eq!(w.queue.count(), 3);
+    w.queue.offers_broken.store(false, Ordering::SeqCst);
+    w.restart();
+    assert_eq!(
+        *w.queue.offered.lock().unwrap(),
+        *w.queue.alerts.lock().unwrap()
+    );
+    w.run().await;
+    w.restart();
+    assert_eq!(w.queue.offered.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn a_report_keeps_what_its_run_found() {
+    let mut w = World::new();
+    let mut v = fleet();
+    v[3].name = Some("<script>x</script>".into());
+    w.set_cloud(v);
+    let r1 = w.run().await;
+    let first = w.checks.report(&r1.id).unwrap();
+    for part in [
+        "Every selected source was read in full.",
+        "所有選取的來源皆已完整讀取。",
+        "HIDS-001",
+        "Linux 主機沒有 HIDS 代理",
+        "new in this run",
+        // One is claimed by two agents, so there is no share.
+        "at least 3 of 5",
+        "&lt;script&gt;x&lt;/script&gt;",
+    ] {
+        assert!(first.contains(part), "{part}");
+    }
+    assert!(!first.contains("<script"), "names are text");
+    // The next run writes its own and leaves this one as it is.
+    let mut v = w.agents();
+    v.push(w.agent("a-4", Some("i-4")));
+    w.set_hids(v);
+    let r2 = w.run().await;
+    let second = w.checks.report(&r2.id).unwrap();
+    assert!(second.contains("Closed by this run") && second.contains("A later run passed"));
+    assert!(!second.contains("new in this run"));
+    assert_eq!(w.checks.report(&r1.id).unwrap(), first);
+    // A source that failed is said first, and its findings stay unconfirmed.
+    w.hids.set(vec![err(ErrorKind::Denied)]);
+    let r3 = w.run().await;
+    let third = w.checks.report(&r3.id).unwrap();
+    for part in [
+        "1 of 2 sources could not be read in full",
+        "Access denied",
+        "not confirmed by this run",
+        "Not compared with an agent inventory in this run",
+    ] {
+        assert!(third.contains(part), "{part}");
+    }
+    // One that was changed is not passed off as the run's.
+    let file = |id: &str| w.dir.path().join(format!("checks/reports/{id}.html"));
+    std::fs::write(file(&r2.id), "all is well").unwrap();
+    let e = w.checks.report(&r2.id).unwrap_err();
+    assert!(e.to_string().contains("not the one the run wrote"), "{e}");
+    assert!(matches!(
+        w.checks.report("nope"),
+        Err(ChecksError::NotFound(_))
+    ));
+    // Reports go with their runs.
+    let old = file(&r1.id);
+    w.restart_set(ChecksConfig {
+        keep_runs: 1,
+        ..cfg()
+    });
+    assert!(old.exists());
+    w.run().await;
+    assert!(!old.exists());
+    let left = std::fs::read_dir(w.dir.path().join("checks/reports")).unwrap();
+    assert_eq!(left.count(), 1);
+}
+
+#[tokio::test]
+async fn only_an_open_finding_with_a_current_reading_still_stands() {
+    let w = World::new();
+    w.run().await;
+    let alert = w
+        .finding("HIDS-001", "i-4")
+        .unwrap()
+        .current()
+        .alert_id
+        .clone();
+    let refused = |why: &str| {
+        let e = w.checks.still_stands(&alert).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+    };
+    w.checks.still_stands(&alert).unwrap();
+    // A failed read since then, an old one, and one that cannot tell.
+    w.hids.set(vec![err(ErrorKind::Denied)]);
+    w.run().await;
+    refused("run the check again");
+    w.set_hids(w.agents());
+    w.run().await;
+    w.checks.still_stands(&alert).unwrap();
+    w.clock
+        .advance(w.checks.config().max_age() + TimeDelta::seconds(1));
+    refused("run the check again");
+    w.set_hids(w.agents());
+    w.run().await;
+    w.checks.still_stands(&alert).unwrap();
+    // Fixed, and then broken again under another alert.
+    let mut v = w.agents();
+    v.push(w.agent("a-4", Some("i-4")));
+    w.set_hids(v);
+    w.run().await;
+    refused("not open any more");
+    w.set_hids(w.agents());
+    w.run().await;
+    refused("not open any more");
+    let again = w.finding("HIDS-001", "i-4").unwrap();
+    w.checks.still_stands(&again.current().alert_id).unwrap();
 }
 
 #[tokio::test]

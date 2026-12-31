@@ -383,7 +383,7 @@ steps = [
 ]
 ```
 
-When an alert fires that a playbook's `when` matches, a run is **proposed**; analysts can also propose any playbook from the alert's page (a playbook without `when` is only run that way). **Nothing runs until an analyst approves.** Then the steps run in order, stopping at the first failure, and each result is kept with the run, with who proposed, approved or rejected it. Cases are opened and commented on in the approver's name, and webhooks say which playbook sent them and who approved it. Pending runs are listed at the top of the Alerts page; proposals nobody decides on within 7 days expire. An approved run finishes and is written to the audit log even if the browser goes away, and a server restart in the middle of a run marks it failed instead of running it again. API: `GET /api/v1/playbooks`, `GET/POST /api/v1/responses`, `POST /api/v1/responses/{id}/approve` and `/reject`.
+When an alert fires that a playbook's `when` matches, a run is **proposed**; analysts can also propose any playbook from the alert's page (a playbook without `when` is only run that way). **Nothing runs until an analyst approves.** Then the steps run in order, stopping at the first failure, and each result is kept with the run, with who proposed, approved or rejected it. Cases are opened and commented on in the approver's name, and webhooks say which playbook sent them and who approved it. Pending runs are listed at the top of the Alerts page; proposals nobody decides on within 7 days expire. An approved run finishes and is written to the audit log even if the browser goes away, and each step is on record before it starts. When a server restart or a time limit cuts a step off, the run ends as **result unknown**: the step may have taken effect, so nothing is tried again until someone has looked. The same goes for a `notify` step whose message got no clear answer (a timeout, a lost connection, a 5xx). Proposing that playbook again for the alert needs `"after_unknown": true`, which the page asks you to confirm. A playbook answers findings of an on-demand check only when `rule_ids` names it (`check:CLOUD-002`); such a run is refused, and stops before its next step, when the finding is closed or the newest readings do not show it (`docs/local-on-demand.md`). API: `GET /api/v1/playbooks`, `GET/POST /api/v1/responses`, `POST /api/v1/responses/{id}/approve` and `/reject`.
 
 **Actions on outside systems** (blocking an IP, disabling an account, opening a ticket) are external programs, in Python or any other language. An admin lists each one in `[[actions]]`; a playbook step runs it by name, only after approval.
 
@@ -391,7 +391,8 @@ When an alert fires that a playbook's `when` matches, a run is **proposed**; ana
 [[actions]]
 name = "block_ip"
 command = ["python3", "content/actions/example_block_ip.py"]   # no shell
-timeout_secs = 30                 # 1 to 600; the program and what it started are stopped after this
+timeout_secs = 30                 # 1 to 600; the program and what it started are stopped after this,
+                                  # and the step is "result unknown"
 secrets = ["FIREWALL_TOKEN"]      # passed as environment variables
 # env = { FIREWALL_URL = "https://fw.example.com" }
 # dir = "/opt/soc/actions"
@@ -881,7 +882,7 @@ SOC 的用法：每週檢視雜訊最高的規則。已結案告警多為正常�
 
 剧本是配置中的一组步骤，共有四种动作：`notify`（将告警发送到 `[[notify]]` 通道——带签名的 Webhook、邮件、Slack 或 Telegram）、`open_case`（为该告警创建案件，已在案件中则跳过）、`case_comment`（在告警所属案件中添加评论）和 `run`（启动 `[[actions]]` 中列出的外部程序，见下文）。文本中可使用 `{rule_name}`、`{severity}`、`{alert_id}`、`{row_count}` 和 `{fired_at}`。配置示例见英文部分。
 
-当触发的告警符合剧本的 `when` 条件时，系统会**提议**一次运行；分析员也可以在告警页面为任意剧本发起提议（没有 `when` 的剧本只能这样运行）。**在分析员批准之前，不会执行任何操作。** 批准后按顺序执行各步骤，遇到第一个失败即停止；每一步的结果都与该次运行一起保存，并记录提议人、批准人或拒绝人。案件以批准人的名义创建和评论，Webhook 会注明来自哪个剧本以及由谁批准。待批准的运行列在告警页面顶部；7 天内无人处理的提议会过期。已批准的运行即使浏览器断开也会执行完毕并写入审计日志；运行过程中服务器重启时，该运行会被标记为失败，而不会再次执行。API 见英文部分。
+当触发的告警符合剧本的 `when` 条件时，系统会**提议**一次运行；分析员也可以在告警页面为任意剧本发起提议（没有 `when` 的剧本只能这样运行）。**在分析员批准之前，不会执行任何操作。** 批准后按顺序执行各步骤，遇到第一个失败即停止；每一步的结果都与该次运行一起保存，并记录提议人、批准人或拒绝人。案件以批准人的名义创建和评论，Webhook 会注明来自哪个剧本以及由谁批准。待批准的运行列在告警页面顶部；7 天内无人处理的提议会过期。已批准的运行即使浏览器断开也会执行完毕并写入审计日志；每个步骤在开始之前都已留有记录。如果服务器重启或时间限制使某个步骤中断，该运行以**结果不明**结束：该步骤可能已经生效，因此在有人查看之前不会再次尝试。`notify` 步骤的消息没有得到明确答复时（超时、连接中断或 5xx）也是如此。要在同一告警上再次提议该剧本，需要 `"after_unknown": true`，页面会请您确认已查看。只有在 `rule_ids` 中写明按需检查（`check:CLOUD-002`）的剧本才会响应其发现；如果发现已关闭，或最新的读取结果没有显示它，批准会被拒绝，已批准的运行也会在下一个步骤之前停止（见 `docs/local-on-demand.md`）。API 见英文部分。
 
 **对外部系统的操作**（封禁 IP、停用账号、创建工单）由外部程序完成，可以用 Python 或任何其他语言编写。管理员在 `[[actions]]` 中逐一列出这些程序；剧本步骤按名称运行它们，并且只在批准之后运行。配置示例见英文部分。
 

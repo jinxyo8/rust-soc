@@ -245,9 +245,14 @@ impl Alert {
 pub enum NotifyError {
     #[error("channel config: {0}")]
     Config(String),
-    /// Worth retrying: network errors, timeouts, 5xx, 408, 429.
+    /// Not delivered, and worth retrying: no connection, 429.
     #[error("delivery failed (will retry): {0}")]
     Transient(String),
+    /// It may have arrived: the connection broke or timed out after the
+    /// request was under way, or the receiver answered 5xx or 408. A retry
+    /// may deliver it twice.
+    #[error("delivery not confirmed (it may have arrived): {0}")]
+    Uncertain(String),
     /// Not worth retrying: rejected request, bad address, auth failure.
     #[error("delivery failed: {0}")]
     Permanent(String),
@@ -260,6 +265,11 @@ pub trait Notifier: Send + Sync {
     fn name(&self) -> &str;
     /// Channel type, e.g. `webhook`, `email`.
     fn kind(&self) -> &'static str;
+    /// Whether the receiver takes the same alert twice as one, so that
+    /// trying again after an unclear answer does no harm.
+    fn drops_repeats(&self) -> bool {
+        false
+    }
     async fn send(&self, alert: &Alert) -> Result<(), NotifyError>;
 }
 
@@ -370,46 +380,78 @@ impl Default for RetryPolicy {
     }
 }
 
-/// Sends with retries on transient errors (backoff doubles each time).
-/// The channel gets the [redacted](Alert::redacted) alert.
+/// Sends with retries on errors that may pass (backoff doubles each time).
+/// The channel gets the [redacted](Alert::redacted) alert. For news: an alert
+/// that arrives twice is better than one that does not arrive.
 pub async fn deliver(n: &dyn Notifier, alert: &Alert, policy: &RetryPolicy) -> Delivery {
+    send(n, alert, policy, true).await.0
+}
+
+/// As [`deliver`], but for a step that must not happen twice unnoticed: a try
+/// that may have arrived is the last one, unless the receiver drops repeats.
+/// The second value says whether a delivery that is not `ok` may have arrived.
+pub async fn deliver_once(
+    n: &dyn Notifier,
+    alert: &Alert,
+    policy: &RetryPolicy,
+) -> (Delivery, bool) {
+    send(n, alert, policy, n.drops_repeats()).await
+}
+
+async fn send(
+    n: &dyn Notifier,
+    alert: &Alert,
+    policy: &RetryPolicy,
+    repeat: bool,
+) -> (Delivery, bool) {
     let alert = &alert.redacted();
+    let mut perhaps = false;
     let mut backoff = policy.first_backoff;
     let attempts = policy.attempts.max(1);
     let mut last = None;
     for attempt in 1..=attempts {
         match n.send(alert).await {
             Ok(()) => {
-                return Delivery {
+                let sent = Delivery {
                     channel: n.name().to_string(),
                     ok: true,
                     attempts: attempt,
                     error: None,
                 };
+                return (sent, false);
             }
             Err(e) => {
-                let transient = matches!(e, NotifyError::Transient(_));
+                let again = match e {
+                    NotifyError::Transient(_) => true,
+                    NotifyError::Uncertain(_) => {
+                        perhaps = true;
+                        repeat
+                    }
+                    NotifyError::Config(_) | NotifyError::Permanent(_) => false,
+                };
                 tracing::warn!(channel = n.name(), attempt, error = %e, "alert delivery failed");
                 last = Some(e.to_string());
-                if !transient || attempt == attempts {
-                    return Delivery {
+                if !again || attempt == attempts {
+                    let failed = Delivery {
                         channel: n.name().to_string(),
                         ok: false,
                         attempts: attempt,
                         error: last,
                     };
+                    return (failed, perhaps);
                 }
                 tokio::time::sleep(backoff).await;
                 backoff *= 2;
             }
         }
     }
-    Delivery {
+    let failed = Delivery {
         channel: n.name().to_string(),
         ok: false,
         attempts,
         error: last,
-    }
+    };
+    (failed, perhaps)
 }
 
 /// Looks up a secret named in config (secret store, then environment).
@@ -421,12 +463,28 @@ pub(crate) fn secret(secrets: &dyn Secrets, name: &str, what: &str) -> Result<St
     })
 }
 
-/// Sorts an HTTP failure into retry (5xx, 408, 429) or not.
+/// Sorts an HTTP refusal: 5xx and 408 may come after the request was acted
+/// on, 429 comes before.
 pub(crate) fn classify(status: reqwest::StatusCode, msg: String) -> NotifyError {
-    if status.is_server_error() || status.as_u16() == 408 || status.as_u16() == 429 {
+    if status.is_server_error() || status.as_u16() == 408 {
+        NotifyError::Uncertain(msg)
+    } else if status.as_u16() == 429 {
         NotifyError::Transient(msg)
     } else {
         NotifyError::Permanent(msg)
+    }
+}
+
+/// A request without an answer. Without a connection nothing was sent; after
+/// that nobody knows. The error's own text may hold the URL, which may be a
+/// secret, so it is left out.
+pub(crate) fn unanswered(channel: &str, e: &reqwest::Error) -> NotifyError {
+    if e.is_connect() {
+        NotifyError::Transient(format!("{channel}: could not connect"))
+    } else if e.is_timeout() {
+        NotifyError::Uncertain(format!("{channel}: timed out"))
+    } else {
+        NotifyError::Uncertain(format!("{channel}: request failed"))
     }
 }
 
@@ -599,6 +657,117 @@ mod tests {
     struct Flaky {
         fails: Mutex<u32>,
         transient: bool,
+    }
+
+    /// Answers with these errors in turn, then takes the alert.
+    struct Script {
+        errors: Mutex<Vec<NotifyError>>,
+        drops_repeats: bool,
+    }
+
+    #[async_trait]
+    impl Notifier for Script {
+        fn name(&self) -> &str {
+            "script"
+        }
+        fn kind(&self) -> &'static str {
+            "test"
+        }
+        fn drops_repeats(&self) -> bool {
+            self.drops_repeats
+        }
+        async fn send(&self, _: &Alert) -> Result<(), NotifyError> {
+            let mut e = self.errors.lock().unwrap();
+            if e.is_empty() {
+                return Ok(());
+            }
+            Err(e.remove(0))
+        }
+    }
+
+    /// A step of a response is not repeated when it may have happened, and
+    /// says so; an ordinary alert is sent again.
+    #[tokio::test]
+    async fn what_may_have_arrived_is_not_sent_again_by_a_response() {
+        let p = RetryPolicy {
+            attempts: 3,
+            first_backoff: Duration::from_millis(1),
+        };
+        let a = sample_alert();
+        let away = || NotifyError::Transient("no connection".into());
+        let unclear = || NotifyError::Uncertain("timed out".into());
+        let refused = || NotifyError::Permanent("401".into());
+        // (errors, receiver drops repeats) -> (ok, attempts, may have arrived)
+        for (errors, drops_repeats, want) in [
+            (vec![away(), away()], false, (true, 3, false)),
+            (vec![away(), away(), away()], false, (false, 3, false)),
+            (vec![refused()], false, (false, 1, false)),
+            (vec![unclear()], false, (false, 1, true)),
+            (vec![away(), unclear()], false, (false, 2, true)),
+            (vec![unclear()], true, (true, 2, false)),
+            // The refusal says nothing about the try before it.
+            (vec![unclear(), refused()], true, (false, 2, true)),
+        ] {
+            let what = format!("{errors:?} {drops_repeats}");
+            let n = Script {
+                errors: Mutex::new(errors),
+                drops_repeats,
+            };
+            let (d, perhaps) = deliver_once(&n, &a, &p).await;
+            assert_eq!((d.ok, d.attempts, perhaps), want, "{what}");
+        }
+        let n = Script {
+            errors: Mutex::new(vec![unclear(), unclear()]),
+            drops_repeats: false,
+        };
+        let d = deliver(&n, &a, &p).await;
+        assert_eq!((d.ok, d.attempts), (true, 3));
+    }
+
+    #[test]
+    fn a_refusal_tells_whether_it_came_before_anything_was_done() {
+        let of = |code| classify(reqwest::StatusCode::from_u16(code).unwrap(), "x".into());
+        for code in [408, 500, 502, 503, 504] {
+            assert!(matches!(of(code), NotifyError::Uncertain(_)), "{code}");
+        }
+        assert!(matches!(of(429), NotifyError::Transient(_)));
+        for code in [302, 400, 401, 404] {
+            assert!(matches!(of(code), NotifyError::Permanent(_)), "{code}");
+        }
+    }
+
+    /// A listener that takes the request and hangs up, one that never
+    /// answers, and nobody at all.
+    #[tokio::test]
+    async fn a_lost_answer_is_told_from_no_connection() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(300))
+            .build()
+            .unwrap();
+        let post = || {
+            http.post(format!("http://{at}/secret-token"))
+                .body("x")
+                .send()
+        };
+        let hang_up = async {
+            use tokio::io::AsyncReadExt;
+            let (mut s, _) = l.accept().await.unwrap();
+            let _ = s.read(&mut [0; 1024]).await;
+        };
+        let (e, ()) = tokio::join!(post(), hang_up);
+        let e = unanswered("webhook w", &e.unwrap_err());
+        assert!(matches!(e, NotifyError::Uncertain(_)), "{e}");
+        let (e, kept) = tokio::join!(post(), l.accept());
+        let e = unanswered("webhook w", &e.unwrap_err());
+        assert!(matches!(e, NotifyError::Uncertain(_)), "{e}");
+        assert!(e.to_string().ends_with("webhook w: timed out"), "{e}");
+        drop((kept, l));
+        let e = unanswered("webhook w", &post().await.unwrap_err());
+        assert!(matches!(e, NotifyError::Transient(_)), "{e}");
+        assert!(!e.to_string().contains("secret-token"), "{e}");
     }
 
     #[async_trait]

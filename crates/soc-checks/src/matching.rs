@@ -229,10 +229,11 @@ pub struct Agents<'a> {
     claims_by_mac: BTreeMap<&'a str, Vec<Seen<'a>>>,
     /// How often an agent id is listed.
     listed: BTreeMap<(&'a str, &'a str), usize>,
-    /// How many instances have an id, and which have a network card.
-    ids: BTreeMap<&'a str, usize>,
+    /// The scope of each instance that has an id, and the scopes and ids of
+    /// those that have a network card.
+    ids: BTreeMap<&'a str, Vec<&'a str>>,
     confirmed: &'a Confirmed,
-    cards: BTreeMap<&'a str, BTreeSet<&'a str>>,
+    cards: BTreeMap<&'a str, BTreeSet<(&'a str, &'a str)>>,
 }
 
 /// Whether two names of a place agree. Inventories may name a zone where
@@ -263,9 +264,10 @@ impl<'a> Agents<'a> {
         for s in snapshots.values() {
             if let Records::Instances(v) = &s.records {
                 for i in v {
-                    *me.ids.entry(&i.instance_id).or_default() += 1;
+                    me.ids.entry(&i.instance_id).or_default().push(&s.scope);
                     for m in &i.macs {
-                        me.cards.entry(m).or_default().insert(&i.instance_id);
+                        let has = me.cards.entry(m).or_default();
+                        has.insert((&s.scope, &i.instance_id));
                     }
                 }
             }
@@ -308,6 +310,22 @@ impl<'a> Agents<'a> {
         a.cloud.as_ref().or_else(said)
     }
 
+    /// The other cloud scopes with an instance that has the id or a network
+    /// card of one in `cloud`. What matches there depends on them too.
+    pub fn sharing(&self, cloud: &Snapshot) -> BTreeSet<&'a str> {
+        let Records::Instances(v) = &cloud.records else {
+            return BTreeSet::new();
+        };
+        let ids = v.iter().filter_map(|i| self.ids.get(&*i.instance_id));
+        let macs = v.iter().flat_map(|i| &i.macs);
+        let cards = macs.filter_map(|m| self.cards.get(&**m));
+        ids.flatten()
+            .chain(cards.flatten().map(|(scope, _)| scope))
+            .copied()
+            .filter(|scope| *scope != cloud.scope)
+            .collect()
+    }
+
     /// The agent of `i`.
     pub fn of(&self, i: &Instance) -> Match<'a> {
         let Some(claims) = self.claims.get(i.instance_id.as_str()) else {
@@ -315,7 +333,10 @@ impl<'a> Agents<'a> {
         };
         // Another instance of this run has the same id, so a claim must also
         // name the account.
-        let ambiguous = self.ids.get(i.instance_id.as_str()).is_some_and(|n| *n > 1);
+        let ambiguous = self
+            .ids
+            .get(i.instance_id.as_str())
+            .is_some_and(|v| v.len() > 1);
         for s in claims {
             let c = s.cloud.expect("a claim names an instance");
             let disagrees = c.provider.is_some_and(|p| p != i.provider)
@@ -364,7 +385,7 @@ impl<'a> Agents<'a> {
                 .macs
                 .iter()
                 .filter_map(|m| self.cards.get(&**m))
-                .all(|on| on.iter().all(|id| *id == i.instance_id))
+                .all(|on| on.iter().all(|(_, id)| *id == i.instance_id))
         {
             return Match::Likely(s);
         }

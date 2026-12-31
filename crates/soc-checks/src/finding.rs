@@ -53,7 +53,7 @@ impl std::fmt::Display for CheckId {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Low,
@@ -136,7 +136,7 @@ pub fn fact(name: &str, value: impl Into<String>) -> Fact {
     }
 }
 
-/// An inventory a conclusion rests on.
+/// An inventory a conclusion rests on, also by what was not in it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Source {
     pub scope: String,
@@ -154,6 +154,10 @@ pub struct Evidence {
     /// Fingerprint of a check from a file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub definition: Option<String>,
+    /// Fingerprint of the configuration a built-in check went by, if it goes
+    /// by any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<String>,
     pub outcome: Outcome,
     /// Why, as a fixed code.
     pub reason: String,
@@ -185,8 +189,10 @@ pub enum ClosedHow {
     ConfirmedGone,
     /// It passed, but by a later version of the check than found it.
     CheckChanged,
-    /// This server does not run the check any more.
+    /// This server does not have the check any more.
     CheckRemoved,
+    /// An analyst switched the check off.
+    CheckOff,
     /// The scope, or the agent inventory that covered it, is no longer set
     /// up.
     ScopeRemoved,

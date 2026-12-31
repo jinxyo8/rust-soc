@@ -15,8 +15,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::aws::Aws;
 use crate::config::{ChecksConfig, ConnectorConfig, ConnectorKind};
-use crate::connector::{Connector, ErrorKind, ReadError};
-use crate::evaluate::{AgentRef, RunData, evaluate};
+use crate::connector::{Connector, CredentialField, ErrorKind, Given, ReadError};
+use crate::evaluate::{AgentRef, RunData, evaluate, settings};
 use crate::file::{self, FileCheck, Mode, Refused};
 use crate::finding::*;
 use crate::fixture::Fixture;
@@ -26,6 +26,7 @@ use crate::matching::{By, Confirmation, Ended, EndedWhy};
 use crate::model::*;
 use crate::overview::{self, Overview, ScopeState};
 use crate::reader::{CONCURRENT_REQUESTS, Deadline, Reader, Slot};
+use crate::report;
 use crate::run::*;
 use crate::store::{Asset, Attempt, Decision, SnapshotRef, State, Store, mode_in};
 
@@ -61,6 +62,10 @@ pub struct ConnectorView {
     pub scopes: Vec<ScopeInfo>,
     /// Requests sent since the server started, runs and tests together.
     pub requests_since_start: u64,
+    /// What it takes for one run in place of the stored credentials.
+    pub credential_fields: &'static [CredentialField],
+    /// The credentials it uses otherwise are stored; not that they work.
+    pub has_credentials: bool,
 }
 
 /// The result of a connection test.
@@ -104,6 +109,11 @@ pub trait Workflow: Send + Sync {
         join: Option<&str>,
         by: &str,
     ) -> std::result::Result<String, String>;
+    /// Proposes the playbooks that name the alert's check, each once for an
+    /// alert. They wait for an analyst; nothing runs from here.
+    fn offer(&self, _: &CheckAlert) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// A check as shown to people.
@@ -483,7 +493,7 @@ impl Checks {
                     }
                     Mode::Off => {
                         s.pending_alerts.remove(&f.id);
-                        f.close(FindingState::Retired, ClosedHow::CheckRemoved, now, None);
+                        f.close(FindingState::Retired, ClosedHow::CheckOff, now, None);
                     }
                 }
             }
@@ -518,6 +528,8 @@ impl Checks {
                     synthetic: scopes.iter().any(|s| s.synthetic),
                     scopes,
                     requests_since_start: slot.requests.load(Ordering::Relaxed),
+                    credential_fields: slot.connector.credential_fields(),
+                    has_credentials: slot.connector.has_credentials(),
                 }
             })
             .collect()
@@ -732,7 +744,29 @@ impl Checks {
     /// Starts a run and returns at once; the reading goes on in the
     /// background. Refused while another run reads one of the scopes.
     pub fn start(&self, scopes: &[String], operator: &str) -> Result<Run> {
+        self.start_with(scopes, operator, &BTreeMap::new())
+    }
+
+    /// The same, with credentials for this run by connector. They live in
+    /// memory only and are dropped once everything is read.
+    pub fn start_with(
+        &self,
+        scopes: &[String],
+        operator: &str,
+        given: &BTreeMap<String, Given>,
+    ) -> Result<Run> {
         let scopes = self.select(scopes)?;
+        let mut own = BTreeMap::new();
+        for (id, g) in given {
+            if !scopes.iter().any(|s| &s.connector == id) {
+                return Err(ChecksError::Invalid(
+                    "credentials were given for a connector that this run does not read".into(),
+                ));
+            }
+            let c = self.inner.slots[id].connector.with_credentials(g);
+            let c = c.map_err(|e| ChecksError::Invalid(format!("connector {id}: {e}")))?;
+            own.insert(id.clone(), c);
+        }
         let ids: BTreeSet<String> = scopes.iter().map(|s| s.id.clone()).collect();
         let cancel = CancellationToken::new();
         let run = Run {
@@ -759,7 +793,9 @@ impl Checks {
                     error: None,
                 })
                 .collect(),
+            credentials_for: own.keys().cloned().collect(),
             synthetic: scopes[0].synthetic,
+            report: None,
             error: None,
         };
         {
@@ -796,7 +832,7 @@ impl Checks {
         tokio::spawn(async move {
             let task = {
                 let (me, id) = (me.clone(), id.clone());
-                tokio::spawn(async move { me.execute(&id, started, scopes, cancel).await })
+                tokio::spawn(async move { me.execute(&id, started, scopes, own, cancel).await })
             };
             let ended = match task.await {
                 Ok(Ok(run)) => Ok(run),
@@ -831,13 +867,16 @@ impl Checks {
         id: &str,
         started: DateTime<Utc>,
         scopes: Vec<ScopeInfo>,
+        own: BTreeMap<String, Arc<dyn Connector>>,
         cancel: CancellationToken,
     ) -> Result<Run> {
         let deadline = Deadline::new(self.inner.clock.clone(), self.inner.cfg.run_timeout());
         let kept_tags = self.inner.cfg.kept_tags();
         let reads = scopes.iter().map(|scope| {
+            let slot = &self.inner.slots[&scope.connector];
             let reader = Reader {
-                slot: &self.inner.slots[&scope.connector],
+                slot,
+                connector: &**own.get(&scope.connector).unwrap_or(&slot.connector),
                 scope,
                 cfg: &self.inner.cfg,
                 deadline: deadline.clone(),
@@ -847,6 +886,7 @@ impl Checks {
             async move { reader.read().await }
         });
         let read = futures::future::join_all(reads).await;
+        drop(own);
         let (me, id) = (self.clone(), id.to_string());
         tokio::task::spawn_blocking(move || me.publish(&id, started, scopes, read, &cancel))
             .await
@@ -942,8 +982,21 @@ impl Checks {
             };
             r.scopes = results;
             r.finished_at = Some(now);
-            let run = r.clone();
+            let mut run = r.clone();
             note_attempts(s, &run);
+            let html = report::render(&report::Source {
+                state: s,
+                run: &run,
+                scopes: &self.inner.scopes,
+                cfg: &self.inner.cfg,
+                owner: &*self.inner.owner,
+            });
+            // The result matters more than its report.
+            run.report = (self.inner.store.write_report(id, &html)).unwrap_or_else(|e| {
+                tracing::error!(run = id, error = %e, "writing the run's report");
+                None
+            });
+            run_mut(s, id).report = run.report.clone();
             let excess = s.runs.len().saturating_sub(self.inner.cfg.keep_runs);
             let mut dropped = 0;
             s.runs.retain(|r| {
@@ -997,8 +1050,9 @@ impl Checks {
         })
     }
 
-    /// Writes the alerts that findings still wait for. One that cannot be
-    /// written now is tried again after the next run and at the next start.
+    /// Writes the alerts that findings still wait for, and offers each to the
+    /// playbooks. What cannot be written now is tried again after the next
+    /// run and at the next start.
     fn file_alerts(&self) {
         let Some(w) = &self.inner.workflow else {
             return;
@@ -1011,7 +1065,7 @@ impl Checks {
                 filed.push((id, None));
                 continue;
             };
-            match w.raise(&a) {
+            match w.raise(&a).and_then(|()| w.offer(&a)) {
                 Ok(()) => filed.push((id, Some(a.id))),
                 Err(e) => tracing::error!(finding = %id, error = %e, "writing a check's alert"),
             }
@@ -1065,6 +1119,18 @@ impl Checks {
             .store
             .read(|s| s.runs.iter().find(|r| r.id == id).cloned())
             .ok_or_else(|| ChecksError::NotFound(format!("run {id}")))
+    }
+
+    /// The page a run wrote when it ended.
+    pub fn report(&self, id: &str) -> Result<String> {
+        let none =
+            || ChecksError::NotFound(format!("report: run {id} has not ended, or kept nothing"));
+        let sha256 = self.run(id)?.report.ok_or_else(none)?;
+        let read = self.inner.store.read_report(id, &sha256);
+        read.map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => none(),
+            _ => ChecksError::Conflict(e.to_string()),
+        })
     }
 
     /// Newest first.
@@ -1129,6 +1195,75 @@ impl Checks {
             .ok_or_else(|| ChecksError::NotFound(format!("finding {id}")))
     }
 
+    /// Whether the finding behind an alert is still open and rests on the
+    /// newest reading of every inventory its check needs, by the check as it
+    /// is now. Asked before anything is done about it: what was wrong when
+    /// the alert was raised may be fixed by now.
+    pub fn still_stands(&self, alert_id: &str) -> Result<()> {
+        let now = self.now();
+        self.inner.store.read(|s| {
+            let f = (s.findings.values())
+                .find(|f| f.current().alert_id == alert_id && f.state == FindingState::Open);
+            let Some(f) = f else {
+                return Err(ChecksError::Conflict(
+                    "this finding is not open any more, so there is nothing to respond to".into(),
+                ));
+            };
+            let needs_agents = built_in(&f.check).is_some_and(|c| c.needs_agents);
+            let read = |h: &ScopeInfo| f.latest.sources.iter().any(|x| x.scope == h.id);
+            let mut covering = (self.inner.scopes.values()).filter(|h| h.covers(&f.scope));
+            let current = self.current(s, f, now) && (!needs_agents || covering.all(read));
+            if f.latest.outcome != Outcome::Fail || !current {
+                return Err(ChecksError::Conflict(format!(
+                    "the newest readings of {} do not show this finding; run the check again \
+                     first, with {}",
+                    f.scope,
+                    if needs_agents {
+                        "the cloud inventory and every agent inventory that covers it in one run"
+                    } else {
+                        "its cloud inventory"
+                    }
+                )));
+            }
+            Ok(())
+        })
+    }
+
+    /// [`still_stands`](Self::still_stands) for whoever acts on the alerts.
+    /// Does not keep the checks alive.
+    pub fn guard(&self) -> impl Fn(&str) -> std::result::Result<(), String> + Send + Sync + use<> {
+        let inner = Arc::downgrade(&self.inner);
+        move |alert_id| match inner.upgrade() {
+            Some(inner) => (Checks { inner }.still_stands(alert_id)).map_err(|e| e.to_string()),
+            None => Err("the server is stopping".into()),
+        }
+    }
+
+    /// Whether a finding was last looked at by its check as it is now, with
+    /// the settings as they are now, in the newest readings of everything it
+    /// rests on.
+    fn current(&self, s: &State, f: &Finding, now: DateTime<Utc>) -> bool {
+        let (i, e) = (&self.inner, &f.latest);
+        let same_check = match built_in(&f.check) {
+            Some(c) => c.version == e.check_version && settings(c, &i.cfg, &i.scopes) == e.settings,
+            None => self.running(&s.modes).any(|c| {
+                c.def.id == f.check
+                    && c.def.version == e.check_version
+                    && Some(&c.definition) == e.definition.as_ref()
+            }),
+        };
+        same_check && overview::newest(s, &e.sources, &i.scopes, &i.cfg, now)
+    }
+
+    /// Whether what was last said of an open finding may be out of date: there
+    /// are newer readings, or the check or its settings changed.
+    pub fn is_stale(&self, f: &Finding) -> bool {
+        let now = self.now();
+        self.inner
+            .store
+            .read(|s| f.state == FindingState::Open && !self.current(s, f, now))
+    }
+
     /// The case of the finding's current occurrence.
     pub fn case_of(&self, f: &Finding) -> Option<CaseRef> {
         self.inner.workflow.as_ref()?.case_of(&f.current().alert_id)
@@ -1183,7 +1318,11 @@ impl Checks {
         self.inner.store.update(|s| {
             let taken = s.assets.values().find(|a| {
                 let same = |c: &Confirmation| {
-                    c.active() && c.connector == connector && c.agent_id == agent_id
+                    // One past its time only waits for a run to end it.
+                    c.active()
+                        && now < c.expires_at
+                        && c.connector == connector
+                        && c.agent_id == agent_id
                 };
                 a.id != asset && a.confirmation.as_ref().is_some_and(same)
             });
@@ -1203,7 +1342,14 @@ impl Checks {
                         .into(),
                 )
             })?;
-            if r.matched_by.is_empty() || r.matched_by.contains(&By::CloudId) {
+            if r.matched_by.is_empty() {
+                return Err(ChecksError::Conflict(
+                    "the last run did not keep what ties this agent to the instance; run the \
+                     checks again first"
+                        .into(),
+                ));
+            }
+            if r.matched_by.contains(&By::CloudId) {
                 return Err(ChecksError::Conflict(
                     "this agent reports a cloud id, which decides".into(),
                 ));

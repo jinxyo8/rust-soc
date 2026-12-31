@@ -12,7 +12,7 @@ What the local profile does and does not do:
 - One container, one data volume, published on `127.0.0.1` only.
 - Signing in is required (production profile).
 - No log sources, AI, intel feeds, scheduled hunts, notifications or MCP server. No Vector token exists.
-- **Only "Run now" and "Test connection" contact a provider.** Opening a page, refreshing, restarting the server and waking the computer read local state.
+- **Only a run somebody starts and "Test connection" contact a provider.** The server has no clock of its own for runs; a [schedule](#on-a-schedule) is the Mac's. Opening a page, refreshing, restarting the server and waking the computer read local state.
 
 ### First start
 
@@ -88,7 +88,7 @@ The config takes the *name* of a secret. A value pasted there is refused at star
 
 These are the only operations in the code. There is no setting for another one, and redirects are never followed.
 
-**Short-lived credentials.** Sign in on the Mac, make a credential that ends by itself, and paste it into Settings, Secrets. When it has expired, the run says so and does not retry; put in a new one and run again.
+**Short-lived credentials.** Sign in on the Mac and make a credential that ends by itself. Paste it into the run dialog under **Keys for this run only**: it stays in memory until the run ends and is never saved, and the run and the audit log name only the connector it was for. Or store it under Settings, Secrets, to use it for several runs. When it has expired, the run says so and does not retry; put in a new one and run again. AWS and Google Cloud connectors take keys for one run; the token of a HIDS server is always a stored one.
 
 ```sh
 # AWS: temporary keys of a read-only role (access key, secret key, session token)
@@ -120,14 +120,14 @@ services:
 
 ### A check, from run to case
 
-1. **Overview** says how far today's picture can be trusted: when each scope was last read in full, and the share of eligible instances with verified coverage. It gives no percentage when a part is missing or older than `max_evidence_age_secs`, or while any eligible instance is not settled. It then says "at least 3 of 5", or that coverage cannot be shown. So "0%" always means that no eligible instance has an agent, never that nothing could be matched. **Identity unresolved** counts instances an agent points at without proof (only a name or address matches, or two agents claim it); **not provable** counts those with no known agent where the agent list does not prove there is none.
+1. **Overview** says how far today's picture can be trusted: when each scope was last read in full, and the share of eligible instances with verified coverage. It gives no percentage when a part is missing or older than `max_evidence_age_secs`, when the cloud and the HIDS were last read in different runs, while any eligible instance is not settled, or while it is not known of some instance whether it needs an agent (no operating system, state or environment tag given). It then says "at least 3 of 5", or that coverage cannot be shown, and why. So "0%" always means that no eligible instance has an agent, never that nothing could be matched. **Identity unresolved** counts instances an agent points at without proof (only a name or address matches, or two agents claim it); **not provable** counts those with no known agent where the agent list does not prove there is none.
 2. **Findings** lists what is wrong:
 
    | Check | Means | Ends when |
    |---|---|---|
    | HIDS-001 | a running Linux instance past its grace time has no agent | a later run finds a healthy or known agent, or the instance is gone |
    | HIDS-002 | its agent is offline or silent | the agent reports again |
-   | HIDS-003 | instances of a scope that no agent can be matched to, because agents give no cloud instance id | the HIDS reports the ids |
+   | HIDS-003 | instances of a scope that no agent can be matched to, because agents give no cloud instance id, or none that is in the inventory | the HIDS reports the ids |
    | HIDS-004 | instances of a scope whose agents contradict each other or the inventory | the claims agree again |
    | HIDS-005 | instances of a scope whose agent gives no usable heartbeat or state | every matched agent gives one |
    | CLOUD-001 | an instance that was not in the first full reading | you accept it |
@@ -136,10 +136,49 @@ services:
    HIDS-003 to HIDS-005 are one finding for the whole scope, however many instances it has, with a count and the first names per reason. **Show instances** lists them all: that is the list for the HIDS's owner. They cannot be accepted away.
 
    "Unknown" is not "fine": it names the missing evidence. A finding never closes because a source could not be read. **Retired** means closed but not shown to be fixed: the instance is gone, the check changed or no longer exists, or the scope or its agent inventory was taken out of the config. A restart after such a config change closes them; one that is found again reopens with its history.
-3. **Who follows up:** each finding shows the instance's owner, from the `assets` list or the `owner_tag`. It is also an alert, which can be assigned and put into a case. These alerts send no message and start no playbook or AI.
+3. **Who follows up:** each finding shows the instance's owner, from the `assets` list or the `owner_tag`. It is also an alert, which can be assigned and put into a case. These alerts send no message and start no AI, and a playbook only when it names the check.
+
+   For work that follows every time, such as opening a case for the team that installs agents, add a playbook to the config and restart:
+
+   ```toml
+   [[playbooks]]
+   name = "missing-agent"
+   when = { rule_ids = ["check:HIDS-001"] }
+   steps = [{ action = "open_case", title = "Install the HIDS agent" }]
+   ```
+
+   Each new finding of that check then gets a proposal, listed at the top of the **Alerts** page. Nothing happens until an analyst approves it, and approving is refused when the finding is closed or the newest readings do not show it: they are older than `max_evidence_age_secs`, one of the inventories it rests on was read again alone, or the check or its settings changed (a new heartbeat limit, for example). It rests on every agent inventory of its run, also one that is not declared to cover the account, because all of them are searched for the agent. The same is asked again before each step, so a finding that was fixed meanwhile stops the rest. A proposal nobody decides on ends after 7 days. **Result unknown** means that a step was cut off, or a message got no clear answer, and it may have taken effect: look what happened first. Proposing it again asks you to confirm that you did. An `enrich` step is the exception to "nothing happens": its lookups run when the response is proposed, and send addresses and names from the finding, which are those of your own hosts, to the services in `[enrich]`. Leave that step out of such a playbook if they should not get them.
 4. Ask the owner to fix it, then **run again**. The next complete reading closes the finding; the case keeps the evidence of both runs.
+5. **Hand it on.** Under **Recent runs**, a run has **Download report**: one page in English and Chinese with what was read, the coverage and the open findings with owner and evidence, as they were when the run ended. It opens in any browser and prints to PDF. It holds the names and addresses of your hosts, so send it only to people who may see them. The page's SHA-256 is in the audit log (`checks.run.finished`), which shows later that a copy is unchanged.
 
 Try it with one account, one region and one HIDS group first. Before trusting a "no agent" answer, compare ten of them by hand with the HIDS console.
+
+### On a schedule
+
+A run by hand is the default, and enough for a first look. For a run every working day, let the Mac start it: `scripts/local/run_checks.py` starts one run, waits for its end and says how it went, and `scripts/local/com.example.rust-soc-checks.plist` is an example for launchd, the Mac's own scheduler.
+
+1. **A key for the script.** Sign in, press **Keys** and make one with the role *analyst*. An analyst's key can start runs and cannot change settings or stored credentials. Put it into the login keychain; the command asks for it, so it is not in the shell's history:
+
+   ```sh
+   security add-generic-password -a "$USER" -s rust-soc-checks-key -w
+   ```
+
+2. **Try it by hand.** `scripts/local/run_checks.py --reports ~/rust-soc-private/reports` runs every scope of the connectors that are on and saves the report there, readable by you alone. It ends with 0 only when every scope was read in full and the report is saved: 1 means that some scope was not read in full, 2 that no run was started or its end is not known, 3 that only the report is missing. With another port, set `SOC_URL=http://127.0.0.1:8090`.
+3. **Schedule it.** Copy the plist to `~/Library/LaunchAgents/`, replace `/Users/me`, and load it:
+
+   ```sh
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.rust-soc-checks.plist
+   launchctl kickstart gui/$(id -u)/com.example.rust-soc-checks    # once, now
+   launchctl bootout gui/$(id -u)/com.example.rust-soc-checks      # stop the schedule
+   ```
+
+Good to know:
+
+- You must be signed in to the Mac with Docker running. A time the Mac slept through is made up for once when it wakes; one while it was off is not.
+- `/usr/bin/python3` comes with Apple's command line tools (`xcode-select --install`). Keep the repository and the reports out of Documents, Desktop and Downloads: macOS does not let such a job read them.
+- **Cloud keys.** A schedule uses the stored ones, so they must outlive the day. With a CLI that is signed in, nothing needs to be stored: `--aws CONNECTOR=PROFILE` and `--gcloud CONNECTOR=SERVICE_ACCOUNT` take fresh keys from it for this run only. Use a profile and an account that can only read the inventory.
+- Reports pile up in the folder: delete those you no longer need. How each run went is in `~/Library/Logs/rust-soc-checks.log` and on the Checks page. The log holds nothing that `aws`, `gcloud` or `security` print, because that can include keys; when it says that one of them failed, run that program by hand to see why.
+- The key ends after the days you chose. The script then says that the server refused it; make a new one.
 
 ### When the HIDS gives no cloud instance id
 
@@ -152,7 +191,7 @@ Until then there are two smaller helps:
 
 ### Checks from files
 
-**All checks** lists every check and how it runs. Three come as files and start in **test mode**: their findings are kept and marked, and raise no alert. Look at what they find, then choose **Go live**; what is open then gets its alerts. **Switch off** stops one and closes its findings.
+**All checks** lists every check and how it runs. Three come as files and start in **test mode**: their findings are kept and marked, and raise no alert. Look at what they find, then choose **Go live**; what is open then gets its alerts. **Switch off** stops one and closes its findings. **Create case** on a finding in test mode is your word that it matters, so that one gets its alert.
 
 | Check | Means | Runs when `[checks]` has |
 |---|---|---|
@@ -214,7 +253,7 @@ The old volume stays until you remove it yourself.
 
 | You see | Do |
 |---|---|
-| The credentials are missing, wrong or expired | Put a new credential into Settings, Secrets, and run again |
+| The credentials are missing, wrong or expired | Give a new credential, for this run in the run dialog or under Settings, Secrets, and run again |
 | The account may not read this | Compare the role with the table above; wait a few minutes after a change |
 | The credentials belong to another AWS account | The keys are of another account than `account`; nothing was read |
 | No connection to the provider | VPN, proxy, or the internal CA (see above) |
@@ -253,7 +292,7 @@ rust-soc 可以在 Mac（或任何 Docker 主機）上當成小型的本機工�
 - 一個容器、一個資料磁碟區，只在 `127.0.0.1` 上公開。
 - 必須登入（production 設定檔）。
 - 沒有日誌來源、AI、情報來源、排程狩獵、通知或 MCP 伺服器，也沒有 Vector 權杖。
-- **只有「立即執行」與「測試連線」會連線服務商。** 開啟頁面、重新整理、重啟服務與電腦喚醒都只讀取本機狀態。
+- **只有由人啟動的執行與「測試連線」會連線服務商。** 伺服器本身不會定時執行；[排程](#定時執行)由 Mac 負責。開啟頁面、重新整理、重啟服務與電腦喚醒都只讀取本機狀態。
 
 ### 首次啟動
 
@@ -329,7 +368,7 @@ docker compose -p rust-soc-pilot -f compose.local.yaml down      # 保留資料
 
 程式中只有這些操作，沒有可加入其他操作的設定，也絕不跟隨重新導向。
 
-**短效憑證。** 在 Mac 上登入，產生會自動到期的憑證，再貼到「設定 → 金鑰」。到期後執行結果會直接說明，不會重試；請放入新的憑證再執行一次。
+**短效憑證。** 在 Mac 上登入，產生會自動到期的憑證，再貼到執行對話框的 **僅用於本次執行的金鑰**：它只在執行結束前保留於記憶體中，絕不儲存；執行紀錄與稽核日誌只會記下是哪個連接器使用。若要用於多次執行，也可以存放在「設定 → 金鑰」。到期後執行結果會直接說明，不會重試；請放入新的憑證再執行一次。AWS 與 Google Cloud 連接器可使用單次金鑰；HIDS 伺服器的權杖一律使用已儲存的。
 
 ```sh
 # AWS：唯讀角色的臨時金鑰（access key、secret key、session token）
@@ -361,14 +400,14 @@ services:
 
 ### 從執行檢查到建立案件
 
-1. **總覽** 說明目前的結果可信到什麼程度：每個範圍上次完整讀取的時間，以及適用主機中經驗證覆蓋的比例。只要有部分證據缺少、超過 `max_evidence_age_secs`，或仍有適用主機沒有定論，就不顯示百分比，改為顯示「5 台中至少 3 台」或說明無法顯示覆蓋率。因此「0%」一定代表沒有任何適用主機有代理，絕不代表無法比對。**身分未確認** 是有代理指向、但缺乏證明的主機（只有名稱或位址相符，或有兩個代理宣稱是它）；**無法證明** 是沒有已知代理、但代理清單也無法證明沒有的主機。
+1. **總覽** 說明目前的結果可信到什麼程度：每個範圍上次完整讀取的時間，以及適用主機中經驗證覆蓋的比例。只要有部分證據缺少或超過 `max_evidence_age_secs`、雲端與 HIDS 最近不是在同一次執行中讀取、仍有適用主機沒有定論，或無法得知某台主機是否需要代理（未提供作業系統、狀態或環境標籤），就不顯示百分比，改為顯示「5 台中至少 3 台」或說明無法顯示覆蓋率及其原因。因此「0%」一定代表沒有任何適用主機有代理，絕不代表無法比對。**身分未確認** 是有代理指向、但缺乏證明的主機（只有名稱或位址相符，或有兩個代理宣稱是它）；**無法證明** 是沒有已知代理、但代理清單也無法證明沒有的主機。
 2. **發現** 列出問題：
 
    | 檢查 | 意義 | 何時結束 |
    |---|---|---|
    | HIDS-001 | 已過寬限期且執行中的 Linux 主機沒有代理 | 之後的執行找到其代理，或主機已不存在 |
    | HIDS-002 | 代理離線或沒有心跳 | 代理恢復回報 |
-   | HIDS-003 | 範圍內有主機無法與任何代理比對，因為代理沒有提供雲端執行個體 ID | HIDS 回報這些 ID |
+   | HIDS-003 | 範圍內有主機無法與任何代理比對，因為代理沒有提供雲端執行個體 ID，或提供的 ID 都不在清單中 | HIDS 回報這些 ID |
    | HIDS-004 | 範圍內有主機的代理互相矛盾，或與清單不符 | 代理的說法恢復一致 |
    | HIDS-005 | 範圍內有主機的代理沒有可用的心跳或狀態 | 每個已對應的代理都提供 |
    | CLOUD-001 | 首次完整讀取時不存在的主機 | 由您接受 |
@@ -377,10 +416,49 @@ services:
    HIDS-003 至 HIDS-005 不論涉及多少主機，每個範圍都只有一項發現，並依原因列出數量與前幾台名稱。**顯示主機** 會列出全部主機，可直接交給 HIDS 的負責人。這三項無法以「接受」關閉。
 
    「未知」不代表「沒問題」：它會指出缺少哪項證據。來源無法讀取時，發現絕不會因此關閉。**已除役** 表示已結束，但沒有證據顯示已修復：主機已不存在、檢查已變更或已移除，或該範圍、其代理清單已從設定中移除。變更設定並重新啟動後會結束這些發現；若再次發現，會帶著歷史紀錄重新開啟。
-3. **由誰跟進：** 每項發現都會顯示主機的負責人，來自 `assets` 清單或 `owner_tag` 標籤。它同時是一則告警，可指派並放入案件。這類告警不會送出訊息，也不會啟動回應劇本或 AI。
+3. **由誰跟進：** 每項發現都會顯示主機的負責人，來自 `assets` 清單或 `owner_tag` 標籤。它同時是一則告警，可指派並放入案件。這類告警不會送出訊息，也不會啟動 AI；只有指名該檢查的回應劇本才會提議執行。
+
+   若每次都需要相同的後續工作，例如為負責安裝代理的團隊建立案件，可在設定檔加入劇本並重新啟動：
+
+   ```toml
+   [[playbooks]]
+   name = "missing-agent"
+   when = { rule_ids = ["check:HIDS-001"] }
+   steps = [{ action = "open_case", title = "安裝 HIDS 代理" }]
+   ```
+
+   之後該檢查的每項新發現都會有一項提議，列在 **告警** 頁面上方。在分析師核准之前不會執行任何動作；若發現已關閉，或最新的讀取結果沒有顯示它（早於 `max_evidence_age_secs`、之後單獨重新讀取了它所依據的任一份清單，或檢查或其設定已變更，例如新的心跳時限），核准會被拒絕。每個步驟開始前都會再確認一次，因此若發現在途中已修復，其餘步驟就不會執行。無人決定的提議會在 7 天後結束。**結果不明** 表示某個步驟被中斷，或訊息沒有得到明確回覆，但可能已經生效：請先查看發生了什麼；再次提議時會請您確認已查看。`enrich` 步驟是「不會執行任何動作」的例外：它在提議時就會查詢，並將發現中的位址與名稱（也就是您自己主機的資料）送到 `[enrich]` 中的服務。若不應讓這些服務取得，請不要在這類劇本中加入此步驟。
 4. 請負責人處理後 **再執行一次**。下一次完整讀取會關閉該發現，案件則保留兩次執行的證據。
+5. **轉交結果。** 在 **最近的執行** 中開啟一次執行，即可看到 **下載報告**：一頁中英並列的內容，列出讀取的來源、覆蓋情形，以及執行結束當時未解決的發現（附負責單位與證據）。可用任何瀏覽器開啟，並列印成 PDF。報告含有主機的名稱與位址，請只交給可以看到這些資料的人。該頁的 SHA-256 記錄於稽核日誌（`checks.run.finished`），日後可用來確認副本未經更改。
 
 請先以一個帳號、一個區域與一個 HIDS 群組試用。在採信「無代理」的結果之前，先人工與 HIDS 主控台比對其中十台。
+
+### 定時執行
+
+預設由人手動執行，初次使用時已經足夠。若要每個工作日執行，可由 Mac 啟動：`scripts/local/run_checks.py` 會啟動一次執行、等待結束並回報結果；`scripts/local/com.example.rust-soc-checks.plist` 則是 Mac 內建排程工具 launchd 的範例。
+
+1. **給腳本使用的金鑰。** 登入後按下 **金鑰**，建立一把 *analyst* 角色的金鑰。analyst 的金鑰可以啟動執行，但不能變更設定或已儲存的憑證。將它存入登入鑰匙圈；指令會要求輸入，因此不會留在 shell 的歷史紀錄中：
+
+   ```sh
+   security add-generic-password -a "$USER" -s rust-soc-checks-key -w
+   ```
+
+2. **先手動試一次。** `scripts/local/run_checks.py --reports ~/rust-soc-private/reports` 會執行所有已啟用連接器的範圍，並將報告存入該資料夾，僅限您本人讀取。只有在所有範圍都完整讀取且報告已儲存時，結束代碼才是 0；1 表示有範圍未完整讀取，2 表示未能啟動執行或不知道其結果，3 表示只缺報告。若使用其他連接埠，請設定 `SOC_URL=http://127.0.0.1:8090`。
+3. **加入排程。** 將 plist 複製到 `~/Library/LaunchAgents/`，替換 `/Users/me`，然後載入：
+
+   ```sh
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.rust-soc-checks.plist
+   launchctl kickstart gui/$(id -u)/com.example.rust-soc-checks    # 立即執行一次
+   launchctl bootout gui/$(id -u)/com.example.rust-soc-checks      # 停止排程
+   ```
+
+注意事項：
+
+- 您必須已登入 Mac，且 Docker 正在執行。睡眠期間錯過的時間，會在喚醒後補執行一次；關機期間錯過的則不會。
+- `/usr/bin/python3` 隨 Apple 的命令列工具提供（`xcode-select --install`）。請勿將儲存庫與報告放在「文件」、「桌面」或「下載項目」：macOS 不允許這類工作讀取它們。
+- **雲端金鑰。** 排程使用已儲存的金鑰，因此其有效期必須足夠長。若 CLI 已登入，則不需儲存任何金鑰：`--aws 連接器=設定檔名稱` 與 `--gcloud 連接器=服務帳號` 會向 CLI 取得僅用於本次執行的新金鑰。請使用只能讀取清單的設定檔與帳號。
+- 報告會累積在資料夾中，請刪除不再需要的檔案。每次執行的結果記錄於 `~/Library/Logs/rust-soc-checks.log`，也顯示在「檢查」頁面。日誌不含 `aws`、`gcloud` 或 `security` 輸出的任何內容，因為其中可能有金鑰；若日誌說明其中之一失敗，請手動執行該程式以查看原因。
+- 金鑰會在您選擇的天數後到期。屆時腳本會說明伺服器拒絕了它，請建立新的金鑰。
 
 ### HIDS 沒有提供雲端執行個體 ID 時
 
@@ -393,7 +471,7 @@ services:
 
 ### 來自檔案的檢查
 
-**所有檢查** 列出每項檢查及其執行方式。其中三項以檔案提供，並以 **測試模式** 起始：發現會保留並加上標示，但不會產生告警。先看看它們找到什麼，再選擇 **轉為正式**；此時尚未解決的發現會產生告警。**停用** 會停止該檢查並結束其發現。
+**所有檢查** 列出每項檢查及其執行方式。其中三項以檔案提供，並以 **測試模式** 起始：發現會保留並加上標示，但不會產生告警。先看看它們找到什麼，再選擇 **轉為正式**；此時尚未解決的發現會產生告警。**停用** 會停止該檢查並結束其發現。若對測試模式中的發現選擇 **建立案件**，表示您認為它重要，因此該項會產生告警。
 
 | 檢查 | 意義 | `[checks]` 需要設定 |
 |---|---|---|
@@ -455,7 +533,7 @@ docker compose -p rust-soc-live-restored -f compose.local.yaml up -d
 
 | 看到的訊息 | 處理方式 |
 |---|---|
-| 憑證缺少、錯誤或已過期 | 在「設定 → 金鑰」放入新憑證，再執行一次 |
+| 憑證缺少、錯誤或已過期 | 提供新憑證（在執行對話框供本次使用，或放入「設定 → 金鑰」），再執行一次 |
 | 帳號無權讀取 | 將角色與上表比對；變更後請等待數分鐘 |
 | 憑證屬於另一個 AWS 帳號 | 金鑰的帳號與 `account` 不同；沒有讀取任何內容 |
 | 無法連線服務商 | 檢查 VPN、代理伺服器或內部 CA（見上文） |

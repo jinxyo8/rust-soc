@@ -7,8 +7,9 @@
 //! | POST | `/connectors/{id}/test` | admin | One bounded read; creates nothing |
 //! | GET | `/runs` | viewer | Recent runs |
 //! | POST | `/runs/preview` | analyst | What a run would read; contacts nothing |
-//! | POST | `/runs` | analyst | Start a run |
+//! | POST | `/runs` | analyst | Start a run, if wanted with credentials for it alone |
 //! | GET | `/runs/{id}` | viewer | A run and how each scope went |
+//! | GET | `/runs/{id}/report` | viewer | The run as one page to keep, as it was when the run ended |
 //! | POST | `/runs/{id}/cancel` | analyst | Stop a run; nothing it read is kept |
 //! | GET | `/assets` | viewer | Instances seen in complete snapshots |
 //! | POST | `/assets/confirm-agent` | analyst | Say which agent runs on an instance |
@@ -24,15 +25,17 @@
 //! Only `POST /runs` and the connection test reach a provider. Every other
 //! route answers from local state.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::Html;
 use axum::{Extension, Json};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use soc_auth::Principal;
 use soc_cases::{CaseService, CaseStatus, NewCase};
+use soc_checks::connector::Given;
 use soc_checks::file::Mode;
 use soc_checks::finding::{CheckId, Finding, FindingState, Severity};
 use soc_checks::model::Instance;
@@ -40,6 +43,7 @@ use soc_checks::service::{CaseRef, CheckAlert, Workflow};
 use soc_checks::store::Asset;
 use soc_checks::{Checks, ChecksError};
 use soc_detect::{AlertHistory, HistoryEntry};
+use soc_respond::Responder;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{ApiError, ApiResult, AppState};
@@ -49,6 +53,7 @@ pub(crate) fn read_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(connectors))
         .routes(routes!(runs))
         .routes(routes!(run))
+        .routes(routes!(report))
         .routes(routes!(assets))
         .routes(routes!(findings))
         .routes(routes!(finding))
@@ -78,6 +83,7 @@ pub(crate) fn admin_routes() -> OpenApiRouter<AppState> {
 pub struct AlertsAndCases {
     pub history: AlertHistory,
     pub cases: CaseService,
+    pub responder: Responder,
 }
 
 fn alert_severity(s: Severity) -> soc_notify::Severity {
@@ -184,6 +190,22 @@ impl Workflow for AlertsAndCases {
             ),
         };
         case.map(|c| c.id).map_err(|e| e.to_string())
+    }
+
+    fn offer(&self, a: &CheckAlert) -> std::io::Result<()> {
+        let proposed = (self.responder.offer(&alert(a))).map_err(std::io::Error::other)?;
+        // Read-only lookups run before anyone approves (ADR 0044).
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            for run in proposed {
+                let responder = self.responder.clone();
+                rt.spawn(async move {
+                    if let Err(e) = responder.enrich_run(&run.id).await {
+                        tracing::warn!(error = %e, run = %run.id, "enrichment failed");
+                    }
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -312,6 +334,25 @@ struct RunBody {
     scopes: Vec<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartBody {
+    scopes: Vec<String>,
+    /// For this run only, by connector and field (`credential_fields` of
+    /// `GET /connectors`). Kept in memory until it ends.
+    #[serde(default, deserialize_with = "credentials")]
+    credentials: BTreeMap<String, Given>,
+}
+
+/// Refuses with a text of its own: serde's would quote what was sent.
+fn credentials<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, Given>, D::Error> {
+    serde_json::from_value(Value::deserialize(d)?).map_err(|_| {
+        serde::de::Error::custom("credentials must be {\"<connector>\": {\"<field>\": \"<text>\"}}")
+    })
+}
+
 #[utoipa::path(
     post,
     path = "/runs/preview",
@@ -335,13 +376,13 @@ async fn preview(State(s): State<AppState>, Json(b): Json<RunBody>) -> ApiResult
 async fn start(
     State(s): State<AppState>,
     Extension(p): Extension<Principal>,
-    Json(b): Json<RunBody>,
+    Json(b): Json<StartBody>,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let run = service(&s)?.start(&b.scopes, &p.username)?;
+    let run = service(&s)?.start_with(&b.scopes, &p.username, &b.credentials)?;
     s.audit.record(
         "checks.run.start",
         Some(&p.username),
-        json!({ "id": run.id, "scopes": b.scopes }),
+        json!({ "id": run.id, "scopes": b.scopes, "credentials_for": run.credentials_for }),
     );
     Ok((StatusCode::ACCEPTED, to_json(run)))
 }
@@ -376,6 +417,37 @@ async fn runs(State(s): State<AppState>, Query(q): Query<RunsQuery>) -> ApiResul
 )]
 async fn run(State(s): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
     Ok(to_json(service(&s)?.run(&id)?))
+}
+
+#[utoipa::path(
+    get,
+    path = "/runs/{id}/report",
+    tag = "checks",
+    operation_id = "checks_get_run_report",
+    params(("id" = String, Path)),
+    responses((status = 200, description = "A page in English and Chinese", content_type = "text/html", body = String), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
+async fn report(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<(HeaderMap, Html<String>), ApiError> {
+    let checks = service(&s)?.clone();
+    let run = id.clone();
+    let html = blocking(move || checks.report(&run)).await?;
+    let mut headers = HeaderMap::new();
+    let mut set = |name, value: &str| {
+        let value = HeaderValue::from_str(value).expect("a run id is plain text");
+        headers.insert(name, value);
+    };
+    // The page holds no script; this keeps it so in a browser too.
+    set(
+        header::CONTENT_SECURITY_POLICY,
+        "sandbox; default-src 'none'; style-src 'unsafe-inline'",
+    );
+    set(header::CACHE_CONTROL, "no-store");
+    let file = format!("attachment; filename=\"rust-soc-run-{id}.html\"");
+    set(header::CONTENT_DISPOSITION, &file);
+    Ok((headers, Html(html)))
 }
 
 #[utoipa::path(
@@ -463,11 +535,17 @@ async fn assets(
         .filter(|(a, o)| text.is_empty() || asset_mentions(a, o.as_ref(), &text))
         .collect();
     let stale = c.stale_scopes();
+    // The scopes whose newest readings were not compared with each other.
+    let compared = c.overview().coverage;
+    let uncompared: BTreeSet<&str> = (compared.iter().filter(|v| v.stale))
+        .map(|v| v.coverage.scope.as_str())
+        .collect();
     let (h, page) = page(items, q.limit, q.offset);
     let page: Vec<Value> = page
         .into_iter()
         .map(|(a, owner)| {
-            let old = stale.contains(&a.scope);
+            let old = stale.contains(&a.scope)
+                || a.hids.is_some() && uncompared.contains(a.scope.as_str());
             let mut v = json!(a);
             v["owner"] = json!(owner);
             v["stale"] = json!(old);
@@ -621,7 +699,7 @@ fn finding_view(c: &Checks, owners: &Owners, stale: &BTreeSet<String>, f: &Findi
         "latest_reason": f.latest.reason,
         "synthetic": f.synthetic,
         "test": c.mode(&f.check) != Mode::Live,
-        "stale": stale.contains(&f.scope),
+        "stale": stale.contains(&f.scope) || c.is_stale(f),
         "case": c.case_of(f),
     })
 }

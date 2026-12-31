@@ -8,13 +8,13 @@ Status: accepted, 2026-12-30 (v0.10, stage 1). Not yet tried against a real clou
 
 **What.**
 
-- **A run is the only thing that reads.** An operator picks scopes (an AWS account and region, a Google Cloud project and zone, a HIDS group), sees what will be sent, and starts. Opening a page, a restart or a wake from sleep reads local state. There is no schedule. A connection test is one small read that keeps nothing.
+- **A run is the only thing that reads.** An operator picks scopes (an AWS account and region, a Google Cloud project and zone, a HIDS group), sees what will be sent, and starts. Opening a page, a restart or a wake from sleep reads local state. The server has no schedule. A connection test is one small read that keeps nothing.
 - **Connectors are small and fixed** (crate `soc-checks`, trait `Connector`). One makes one request at a time; the runner owns paging, retries and limits, so all get the same: 2 requests at once, 15 s each, 2 more tries for passing failures, 5 minutes a run, 200 pages, 50,000 records. A page token seen twice, a wrong total or a cut-off answer makes the scope *incomplete*. Refused credentials are not tried again. Redirects are never followed.
 - **Normalized fields only.** A connector drops everything else before it returns; tags not approved are dropped too. Errors are our own sentences with a kind, never a provider's text, which can quote a request.
 - **Complete or nothing.** A scope is stored when every page was read, and then as a whole. After a failure the last complete reading stays, with its age.
 - **Absence needs proof.** "No agent" is concluded only when every HIDS inventory that covers the scope was read completely in the same run, within 10 minutes of the cloud's, at least one of its agents maps to an instance, and no more than 5 % of its agents carry no cloud identity. Otherwise the answer is *unknown*, with the reason. An agent matches by provider, account, location and instance id; host names and addresses are hints, never proof.
 - **Findings live over time.** One finding per check, asset and subject (HIDS-001 missing, HIDS-002 offline, CLOUD-001 new instance, CLOUD-002 new public address). A pass resolves it, a later failure reopens it, and *unknown* changes nothing. The coverage percentage is withheld when any part of its evidence is missing or old, and while any eligible instance is not settled: "0%" next to a list nobody could match would read as "nothing is protected". Instances an agent points at without proof (*unresolved*) are counted apart from those whose agent list proves nothing (*unknown*). ADR 0049 adds findings about a whole scope.
-- **Alerts and cases are the existing ones.** A finding raises an alert with the rule id `check:<id>`, whose rows are facts of the finding. It has no event ids, since none exist. It sends no message, and AI triage and playbooks skip it: a finding about our own coverage is not an attack.
+- **Alerts and cases are the existing ones.** A finding raises an alert with the rule id `check:<id>`, whose rows are facts of the finding. It has no event ids, since none exist. It sends no message, and AI triage and playbooks skip it: a finding about our own coverage is not an attack. (Since v0.11 a playbook can name a check: ADR 0049.)
 - **State** is one JSON file and one file per snapshot under `data_dir/checks`, written atomically, apart from the event store. The file has a schema number, and a version that does not know it does not open it.
 
 **Connectors.** `aws_ec2` signs `DescribeInstances` itself, after `GetCallerIdentity` has shown that the keys are the account's. `gcp_compute` lists one zone with a fixed field mask and treats a partial-result warning as incomplete. `hids_mcp` calls one read-only tool of an `[[mcp.servers]]` entry and maps its answer by JSON pointers. Not taken: the AWS SDK (many more dependencies for two calls), AWS and Google MCP servers beside these connectors (two ways to the same data), and a built-in HIDS product API (each site has another, and its details belong outside this repository).
@@ -31,13 +31,13 @@ Status: accepted, 2026-12-30 (v0.10, stage 1). Not yet tried against a real clou
 
 **內容。**
 
-- **只有「執行」會讀取資料。** 操作者選擇範圍（AWS 帳號與區域、Google Cloud 專案與可用區、HIDS 群組），先看到將送出的內容，再開始執行。開啟頁面、重啟或從睡眠喚醒都只讀取本機狀態。沒有排程。測試連線只做一次小量讀取，不保留任何內容。
+- **只有「執行」會讀取資料。** 操作者選擇範圍（AWS 帳號與區域、Google Cloud 專案與可用區、HIDS 群組），先看到將送出的內容，再開始執行。開啟頁面、重啟或從睡眠喚醒都只讀取本機狀態。伺服器沒有排程。測試連線只做一次小量讀取，不保留任何內容。
 - **連接器小而固定**（crate `soc-checks`，trait `Connector`）。連接器一次只送一個請求；分頁、重試與限制由執行器負責，因此所有連接器都相同：同時 2 個請求、每個 15 秒、暫時性失敗再試 2 次、每次執行 5 分鐘、200 頁、50,000 筆。分頁權杖重複、總數不符或回應被截斷時，該範圍即為「不完整」。憑證被拒絕時不再重試，也絕不跟隨重新導向。
 - **只保留正規化欄位。** 連接器在回傳前就捨棄其他內容；未核准的標籤同樣捨棄。錯誤訊息是我們自己的句子與類別，絕不含服務商的文字，因為那可能引用請求內容。
 - **完整，否則不存。** 所有頁面都讀完才會整份儲存。失敗後仍保留上一次完整讀取及其時間。
 - **「不存在」需要證明。** 只有當涵蓋該範圍的每份 HIDS 清單都在同一次執行中完整讀取、與雲端讀取相差不超過 10 分鐘、至少有一個代理能對應到主機，且沒有雲端身分的代理不超過 5 % 時，才會得出「無代理」。否則答案為「未知」並附上原因。代理依服務商、帳號、位置與執行個體 ID 對應；主機名稱與位址只是提示，不是證明。
 - **發現會隨時間延續。** 每個檢查、資產與對象各有一項發現（HIDS-001 缺少代理、HIDS-002 代理離線、CLOUD-001 新主機、CLOUD-002 新公開位址）。通過即解決，之後再失敗會重新開啟，「未知」則不改變任何狀態。只要有部分證據缺少或過舊，或仍有適用主機沒有定論，就不顯示覆蓋百分比：在無法比對的清單旁顯示「0%」，會被讀成「完全沒有保護」。有代理指向但缺乏證明的主機（*unresolved*，身分未確認）與代理清單無法證明任何事的主機（*unknown*，無法證明）分開計數。ADR 0049 新增了針對整個範圍的發現。
-- **沿用既有的告警與案件。** 發現會產生規則 ID 為 `check:<id>` 的告警，其資料列是該發現的事實。告警沒有事件 ID，因為並不存在任何事件。它不送出訊息，AI 研判與回應劇本也會略過：關於自身覆蓋的發現不是攻擊。
+- **沿用既有的告警與案件。** 發現會產生規則 ID 為 `check:<id>` 的告警，其資料列是該發現的事實。告警沒有事件 ID，因為並不存在任何事件。它不送出訊息，AI 研判與回應劇本也會略過：關於自身覆蓋的發現不是攻擊。（自 v0.11 起，回應劇本可以指名某項檢查：ADR 0049。）
 - **狀態** 是 `data_dir/checks` 下的一個 JSON 檔與每份快照一個檔案，以原子方式寫入，與事件儲存分開。檔案帶有結構版本號，不認得該版本的程式不會開啟它。
 
 **連接器。** `aws_ec2` 先以 `GetCallerIdentity` 確認金鑰屬於該帳號，再自行簽署 `DescribeInstances`。`gcp_compute` 以固定欄位逐一列出可用區，並將部分結果的警告視為不完整。`hids_mcp` 呼叫 `[[mcp.servers]]` 項目的一個唯讀工具，並以 JSON 指標對應回應。未採用：AWS SDK（為兩個呼叫引入大量相依套件）、在這些連接器之外再接 AWS 與 Google 的 MCP 伺服器（同一份資料有兩條路徑），以及內建的 HIDS 產品 API（各單位使用的產品不同，且細節應留在本儲存庫之外）。

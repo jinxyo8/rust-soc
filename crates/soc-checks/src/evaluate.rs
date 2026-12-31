@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::config::ChecksConfig;
 use crate::file::{FileCheck, Mode};
@@ -146,7 +147,14 @@ pub struct Coverage {
     pub run_id: String,
     /// The older of the inventories it rests on.
     pub observed_at: DateTime<Utc>,
+    /// The agent inventories that cover it.
     pub hids_scopes: Vec<String>,
+    /// Every inventory that had a say in it.
+    #[serde(default)]
+    pub sources: Vec<Source>,
+    /// See [`settings`]; none for a count saved before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<String>,
     pub counts: Counts,
 }
 
@@ -317,8 +325,53 @@ fn health(a: &Agent, cfg: &ChecksConfig, now: DateTime<Utc>) -> (Bucket, Verdict
 struct Compared<'a> {
     /// All covering scopes, read in this run.
     snapshots: Vec<&'a Snapshot>,
+    /// The cloud scopes that show that their ids work.
+    proofs: Vec<&'a Snapshot>,
     /// Why absence cannot be concluded, if so.
     no_absence: Option<(&'static str, String)>,
+}
+
+/// Fingerprint of the configuration a built-in check goes by, or none if it
+/// goes by none. What it found with another one has to be found again. How
+/// agents are read and which scopes each inventory covers belongs to it.
+///
+/// It is only ever compared with one made the same way, so any text that
+/// changes when a setting does will do.
+pub(crate) fn settings(
+    c: &CheckDef,
+    cfg: &ChecksConfig,
+    scopes: &BTreeMap<String, ScopeInfo>,
+) -> Option<String> {
+    if !c.needs_agents {
+        return None;
+    }
+    let beats = c.id == AGENT_OFFLINE.id || c.id == UNCONFIRMED_AGENTS.id;
+    let hids: Vec<_> = (scopes.values().filter(|s| s.kind == ScopeKind::Hids))
+        .map(|s| {
+            let read = cfg.connectors.iter().find(|c| c.id == s.connector);
+            (&s.id, &s.covers, read)
+        })
+        .collect();
+    let text = format!(
+        "{:?}",
+        (
+            &cfg.environment,
+            cfg.enrollment_grace_hours,
+            cfg.max_unmapped_percent,
+            cfg.max_source_skew_secs,
+            beats.then_some(cfg.heartbeat_stale_minutes),
+            hids,
+        )
+    );
+    Some(hex::encode(&Sha256::digest(text.as_bytes())[..8]))
+}
+
+/// The one of a coverage, which goes by all of them.
+pub(crate) fn coverage_settings(
+    cfg: &ChecksConfig,
+    scopes: &BTreeMap<String, ScopeInfo>,
+) -> Option<String> {
+    settings(&AGENT_OFFLINE, cfg, scopes)
 }
 
 /// Everything a run read.
@@ -347,7 +400,7 @@ impl<'a> RunData<'a> {
     /// comparison. `Ok(None)`: this run was not asked for one.
     fn compared(
         &self,
-        cloud: &Snapshot,
+        cloud: &'a Snapshot,
         agents: &Agents<'a>,
     ) -> Result<Option<Compared<'a>>, (&'static str, String)> {
         let covering = self.covering(&cloud.scope);
@@ -389,17 +442,25 @@ impl<'a> RunData<'a> {
             let nowhere = |a: &&'a Agent| agents.cloud(&s.connector, a).is_none();
             unmapped += a.iter().filter(nowhere).count();
         }
-        // A list of agents none of which maps to any instance is more
-        // likely mapped wrong than proof that no instance has one.
-        let mapped = self.complete.values().any(|s| match &s.records {
-            Records::Instances(v) => v.iter().any(|i| matches!(agents.of(i), Match::Agent(..))),
-            Records::Agents(_) => false,
-        });
-        let no_absence = if !mapped {
+        let mut proofs = Vec::new();
+        let mut unproven = None;
+        for s in snapshots.iter().filter(|s| !s.records.is_empty()) {
+            match self.proof(s, cloud, agents) {
+                Some(p) => proofs.push(p),
+                None => unproven = unproven.or(Some(s)),
+            }
+        }
+        if proofs.is_empty() {
+            unproven = unproven.or(snapshots.first());
+        }
+        let no_absence = if let Some(s) = unproven {
             Some((
                 "mapping_unproven",
-                "No agent of this run maps to any instance, so a missing one proves nothing."
-                    .to_string(),
+                format!(
+                    "No agent of {} maps to any instance it is declared to cover here, so a \
+                     missing one proves nothing.",
+                    s.scope
+                ),
             ))
         } else if unmapped * 100 > total * usize::from(self.cfg.max_unmapped_percent) {
             Some((
@@ -413,35 +474,95 @@ impl<'a> RunData<'a> {
         };
         Ok(Some(Compared {
             snapshots,
+            proofs,
             no_absence,
         }))
     }
+
+    /// Where the ids an agent inventory gives are seen to work: a scope it
+    /// covers, of the same provider as `cloud` and that one if it can be,
+    /// with an instance one of its agents maps to. A list of agents none of
+    /// which does is more likely mapped wrong than proof that no instance has
+    /// one, and what another inventory or another provider's ids show says
+    /// nothing about it.
+    fn proof(
+        &self,
+        hids: &Snapshot,
+        cloud: &'a Snapshot,
+        agents: &Agents<'a>,
+    ) -> Option<&'a Snapshot> {
+        let provider = |s: &Snapshot| match &s.records {
+            Records::Instances(v) => v.first().map(|i| i.provider),
+            Records::Agents(_) => None,
+        };
+        let covers = self.scopes.get(&hids.scope)?;
+        // An analyst's word maps one agent. It shows nothing about ids the
+        // others give, so it counts only where none gives any.
+        let gives_ids = match &hids.records {
+            Records::Agents(v) => v.iter().any(|a| a.cloud.is_some()),
+            Records::Instances(_) => false,
+        };
+        let own = |i: &Instance| {
+            matches!(agents.of(i), Match::Agent(s, _)
+                if s.connector == hids.connector && s.agent.cloud.is_some() == gives_ids)
+        };
+        std::iter::once(cloud)
+            .chain(self.complete.values())
+            .filter(|s| covers.covers(&s.scope) && provider(s) == provider(cloud))
+            .find(|s| match &s.records {
+                Records::Instances(v) => v.iter().any(own),
+                Records::Agents(_) => false,
+            })
+    }
 }
 
-/// The two HIDS verdicts and the bucket of one instance.
+/// The bucket of one instance, HIDS-001, HIDS-002 and the agents involved.
+type HidsVerdicts = (Bucket, Verdict, Verdict, Vec<AgentRef>);
+
+/// One answer to both HIDS checks.
+fn same(b: Bucket, o: Outcome, code: &'static str, text: String) -> HidsVerdicts {
+    (
+        b,
+        verdict(o, code, text.clone()),
+        verdict(o, code, text),
+        Vec::new(),
+    )
+}
+
+/// The two HIDS verdicts and the bucket of one instance, and the scope check
+/// that would be about it, were it certain that it is eligible.
 fn hids_verdicts(
     a: &Asset,
     cmp: &Compared<'_>,
     agents: &Agents<'_>,
     cfg: &ChecksConfig,
     now: DateTime<Utc>,
-) -> (Bucket, Verdict, Verdict, Vec<AgentRef>) {
-    use Outcome::*;
-    let same = |b, o, code, text: String| {
-        (
-            b,
-            verdict(o, code, text.clone()),
-            verdict(o, code, text),
-            Vec::new(),
-        )
-    };
+) -> (HidsVerdicts, Option<&'static CheckDef>) {
     match eligible(a, cfg, now) {
-        Eligible::No(code, text) => return same(Bucket::Excluded, NotApplicable, code, text),
+        Eligible::No(code, text) => (
+            same(Bucket::Excluded, Outcome::NotApplicable, code, text),
+            None,
+        ),
         Eligible::CannotTell(code, text) => {
-            return same(Bucket::Undetermined, Unknown, code, text);
+            let (bucket, missing, ..) = coverage_of(a, cmp, agents, cfg, now);
+            (
+                same(Bucket::Undetermined, Outcome::Unknown, code, text),
+                scope_check(bucket, missing.reason),
+            )
         }
-        Eligible::Yes => {}
+        Eligible::Yes => (coverage_of(a, cmp, agents, cfg, now), None),
     }
+}
+
+/// The verdicts of an instance that must have an agent.
+fn coverage_of(
+    a: &Asset,
+    cmp: &Compared<'_>,
+    agents: &Agents<'_>,
+    cfg: &ChecksConfig,
+    now: DateTime<Utc>,
+) -> HidsVerdicts {
+    use Outcome::*;
     let refs =
         |v: &[Seen<'_>]| -> Vec<AgentRef> { v.iter().map(|s| agent_ref(s, &a.instance)).collect() };
     match agents.of(&a.instance) {
@@ -577,9 +698,20 @@ fn scope_check(b: Bucket, reason: &str) -> Option<&'static CheckDef> {
 
 const SCOPE_CHECKS: [&CheckDef; 3] = [&UNMATCHED_AGENTS, &CONFLICTING_AGENTS, &UNCONFIRMED_AGENTS];
 
-/// What a scope check says about `n` of the `of` instances it asks about.
-fn scope_verdict(check: &CheckDef, n: usize, of: usize) -> Verdict {
+/// What a scope check says about `n` of the `of` instances it asks about,
+/// when `perhaps` more would be affected if they turn out to be eligible.
+fn scope_verdict(check: &CheckDef, n: usize, of: usize, perhaps: usize) -> Verdict {
     use Outcome::*;
+    if n == 0 && perhaps > 0 {
+        return verdict(
+            Unknown,
+            "eligibility_unknown",
+            format!(
+                "No instance known to be eligible is affected, but {perhaps} more would be if \
+                 they are, and the inventory does not say whether they are."
+            ),
+        );
+    }
     if of == 0 {
         return verdict(
             NotApplicable,
@@ -597,9 +729,9 @@ fn scope_verdict(check: &CheckDef, n: usize, of: usize) -> Verdict {
     let (reason, text) = if check.id == UNMATCHED_AGENTS.id {
         (
             "agents_unmatched",
-            "eligible instances cannot be matched with an agent, because the agents do not give \
-             their cloud instance ids. Whether these instances are covered is not known until \
-             the HIDS reports the ids.",
+            "eligible instances cannot be matched with an agent: the agents give no cloud \
+             instance id, or none that is in this inventory. Whether these instances are covered \
+             is not known until the HIDS reports the ids of the hosts it covers.",
         )
     } else if check.id == CONFLICTING_AGENTS.id {
         (
@@ -722,7 +854,9 @@ fn agent_facts(v: &[AgentRef]) -> Vec<Fact> {
                     a.agent_id,
                     a.connector,
                     state_word(&a.state),
-                    a.heartbeat.map_or("not given".into(), |t| t.to_rfc3339())
+                    a.heartbeat.map_or("not given".into(), |t| {
+                        t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                    })
                 ),
             )
         })
@@ -741,27 +875,42 @@ pub fn evaluate(s: &mut State, d: &RunData<'_>) -> (Vec<CheckSummary>, Changes) 
     // Claims count wherever they come from, also from an inventory that is
     // not declared to cover the instance's scope.
     let agents = Agents::new(d.complete, &confirmed);
+    let settings: BTreeMap<&CheckId, String> = (BUILT_IN.iter())
+        .filter_map(|c| Some((&c.id, settings(c, d.cfg, d.scopes)?)))
+        .collect();
 
     for snap in d.complete.values() {
         let Records::Instances(instances) = &snap.records else {
             continue;
         };
-        let cloud = Source {
-            scope: snap.scope.clone(),
+        let source = |s: &Snapshot| Source {
+            scope: s.scope.clone(),
             run_id: d.run_id.into(),
-            observed_at: snap.observed_at,
+            observed_at: s.observed_at,
         };
+        let cloud = source(snap);
         let compared = d.compared(snap, &agents);
         let mut both = vec![cloud.clone()];
         if let Ok(Some(c)) = &compared {
-            both.extend(c.snapshots.iter().map(|h| Source {
-                scope: h.scope.clone(),
-                run_id: d.run_id.into(),
-                observed_at: h.observed_at,
-            }));
+            // Every agent inventory of the run was searched for the agents of
+            // this scope, so a newer one may change what follows, also where
+            // nothing was found in it.
+            let mut say = agents.sharing(snap);
+            say.extend(c.proofs.iter().map(|p| p.scope.as_str()));
+            both.extend(
+                (d.complete.values())
+                    .filter(|s| s.scope != snap.scope)
+                    .filter(|s| {
+                        matches!(s.records, Records::Agents(_)) || say.contains(s.scope.as_str())
+                    })
+                    .map(source),
+            );
         }
         let mut counts = Counts::default();
         let mut affected: BTreeMap<&CheckId, Affected> = BTreeMap::new();
+        // Instances a scope check would be about if they are eligible, which
+        // cannot be told.
+        let mut perhaps: BTreeMap<&CheckId, usize> = BTreeMap::new();
         let mut record = |s: &mut State,
                           check: &CheckDef,
                           definition: Option<&str>,
@@ -788,6 +937,7 @@ pub fn evaluate(s: &mut State, d: &RunData<'_>) -> (Vec<CheckSummary>, Changes) 
                 at: d.now,
                 check_version: check.version,
                 definition: definition.map(Into::into),
+                settings: settings.get(&check.id).cloned(),
                 outcome: v.outcome,
                 reason: v.reason.into(),
                 detail: v.detail,
@@ -822,9 +972,12 @@ pub fn evaluate(s: &mut State, d: &RunData<'_>) -> (Vec<CheckSummary>, Changes) 
                     }
                 }
                 Ok(Some(cmp)) => {
-                    let (bucket, missing, offline, agents) =
+                    let ((bucket, missing, offline, agents), maybe) =
                         hids_verdicts(&a, cmp, &agents, d.cfg, d.now);
                     counts.add(bucket);
+                    if let Some(c) = maybe {
+                        *perhaps.entry(&c.id).or_default() += 1;
+                    }
                     let word = agents.iter().any(|r| r.matched_by.contains(&By::Confirmed));
                     let matched = missing.outcome == Outcome::Pass;
                     counts.confirmed += usize::from(word && matched);
@@ -921,7 +1074,12 @@ pub fn evaluate(s: &mut State, d: &RunData<'_>) -> (Vec<CheckSummary>, Changes) 
                         counts.eligible()
                     };
                     let a = affected.remove(&c.id).unwrap_or_default();
-                    (scope_verdict(c, a.count(), of), a.facts(of))
+                    let perhaps = perhaps.remove(&c.id).unwrap_or_default();
+                    let mut facts = a.facts(of);
+                    if perhaps > 0 {
+                        facts.push(fact("perhaps_affected", perhaps.to_string()));
+                    }
+                    (scope_verdict(c, a.count(), of, perhaps), facts)
                 }
             };
             record(s, c, None, None, v, facts, both.clone());
@@ -932,12 +1090,11 @@ pub fn evaluate(s: &mut State, d: &RunData<'_>) -> (Vec<CheckSummary>, Changes) 
                 Coverage {
                     scope: snap.scope.clone(),
                     run_id: d.run_id.into(),
-                    observed_at: c
-                        .snapshots
-                        .iter()
-                        .map(|h| h.observed_at)
+                    observed_at: (both.iter().map(|x| x.observed_at))
                         .fold(snap.observed_at, DateTime::min),
                     hids_scopes: c.snapshots.iter().map(|h| h.scope.clone()).collect(),
+                    sources: both,
+                    settings: coverage_settings(d.cfg, d.scopes),
                     counts,
                 },
             );
@@ -1019,6 +1176,7 @@ fn gone(s: &mut State, d: &RunData<'_>, scope: &str, cloud: &Source, changes: &m
             // No check ran on it.
             check_version: f.latest.check_version,
             definition: f.latest.definition.clone(),
+            settings: f.latest.settings.clone(),
             outcome: if terminated {
                 Outcome::NotApplicable
             } else {

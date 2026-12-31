@@ -10,7 +10,7 @@ use serde::Deserialize;
 use soc_secrets::Secrets;
 
 use crate::config::GcpConfig;
-use crate::connector::{Connector, ErrorKind, Page, ReadError};
+use crate::connector::{Connector, CredentialField, ErrorKind, Given, Page, ReadError};
 use crate::http;
 use crate::model::*;
 
@@ -22,10 +22,18 @@ const FIELDS: &str = "items(id,name,status,creationTimestamp,labels,\
 networkInterfaces(networkIP,accessConfigs(natIP),ipv6AccessConfigs(externalIpv6)),\
 disks(boot,licenses,guestOsFeatures(type))),nextPageToken,warning(code)";
 
+const CREDENTIALS: &[CredentialField] = &[CredentialField {
+    name: "access_token",
+    required: true,
+}];
+
+#[derive(Clone)]
 pub struct Gcp {
     id: String,
     cfg: GcpConfig,
     secrets: Arc<dyn Secrets>,
+    /// A token for one run, in place of the stored one.
+    given: Option<String>,
     http: reqwest::Client,
 }
 
@@ -101,7 +109,20 @@ impl Gcp {
             http: http::client(cfg.endpoint.is_some())?,
             cfg,
             secrets,
+            given: None,
         })
+    }
+
+    /// Read again for every request, so a renewed one counts at once.
+    fn token(&self) -> Result<String, ReadError> {
+        let name = &self.cfg.token_secret;
+        let stored = || self.secrets.get(name).map(|v| v.trim().to_string());
+        (self.given.clone())
+            .or_else(stored)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                ReadError::new(ErrorKind::Credentials, format!("secret {name} is not set"))
+            })
     }
 
     async fn list(
@@ -110,15 +131,7 @@ impl Gcp {
         token: Option<&str>,
         max: u32,
     ) -> Result<Page, ReadError> {
-        let name = &self.cfg.token_secret;
-        let bearer = self
-            .secrets
-            .get(name)
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .ok_or_else(|| {
-                ReadError::new(ErrorKind::Credentials, format!("secret {name} is not set"))
-            })?;
+        let bearer = self.token()?;
         let base = self
             .cfg
             .endpoint
@@ -181,6 +194,21 @@ impl Connector for Gcp {
                 covers: Vec::new(),
             })
             .collect()
+    }
+
+    fn credential_fields(&self) -> &'static [CredentialField] {
+        CREDENTIALS
+    }
+
+    fn has_credentials(&self) -> bool {
+        self.token().is_ok()
+    }
+
+    fn with_credentials(&self, given: &Given) -> Result<Arc<dyn Connector>, String> {
+        Ok(Arc::new(Self {
+            given: given.values(CREDENTIALS)?.remove(0),
+            ..self.clone()
+        }))
     }
 
     async fn page(&self, scope: &ScopeInfo, token: Option<&str>) -> Result<Page, ReadError> {

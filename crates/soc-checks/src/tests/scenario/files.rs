@@ -4,7 +4,7 @@ use super::*;
 use crate::config::EnvironmentFilter;
 use crate::file::{BUNDLED, Mode, check_text, load};
 
-fn bundled() -> Vec<(String, String)> {
+pub(super) fn bundled() -> Vec<(String, String)> {
     let all = BUNDLED.iter();
     all.map(|(n, t)| (format!("bundled/{n}"), t.to_string()))
         .collect()
@@ -92,11 +92,11 @@ async fn a_check_from_a_file_is_tried_before_it_alerts() {
     // Off ends what is open, not as fixed.
     let id = w.finding("CLOUD-004", "i-3").unwrap().id;
     w.checks.set_mode("CLOUD-004", Mode::Off).unwrap();
-    let removed = (FindingState::Retired, Some(ClosedHow::CheckRemoved));
-    assert_eq!(how(&w, &id), removed);
+    let off = (FindingState::Retired, Some(ClosedHow::CheckOff));
+    assert_eq!(how(&w, &id), off);
     let r = w.run().await;
     assert!(r.checks.iter().all(|c| c.id.as_str() != "CLOUD-004"));
-    assert_eq!(how(&w, &id), removed);
+    assert_eq!(how(&w, &id), off);
     for id in ["HIDS-001", "CLOUD-099"] {
         assert!(w.checks.set_mode(id, Mode::Off).is_err(), "{id}");
     }

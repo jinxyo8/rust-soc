@@ -65,9 +65,15 @@ pub struct Run {
     #[serde(default)]
     pub changes: Changes,
     pub scopes: Vec<ScopeResult>,
+    /// Connectors that read with credentials given for this run only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credentials_for: Vec<String>,
     /// Made-up data.
     #[serde(default)]
     pub synthetic: bool,
+    /// SHA-256 of its report. None for a run that kept nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<String>,
     /// Why the run as a whole did not finish.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ReadError>,

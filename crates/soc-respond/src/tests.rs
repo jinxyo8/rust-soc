@@ -269,24 +269,76 @@ async fn state_survives_restart_and_interrupted_runs_are_marked() {
         Some(dir.path()),
     )
     .unwrap();
-    let run = r.propose("a1", "manual-notify", "ann").unwrap();
-    // Pretend the server stopped halfway through a run.
+    let old = r.propose("a1", "manual-notify", "ann").unwrap();
+    let run = r.propose("a1", "root-response", "ann").unwrap();
+    // Pretend the server stopped halfway through both; an earlier version
+    // did not save which step it was at.
     r.db.update(|db| {
-        db.runs[0].status = RunStatus::Running;
+        for run in &mut db.runs {
+            run.status = RunStatus::Running;
+        }
         Ok::<_, RespondError>(())
     })
     .unwrap()
     .unwrap();
+    let opened = result("open a case", true, "opened case c1".into());
+    r.starting(&run.id, "comment on the case", &[opened])
+        .unwrap();
     let r = Responder::new(playbooks(), channels, cases, history, Some(dir.path())).unwrap();
-    let got = r.run(&run.id).unwrap();
-    assert_eq!(got.status, RunStatus::Failed);
+    for (id, step, results) in [(&old.id, "run", 1), (&run.id, "comment on the case", 2)] {
+        let got = r.run(id).unwrap();
+        assert_eq!((got.status, got.doing), (RunStatus::Unknown, None));
+        assert_eq!(got.results.len(), results);
+        let last = got.results.last().unwrap();
+        assert_eq!(
+            (last.step.as_str(), last.ok, last.unknown),
+            (step, false, true)
+        );
+        assert!(last.detail.contains("server stopped"), "{}", last.detail);
+    }
+}
+
+#[tokio::test]
+async fn a_check_is_answered_only_by_a_playbook_that_names_it() {
+    let (_, history, cases, _) = setup();
+    let p: Vec<Playbook> = serde_json::from_value(serde_json::json!([
+        { "name": "any-high", "when": { "min_severity": "low" }, "steps": [{ "action": "open_case" }] },
+        { "name": "exposed", "when": { "rule_ids": ["check:CLOUD-002"], "min_severity": "medium" },
+          "steps": [{ "action": "open_case" }] }
+    ]))
+    .unwrap();
+    let r = Responder::new(p, Channels::default(), cases, history.clone(), None).unwrap();
+    r.scan().unwrap();
+    let check = |id: &str, check: &str, s: Severity| {
+        let mut e = alert(id, "A check", s, 0);
+        e.alert.rule_id = format!("check:{check}");
+        history.append(&e).unwrap();
+        e.alert
+    };
     assert!(
-        got.results
-            .last()
+        r.offer(&check("c1", "HIDS-001", Severity::High))
             .unwrap()
-            .detail
-            .contains("server stopped")
+            .is_empty()
     );
+    assert!(
+        r.offer(&check("c2", "CLOUD-002", Severity::Low))
+            .unwrap()
+            .is_empty(),
+        "the other conditions still hold"
+    );
+    let a = check("c3", "CLOUD-002", Severity::High);
+    let new = r.offer(&a).unwrap();
+    assert_eq!(new.len(), 1);
+    assert_eq!(
+        (new[0].playbook.as_str(), new[0].proposed_by.as_str()),
+        ("exposed", "auto")
+    );
+    assert_eq!(new[0].status, RunStatus::Pending, "it waits like any other");
+    // Once for an alert, whatever was decided, and scans add nothing.
+    assert!(r.offer(&a).unwrap().is_empty());
+    r.reject(&new[0].id, "ann", None).unwrap();
+    assert!(r.offer(&a).unwrap().is_empty());
+    assert!(r.scan().unwrap().is_empty());
 }
 
 #[test]
@@ -437,12 +489,102 @@ fn undecided_proposals_expire() {
     })
     .unwrap()
     .unwrap();
-    r.scan().unwrap();
-    r.scan().unwrap();
+    // Nothing scans on a server without alert rules, so reads see to it.
+    assert_eq!(r.pending_count(), 0);
     let got = r.run(&old.id).unwrap();
     assert_eq!(got.status, RunStatus::Expired);
     assert_eq!(got.reason.as_deref(), Some("not decided within 7 days"));
-    assert_eq!(r.pending_count(), 0);
+    // It is not in the way of a new proposal.
+    r.propose("a1", "manual-notify", "ann").unwrap();
+}
+
+#[tokio::test]
+async fn an_expired_proposal_cannot_be_approved() {
+    let (r, history, _, rec) = setup();
+    history
+        .append(&alert("a1", "Root", Severity::High, 0))
+        .unwrap();
+    let run = r.propose("a1", "manual-notify", "ann").unwrap();
+    let r = r.with_pending_ttl(chrono::Duration::zero());
+    let e = r.approve(&run.id, "bo").await.unwrap_err();
+    assert!(e.to_string().contains("expired, not pending"), "{e}");
+    assert!(rec.sent.lock().unwrap().is_empty());
+}
+
+/// A channel that notes what the state file says while it sends.
+struct ReadsState {
+    file: std::path::PathBuf,
+    seen: Arc<Mutex<Vec<serde_json::Value>>>,
+}
+
+#[async_trait]
+impl Notifier for ReadsState {
+    fn name(&self) -> &str {
+        "soc-webhook"
+    }
+    fn kind(&self) -> &'static str {
+        "webhook"
+    }
+    async fn send(&self, _: &Alert) -> std::result::Result<(), NotifyError> {
+        let v: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&self.file).unwrap()).unwrap();
+        self.seen.lock().unwrap().push(v["runs"][0].clone());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn each_step_is_on_record_before_it_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = AlertHistory::in_memory();
+    history
+        .append(&alert("a1", "Root", Severity::High, 0))
+        .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut channels = Channels::default();
+    channels.insert(Arc::new(ReadsState {
+        file: dir.path().join("responses.json"),
+        seen: seen.clone(),
+    }));
+    let cases = CaseService::in_memory(history.clone());
+    let r = Responder::new(playbooks(), channels, cases, history, Some(dir.path())).unwrap();
+    let run = r.propose("a1", "root-response", "ann").unwrap();
+    let done = r.approve(&run.id, "bo").await.unwrap();
+    assert_eq!((done.status, done.results.len()), (RunStatus::Done, 3));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen[0]["status"], "running");
+    assert_eq!(seen[0]["doing"], "notify soc-webhook");
+    assert_eq!(seen[0]["results"].as_array().unwrap().len(), 2);
+    let stored = r.run(&run.id).unwrap();
+    assert_eq!((stored.doing, stored.results.len()), (None, 3));
+}
+
+#[tokio::test]
+async fn a_step_that_cannot_be_put_on_record_does_not_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let history = AlertHistory::in_memory();
+    history
+        .append(&alert("a1", "Root", Severity::High, 0))
+        .unwrap();
+    let rec = Arc::new(Recorder::default());
+    let mut channels = Channels::default();
+    channels.insert(rec.clone());
+    let cases = CaseService::in_memory(history.clone());
+    let blocker = dir.path().join("responses.json.tmp");
+    let results = Arc::new(Mutex::new(Vec::new()));
+    let r = Responder::new(playbooks(), channels, cases, history, Some(dir.path()))
+        .unwrap()
+        .on_approved(move |_| std::fs::create_dir_all(&blocker).unwrap())
+        .on_finished({
+            let results = results.clone();
+            move |run| results.lock().unwrap().extend(run.results.clone())
+        });
+    let run = r.propose("a1", "manual-notify", "ann").unwrap();
+    assert!(r.approve(&run.id, "bo").await.is_err());
+    assert!(rec.sent.lock().unwrap().is_empty(), "nothing was sent");
+    let results = results.lock().unwrap();
+    assert_eq!((results.len(), results[0].unknown), (1, false));
+    assert!(results[0].detail.starts_with("not started"));
 }
 
 /// A channel whose send breaks the state file's next write, so the step
@@ -624,15 +766,19 @@ async fn a_program_that_runs_too_long_is_stopped_with_what_it_started() {
     let pidfile = dir.path().join("child.pid");
     let script = format!("sleep 60 & echo $! > {}; wait", pidfile.display());
     let (r, _) = with_programs(
-        serde_json::json!([{ "action": "run", "name": "slow" }]),
+        serde_json::json!([{ "action": "run", "name": "slow" }, { "action": "open_case" }]),
         serde_json::json!([{ "name": "slow", "command": ["sh", "-c", script], "timeout_secs": 1 }]),
     );
     let run = r.propose("a1", "ext", "ann").unwrap();
     let started = std::time::Instant::now();
     let done = r.approve(&run.id, "bo").await.unwrap();
     assert!(started.elapsed() < Duration::from_secs(10));
-    assert_eq!(done.status, RunStatus::Failed);
-    assert_eq!(done.results[0].detail, "stopped after 1 s (timeout_secs)");
+    // What it did before that is not known, so it did not simply fail.
+    assert_eq!((done.status, done.results.len()), (RunStatus::Unknown, 1));
+    assert_eq!(
+        done.results[0].detail,
+        "stopped after 1 s (timeout_secs); it may have taken effect"
+    );
     let child: i32 = std::fs::read_to_string(&pidfile)
         .unwrap()
         .trim()
@@ -988,4 +1134,164 @@ async fn steps_that_changed_are_not_run_on_an_old_approval() {
             .to_string()
             .contains("no longer in the config")
     );
+}
+
+// ---- alerts of on-demand checks ----
+
+/// A channel that takes its time, and one whose answers get lost.
+struct SlowTell {
+    /// Set while the message is on its way, as a fix elsewhere would.
+    fixed: Arc<std::sync::atomic::AtomicBool>,
+    fails: Mutex<Vec<NotifyError>>,
+    tries: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl Notifier for SlowTell {
+    fn name(&self) -> &str {
+        "slow"
+    }
+    fn kind(&self) -> &'static str {
+        "test"
+    }
+    async fn send(&self, _: &Alert) -> std::result::Result<(), NotifyError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.tries.fetch_add(1, SeqCst);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        self.fixed.store(true, SeqCst);
+        let mut fails = self.fails.lock().unwrap();
+        if fails.is_empty() {
+            return Ok(());
+        }
+        Err(fails.remove(0))
+    }
+}
+
+/// One playbook: tell the slow channel, then open a case. The alert is a
+/// check's.
+fn check_setup(fails: Vec<NotifyError>) -> (Responder, CaseService, Arc<SlowTell>) {
+    let history = AlertHistory::in_memory();
+    let cases = CaseService::in_memory(history.clone());
+    let slow = Arc::new(SlowTell {
+        fixed: Arc::default(),
+        fails: Mutex::new(fails),
+        tries: Default::default(),
+    });
+    let mut channels = Channels::default();
+    channels.insert(slow.clone());
+    let p: Vec<Playbook> = serde_json::from_value(serde_json::json!([
+        { "name": "tell", "steps": [
+            { "action": "notify", "channel": "slow" }, { "action": "open_case" } ] }
+    ]))
+    .unwrap();
+    let r = Responder::new(p, channels, cases.clone(), history.clone(), None)
+        .unwrap()
+        .with_retry(RetryPolicy {
+            attempts: 3,
+            first_backoff: Duration::from_millis(1),
+        });
+    let mut e = alert("c1", "No HIDS agent", Severity::High, 0);
+    e.alert.rule_id = "check:HIDS-001".into();
+    history.append(&e).unwrap();
+    history
+        .append(&alert("a1", "AWS Root Account Used", Severity::High, 0))
+        .unwrap();
+    (r, cases, slow)
+}
+
+/// The finding was fixed while the first step ran: the rest of an approved
+/// response does not happen.
+#[tokio::test]
+async fn a_finding_fixed_during_a_response_stops_its_next_step() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (r, cases, slow) = check_setup(vec![]);
+    // Nobody to ask: nothing is done about the check, other alerts go on.
+    let e = r.propose("c1", "tell", "ann").unwrap_err();
+    assert!(e.to_string().contains("on-demand checks are off"), "{e}");
+    let other = r.propose("a1", "tell", "ann").unwrap();
+
+    let fixed = slow.fixed.clone();
+    r.set_guard(move |id| {
+        assert_eq!(id, "c1", "only check alerts are asked about");
+        match fixed.load(SeqCst) {
+            true => Err("not open any more".into()),
+            false => Ok(()),
+        }
+    });
+    let run = r.propose("c1", "tell", "ann").unwrap();
+    let done = r.approve(&run.id, "bo").await.unwrap();
+    assert_eq!(done.status, RunStatus::Failed);
+    let what: Vec<_> = (done.results.iter())
+        .map(|x| (x.ok, x.unknown, x.detail.as_str()))
+        .collect();
+    assert_eq!(
+        what,
+        [
+            (true, false, "sent after 1 attempt(s)"),
+            (false, false, "not started: not open any more")
+        ]
+    );
+    assert!(cases.alert("c1").unwrap().triage.case_id.is_none());
+    // Nor is a new one proposed, or one that waits approved.
+    assert!(matches!(
+        r.propose("c1", "tell", "ann"),
+        Err(RespondError::Conflict(_))
+    ));
+    slow.fixed.store(false, SeqCst);
+    let waits = r.propose("c1", "tell", "ann").unwrap();
+    slow.fixed.store(true, SeqCst);
+    assert!(matches!(
+        r.approve(&waits.id, "bo").await,
+        Err(RespondError::Conflict(_))
+    ));
+    assert_eq!(r.run(&waits.id).unwrap().status, RunStatus::Pending);
+    assert_eq!(slow.tries.load(SeqCst), 1);
+    // What happened in a log stays true.
+    let done = r.approve(&other.id, "bo").await.unwrap();
+    assert_eq!(done.status, RunStatus::Done, "{:?}", done.results);
+}
+
+/// The message may have arrived: it is not sent again, the response does not
+/// go on, and doing it all again takes somebody who looked.
+#[tokio::test]
+async fn an_unclear_delivery_is_unknown_and_not_repeated_unseen() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (r, cases, slow) = check_setup(vec![
+        NotifyError::Transient("no connection".into()),
+        NotifyError::Uncertain("timed out".into()),
+    ]);
+    let run = r.propose("a1", "tell", "ann").unwrap();
+    let done = r.approve(&run.id, "bo").await.unwrap();
+    assert_eq!(slow.tries.load(SeqCst), 2);
+    assert_eq!(done.status, RunStatus::Unknown);
+    assert_eq!(done.results.len(), 1);
+    let detail = &done.results[0].detail;
+    assert!(
+        detail.contains("timed out; look at the channel"),
+        "{detail}"
+    );
+    assert!(cases.alert("a1").unwrap().triage.case_id.is_none());
+
+    let e = r.propose("a1", "tell", "ann").unwrap_err().to_string();
+    assert!(e.contains("unknown result"), "{e}");
+    // Somebody looked, but the proposal was rejected: still nobody knows.
+    let again = r.propose_after("a1", "tell", "ann", true).unwrap();
+    r.reject(&again.id, "bo", None).unwrap();
+    r.propose("a1", "tell", "ann").unwrap_err();
+    // Once a later run ended clearly, that is what counts.
+    let again = r.propose_after("a1", "tell", "ann", true).unwrap();
+    let done = r.approve(&again.id, "bo").await.unwrap();
+    assert_eq!(done.status, RunStatus::Done, "{:?}", done.results);
+    r.propose("a1", "tell", "ann").unwrap();
+}
+
+#[tokio::test]
+async fn a_response_under_way_is_not_proposed_again() {
+    let (r, _, _) = check_setup(vec![]);
+    let r = r.with_approve_wait(Duration::from_millis(1));
+    let run = r.propose("a1", "tell", "ann").unwrap();
+    let running = r.approve(&run.id, "bo").await.unwrap();
+    assert_eq!(running.status, RunStatus::Running);
+    let e = r.propose("a1", "tell", "ann").unwrap_err().to_string();
+    assert!(e.contains("is running on this alert"), "{e}");
 }

@@ -118,7 +118,8 @@ async fn fixture_with(
     let playbooks: Vec<soc_respond::Playbook> = serde_json::from_value(json!([
         { "name": "triage-root", "when": { "rule_name_contains": "root" },
           "steps": [ { "action": "open_case" }, { "action": "case_comment", "text": "Started by playbook" }, { "action": "notify", "channel": "ops" } ] },
-        { "name": "tell-ops", "steps": [ { "action": "notify", "channel": "ops" } ] }
+        { "name": "tell-ops", "steps": [ { "action": "notify", "channel": "ops" } ] },
+        { "name": "cover-host", "when": { "rule_ids": ["check:HIDS-001"] }, "steps": [ { "action": "open_case" } ] }
     ]))
     .unwrap();
     let responder = soc_respond::Responder::new(
@@ -1902,7 +1903,7 @@ async fn playbooks_run_only_after_an_analyst_approves() {
 
     let (s, pb) = call(&f.app, Method::GET, "/api/v1/playbooks", None, vic).await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(pb.as_array().unwrap().len(), 2);
+    assert_eq!(pb.as_array().unwrap().len(), 3);
     // Viewers cannot propose or approve.
     let (s, _) = call(
         &f.app,
@@ -5705,10 +5706,13 @@ async fn checks_roles_findings_and_cases() {
     let (s, _) = call(&f.app, Method::GET, "/api/v1/findings", None, None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 
-    let checks = soc_checks::Builder::new(cfg, soc_checks::store::Store::in_memory())
+    let dir = tempfile::tempdir().unwrap();
+    let checks = soc_checks::Builder::open(cfg, dir.path())
+        .unwrap()
         .workflow(Arc::new(crate::checks::AlertsAndCases {
             history: f.history.clone(),
             cases: f.state.cases.clone(),
+            responder: f.state.responder.clone(),
         }))
         .files(
             soc_checks::file::BUNDLED
@@ -5718,6 +5722,7 @@ async fn checks_roles_findings_and_cases() {
         .files([("bad.yml".to_string(), "id: 1".to_string())])
         .build()
         .unwrap();
+    f.state.responder.set_guard(checks.guard());
     f.state.checks = Some(checks);
     f.app = router(f.state.clone());
     for (name, role) in [
@@ -5779,6 +5784,24 @@ async fn checks_roles_findings_and_cases() {
     let (_, v) = ask(Method::GET, "/findings", None, &vic).await;
     assert_eq!(v, json!([]), "a test creates nothing");
 
+    // Credentials for one run: made-up data takes none, and no refusal
+    // repeats what was sent.
+    let secret = "CANARY-77ab";
+    for given in [
+        json!({ "cloud": { "access_key_id": secret } }),
+        json!({ secret: {} }),
+        json!({ "cloud": secret }),
+        json!(secret),
+    ] {
+        let mut b = scopes.clone();
+        b["credentials"] = given;
+        let (s, v) = ask(Method::POST, "/runs", Some(b), &ann).await;
+        assert!(s.is_client_error(), "{s} {v}");
+        assert!(!v.to_string().contains(secret), "{v}");
+    }
+    let (_, v) = ask(Method::GET, "/runs", None, &vic).await;
+    assert_eq!(v, json!([]));
+
     let (s, r) = ask(Method::POST, "/runs", Some(scopes), &ann).await;
     assert_eq!(s, StatusCode::ACCEPTED, "{r}");
     let path = format!("/runs/{}", r["id"].as_str().unwrap());
@@ -5792,6 +5815,23 @@ async fn checks_roles_findings_and_cases() {
     }
     assert_eq!(r["status"], "complete", "{r}");
     assert_eq!(r["changes"]["opened"], 3);
+    // Its report is a page without scripts, for whoever may read findings.
+    let page = |who: Option<&str>| {
+        let mut req = Request::get(format!("/api/v1{path}/report"));
+        if let Some(who) = who {
+            req = req.header("authorization", format!("Bearer {who}"));
+        }
+        f.app.clone().oneshot(req.body(Body::empty()).unwrap())
+    };
+    let r = page(Some(&vic)).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["content-type"], "text/html; charset=utf-8");
+    let csp = r.headers()["content-security-policy"].to_str().unwrap();
+    assert!(csp.starts_with("sandbox; default-src 'none'"), "{csp}");
+    let html = to_bytes(r.into_body(), 1 << 20).await.unwrap();
+    let html = String::from_utf8(html.to_vec()).unwrap();
+    assert!(html.contains("batch-1") && html.contains("data-team"));
+    assert_eq!(page(None).await.unwrap().status(), StatusCode::UNAUTHORIZED);
 
     let (_, o) = ask(Method::GET, "/checks/overview", None, &vic).await;
     // One instance is claimed by two agents, so there is no share to show.
@@ -5845,11 +5885,25 @@ async fn checks_roles_findings_and_cases() {
     assert!(a.sql.is_empty());
     assert!(!a.columns.iter().any(|c| c == "uid"));
 
+    // Only the playbook that names the check is proposed for it, and it is
+    // approved while the finding stands.
+    let (_, v) = ask(Method::GET, "/responses", None, &vic).await;
+    assert_eq!(v.as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(
+        (&v[0]["playbook"], &v[0]["alert_id"], &v[0]["status"]),
+        (&json!("cover-host"), &json!(a.id), &json!("pending"))
+    );
+    let approve = format!("/responses/{}/approve", v[0]["id"].as_str().unwrap());
+    let (s, _) = ask(Method::POST, &approve, None, &vic).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, v) = ask(Method::POST, &approve, None, &ann).await;
+    assert_eq!((s, &v["status"]), (StatusCode::OK, &json!("done")), "{v}");
+
     // One case, however often it is asked for.
     let id = found["id"].as_str().unwrap();
     let path = format!("/findings/{id}/case");
     let (s, c1) = ask(Method::POST, &path, None, &ann).await;
-    assert_eq!((s, &c1["linked"]), (StatusCode::OK, &json!(true)), "{c1}");
+    assert_eq!((s, &c1["linked"]), (StatusCode::OK, &json!(false)), "{c1}");
     let (_, c2) = ask(Method::POST, &path, None, &ann).await;
     assert_eq!(
         (&c2["case_id"], &c2["linked"]),
@@ -5912,10 +5966,23 @@ async fn checks_roles_findings_and_cases() {
     let (s, _) = ask(Method::PUT, "/checks/NOPE-1", live, &root).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 
-    // Switched off, nothing can be read from it.
+    // Switched off, nothing can be read from it, and what was read says
+    // nothing about now: no response to it starts.
+    let tell = |id: &str| Some(json!({ "alert_id": id, "playbook": "tell-ops" }));
+    let id = &last[0].alert.id;
+    let (s, r) = ask(Method::POST, "/responses", tell(id), &ann).await;
+    assert_eq!(s, StatusCode::CREATED, "{r}");
     let (s, _) = ask(Method::PUT, "/connectors/cloud", off, &root).await;
     assert_eq!(s, StatusCode::OK);
     let one = Some(json!({ "scopes": ["aws/111122223333/us-east-1"] }));
     let (s, _) = ask(Method::POST, "/runs", one, &ann).await;
     assert_eq!(s, StatusCode::CONFLICT);
+
+    let approve = format!("/responses/{}/approve", r["id"].as_str().unwrap());
+    for (path, body) in [("/responses", tell(id)), (&approve, None)] {
+        let (s, v) = ask(Method::POST, path, body, &ann).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{path}: {v}");
+        let why = v["error"].as_str().unwrap();
+        assert!(why.contains("run the check again first"), "{path}: {v}");
+    }
 }

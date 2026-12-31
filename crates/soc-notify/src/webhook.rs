@@ -128,26 +128,17 @@ impl Notifier for Webhook {
                 .header("X-Soc-Signature", sign(secret, ts, &body));
         }
         // Errors never include the URL: it may hold a token.
-        let resp = req.body(body).send().await.map_err(|e| {
-            let kind = if e.is_timeout() {
-                "timed out"
-            } else if e.is_connect() {
-                "could not connect"
-            } else {
-                "request failed"
-            };
-            NotifyError::Transient(format!("webhook {}: {kind}", self.name))
-        })?;
+        let resp = req
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| crate::unanswered(&format!("webhook {}", self.name), &e))?;
         let status = resp.status();
         if status.is_success() {
             return Ok(());
         }
         let msg = format!("webhook {}: receiver answered {status}", self.name);
-        if status.is_server_error() || status.as_u16() == 408 || status.as_u16() == 429 {
-            Err(NotifyError::Transient(msg))
-        } else {
-            Err(NotifyError::Permanent(msg))
-        }
+        Err(crate::classify(status, msg))
     }
 }
 
@@ -261,7 +252,7 @@ mod tests {
 
     #[tokio::test]
     async fn status_decides_retry() {
-        for (status, transient) in [
+        for (status, retry) in [
             (StatusCode::SERVICE_UNAVAILABLE, true),
             (StatusCode::TOO_MANY_REQUESTS, true),
             (StatusCode::BAD_REQUEST, false),
@@ -277,11 +268,7 @@ mod tests {
             })
             .unwrap();
             let e = w.send(&sample_alert()).await.unwrap_err();
-            assert_eq!(
-                matches!(e, NotifyError::Transient(_)),
-                transient,
-                "{status}"
-            );
+            assert_eq!(!matches!(e, NotifyError::Permanent(_)), retry, "{status}");
             assert!(
                 !e.to_string().contains("127.0.0.1"),
                 "error must not leak the URL"

@@ -14,19 +14,38 @@ use sha2::{Digest, Sha256};
 use soc_secrets::Secrets;
 
 use crate::config::AwsConfig;
-use crate::connector::{Connector, ErrorKind, Page, ReadError};
+use crate::connector::{Connector, CredentialField, ErrorKind, Given, Page, ReadError};
 use crate::http;
 use crate::model::*;
 
 const PAGE: u32 = 1000;
 
+const CREDENTIALS: &[CredentialField] = &[
+    CredentialField {
+        name: "access_key_id",
+        required: true,
+    },
+    CredentialField {
+        name: "secret_access_key",
+        required: true,
+    },
+    CredentialField {
+        name: "session_token",
+        required: false,
+    },
+];
+
+#[derive(Clone)]
 pub struct Aws {
     id: String,
     cfg: AwsConfig,
     secrets: Arc<dyn Secrets>,
+    /// For one run, in place of the stored ones.
+    given: Option<Credentials>,
     http: reqwest::Client,
 }
 
+#[derive(Clone)]
 struct Credentials {
     access_key: String,
     secret_key: String,
@@ -40,11 +59,15 @@ impl Aws {
             http: http::client(cfg.endpoint.is_some())?,
             cfg,
             secrets,
+            given: None,
         })
     }
 
     /// Read again for every request, so a renewed one counts at once.
     fn credentials(&self) -> Result<Credentials, ReadError> {
+        if let Some(c) = &self.given {
+            return Ok(c.clone());
+        }
         let get = |name: &str| {
             self.secrets
                 .get(name)
@@ -184,6 +207,28 @@ impl Connector for Aws {
                 covers: Vec::new(),
             })
             .collect()
+    }
+
+    fn credential_fields(&self) -> &'static [CredentialField] {
+        CREDENTIALS
+    }
+
+    fn has_credentials(&self) -> bool {
+        self.credentials().is_ok()
+    }
+
+    fn with_credentials(&self, given: &Given) -> Result<Arc<dyn Connector>, String> {
+        let mut v = given.values(CREDENTIALS)?.into_iter();
+        let mut next = || v.next().flatten();
+        let given = Credentials {
+            access_key: next().unwrap_or_default(),
+            secret_key: next().unwrap_or_default(),
+            session_token: next(),
+        };
+        Ok(Arc::new(Self {
+            given: Some(given),
+            ..self.clone()
+        }))
     }
 
     fn identifies(&self) -> bool {

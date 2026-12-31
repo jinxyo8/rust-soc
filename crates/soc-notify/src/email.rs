@@ -171,7 +171,17 @@ impl Notifier for Email {
             Err(e) if e.is_permanent() => {
                 Err(NotifyError::Permanent(format!("email {}: {e}", self.name)))
             }
-            Err(e) => Err(NotifyError::Transient(format!("email {}: {e}", self.name))),
+            // The server put it off, or there was no server or no safe
+            // connection to it. lettre tells the last two apart only in its
+            // text.
+            Err(e)
+                if e.is_transient()
+                    || e.is_tls()
+                    || e.to_string().starts_with("Connection error") =>
+            {
+                Err(NotifyError::Transient(format!("email {}: {e}", self.name)))
+            }
+            Err(e) => Err(NotifyError::Uncertain(format!("email {}: {e}", self.name))),
         }
     }
 }
@@ -266,5 +276,47 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    /// lettre names a connection that never came about only in its text.
+    #[tokio::test]
+    async fn no_server_is_told_from_a_lost_answer() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let e = mk(EmailConfig {
+            smtp_host: "127.0.0.1".into(),
+            smtp_port: l.local_addr().unwrap().port(),
+            tls: SmtpTls::None,
+            ..cfg()
+        })
+        .unwrap();
+        // Takes the whole mail and hangs up before it says so.
+        let server = async {
+            let (s, _) = l.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut lines = BufReader::new(r).lines();
+            w.write_all(b"220 mock\r\n").await.unwrap();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                let answer: &[u8] = match line.as_str() {
+                    "DATA" => b"354 go on\r\n",
+                    "." => return,
+                    x if x.starts_with("EHLO")
+                        || x.starts_with("MAIL")
+                        || x.starts_with("RCPT") =>
+                    {
+                        b"250 ok\r\n"
+                    }
+                    _ => continue,
+                };
+                w.write_all(answer).await.unwrap();
+            }
+        };
+        let a = sample_alert();
+        let (sent, ()) = tokio::join!(e.send(&a), server);
+        let why = sent.unwrap_err();
+        assert!(matches!(why, NotifyError::Uncertain(_)), "{why}");
+        drop(l);
+        let why = e.send(&a).await.unwrap_err();
+        assert!(matches!(why, NotifyError::Transient(_)), "{why}");
     }
 }

@@ -2,7 +2,7 @@
 //! this computer: the whole way from a config through a run to what is kept
 //! on disk. No test here contacts a real provider.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::IntoResponse;
@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use soc_secrets::Secrets;
 
 use super::*;
+use crate::connector::Given;
 
 /// In every credential here, and in the text of every refusal.
 const CANARY: &str = "CANARY-9f3b";
@@ -280,6 +281,130 @@ async fn aws_keys_of_another_account_read_nothing() {
     failed(&c, &r, ErrorKind::WrongAccount, 2);
 }
 
+/// Starts one scope with these credentials for one connector.
+fn start_with(c: &Checks, scope: &str, connector: &str, given: Given) -> Result<Run, String> {
+    let given = BTreeMap::from([(connector.to_string(), given)]);
+    c.start_with(&[scope.to_string()], "ann", &given)
+        .map_err(|e| e.to_string())
+}
+
+#[tokio::test]
+async fn keys_for_one_run_are_used_once_and_kept_nowhere() {
+    let (url, log) = aws_mock(vec![
+        ec2(ACCOUNT, EC2_LINUX, ""),
+        ec2(ACCOUNT, EC2_LINUX, ""),
+        ec2(ACCOUNT, EC2_LINUX, ""),
+    ])
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    // Nothing is stored for this connector's session token.
+    let mut cfg = aws(&url);
+    cfg["session_token_secret"] = json!("SOC_NOT_SET");
+    let c = checks(cfg, json!({}), dir.path());
+    let v = &c.connectors()[0];
+    assert!(!v.has_credentials);
+    let names: Vec<_> = v.credential_fields.iter().map(|f| f.name).collect();
+    assert_eq!(
+        names,
+        ["access_key_id", "secret_access_key", "session_token"]
+    );
+
+    let id = format!("ASIAONCE-{CANARY}");
+    let secret = format!("once/secret-{CANARY}");
+    let token = format!("once+token-{CANARY}==");
+    let full = Given::from([
+        ("access_key_id", id.as_str()),
+        ("secret_access_key", &secret),
+        ("session_token", &format!(" {token}\n")),
+    ]);
+    assert!(!format!("{full:?}").contains(CANARY));
+    let r = start_with(&c, CLOUD, "aws", full).unwrap();
+    assert_eq!(r.credentials_for, ["aws"]);
+    let r = done(&c, &r.id).await;
+    assert_eq!(r.status, RunStatus::Complete);
+    assert_eq!(r.credentials_for, ["aws"]);
+    let html = c.report(&r.id).unwrap();
+    for kept in [left(&r, dir.path()), html] {
+        assert!(!kept.contains(CANARY), "{kept}");
+    }
+    for a in log.lock().unwrap().drain(..) {
+        assert!(a.header("authorization").contains(&id), "{a:?}");
+        assert!(!a.header("authorization").contains(&secret));
+        assert_eq!(a.header("x-amz-security-token"), token);
+    }
+
+    // Without a session token none is sent, also when the config names one.
+    let short = Given::from([
+        ("access_key_id", id.as_str()),
+        ("secret_access_key", &secret),
+    ]);
+    let r = start_with(&c, CLOUD, "aws", short).unwrap();
+    assert_eq!(done(&c, &r.id).await.status, RunStatus::Complete);
+    for a in log.lock().unwrap().drain(..) {
+        assert!(!a.headers.contains_key("x-amz-security-token"));
+    }
+
+    // The next run has the stored ones again, and here there are none.
+    let r = read(&c, CLOUD, dir.path()).await;
+    assert_eq!(
+        r.scopes[0].error.as_ref().unwrap().kind,
+        ErrorKind::Credentials
+    );
+    assert!(r.credentials_for.is_empty());
+    assert!(log.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn keys_for_one_run_do_not_move_the_connector_to_another_account() {
+    let (url, _) = provider(|_| caller("999988887777")).await;
+    let dir = tempfile::tempdir().unwrap();
+    let c = checks(aws(&url), json!({}), dir.path());
+    let given = Given::from([("access_key_id", "AKIAOTHER"), ("secret_access_key", "s")]);
+    let r = start_with(&c, CLOUD, "aws", given).unwrap();
+    failed(&c, &done(&c, &r.id).await, ErrorKind::WrongAccount, 1);
+}
+
+#[tokio::test]
+async fn keys_that_cannot_be_used_start_no_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = checks(aws("http://127.0.0.1:1"), json!({}), dir.path());
+    let long = "k".repeat(20_000);
+    let bad: [(&str, Given, &str); 7] = [
+        ("aws", Given::default(), "access_key_id is missing"),
+        (
+            "aws",
+            [("access_key_id", CANARY)].into(),
+            "secret_access_key is missing",
+        ),
+        (
+            "aws",
+            [("access_key_id", CANARY), ("secret_access_key", " ")].into(),
+            "is missing",
+        ),
+        (
+            "aws",
+            [(CANARY, "x")].into(),
+            "the credentials of this connector are access_key_id",
+        ),
+        (
+            "aws",
+            [("access_key_id", "a b CANARY-9f3b")].into(),
+            "not a credential",
+        ),
+        (
+            "aws",
+            [("access_key_id", long.as_str())].into(),
+            "not a credential",
+        ),
+        (CANARY, Given::default(), "does not read"),
+    ];
+    for (connector, given, want) in bad {
+        let e = start_with(&c, CLOUD, connector, given).unwrap_err();
+        assert!(e.contains(want) && !e.contains(CANARY), "{e}");
+    }
+    assert!(c.runs(9).is_empty());
+}
+
 #[tokio::test]
 async fn aws_refusals_have_a_kind_and_only_passing_ones_are_retried() {
     for (code, status, kind, requests) in [
@@ -473,6 +598,24 @@ async fn gcp_reads_every_page_of_the_zone() {
         assert!(!a.uri.to_string().contains(CANARY));
     }
     assert_eq!(log[1].arg("pageToken").as_deref(), Some("p/2="));
+}
+
+#[tokio::test]
+async fn a_token_for_one_run_stands_in_for_the_stored_one() {
+    let (url, log) = provider(|_| ok(json!({"items": []}))).await;
+    let dir = tempfile::tempdir().unwrap();
+    let c = checks(gcp(&url), json!({}), dir.path());
+    assert!(c.connectors()[0].has_credentials);
+    let once = format!("ya29.once-{CANARY}");
+    let r = start_with(&c, GCP, "gcp", [("access_token", once.as_str())].into()).unwrap();
+    let r = done(&c, &r.id).await;
+    assert_eq!(r.status, RunStatus::Complete);
+    assert!(!left(&r, dir.path()).contains(CANARY));
+    read(&c, GCP, dir.path()).await;
+    let log = log.lock().unwrap();
+    let sent: Vec<_> = log.iter().map(|a| a.header("authorization")).collect();
+    let stored = format!("Bearer SOC_GCP_TOKEN-{CANARY}");
+    assert_eq!(sent, [format!("Bearer {once}"), stored]);
 }
 
 #[tokio::test]
