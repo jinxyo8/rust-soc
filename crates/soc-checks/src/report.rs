@@ -235,6 +235,8 @@ impl Source<'_> {
             let n = &c.counts;
             rows.push(vec![
                 esc(&s.id),
+                n.total.to_string(),
+                n.undetermined.to_string(),
                 n.eligible().to_string(),
                 n.healthy.to_string(),
                 n.offline.to_string(),
@@ -247,6 +249,8 @@ impl Source<'_> {
         if !rows.is_empty() {
             let head = [
                 ("Scope", "範圍"),
+                ("Instances", "主機總數"),
+                ("Not known if eligible", "無法得知是否適用"),
                 ("Eligible", "適用主機"),
                 ("Healthy", "健康"),
                 ("Agent offline", "代理離線"),
@@ -330,12 +334,22 @@ impl Source<'_> {
 /// The share with a proven agent; only when every instance is settled, as on
 /// the overview.
 fn share(n: &Counts) -> String {
-    match n.eligible() {
-        0 => "—".into(),
-        all if n.open() == 0 => format!("{:.1}%", n.verified() as f64 * 100.0 / all as f64),
-        all => two(
-            &format!("at least {} of {all}", n.verified()),
-            &format!("{all} 台中至少 {} 台", n.verified()),
+    let v = n.verified();
+    match (n.eligible(), n.open(), n.undetermined) {
+        (0, _, 0) => "—".into(),
+        (0, ..) => two("Not known", "無法得知"),
+        (all, 0, 0) => format!("{:.1}%", v as f64 * 100.0 / all as f64),
+        (all, _, 0) => two(
+            &format!("at least {v} of {all}"),
+            &format!("{all} 台中至少 {v} 台"),
+        ),
+        (all, 0, _) => two(
+            &format!("{v} of the {all} known to be eligible"),
+            &format!("已知適用的 {all} 台中有 {v} 台"),
+        ),
+        (all, ..) => two(
+            &format!("at least {v} of the {all} known to be eligible"),
+            &format!("已知適用的 {all} 台中至少 {v} 台"),
         ),
     }
 }

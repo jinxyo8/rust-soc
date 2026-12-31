@@ -11,6 +11,7 @@ use crate::overview::OverviewState;
 use crate::service::{CaseRef, CheckAlert, Workflow};
 
 mod files;
+mod newest;
 
 const BOTH: &[&str] = &[CLOUD, HIDS];
 

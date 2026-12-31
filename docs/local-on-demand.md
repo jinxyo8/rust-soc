@@ -120,7 +120,7 @@ services:
 
 ### A check, from run to case
 
-1. **Overview** says how far today's picture can be trusted: when each scope was last read in full, and the share of eligible instances with verified coverage. It gives no percentage when a part is missing or older than `max_evidence_age_secs`, or while any eligible instance is not settled. It then says "at least 3 of 5", or that coverage cannot be shown. So "0%" always means that no eligible instance has an agent, never that nothing could be matched. **Identity unresolved** counts instances an agent points at without proof (only a name or address matches, or two agents claim it); **not provable** counts those with no known agent where the agent list does not prove there is none.
+1. **Overview** says how far today's picture can be trusted: when each scope was last read in full, and the share of eligible instances with verified coverage. It gives no percentage when a part is missing or older than `max_evidence_age_secs`, when the cloud and the HIDS were last read in different runs, while any eligible instance is not settled, or while it is not known of some instance whether it needs an agent (no operating system, state or environment tag given). It then says "at least 3 of 5", or that coverage cannot be shown, and why. So "0%" always means that no eligible instance has an agent, never that nothing could be matched. **Identity unresolved** counts instances an agent points at without proof (only a name or address matches, or two agents claim it); **not provable** counts those with no known agent where the agent list does not prove there is none.
 2. **Findings** lists what is wrong:
 
    | Check | Means | Ends when |
@@ -147,7 +147,7 @@ services:
    steps = [{ action = "open_case", title = "Install the HIDS agent" }]
    ```
 
-   Each new finding of that check then gets a proposal, listed at the top of the **Alerts** page. Nothing happens until an analyst approves it, and approving is refused when the finding is closed or its last complete reading is older than `max_evidence_age_secs`. A proposal nobody decides on ends after 7 days. **Result unknown** means that a step was cut off and may have taken effect: look before you propose it again.
+   Each new finding of that check then gets a proposal, listed at the top of the **Alerts** page. Nothing happens until an analyst approves it, and approving is refused when the finding is closed or the newest readings do not show it: they are older than `max_evidence_age_secs`, only one of the two inventories was read since, or the check changed. The same is asked again before each step, so a finding that was fixed meanwhile stops the rest. A proposal nobody decides on ends after 7 days. **Result unknown** means that a step was cut off, or a message got no clear answer, and it may have taken effect: look what happened first. Proposing it again asks you to confirm that you did.
 4. Ask the owner to fix it, then **run again**. The next complete reading closes the finding; the case keeps the evidence of both runs.
 5. **Hand it on.** Under **Recent runs**, a run has **Download report**: one page in English and Chinese with what was read, the coverage and the open findings with owner and evidence, as they were when the run ended. It opens in any browser and prints to PDF. It holds the names and addresses of your hosts, so send it only to people who may see them. The page's SHA-256 is in the audit log (`checks.run.finished`), which shows later that a copy is unchanged.
 
@@ -163,7 +163,7 @@ A run by hand is the default, and enough for a first look. For a run every worki
    security add-generic-password -a "$USER" -s rust-soc-checks-key -w
    ```
 
-2. **Try it by hand.** `scripts/local/run_checks.py --reports ~/rust-soc-private/reports` runs every scope of the connectors that are on and saves the report there, readable by you alone. It ends with 0 only when every scope was read in full. With another port, set `SOC_URL=http://127.0.0.1:8090`.
+2. **Try it by hand.** `scripts/local/run_checks.py --reports ~/rust-soc-private/reports` runs every scope of the connectors that are on and saves the report there, readable by you alone. It ends with 0 only when every scope was read in full and the report is saved: 1 means that some scope was not read in full, 2 that no run was started or its end is not known, 3 that only the report is missing. With another port, set `SOC_URL=http://127.0.0.1:8090`.
 3. **Schedule it.** Copy the plist to `~/Library/LaunchAgents/`, replace `/Users/me`, and load it:
 
    ```sh
@@ -177,7 +177,7 @@ Good to know:
 - You must be signed in to the Mac with Docker running. A time the Mac slept through is made up for once when it wakes; one while it was off is not.
 - `/usr/bin/python3` comes with Apple's command line tools (`xcode-select --install`). Keep the repository and the reports out of Documents, Desktop and Downloads: macOS does not let such a job read them.
 - **Cloud keys.** A schedule uses the stored ones, so they must outlive the day. With a CLI that is signed in, nothing needs to be stored: `--aws CONNECTOR=PROFILE` and `--gcloud CONNECTOR=SERVICE_ACCOUNT` take fresh keys from it for this run only. Use a profile and an account that can only read the inventory.
-- Reports pile up in the folder: delete those you no longer need. How each run went is in `~/Library/Logs/rust-soc-checks.log` and on the Checks page.
+- Reports pile up in the folder: delete those you no longer need. How each run went is in `~/Library/Logs/rust-soc-checks.log` and on the Checks page. The log holds nothing that `aws`, `gcloud` or `security` print, because that can include keys; when it says that one of them failed, run that program by hand to see why.
 - The key ends after the days you chose. The script then says that the server refused it; make a new one.
 
 ### When the HIDS gives no cloud instance id
@@ -400,7 +400,7 @@ services:
 
 ### 從執行檢查到建立案件
 
-1. **總覽** 說明目前的結果可信到什麼程度：每個範圍上次完整讀取的時間，以及適用主機中經驗證覆蓋的比例。只要有部分證據缺少、超過 `max_evidence_age_secs`，或仍有適用主機沒有定論，就不顯示百分比，改為顯示「5 台中至少 3 台」或說明無法顯示覆蓋率。因此「0%」一定代表沒有任何適用主機有代理，絕不代表無法比對。**身分未確認** 是有代理指向、但缺乏證明的主機（只有名稱或位址相符，或有兩個代理宣稱是它）；**無法證明** 是沒有已知代理、但代理清單也無法證明沒有的主機。
+1. **總覽** 說明目前的結果可信到什麼程度：每個範圍上次完整讀取的時間，以及適用主機中經驗證覆蓋的比例。只要有部分證據缺少或超過 `max_evidence_age_secs`、雲端與 HIDS 最近不是在同一次執行中讀取、仍有適用主機沒有定論，或無法得知某台主機是否需要代理（未提供作業系統、狀態或環境標籤），就不顯示百分比，改為顯示「5 台中至少 3 台」或說明無法顯示覆蓋率及其原因。因此「0%」一定代表沒有任何適用主機有代理，絕不代表無法比對。**身分未確認** 是有代理指向、但缺乏證明的主機（只有名稱或位址相符，或有兩個代理宣稱是它）；**無法證明** 是沒有已知代理、但代理清單也無法證明沒有的主機。
 2. **發現** 列出問題：
 
    | 檢查 | 意義 | 何時結束 |
@@ -427,7 +427,7 @@ services:
    steps = [{ action = "open_case", title = "安裝 HIDS 代理" }]
    ```
 
-   之後該檢查的每項新發現都會有一項提議，列在 **告警** 頁面上方。在分析師核准之前不會執行任何動作；若發現已關閉，或最近一次完整讀取早於 `max_evidence_age_secs`，核准會被拒絕。無人決定的提議會在 7 天後結束。**結果不明** 表示某個步驟被中斷，但可能已經生效：請先確認，再重新提議。
+   之後該檢查的每項新發現都會有一項提議，列在 **告警** 頁面上方。在分析師核准之前不會執行任何動作；若發現已關閉，或最新的讀取結果沒有顯示它（早於 `max_evidence_age_secs`、之後只讀取了兩份清單其中之一，或檢查已變更），核准會被拒絕。每個步驟開始前都會再確認一次，因此若發現在途中已修復，其餘步驟就不會執行。無人決定的提議會在 7 天後結束。**結果不明** 表示某個步驟被中斷，或訊息沒有得到明確回覆，但可能已經生效：請先查看發生了什麼；再次提議時會請您確認已查看。
 4. 請負責人處理後 **再執行一次**。下一次完整讀取會關閉該發現，案件則保留兩次執行的證據。
 5. **轉交結果。** 在 **最近的執行** 中開啟一次執行，即可看到 **下載報告**：一頁中英並列的內容，列出讀取的來源、覆蓋情形，以及執行結束當時未解決的發現（附負責單位與證據）。可用任何瀏覽器開啟，並列印成 PDF。報告含有主機的名稱與位址，請只交給可以看到這些資料的人。該頁的 SHA-256 記錄於稽核日誌（`checks.run.finished`），日後可用來確認副本未經更改。
 
@@ -443,7 +443,7 @@ services:
    security add-generic-password -a "$USER" -s rust-soc-checks-key -w
    ```
 
-2. **先手動試一次。** `scripts/local/run_checks.py --reports ~/rust-soc-private/reports` 會執行所有已啟用連接器的範圍，並將報告存入該資料夾，僅限您本人讀取。只有在所有範圍都完整讀取時，結束代碼才是 0。若使用其他連接埠，請設定 `SOC_URL=http://127.0.0.1:8090`。
+2. **先手動試一次。** `scripts/local/run_checks.py --reports ~/rust-soc-private/reports` 會執行所有已啟用連接器的範圍，並將報告存入該資料夾，僅限您本人讀取。只有在所有範圍都完整讀取且報告已儲存時，結束代碼才是 0；1 表示有範圍未完整讀取，2 表示未能啟動執行或不知道其結果，3 表示只缺報告。若使用其他連接埠，請設定 `SOC_URL=http://127.0.0.1:8090`。
 3. **加入排程。** 將 plist 複製到 `~/Library/LaunchAgents/`，替換 `/Users/me`，然後載入：
 
    ```sh
@@ -457,7 +457,7 @@ services:
 - 您必須已登入 Mac，且 Docker 正在執行。睡眠期間錯過的時間，會在喚醒後補執行一次；關機期間錯過的則不會。
 - `/usr/bin/python3` 隨 Apple 的命令列工具提供（`xcode-select --install`）。請勿將儲存庫與報告放在「文件」、「桌面」或「下載項目」：macOS 不允許這類工作讀取它們。
 - **雲端金鑰。** 排程使用已儲存的金鑰，因此其有效期必須足夠長。若 CLI 已登入，則不需儲存任何金鑰：`--aws 連接器=設定檔名稱` 與 `--gcloud 連接器=服務帳號` 會向 CLI 取得僅用於本次執行的新金鑰。請使用只能讀取清單的設定檔與帳號。
-- 報告會累積在資料夾中，請刪除不再需要的檔案。每次執行的結果記錄於 `~/Library/Logs/rust-soc-checks.log`，也顯示在「檢查」頁面。
+- 報告會累積在資料夾中，請刪除不再需要的檔案。每次執行的結果記錄於 `~/Library/Logs/rust-soc-checks.log`，也顯示在「檢查」頁面。日誌不含 `aws`、`gcloud` 或 `security` 輸出的任何內容，因為其中可能有金鑰；若日誌說明其中之一失敗，請手動執行該程式以查看原因。
 - 金鑰會在您選擇的天數後到期。屆時腳本會說明伺服器拒絕了它，請建立新的金鑰。
 
 ### HIDS 沒有提供雲端執行個體 ID 時

@@ -20,6 +20,12 @@ Status: accepted, 2026-12-31 (v0.11). This records the direction and its first p
 - *Likely match*: one agent has the instance's network card and a private address of it, and neither side has them in common with anyone else. It has its own count, is not covered, and proves no other instance to be without an agent. An agent on an instance's card that reports another instance's id, as a copied machine does, makes that instance *unresolved* and no longer *missing*.
 - *Confirmed*: an analyst says that this agent runs on that instance, and how they know. It stands in for the cloud id, so all rules for contradicting ids apply to it, and the overview tells how many of the verified ones rest on it. It is bound to what both sides looked like, ends after 90 days or when either changes, and does not come back by itself.
 
+**What proves that an agent is missing.** Not finding one proves it only where the ids are known to work.
+
+- *Each inventory proves its own ids.* One of its agents must map to an instance it is declared to cover, of the same provider. Otherwise all its agents may be mapped wrong. What another inventory shows says nothing about this one, so reading a further account in the same run changes no verdict here. With two inventories for one scope, each that lists agents has to show it.
+- *A host of unknown kind is not left out silently.* When the inventory does not say whether an instance is running production Linux, it is in no percentage, so there is no percentage while there are such instances: the page gives their number instead. A finding about the scope does not close on the word that they do not count: if they would be affected, its check is *unknown*.
+- *Coverage is of one comparison.* It counts as current only while the newest reading of the cloud and of every inventory that covers it come from the same run.
+
 **Checks as files.** A new check of a simple kind should need no release. A check can be a YAML file that says which instances it asks about and the one thing they must have: an owner, an environment tag, an approved location, or a tag. CLOUD-004, 005 and 007 are written this way and bundled; others come in signed content packs (ADR 0046), in the folder `checks/`.
 
 - *Data, no program.* A file names no address, holds no expression, and sees only fields a run keeps anyway. Unknown keys refuse it, so a typo cannot quietly loosen a check.
@@ -32,8 +38,10 @@ Status: accepted, 2026-12-31 (v0.11). This records the direction and its first p
 
 - *Only a playbook that names the check.* `when = { rule_ids = ["check:CLOUD-002"] }`. A playbook for "any high alert" was written with attacks in mind, so it still skips checks. The server logs a warning when a playbook names a check it does not have.
 - *Proposed when the alert is written*, once for each occurrence of a finding, and also on a server whose alert rules are off. An offer that cannot be saved is made again after the next run. A finding whose alert is older than the playbook gets none by itself; an analyst can propose it.
-- *Looked at again before it runs.* An alert about an event stays true; a finding may be fixed by the time someone approves. Proposing and approving are refused when the finding is closed, or when no current, complete reading shows it. The analyst then runs the check again, or rejects the response.
+- *Looked at again before it runs, and before each step.* An alert about an event stays true; a finding may be fixed by the time someone approves, or while the first step waits for a slow program. Proposing, approving and starting a step are refused unless the finding is open, and the newest reading of every inventory its check needs shows it, by the check as it is now. A newer reading of one side alone (only the cloud, only the HIDS) was not compared with the other, so it ends that too. The analyst then runs the check again, or rejects the response.
 - *"Unknown" for a step that was cut off*, by a time limit, a signal or a restart. "Failed" invites a second try, and the first may have worked. Later steps do not run and nothing is retried.
+- *The same for a message without a clear answer.* When the connection breaks or times out after a notification was sent, or the receiver answers 5xx, the step is *unknown* and is not sent again; only without a connection, or on "too many requests", is it tried again. PagerDuty is the exception, as it drops repeats of one alert. The ordinary notification of an alert is still retried: there, twice is better than never.
+- *Doing it again takes a look first.* A playbook whose last run on an alert ended *unknown* is proposed again only by someone who says that they checked what it did.
 
 **A report of each run.** What a run found has to be shown to people without a sign-in: the team that installs agents, an auditor. Each run writes one HTML page when it ends, `GET /runs/{id}/report`.
 
@@ -47,6 +55,7 @@ Status: accepted, 2026-12-31 (v0.11). This records the direction and its first p
 
 - *In memory, until everything is read.* They are in no file, log, audit record or error text; a refusal names the field and does not quote it. The run and its audit record say which connectors used them.
 - *They change who asks, not what is asked.* Address, account, regions and operations stay those of the config, and keys of another AWS account still read nothing.
+- *What the cloud's programs say is not passed on.* A debug setting or a sign-in helper may print keys, and a schedule's output goes to a log. The script drops the error text of `aws`, `gcloud` and `security` and gives their exit code.
 - *Only for the clouds.* Their command line tools make keys that end within hours. A HIDS server's token is a setting of the MCP client that all its users share.
 
 **A schedule is the computer's, not the server's.** Whether a run by hand or a daily one fits is the operator's choice. A small script starts a run with an analyst's API key and waits for its end, and an example shows launchd starting it. The server still reads nothing by itself, and a scheduled run is an ordinary one with a name in the audit log. The script can also take one-run keys from a CLI that is signed in, so a daily run needs no stored cloud key.
@@ -73,6 +82,12 @@ Status: accepted, 2026-12-31 (v0.11). This records the direction and its first p
 - *可能相符*：恰有一個代理擁有該主機的網路卡與某個私有位址，且雙方都沒有與其他對象相同之處。它有自己的計數，不算已覆蓋，也不能證明其他主機沒有代理。若代理在某主機的網路卡上，卻回報另一台主機的 ID（例如複製的機器），該主機會是「身分未確認」，不再是「缺少代理」。
 - *已確認*：分析師說明此代理執行於該主機，以及如何得知。它代替雲端 ID，因此所有關於 ID 矛盾的規則同樣適用；總覽會說明已驗證的主機中有多少以此為依據。它與雙方當時的樣貌綁定，90 天後或任一方變更時即失效，且不會自動恢復。
 
+**什麼能證明缺少代理。** 只有在確知 ID 可用的地方，「找不到」才能作為證明。
+
+- *每份清單都要證明自己的 ID。* 其中必須有一個代理能對應到它所宣告涵蓋、且屬於相同服務商的主機；否則它的所有代理都可能對應錯誤。其他清單的結果無法說明這一份，因此在同一次執行中多讀取一個帳號，不會改變此處的任何結論。若一個範圍有兩份清單，凡是列有代理的清單都必須各自證明。
+- *類型不明的主機不會被悄悄略過。* 若清單未說明某台主機是否為執行中的正式環境 Linux，它就不列入任何百分比；因此只要有這類主機，就不顯示百分比，改為列出其數量。針對範圍的發現也不會因為「它們不算」而關閉：若它們會受影響，檢查結果即為「未知」。
+- *覆蓋情形來自同一次比對。* 只有當雲端與涵蓋它的每份清單，其最新讀取結果都來自同一次執行時，才視為目前的狀態。
+
 **以檔案撰寫檢查。** 簡單類型的新檢查不應需要等待新版本。檢查可以是一個 YAML 檔案，說明它針對哪些主機，以及主機必須具備的一項條件：負責單位、環境標籤、核准的區域，或某個標籤。CLOUD-004、005 與 007 即以此方式撰寫並內附；其他檢查可透過已簽章的內容包（ADR 0046）提供，放在 `checks/` 資料夾中。
 
 - *是資料，不是程式。* 檔案不含任何位址或運算式，只看得到執行時本來就會保留的欄位。含有未知鍵值的檔案會被拒絕，因此打錯字不會悄悄放寬檢查。
@@ -85,8 +100,10 @@ Status: accepted, 2026-12-31 (v0.11). This records the direction and its first p
 
 - *只有指名該檢查的劇本。* 例如 `when = { rule_ids = ["check:CLOUD-002"] }`。針對「任何高嚴重性告警」的劇本是為攻擊而寫，因此仍會略過檢查。若劇本指名了伺服器沒有的檢查，伺服器會記錄警告。
 - *在寫入告警時提議*，每項發現的每次出現只提議一次，即使伺服器的告警規則已關閉也一樣。無法儲存的提議會在下次執行後重新提出。若發現的告警早於劇本，則不會自動提議；分析師可自行提議。
-- *執行前再確認一次。* 關於事件的告警永遠成立；發現則可能在有人核准前就已修復。若發現已關閉，或沒有最新且完整的讀取結果顯示它，提議與核准都會被拒絕。分析師可重新執行檢查，或拒絕該回應。
+- *執行前與每個步驟前都再確認一次。* 關於事件的告警永遠成立；發現則可能在有人核准前，或在第一個步驟等待緩慢的程式時就已修復。只有在發現仍未關閉，且其檢查所需的每份清單的最新讀取結果，依目前的檢查內容仍顯示它時，才能提議、核准或開始一個步驟。若只有單方有較新的讀取結果（只有雲端，或只有 HIDS），由於尚未與另一方比對，也會停止。分析師可重新執行檢查，或拒絕該回應。
 - *被中斷的步驟為「結果不明」*，無論原因是時間限制、訊號或重新啟動。「失敗」會讓人想再試一次，但第一次可能已經生效。之後的步驟不會執行，也不會自動重試。
+- *沒有明確回覆的訊息也是如此。* 若通知送出後連線中斷或逾時，或接收端回應 5xx，該步驟為「結果不明」，不會再次送出；只有在無法連線，或收到「請求過多」時才會重試。PagerDuty 例外，因為它會略過同一告警的重複通知。告警本身的一般通知仍會重試：在那裡，收到兩次好過完全沒收到。
+- *再做一次之前要先查看。* 若劇本上次在某告警的執行結果不明，只有表明已查看其結果的人才能再次提議。
 
 **每次執行的報告。** 執行的結果必須能給沒有帳號的人看，例如安裝代理的團隊或稽核人員。每次執行結束時會寫入一頁 HTML：`GET /runs/{id}/report`。
 
@@ -100,6 +117,7 @@ Status: accepted, 2026-12-31 (v0.11). This records the direction and its first p
 
 - *只在讀取完成前保留於記憶體中。* 它們不會出現在任何檔案、日誌、稽核紀錄或錯誤訊息中；拒絕時只指出欄位名稱，不引用內容。執行紀錄與稽核紀錄會記下哪些連接器使用了它們。
 - *改變的是由誰詢問，而不是詢問什麼。* 位址、帳號、區域與操作仍以設定檔為準；若金鑰屬於其他 AWS 帳號，仍然讀不到任何內容。
+- *不轉述雲端程式的訊息。* 除錯設定或登入輔助程式可能會印出金鑰，而排程的輸出會寫入日誌。腳本會捨棄 `aws`、`gcloud` 與 `security` 的錯誤訊息，只提供其結束代碼。
 - *僅適用於雲端。* 雲端的命令列工具可產生數小時內到期的金鑰。HIDS 伺服器的權杖則是 MCP 用戶端的設定，由所有使用者共用。
 
 **排程屬於電腦，而不屬於伺服器。** 要手動執行或每日執行，由操作者決定。一個小腳本會以 analyst 的 API 金鑰啟動執行並等待結束，另有範例示範如何由 launchd 啟動它。伺服器仍不會自行讀取任何內容；排程的執行與一般執行相同，稽核日誌中也有執行者名稱。腳本也能向已登入的 CLI 取得單次金鑰，因此每日執行不需要儲存雲端金鑰。

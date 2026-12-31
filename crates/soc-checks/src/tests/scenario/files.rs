@@ -4,7 +4,7 @@ use super::*;
 use crate::config::EnvironmentFilter;
 use crate::file::{BUNDLED, Mode, check_text, load};
 
-fn bundled() -> Vec<(String, String)> {
+pub(super) fn bundled() -> Vec<(String, String)> {
     let all = BUNDLED.iter();
     all.map(|(n, t)| (format!("bundled/{n}"), t.to_string()))
         .collect()

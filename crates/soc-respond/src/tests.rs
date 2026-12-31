@@ -1135,3 +1135,163 @@ async fn steps_that_changed_are_not_run_on_an_old_approval() {
             .contains("no longer in the config")
     );
 }
+
+// ---- alerts of on-demand checks ----
+
+/// A channel that takes its time, and one whose answers get lost.
+struct SlowTell {
+    /// Set while the message is on its way, as a fix elsewhere would.
+    fixed: Arc<std::sync::atomic::AtomicBool>,
+    fails: Mutex<Vec<NotifyError>>,
+    tries: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl Notifier for SlowTell {
+    fn name(&self) -> &str {
+        "slow"
+    }
+    fn kind(&self) -> &'static str {
+        "test"
+    }
+    async fn send(&self, _: &Alert) -> std::result::Result<(), NotifyError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.tries.fetch_add(1, SeqCst);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        self.fixed.store(true, SeqCst);
+        let mut fails = self.fails.lock().unwrap();
+        if fails.is_empty() {
+            return Ok(());
+        }
+        Err(fails.remove(0))
+    }
+}
+
+/// One playbook: tell the slow channel, then open a case. The alert is a
+/// check's.
+fn check_setup(fails: Vec<NotifyError>) -> (Responder, CaseService, Arc<SlowTell>) {
+    let history = AlertHistory::in_memory();
+    let cases = CaseService::in_memory(history.clone());
+    let slow = Arc::new(SlowTell {
+        fixed: Arc::default(),
+        fails: Mutex::new(fails),
+        tries: Default::default(),
+    });
+    let mut channels = Channels::default();
+    channels.insert(slow.clone());
+    let p: Vec<Playbook> = serde_json::from_value(serde_json::json!([
+        { "name": "tell", "steps": [
+            { "action": "notify", "channel": "slow" }, { "action": "open_case" } ] }
+    ]))
+    .unwrap();
+    let r = Responder::new(p, channels, cases.clone(), history.clone(), None)
+        .unwrap()
+        .with_retry(RetryPolicy {
+            attempts: 3,
+            first_backoff: Duration::from_millis(1),
+        });
+    let mut e = alert("c1", "No HIDS agent", Severity::High, 0);
+    e.alert.rule_id = "check:HIDS-001".into();
+    history.append(&e).unwrap();
+    history
+        .append(&alert("a1", "AWS Root Account Used", Severity::High, 0))
+        .unwrap();
+    (r, cases, slow)
+}
+
+/// The finding was fixed while the first step ran: the rest of an approved
+/// response does not happen.
+#[tokio::test]
+async fn a_finding_fixed_during_a_response_stops_its_next_step() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (r, cases, slow) = check_setup(vec![]);
+    // Nobody to ask: nothing is done about the check, other alerts go on.
+    let e = r.propose("c1", "tell", "ann").unwrap_err();
+    assert!(e.to_string().contains("on-demand checks are off"), "{e}");
+    let other = r.propose("a1", "tell", "ann").unwrap();
+
+    let fixed = slow.fixed.clone();
+    r.set_guard(move |id| {
+        assert_eq!(id, "c1", "only check alerts are asked about");
+        match fixed.load(SeqCst) {
+            true => Err("not open any more".into()),
+            false => Ok(()),
+        }
+    });
+    let run = r.propose("c1", "tell", "ann").unwrap();
+    let done = r.approve(&run.id, "bo").await.unwrap();
+    assert_eq!(done.status, RunStatus::Failed);
+    let what: Vec<_> = (done.results.iter())
+        .map(|x| (x.ok, x.unknown, x.detail.as_str()))
+        .collect();
+    assert_eq!(
+        what,
+        [
+            (true, false, "sent after 1 attempt(s)"),
+            (false, false, "not started: not open any more")
+        ]
+    );
+    assert!(cases.alert("c1").unwrap().triage.case_id.is_none());
+    // Nor is a new one proposed, or one that waits approved.
+    assert!(matches!(
+        r.propose("c1", "tell", "ann"),
+        Err(RespondError::Conflict(_))
+    ));
+    slow.fixed.store(false, SeqCst);
+    let waits = r.propose("c1", "tell", "ann").unwrap();
+    slow.fixed.store(true, SeqCst);
+    assert!(matches!(
+        r.approve(&waits.id, "bo").await,
+        Err(RespondError::Conflict(_))
+    ));
+    assert_eq!(r.run(&waits.id).unwrap().status, RunStatus::Pending);
+    assert_eq!(slow.tries.load(SeqCst), 1);
+    // What happened in a log stays true.
+    let done = r.approve(&other.id, "bo").await.unwrap();
+    assert_eq!(done.status, RunStatus::Done, "{:?}", done.results);
+}
+
+/// The message may have arrived: it is not sent again, the response does not
+/// go on, and doing it all again takes somebody who looked.
+#[tokio::test]
+async fn an_unclear_delivery_is_unknown_and_not_repeated_unseen() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (r, cases, slow) = check_setup(vec![
+        NotifyError::Transient("no connection".into()),
+        NotifyError::Uncertain("timed out".into()),
+    ]);
+    let run = r.propose("a1", "tell", "ann").unwrap();
+    let done = r.approve(&run.id, "bo").await.unwrap();
+    assert_eq!(slow.tries.load(SeqCst), 2);
+    assert_eq!(done.status, RunStatus::Unknown);
+    assert_eq!(done.results.len(), 1);
+    let detail = &done.results[0].detail;
+    assert!(
+        detail.contains("timed out; look at the channel"),
+        "{detail}"
+    );
+    assert!(cases.alert("a1").unwrap().triage.case_id.is_none());
+
+    let e = r.propose("a1", "tell", "ann").unwrap_err().to_string();
+    assert!(e.contains("unknown result"), "{e}");
+    // Somebody looked, but the proposal was rejected: still nobody knows.
+    let again = r.propose_after("a1", "tell", "ann", true).unwrap();
+    r.reject(&again.id, "bo", None).unwrap();
+    r.propose("a1", "tell", "ann").unwrap_err();
+    // Once a later run ended clearly, that is what counts.
+    let again = r.propose_after("a1", "tell", "ann", true).unwrap();
+    let done = r.approve(&again.id, "bo").await.unwrap();
+    assert_eq!(done.status, RunStatus::Done, "{:?}", done.results);
+    r.propose("a1", "tell", "ann").unwrap();
+}
+
+#[tokio::test]
+async fn a_response_under_way_is_not_proposed_again() {
+    let (r, _, _) = check_setup(vec![]);
+    let r = r.with_approve_wait(Duration::from_millis(1));
+    let run = r.propose("a1", "tell", "ann").unwrap();
+    let running = r.approve(&run.id, "bo").await.unwrap();
+    assert_eq!(running.status, RunStatus::Running);
+    let e = r.propose("a1", "tell", "ann").unwrap_err().to_string();
+    assert!(e.contains("is running on this alert"), "{e}");
+}

@@ -5722,6 +5722,7 @@ async fn checks_roles_findings_and_cases() {
         .files([("bad.yml".to_string(), "id: 1".to_string())])
         .build()
         .unwrap();
+    f.state.responder.set_guard(checks.guard());
     f.state.checks = Some(checks);
     f.app = router(f.state.clone());
     for (name, role) in [
@@ -5965,25 +5966,23 @@ async fn checks_roles_findings_and_cases() {
     let (s, _) = ask(Method::PUT, "/checks/NOPE-1", live, &root).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 
-    // Switched off, nothing can be read from it.
+    // Switched off, nothing can be read from it, and what was read says
+    // nothing about now: no response to it starts.
+    let tell = |id: &str| Some(json!({ "alert_id": id, "playbook": "tell-ops" }));
+    let id = &last[0].alert.id;
+    let (s, r) = ask(Method::POST, "/responses", tell(id), &ann).await;
+    assert_eq!(s, StatusCode::CREATED, "{r}");
     let (s, _) = ask(Method::PUT, "/connectors/cloud", off, &root).await;
     assert_eq!(s, StatusCode::OK);
     let one = Some(json!({ "scopes": ["aws/111122223333/us-east-1"] }));
     let (s, _) = ask(Method::POST, "/runs", one, &ann).await;
     assert_eq!(s, StatusCode::CONFLICT);
 
-    // With the checks off, nothing tells whether a finding still stands.
-    let tell = |id: &str| Some(json!({ "alert_id": id, "playbook": "tell-ops" }));
-    let id = &last[0].alert.id;
-    let (s, r) = ask(Method::POST, "/responses", tell(id), &ann).await;
-    assert_eq!(s, StatusCode::CREATED, "{r}");
-    let app = router(AppState {
-        checks: None,
-        ..f.state.clone()
-    });
-    let approve = format!("/api/v1/responses/{}/approve", r["id"].as_str().unwrap());
-    for (path, body) in [("/api/v1/responses", tell(id)), (&approve, None)] {
-        let (s, v) = call(&app, Method::POST, path, body, Some(&ann)).await;
+    let approve = format!("/responses/{}/approve", r["id"].as_str().unwrap());
+    for (path, body) in [("/responses", tell(id)), (&approve, None)] {
+        let (s, v) = ask(Method::POST, path, body, &ann).await;
         assert_eq!(s, StatusCode::CONFLICT, "{path}: {v}");
+        let why = v["error"].as_str().unwrap();
+        assert!(why.contains("run the check again first"), "{path}: {v}");
     }
 }

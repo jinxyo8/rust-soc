@@ -389,17 +389,20 @@ impl<'a> RunData<'a> {
             let nowhere = |a: &&'a Agent| agents.cloud(&s.connector, a).is_none();
             unmapped += a.iter().filter(nowhere).count();
         }
-        // A list of agents none of which maps to any instance is more
-        // likely mapped wrong than proof that no instance has one.
-        let mapped = self.complete.values().any(|s| match &s.records {
-            Records::Instances(v) => v.iter().any(|i| matches!(agents.of(i), Match::Agent(..))),
-            Records::Agents(_) => false,
-        });
-        let no_absence = if !mapped {
+        let unproven = match snapshots.iter().all(|s| s.records.is_empty()) {
+            true => snapshots.first(),
+            false => {
+                (snapshots.iter()).find(|s| !s.records.is_empty() && !self.maps(s, cloud, agents))
+            }
+        };
+        let no_absence = if let Some(s) = unproven {
             Some((
                 "mapping_unproven",
-                "No agent of this run maps to any instance, so a missing one proves nothing."
-                    .to_string(),
+                format!(
+                    "No agent of {} maps to any instance it is declared to cover here, so a \
+                     missing one proves nothing.",
+                    s.scope
+                ),
             ))
         } else if unmapped * 100 > total * usize::from(self.cfg.max_unmapped_percent) {
             Some((
@@ -416,32 +419,86 @@ impl<'a> RunData<'a> {
             no_absence,
         }))
     }
+
+    /// Whether the ids an agent inventory gives are seen to work: one of its
+    /// agents maps to an instance of the same provider as `cloud`, in a scope
+    /// the inventory covers. A list of agents none of which does is more
+    /// likely mapped wrong than proof that no instance has one, and what
+    /// another inventory or another provider's ids show says nothing about it.
+    fn maps(&self, hids: &Snapshot, cloud: &Snapshot, agents: &Agents<'a>) -> bool {
+        let provider = |s: &Snapshot| match &s.records {
+            Records::Instances(v) => v.first().map(|i| i.provider),
+            Records::Agents(_) => None,
+        };
+        let Some(covers) = self.scopes.get(&hids.scope) else {
+            return false;
+        };
+        // An analyst's word maps one agent. It shows nothing about ids the
+        // others give, so it counts only where none gives any.
+        let gives_ids = match &hids.records {
+            Records::Agents(v) => v.iter().any(|a| a.cloud.is_some()),
+            Records::Instances(_) => false,
+        };
+        let own = |i: &Instance| {
+            matches!(agents.of(i), Match::Agent(s, _)
+                if s.connector == hids.connector && s.agent.cloud.is_some() == gives_ids)
+        };
+        (self.complete.values())
+            .filter(|s| covers.covers(&s.scope) && provider(s) == provider(cloud))
+            .any(|s| match &s.records {
+                Records::Instances(v) => v.iter().any(own),
+                Records::Agents(_) => false,
+            })
+    }
 }
 
-/// The two HIDS verdicts and the bucket of one instance.
+/// The bucket of one instance, HIDS-001, HIDS-002 and the agents involved.
+type HidsVerdicts = (Bucket, Verdict, Verdict, Vec<AgentRef>);
+
+/// One answer to both HIDS checks.
+fn same(b: Bucket, o: Outcome, code: &'static str, text: String) -> HidsVerdicts {
+    (
+        b,
+        verdict(o, code, text.clone()),
+        verdict(o, code, text),
+        Vec::new(),
+    )
+}
+
+/// The two HIDS verdicts and the bucket of one instance, and the scope check
+/// that would be about it, were it certain that it is eligible.
 fn hids_verdicts(
     a: &Asset,
     cmp: &Compared<'_>,
     agents: &Agents<'_>,
     cfg: &ChecksConfig,
     now: DateTime<Utc>,
-) -> (Bucket, Verdict, Verdict, Vec<AgentRef>) {
-    use Outcome::*;
-    let same = |b, o, code, text: String| {
-        (
-            b,
-            verdict(o, code, text.clone()),
-            verdict(o, code, text),
-            Vec::new(),
-        )
-    };
+) -> (HidsVerdicts, Option<&'static CheckDef>) {
     match eligible(a, cfg, now) {
-        Eligible::No(code, text) => return same(Bucket::Excluded, NotApplicable, code, text),
+        Eligible::No(code, text) => (
+            same(Bucket::Excluded, Outcome::NotApplicable, code, text),
+            None,
+        ),
         Eligible::CannotTell(code, text) => {
-            return same(Bucket::Undetermined, Unknown, code, text);
+            let (bucket, missing, ..) = coverage_of(a, cmp, agents, cfg, now);
+            (
+                same(Bucket::Undetermined, Outcome::Unknown, code, text),
+                scope_check(bucket, missing.reason),
+            )
         }
-        Eligible::Yes => {}
+        Eligible::Yes => (coverage_of(a, cmp, agents, cfg, now), None),
     }
+}
+
+/// The verdicts of an instance that must have an agent.
+fn coverage_of(
+    a: &Asset,
+    cmp: &Compared<'_>,
+    agents: &Agents<'_>,
+    cfg: &ChecksConfig,
+    now: DateTime<Utc>,
+) -> HidsVerdicts {
+    use Outcome::*;
     let refs =
         |v: &[Seen<'_>]| -> Vec<AgentRef> { v.iter().map(|s| agent_ref(s, &a.instance)).collect() };
     match agents.of(&a.instance) {
@@ -577,9 +634,20 @@ fn scope_check(b: Bucket, reason: &str) -> Option<&'static CheckDef> {
 
 const SCOPE_CHECKS: [&CheckDef; 3] = [&UNMATCHED_AGENTS, &CONFLICTING_AGENTS, &UNCONFIRMED_AGENTS];
 
-/// What a scope check says about `n` of the `of` instances it asks about.
-fn scope_verdict(check: &CheckDef, n: usize, of: usize) -> Verdict {
+/// What a scope check says about `n` of the `of` instances it asks about,
+/// when `perhaps` more would be affected if they turn out to be eligible.
+fn scope_verdict(check: &CheckDef, n: usize, of: usize, perhaps: usize) -> Verdict {
     use Outcome::*;
+    if n == 0 && perhaps > 0 {
+        return verdict(
+            Unknown,
+            "eligibility_unknown",
+            format!(
+                "No instance known to be eligible is affected, but {perhaps} more would be if \
+                 they are, and the inventory does not say whether they are."
+            ),
+        );
+    }
     if of == 0 {
         return verdict(
             NotApplicable,
@@ -764,6 +832,9 @@ pub fn evaluate(s: &mut State, d: &RunData<'_>) -> (Vec<CheckSummary>, Changes) 
         }
         let mut counts = Counts::default();
         let mut affected: BTreeMap<&CheckId, Affected> = BTreeMap::new();
+        // Instances a scope check would be about if they are eligible, which
+        // cannot be told.
+        let mut perhaps: BTreeMap<&CheckId, usize> = BTreeMap::new();
         let mut record = |s: &mut State,
                           check: &CheckDef,
                           definition: Option<&str>,
@@ -824,9 +895,12 @@ pub fn evaluate(s: &mut State, d: &RunData<'_>) -> (Vec<CheckSummary>, Changes) 
                     }
                 }
                 Ok(Some(cmp)) => {
-                    let (bucket, missing, offline, agents) =
+                    let ((bucket, missing, offline, agents), maybe) =
                         hids_verdicts(&a, cmp, &agents, d.cfg, d.now);
                     counts.add(bucket);
+                    if let Some(c) = maybe {
+                        *perhaps.entry(&c.id).or_default() += 1;
+                    }
                     let word = agents.iter().any(|r| r.matched_by.contains(&By::Confirmed));
                     let matched = missing.outcome == Outcome::Pass;
                     counts.confirmed += usize::from(word && matched);
@@ -923,7 +997,12 @@ pub fn evaluate(s: &mut State, d: &RunData<'_>) -> (Vec<CheckSummary>, Changes) 
                         counts.eligible()
                     };
                     let a = affected.remove(&c.id).unwrap_or_default();
-                    (scope_verdict(c, a.count(), of), a.facts(of))
+                    let perhaps = perhaps.remove(&c.id).unwrap_or_default();
+                    let mut facts = a.facts(of);
+                    if perhaps > 0 {
+                        facts.push(fact("perhaps_affected", perhaps.to_string()));
+                    }
+                    (scope_verdict(c, a.count(), of, perhaps), facts)
                 }
             };
             record(s, c, None, None, v, facts, both.clone());

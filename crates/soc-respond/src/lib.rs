@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -334,7 +334,12 @@ pub struct Responder {
     approve_wait: Duration,
     /// Lookups for `enrich` steps; none without `[enrich]`.
     enricher: Option<Arc<Enricher>>,
+    guard: Arc<OnceLock<Guard>>,
 }
+
+/// Whether the finding behind an on-demand check's alert, by the alert's id,
+/// still stands; if not, why.
+type Guard = Box<dyn Fn(&str) -> std::result::Result<(), String> + Send + Sync>;
 
 /// `approve` waits this long for the steps by default: less than a reverse
 /// proxy's usual read timeout (60 s).
@@ -436,7 +441,34 @@ impl Responder {
             secrets: Arc::new(|_| None),
             approve_wait: DEFAULT_APPROVE_WAIT,
             enricher: None,
+            guard: Arc::default(),
         })
+    }
+
+    /// Asked before anything is done about the alert of an on-demand check:
+    /// when a response is proposed, when it is approved and before each of
+    /// its steps, because a step can take long enough for the finding to be
+    /// fixed. Set once, after the checks are up, as they in turn offer their
+    /// alerts to this responder. Without it such responses are refused.
+    pub fn set_guard(
+        &self,
+        f: impl Fn(&str) -> std::result::Result<(), String> + Send + Sync + 'static,
+    ) {
+        let _ = self.guard.set(Box::new(f));
+    }
+
+    /// Any other alert is a record of what happened, and passes.
+    fn still_stands(&self, a: &Alert) -> std::result::Result<(), String> {
+        if !a.rule_id.starts_with(soc_detect::CHECK_RULE_PREFIX) {
+            return Ok(());
+        }
+        match self.guard.get() {
+            Some(f) => f(&a.id),
+            None => Err(
+                "on-demand checks are off, so nothing shows whether this finding still stands"
+                    .into(),
+            ),
+        }
     }
 
     /// Lookups for `enrich` steps (ADR 0044).
@@ -704,6 +736,18 @@ impl Responder {
 
     /// An analyst proposes a playbook for an alert.
     pub fn propose(&self, alert_id: &str, playbook: &str, by: &str) -> Result<Run> {
+        self.propose_after(alert_id, playbook, by, false)
+    }
+
+    /// As [`propose`](Self::propose). `checked`: the analyst looked up what
+    /// an earlier run with an unknown result did, and wants another one.
+    pub fn propose_after(
+        &self,
+        alert_id: &str,
+        playbook: &str,
+        by: &str,
+        checked: bool,
+    ) -> Result<Run> {
         self.expire()?;
         let p = self
             .playbooks
@@ -711,14 +755,31 @@ impl Responder {
             .find(|p| p.name == playbook)
             .ok_or_else(|| RespondError::NotFound(format!("playbook {playbook}")))?;
         let entry = self.find_alert(alert_id)?;
+        (self.still_stands(&entry.alert)).map_err(RespondError::Conflict)?;
         let run = self.new_run(p, &entry.alert, by);
         self.db.update(|db| {
-            if db.runs.iter().any(|r| {
-                r.alert_id == alert_id && r.playbook == playbook && r.status == RunStatus::Pending
-            }) {
-                return Err(RespondError::Conflict(format!(
-                    "`{playbook}` is already waiting for approval on this alert"
-                )));
+            let earlier = || {
+                let mine = |r: &&Run| r.alert_id == alert_id && r.playbook == playbook;
+                db.runs.iter().filter(mine)
+            };
+            let refuse = |why: &str| Err(RespondError::Conflict(format!("`{playbook}` {why}")));
+            if earlier().any(|r| r.status == RunStatus::Pending) {
+                return refuse("is already waiting for approval on this alert");
+            }
+            if earlier().any(|r| r.status == RunStatus::Running) {
+                return refuse("is running on this alert; wait for its result");
+            }
+            let last = (earlier())
+                .filter(|r| {
+                    use RunStatus::*;
+                    matches!(r.status, Done | Failed | Unknown)
+                })
+                .max_by_key(|r| r.decided);
+            if !checked && last.is_some_and(|r| r.status == RunStatus::Unknown) {
+                return refuse(
+                    "last ended with an unknown result on this alert: it may have taken effect. \
+                     Look up what it did, then propose it again and say that you checked",
+                );
             }
             db.runs.push(run.clone());
             Ok(())
@@ -876,6 +937,13 @@ impl Responder {
     pub async fn approve(&self, id: &str, by: &str) -> Result<Run> {
         self.expire()?;
         self.check_steps(id)?;
+        let run = self.run(id)?;
+        // Without its alert it fails below, with that as the reason.
+        if run.status == RunStatus::Pending
+            && let Ok(entry) = self.find_alert(&run.alert_id)
+        {
+            (self.still_stands(&entry.alert)).map_err(RespondError::Conflict)?;
+        }
         // Pending to running under the lock, so a run is never run twice.
         let run = self.db.update(|db| {
             let r = db
@@ -1010,6 +1078,15 @@ impl Responder {
                 ));
                 continue;
             }
+            // The steps before this one and the lookups took their time.
+            if let Err(why) = self.still_stands(a) {
+                out.push(result(
+                    &step.describe(),
+                    false,
+                    format!("not started: {why}"),
+                ));
+                break;
+            }
             if let Err(e) = self.starting(run_id, &step.describe(), &out) {
                 out.push(result(
                     &step.describe(),
@@ -1075,10 +1152,19 @@ impl Responder {
                             Some(d) => format!("Playbook {} (approved by {by}). {d}", p.name),
                             None => format!("Playbook {} (approved by {by}).", p.name),
                         });
-                        let d = soc_notify::deliver(n.as_ref(), &sent, &self.retry).await;
-                        match d.error {
-                            None if d.ok => (true, format!("sent after {} attempt(s)", d.attempts)),
-                            e => (false, e.unwrap_or_else(|| "not delivered".into())),
+                        let (d, perhaps) =
+                            soc_notify::deliver_once(n.as_ref(), &sent, &self.retry).await;
+                        let why = d.error.unwrap_or_else(|| "not delivered".into());
+                        if perhaps {
+                            out.push(unknown(
+                                &step.describe(),
+                                format!("{why}; look at the channel before sending it again"),
+                            ));
+                            break;
+                        }
+                        match d.ok {
+                            true => (true, format!("sent after {} attempt(s)", d.attempts)),
+                            false => (false, why),
                         }
                     }
                 },

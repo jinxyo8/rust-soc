@@ -117,6 +117,11 @@ impl Notifier for PagerDuty {
         "pagerduty"
     }
 
+    /// By the alert's id, its `dedup_key`.
+    fn drops_repeats(&self) -> bool {
+        true
+    }
+
     async fn send(&self, alert: &Alert) -> Result<(), NotifyError> {
         let mut body = event(alert);
         body["routing_key"] = json!(self.key);
@@ -126,16 +131,7 @@ impl Notifier for PagerDuty {
             .json(&body)
             .send()
             .await
-            .map_err(|e| {
-                let kind = if e.is_timeout() {
-                    "timed out"
-                } else if e.is_connect() {
-                    "could not connect"
-                } else {
-                    "request failed"
-                };
-                NotifyError::Transient(format!("pagerduty {}: {kind}", self.name))
-            })?;
+            .map_err(|e| crate::unanswered(&format!("pagerduty {}", self.name), &e))?;
         let status = resp.status();
         if status.is_success() {
             return Ok(());
@@ -223,13 +219,13 @@ mod tests {
 
     #[tokio::test]
     async fn errors_keep_the_key_out() {
-        for (status, transient) in [
+        for (status, retry) in [
             (StatusCode::TOO_MANY_REQUESTS, true),
             (StatusCode::BAD_REQUEST, false),
         ] {
             let (url, _) = receiver(status).await;
             let e = mk(&url).send(&sample_alert()).await.unwrap_err();
-            assert_eq!(matches!(e, NotifyError::Transient(_)), transient);
+            assert_eq!(!matches!(e, NotifyError::Permanent(_)), retry);
             assert!(!e.to_string().contains("R0UTINGKEY"));
         }
     }

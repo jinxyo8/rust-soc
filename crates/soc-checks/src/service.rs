@@ -1195,34 +1195,85 @@ impl Checks {
             .ok_or_else(|| ChecksError::NotFound(format!("finding {id}")))
     }
 
-    /// Whether the finding behind an alert is still open and rests on a
-    /// current reading. Asked before anything is done about it: what was
-    /// wrong when the alert was raised may be fixed by now.
+    /// Whether the finding behind an alert is still open and rests on the
+    /// newest reading of every inventory its check needs, by the check as it
+    /// is now. Asked before anything is done about it: what was wrong when
+    /// the alert was raised may be fixed by now.
     pub fn still_stands(&self, alert_id: &str) -> Result<()> {
         let now = self.now();
-        let cfg = &self.inner.cfg;
         self.inner.store.read(|s| {
             let f = (s.findings.values())
                 .find(|f| f.current().alert_id == alert_id && f.state == FindingState::Open);
             let Some(f) = f else {
                 return Err(ChecksError::Conflict(
-                    "this finding is not open any more, so there is nothing to respond to; \
-                     reject the response"
-                        .into(),
+                    "this finding is not open any more, so there is nothing to respond to".into(),
                 ));
             };
-            let current = |x: &Source| {
-                now - x.observed_at <= cfg.max_age()
-                    && overview::scope_state(s, &x.scope, cfg, now) == ScopeState::Complete
+            let e = &f.latest;
+            let (needs_agents, same_check) = match built_in(&f.check) {
+                Some(c) => (c.needs_agents, c.version == e.check_version),
+                None => (
+                    false,
+                    self.running(&s.modes).any(|c| {
+                        c.def.id == f.check
+                            && c.def.version == e.check_version
+                            && Some(&c.definition) == e.definition.as_ref()
+                    }),
+                ),
             };
-            if f.latest.outcome != Outcome::Fail || !f.latest.sources.iter().all(current) {
+            let read = |h: &ScopeInfo| e.sources.iter().any(|x| x.scope == h.id);
+            let covering = (self.inner.scopes.values()).filter(|h| h.covers(&f.scope));
+            let current = same_check
+                && self.newest(s, &e.sources, now)
+                && (!needs_agents || covering.into_iter().all(read));
+            if e.outcome != Outcome::Fail || !current {
                 return Err(ChecksError::Conflict(format!(
-                    "no current reading of {} shows this finding; run the check again first",
-                    f.scope
+                    "the newest readings of {} do not show this finding; run the check again \
+                     first, with {}",
+                    f.scope,
+                    if needs_agents {
+                        "the cloud inventory and every agent inventory that covers it in one run"
+                    } else {
+                        "its cloud inventory"
+                    }
                 )));
             }
             Ok(())
         })
+    }
+
+    /// [`still_stands`](Self::still_stands) for whoever acts on the alerts.
+    /// Does not keep the checks alive.
+    pub fn guard(&self) -> impl Fn(&str) -> std::result::Result<(), String> + Send + Sync + use<> {
+        let inner = Arc::downgrade(&self.inner);
+        move |alert_id| match inner.upgrade() {
+            Some(inner) => (Checks { inner }.still_stands(alert_id)).map_err(|e| e.to_string()),
+            None => Err("the server is stopping".into()),
+        }
+    }
+
+    /// Whether `sources` are the newest readings of scopes that are switched
+    /// on, and recent. A newer one that was not part of the comparison may
+    /// already say something else.
+    fn newest(&self, s: &State, sources: &[Source], now: DateTime<Utc>) -> bool {
+        let i = &self.inner;
+        let current = |x: &Source| {
+            let on = (i.scopes.get(&x.scope)).is_some_and(|c| !s.disabled.contains(&c.connector));
+            let last = s.snapshots.get(&x.scope).and_then(|v| v.last());
+            on && last.is_some_and(|l| l.run_id == x.run_id)
+                && now - x.observed_at <= i.cfg.max_age()
+                && overview::scope_state(s, &x.scope, &i.cfg, now) == ScopeState::Complete
+        };
+        !sources.is_empty() && sources.iter().all(current)
+    }
+
+    /// Whether an open finding was last looked at in readings that are not
+    /// the newest any more.
+    pub fn is_stale(&self, f: &Finding) -> bool {
+        let now = self.now();
+        self.inner
+            .store
+            .read(|s| f.state == FindingState::Open && !self.newest(s, &f.latest.sources, now))
     }
 
     /// The case of the finding's current occurrence.

@@ -1054,6 +1054,9 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         },
         lists.clone(),
     )?;
+    if let Some(c) = &checks {
+        responder.set_guard(c.guard());
+    }
     let known = checks.as_ref().map(|c| c.list().0).unwrap_or_default();
     for (playbook, check) in cfg.playbook_checks() {
         if !known.iter().any(|v| v.id.as_str() == check) {

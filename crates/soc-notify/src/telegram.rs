@@ -171,16 +171,7 @@ impl Notifier for Telegram {
             .json(&body)
             .send()
             .await
-            .map_err(|e| {
-                let kind = if e.is_timeout() {
-                    "timed out"
-                } else if e.is_connect() {
-                    "could not connect"
-                } else {
-                    "request failed"
-                };
-                NotifyError::Transient(format!("telegram {}: {kind}", self.name))
-            })?;
+            .map_err(|e| crate::unanswered(&format!("telegram {}", self.name), &e))?;
         let status = resp.status();
         if status.is_success() {
             return Ok(());
@@ -313,7 +304,7 @@ mod tests {
 
     #[tokio::test]
     async fn status_decides_retry_and_token_stays_secret() {
-        for (status, transient) in [
+        for (status, retry) in [
             (StatusCode::BAD_GATEWAY, true),
             (StatusCode::TOO_MANY_REQUESTS, true),
             (StatusCode::BAD_REQUEST, false),
@@ -322,11 +313,7 @@ mod tests {
             let (base, _) = receiver(status).await;
             let t = mk("SOC_TEST_TG_ST", &base, "-100123").unwrap();
             let e = t.send(&sample_alert()).await.unwrap_err();
-            assert_eq!(
-                matches!(e, NotifyError::Transient(_)),
-                transient,
-                "{status}"
-            );
+            assert_eq!(!matches!(e, NotifyError::Permanent(_)), retry, "{status}");
             let m = e.to_string();
             assert!(!m.contains("ABC-def") && !m.contains("127.0.0.1"), "{m}");
         }

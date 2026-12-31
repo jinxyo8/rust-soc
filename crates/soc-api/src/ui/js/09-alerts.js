@@ -70,9 +70,21 @@ async function drawResponses(box, alertId) {
     const row = h("div", { class: "row" }, box);
     const sel = h("select", { style: "flex:1", "aria-label": "Playbook / 回應劇本" }, row);
     for (const p of playbookList) h("option", { value: p.name }, sel, p.name + (p.description ? " — " + p.description : ""));
-    row.append(btn("Propose / 提議", async () => {
-      try { await api("POST", "/responses", { alert_id: alertId, playbook: sel.value }); showAlert(alertId); loadPending(); }
+    const propose = async (playbook, afterUnknown) => {
+      try { await api("POST", "/responses", { alert_id: alertId, playbook, after_unknown: afterUnknown }); showAlert(alertId); loadPending(); }
       catch (e) { $("aerror").textContent = e.message; }
+    };
+    row.append(btn("Propose / 提議", () => {
+      const playbook = sel.value;
+      // The newest that ran. If nobody knows what it did, doing it again needs a look first. / 最近一次執行的結果若不明，再次執行前須先查看。
+      const last = runs.find((r) => r.playbook === playbook && ["done", "failed", "unknown"].includes(r.status));
+      if (!last || last.status !== "unknown") return propose(playbook, false);
+      openModal("Propose it again? / 要再次提議嗎？", (mb, close) => {
+        h("p", {}, mb, `The last run of ${playbook} on this alert ended with an unknown result: it may have taken effect. Look up what it did before you do it again. / ${playbook} 上次在此警示的執行結果不明，可能已經生效。再次執行前，請先查看它做了什麼。`);
+        for (const x of last.results.filter((x) => x.unknown)) h("div", { class: "muted", style: "white-space:pre-wrap" }, mb, "? " + x.step + ": " + x.detail);
+        const brow = h("div", { class: "row", style: "margin-top:12px" }, mb);
+        brow.append(btn("I checked, propose again / 我已查看，再次提議", () => { close(); propose(playbook, true); }), btn("Cancel / 取消", close, "secondary"));
+      });
     }, "secondary sm"));
   }
 }

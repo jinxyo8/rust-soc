@@ -19,8 +19,12 @@ The personal API key (role analyst) comes from the macOS login keychain, item
 個人 API 金鑰（analyst 角色）取自 macOS 登入鑰匙圈的「rust-soc-checks-key」項目；沒有鑰匙圈時取自 SOC_API_KEY。
 
 SOC_URL is the server, http://127.0.0.1:8080 unless set.
-Exit code: 0 every scope was read in full, 1 it was not, 2 no run was started or its end is not known.
-結束代碼：0 所有範圍均完整讀取；1 未完整讀取；2 未能啟動執行，或不知道其結果。
+What it prints may end up in a log, so it never repeats what the aws, gcloud or security programs say.
+輸出內容可能會寫入日誌，因此不會轉述 aws、gcloud 或 security 程式的任何訊息。
+
+Exit code: 0 every scope was read in full; 1 some were not; 2 no run was started or its end is not known;
+3 every scope was read, but the report asked for was not saved.
+結束代碼：0 所有範圍均完整讀取；1 部分範圍未完整讀取；2 未能啟動執行，或不知道其結果；3 已完整讀取，但未能儲存所要求的報告。
 """
 
 import argparse
@@ -47,11 +51,16 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def output_of(*cmd):
-    """What a program prints. Its error text goes to ours, its output never does."""
+    """What a program prints. Neither that nor its error text is ever shown: a debug
+    setting or a sign-in helper may put keys, accounts and addresses into it."""
+    no = subprocess.DEVNULL
     try:
-        return subprocess.run(cmd, stdout=subprocess.PIPE, check=True, timeout=60).stdout.decode()
-    except (OSError, subprocess.SubprocessError) as e:
-        raise Stop(f"{cmd[0]} gave nothing: {type(e).__name__}") from None
+        return subprocess.run(cmd, stdin=no, stdout=subprocess.PIPE, stderr=no, check=True, timeout=60).stdout.decode()
+    except subprocess.CalledProcessError as e:
+        why = f"ended with code {e.returncode}"
+    except (OSError, subprocess.SubprocessError, UnicodeDecodeError) as e:
+        why = f"gave nothing ({type(e).__name__})"
+    raise Stop(f"{cmd[0]} {why}; run it by hand to see why") from None
 
 
 class Server:
@@ -63,7 +72,8 @@ class Server:
         # The key goes to this address only: past no proxy and no redirect.
         self.http = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
-    def ask(self, path, body=None):
+    def ask(self, path, body=None, secret=False):
+        """`secret`: the body holds keys, so words of the answer are not repeated."""
         data = None if body is None else json.dumps(body).encode()
         headers = {"Authorization": f"Bearer {self.key}", "Content-Type": "application/json"}
         try:
@@ -72,12 +82,14 @@ class Server:
         except urllib.error.HTTPError as e:
             try:
                 why = json.loads(e.read())["error"]
-            except (ValueError, KeyError, TypeError):
+            except (OSError, ValueError, KeyError, TypeError):
                 why = e.reason
+            if secret:
+                why = "(start a run on the Checks page to see why)"
             raise Stop(f"the server refused {path}: {e.code} {why}") from None
 
-    def json(self, path, body=None):
-        return json.loads(self.ask("/api/v1" + path, body))
+    def json(self, path, body=None, secret=False):
+        return json.loads(self.ask("/api/v1" + path, body, secret))
 
     def wait_until_up(self, secs):
         """After the computer wakes, Docker takes a moment."""
@@ -115,9 +127,11 @@ def credentials(args):
 
 
 def save_report(server, run, folder):
+    if not run.get("report"):
+        raise Stop("the server kept none for this run")
     page = server.ask(f"/api/v1/runs/{run['id']}/report")
     if hashlib.sha256(page).hexdigest() != run["report"]:
-        raise Stop("the report is not the one the run names")
+        raise Stop("it is not the one the run names")
     os.makedirs(folder, mode=0o700, exist_ok=True)
     path = os.path.join(folder, f"rust-soc-{run['started_at'][:10]}-{run['id']}.html")
     with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
@@ -145,7 +159,8 @@ def main():
     if not scopes:
         raise Stop("no connector is switched on")
     budget = server.json("/runs/preview", {"scopes": scopes})["budget"]
-    run = server.json("/runs", {"scopes": scopes, "credentials": credentials(args)})
+    keys = credentials(args)
+    run = server.json("/runs", {"scopes": scopes, "credentials": keys}, secret=bool(keys))
     print(f"{run['started_at'][:19]}Z run {run['id']} started, {len(scopes)} scope(s)", flush=True)
 
     # The server ends a run at its own limit; this only stops waiting for a stuck one.
@@ -161,9 +176,16 @@ def main():
         print(f"  {s['scope']} {s['status']}, {s['records']} record(s){why}")
     c = run["changes"]
     print(f"  {run['status']}: {c['opened'] + c['reopened']} finding(s) opened, {c['resolved']} resolved, {c['retired']} retired")
-    if args.reports and run.get("report"):
-        print("  report: " + save_report(server, run, args.reports))
-    return 0 if run["status"] == "complete" else 1
+    saved = True
+    if args.reports:
+        try:
+            print("  report: " + save_report(server, run, args.reports))
+        except (Stop, OSError) as e:
+            saved = False
+            print(f"FAIL: the report was not saved: {e}", file=sys.stderr)
+    if run["status"] != "complete":
+        return 1
+    return 0 if saved else 3
 
 
 if __name__ == "__main__":
@@ -171,6 +193,6 @@ if __name__ == "__main__":
         sys.exit(main())
     except (Stop, OSError) as e:
         print(f"FAIL: {e}", file=sys.stderr)
-    except (KeyError, TypeError, ValueError) as e:
-        print(f"FAIL: the server's answer was not understood: {type(e).__name__} {e}", file=sys.stderr)
+    except Exception as e:  # Its text may hold what was sent, the API key included.
+        print(f"FAIL: the API key or an answer of the server could not be used: {type(e).__name__}", file=sys.stderr)
     sys.exit(2)

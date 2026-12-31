@@ -162,16 +162,10 @@ impl Notifier for Jira {
             Some(u) => req.basic_auth(u, Some(&self.token)),
             None => req.bearer_auth(&self.token),
         };
-        let resp = req.send().await.map_err(|e| {
-            let kind = if e.is_timeout() {
-                "timed out"
-            } else if e.is_connect() {
-                "could not connect"
-            } else {
-                "request failed"
-            };
-            NotifyError::Transient(format!("jira {}: {kind}", self.name))
-        })?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| crate::unanswered(&format!("jira {}", self.name), &e))?;
         let status = resp.status();
         if status.is_success() {
             return Ok(());
@@ -275,18 +269,14 @@ mod tests {
 
     #[tokio::test]
     async fn errors_keep_the_token_out() {
-        for (status, transient) in [
+        for (status, retry) in [
             (StatusCode::SERVICE_UNAVAILABLE, true),
             (StatusCode::BAD_REQUEST, false),
             (StatusCode::UNAUTHORIZED, false),
         ] {
             let (url, _) = receiver(status).await;
             let e = mk(&url, false).send(&sample_alert()).await.unwrap_err();
-            assert_eq!(
-                matches!(e, NotifyError::Transient(_)),
-                transient,
-                "{status}"
-            );
+            assert_eq!(!matches!(e, NotifyError::Permanent(_)), retry, "{status}");
             assert!(!e.to_string().contains("tok-secret"));
         }
     }

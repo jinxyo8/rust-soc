@@ -535,11 +535,17 @@ async fn assets(
         .filter(|(a, o)| text.is_empty() || asset_mentions(a, o.as_ref(), &text))
         .collect();
     let stale = c.stale_scopes();
+    // The scopes whose newest readings were not compared with each other.
+    let compared = c.overview().coverage;
+    let uncompared: BTreeSet<&str> = (compared.iter().filter(|v| v.stale))
+        .map(|v| v.coverage.scope.as_str())
+        .collect();
     let (h, page) = page(items, q.limit, q.offset);
     let page: Vec<Value> = page
         .into_iter()
         .map(|(a, owner)| {
-            let old = stale.contains(&a.scope);
+            let old = stale.contains(&a.scope)
+                || a.hids.is_some() && uncompared.contains(a.scope.as_str());
             let mut v = json!(a);
             v["owner"] = json!(owner);
             v["stale"] = json!(old);
@@ -693,7 +699,7 @@ fn finding_view(c: &Checks, owners: &Owners, stale: &BTreeSet<String>, f: &Findi
         "latest_reason": f.latest.reason,
         "synthetic": f.synthetic,
         "test": c.mode(&f.check) != Mode::Live,
-        "stale": stale.contains(&f.scope),
+        "stale": stale.contains(&f.scope) || c.is_stale(f),
         "case": c.case_of(f),
     })
 }

@@ -196,6 +196,7 @@ async function renderChecksOverview(seq) {
     h("h3", {}, box, "HIDS coverage / HIDS 覆蓋");
     checksShare(h("p", { class: "check-share" }, box), o);
     const extra = [];
+    if (c.undetermined) extra.push(`For ${c.undetermined} of ${c.total} instances it is not known whether they need an agent. / ${c.total} 台主機中有 ${c.undetermined} 台無法得知是否需要代理。`);
     if (c.likely) extra.push(`${c.likely} more likely have one: network card and private address agree, which is not proof. / 另有 ${c.likely} 台可能有代理：網路卡與私有位址相符，但不構成證明。`);
     if (c.confirmed) extra.push(`${c.confirmed} of the verified ones rest on an analyst's word. / 已確認的主機中有 ${c.confirmed} 台以分析師的確認為依據。`);
     for (const x of extra) h("p", { class: "muted" }, box, x);

@@ -67,8 +67,9 @@ pub struct Totals {
     pub eligible: usize,
     pub verified: usize,
     /// Verified agents among eligible instances. None while any scope is
-    /// missing or stale, or any eligible instance could not be settled: 0 %
-    /// would read as "nothing is protected" when the truth is "not known".
+    /// missing or stale, any eligible instance could not be settled, or it is
+    /// not known of some instance whether it is eligible: 0 % would read as
+    /// "nothing is protected" when the truth is "not known".
     pub percent: Option<f64>,
     /// Why there is no share, as `code scope`.
     pub withheld: Vec<Warning>,
@@ -129,6 +130,17 @@ pub(crate) fn scope_state(
 /// Why the instances of a compared scope that were not settled allow no share.
 fn not_settled(scope: &str, c: &Counts) -> Vec<Warning> {
     let mut out = Vec::new();
+    if c.undetermined > 0 {
+        out.push(Warning {
+            code: "eligibility_unknown",
+            scope: scope.into(),
+            text: format!(
+                "For {} of {} instances the inventory does not say whether they are running \
+                 production Linux, so how many must have an agent is not known.",
+                c.undetermined, c.total
+            ),
+        });
+    }
     if c.unresolved + c.likely > 0 {
         out.push(Warning {
             code: "identity_unresolved",
@@ -242,7 +254,7 @@ pub(crate) fn overview(
                 "No agent inventory is declared to cover it.".into(),
             ));
         }
-        for h in covering {
+        for h in &covering {
             if !h.enabled || h.state != ScopeState::Complete {
                 why.push(warn(
                     "hids_not_current",
@@ -252,12 +264,21 @@ pub(crate) fn overview(
             }
         }
         let c = s.coverage.get(&v.scope);
-        let latest = v.last_complete.as_ref().map(|l| &l.run_id);
-        if why.is_empty() && c.map(|c| &c.run_id) != latest {
+        // The newest reading of every inventory, and no other inventory,
+        // must be what was compared.
+        let compared = c.is_some_and(|c| {
+            let newest =
+                |v: &ScopeView| (v.last_complete.as_ref()).is_some_and(|l| l.run_id == c.run_id);
+            let same = |h: &&ScopeView| newest(h) && c.hids_scopes.contains(&h.scope);
+            newest(v) && covering.iter().all(same) && covering.len() == c.hids_scopes.len()
+        });
+        if why.is_empty() && !compared {
             why.push(warn(
                 "not_compared",
                 &v.scope,
-                "The latest cloud inventory was not compared with the agents.".into(),
+                "The latest readings of the cloud and agent inventories were not compared with \
+                 each other: read them together in one run."
+                    .into(),
             ));
         }
         if let Some(c) = c {
