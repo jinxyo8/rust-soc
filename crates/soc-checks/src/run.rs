@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::connector::ReadError;
 use crate::evaluate::{Changes, CheckSummary};
-use crate::finding::Check;
+use crate::finding::CheckId;
 use crate::model::ScopeInfo;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,7 +81,7 @@ impl Run {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckRef {
-    pub id: Check,
+    pub id: CheckId,
     pub version: u32,
 }
 

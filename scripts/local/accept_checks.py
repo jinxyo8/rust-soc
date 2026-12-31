@@ -198,7 +198,7 @@ def main():
         sys.exit("a run did not end")
 
     def findings(state="open"):
-        """{(check, asset name): finding}"""
+        """{(check, asset name): finding}; no name for one about a whole scope"""
         return {(f["check"], f["asset_name"]): f for f in vic.get(f"/findings?state={state}")}
 
     def alerts():
@@ -226,9 +226,9 @@ def main():
           (c["verified"], c["eligible"], c["percent"]) == (3, 5, None)
           and [w["code"] for w in c["withheld"]] == ["identity_unresolved"], c)
     first = findings()
-    want = {("HIDS-001", "batch-1"), ("HIDS-002", "db-1")}
-    check("one HIDS-001, one HIDS-002, no change finding", set(first) == want, set(first))
-    check("two alerts", len(alerts()) == 2, len(alerts()))
+    want = {("HIDS-001", "batch-1"), ("HIDS-002", "db-1"), ("HIDS-004", None)}
+    check("one HIDS-001, one HIDS-002, one HIDS-004 for the scope, no change finding", set(first) == want, set(first))
+    check("three alerts", len(alerts()) == 3, len(alerts()))
     missing = first[("HIDS-001", "batch-1")]["id"]
     evidence = vic.get(f"/findings/{missing}")["occurrences"][0]["first"]
 
@@ -246,14 +246,14 @@ def main():
         not_run.append("restart (no --restart)")
     same = {k: v["id"] for k, v in findings().items()} == {k: v["id"] for k, v in first.items()}
     check("same finding ids", same)
-    check("still two alerts and one case", len(alerts()) == 2 and len(vic.get("/cases")) == 1, len(alerts()))
+    check("still three alerts and one case", len(alerts()) == 3 and len(vic.get("/cases")) == 1, len(alerts()))
     f = vic.get(f"/findings/{missing}")
     check("one occurrence, first evidence intact", len(f["occurrences"]) == 1 and f["occurrences"][0]["first"] == evidence)
 
     def still(name, r, status, withheld):
         o = vic.get("/checks/overview")
         check(f"{name}: run is {status}", r["status"] == status, r["status"])
-        check(f"{name}: findings and alerts unchanged", set(findings()) == want and len(alerts()) == 2, set(findings()))
+        check(f"{name}: findings and alerts unchanged", set(findings()) == want and len(alerts()) == 3, set(findings()))
         check(f"{name}: old coverage shown as stale, no percentage",
               o["totals"]["percent"] is None and o["coverage"][0]["stale"] and o["coverage"][0]["verified"] == 3
               and any(w["code"] == withheld for w in o["totals"]["withheld"]) and o["state"] == "partial", o["totals"])
@@ -285,14 +285,14 @@ def main():
     agent["cloud"]["instance_id"] = "i-0f1x000000000004"
     files.edit("hids.json", lambda pages: pages[1]["records"].append(agent))
     r = run()
-    check("only that finding resolves", set(findings()) == {("HIDS-002", "db-1")} and r["changes"]["resolved"] == 1, r["changes"])
+    check("only that finding resolves", set(findings()) == want - {("HIDS-001", "batch-1")} and r["changes"]["resolved"] == 1, r["changes"])
     files.reset()
     r = run()
     f = vic.get(f"/findings/{missing}")
     check("it reopens as a second occurrence with its history",
           r["changes"]["reopened"] == 1 and len(f["occurrences"]) == 2 and f["occurrences"][0]["closed"]["how"] == "passed"
           and f["occurrences"][0]["first"] == evidence, r["changes"])
-    check("one more alert", len(alerts()) == 3, len(alerts()))
+    check("one more alert", len(alerts()) == 4, len(alerts()))
 
     print("\n== roles")
     for who, m, path, body in [

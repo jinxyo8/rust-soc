@@ -1,0 +1,37 @@
+# ADR 0049: Security automation extends the checks; no workflow engine / 資安自動化以擴充檢查達成，不建立工作流程引擎
+
+Status: accepted, 2026-12-31 (v0.11). This records the direction and its first part; later parts are added here as they are built.
+
+## English
+
+**Why.** v0.11 is to automate more of the work that needs no central log store: read inventories, compare them, keep what is wrong as findings, and lead each to a decision. A workflow engine with its own graph format, scheduler and state was proposed for that. Every step such a workflow would run already exists: a run reads inventories completely or not at all (ADR 0048), checks give findings with evidence, findings become alerts and cases, and playbooks act behind an approval. An engine would be a second way to do all of it, with a second set of rules for retries, permissions and what "unknown" means.
+
+**Decision.** Extend what exists. A workflow engine is worth its cost when one piece of work must stop for days in the middle and go on with what it had, as a change in an outside system would. Nothing in v0.11 does.
+
+**What changes first.**
+
+- **A check id is text.** It was a fixed list in the code, so a state file that named a check this version lacks could not be read. Ids are capital letters and digits joined by hyphens, `HIDS-001`. A finding's own id is made as before, so findings, alerts and cases of earlier runs stay the same ones.
+- **A finding is about an instance or about a scope.** Some problems are not an instance's: when a HIDS gives no cloud ids, a finding on each of 400 instances would say one thing 400 times to someone who cannot fix it there. A finding about a scope has no `asset_id`. It lists the count and the first 20 instances per reason, and the instances themselves are found by their coverage state.
+- **Three checks close the gap in the coverage numbers.** HIDS-003 (agents cannot be matched by cloud id), HIDS-004 (agents with conflicting identities) and HIDS-005 (state cannot be confirmed). Every eligible instance is now healthy, or in a finding of its own (HIDS-001, HIDS-002), or in one of its scope. They follow the same rules: an incomplete inventory changes nothing, a scope with no eligible instance is *not applicable*, and nobody can accept them away.
+- **An ending says what it rests on.** *Resolved* is kept for a later comparable run that passed, or an analyst who accepted a change. A finding that passes only because the check changed is *retired* with `check_changed`. When the server starts and an open finding's check no longer exists, or its scope or the agent inventory it needs is no longer in the config, it is retired with `check_removed` or `scope_removed`. Before, the first was called fixed and the others stayed open for ever. Found again, they reopen as a new occurrence.
+
+**Not taken.** One finding per instance for these problems (noise, and the wrong reader). A share of instances below which a scope finding stays silent: one unmatched production host is still one nobody can vouch for, and there is one finding either way. Closing findings of a scope that is only switched off: its config is still there, so its evidence is old, not gone.
+
+**Compatibility.** `checks/state.json` has schema 2. An older file is read as it is; a version that knows only schema 1 refuses the new one with a message instead of reading it wrong. In the API, `asset_id` of a finding can be `null`, and `how` of a closed occurrence has three more values. The first run after the update can open up to three more findings, and so alerts, per cloud scope.
+
+## 繁體中文
+
+**原因。** v0.11 要自動化更多不需要集中式日誌的工作：讀取清單、加以比對、把問題保存為發現，並讓每項發現都有結論。原提案是為此建立一個工作流程引擎，擁有自己的流程圖格式、排程器與狀態。然而這類流程要執行的每個步驟都已存在：一次執行會完整讀取清單，否則不採用（ADR 0048）；檢查會產生附證據的發現；發現會成為告警與案件；回應劇本則在核准後執行動作。引擎等於用第二種方式重做這一切，並且多出另一套關於重試、權限與「未知」定義的規則。
+
+**決定。** 擴充現有功能。只有當一件工作必須在中途停下數天、再帶著原有內容繼續時（例如在外部系統進行變更），工作流程引擎才值得其成本。v0.11 沒有這種工作。
+
+**首先改變的內容。**
+
+- **檢查 ID 是文字。** 過去它是程式中的固定清單，因此只要狀態檔提到此版本沒有的檢查，就無法讀取。ID 由大寫字母與數字組成，以連字號相連，例如 `HIDS-001`。發現本身的 ID 產生方式不變，因此先前執行的發現、告警與案件都維持原樣。
+- **發現可以針對一台主機，也可以針對一個範圍。** 有些問題不屬於單一主機：當 HIDS 沒有提供雲端 ID 時，若在 400 台主機上各建立一項發現，等於把同一件事說 400 次，而且對象無法在主機上修正它。針對範圍的發現沒有 `asset_id`。它依原因列出數量與前 20 台主機，完整的主機清單則可依覆蓋狀態查詢。
+- **三項新檢查補上覆蓋數字的缺口。** HIDS-003（代理無法以雲端 ID 比對）、HIDS-004（代理的身分互相矛盾）與 HIDS-005（無法確認狀態）。現在每台適用主機不是健康，就是在自己的發現中（HIDS-001、HIDS-002），或在其範圍的發現中。它們遵守相同規則：清單不完整時不改變任何狀態；範圍內沒有適用主機時為「不適用」；任何人都無法以「接受」關閉。
+- **結束時會說明依據。** 「已解決」只用於後續可比對的執行已通過，或分析師接受了變更。若只是因為檢查本身變更才通過，則以 `check_changed` 標為「已除役」。伺服器啟動時，若未解決發現的檢查已不存在，或其範圍、所需的代理清單已不在設定中，則以 `check_removed` 或 `scope_removed` 標為「已除役」。過去前者會被稱為已修復，後兩者則會永遠未解決。再次發現時，會以新的一次重新開啟。
+
+**未採用。** 為這些問題在每台主機上各建立一項發現（造成雜訊，且對象錯誤）。設定一個比例，低於該比例時不產生範圍發現：只要有一台正式環境主機無法比對，就仍有一台沒有人能保證，而且無論如何都只有一項發現。關閉僅被停用之範圍的發現：其設定仍在，證據只是過舊，並非不存在。
+
+**相容性。** `checks/state.json` 的結構版本為 2。舊檔案可直接讀取；只認得版本 1 的程式會以訊息拒絕新檔案，而不會錯誤讀取。在 API 中，發現的 `asset_id` 可能為 `null`，已結束紀錄的 `how` 多了三個值。更新後的第一次執行，每個雲端範圍最多可能多出三項發現，因此也會多出告警。

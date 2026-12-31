@@ -141,11 +141,26 @@ impl World {
         run(&self.checks, BOTH).await
     }
 
-    fn finding(&self, check: Check, instance: &str) -> Option<Finding> {
-        self.checks
-            .findings()
-            .into_iter()
-            .find(|f| f.check == check && f.asset_id == format!("{CLOUD}/{instance}"))
+    fn finding(&self, check: &str, instance: &str) -> Option<Finding> {
+        let asset = format!("{CLOUD}/{instance}");
+        let mut all = self.checks.findings().into_iter();
+        all.find(|f| f.check.as_str() == check && f.asset_id.as_ref() == Some(&asset))
+    }
+
+    /// The finding about the cloud scope as a whole.
+    fn scope_finding(&self, check: &str) -> Option<Finding> {
+        let mut all = self.checks.findings().into_iter();
+        all.find(|f| f.check.as_str() == check && f.asset_id.is_none() && f.scope == CLOUD)
+    }
+
+    /// Changes the saved state as another version or a crash may have left
+    /// it, and starts again.
+    fn restart_with(&mut self, change: impl FnOnce(&mut serde_json::Value)) {
+        let file = self.dir.path().join("checks/state.json");
+        let mut v = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        change(&mut v);
+        std::fs::write(&file, v.to_string()).unwrap();
+        self.restart();
     }
 
     fn bucket(&self, instance: &str) -> (Bucket, String) {
@@ -184,16 +199,27 @@ fn fleet() -> Vec<Instance> {
     v
 }
 
-fn open(w: &World) -> Vec<(Check, String)> {
+/// The open findings: the check, and the instance or `the scope`.
+fn open(w: &World) -> Vec<(String, String)> {
     let mut v: Vec<_> = w
         .checks
         .findings()
         .into_iter()
         .filter(|f| f.state == FindingState::Open)
-        .map(|f| (f.check, f.asset_id.rsplit('/').next().unwrap().to_string()))
+        .map(|f| {
+            let on = f
+                .asset_id
+                .as_ref()
+                .map_or("the scope", |a| a.rsplit('/').next().unwrap());
+            (f.check.to_string(), on.to_string())
+        })
         .collect();
     v.sort();
     v
+}
+
+fn on(check: &str, what: &str) -> (String, String) {
+    (check.into(), what.into())
 }
 
 #[tokio::test]
@@ -202,12 +228,13 @@ async fn the_first_run_reports_coverage_and_no_changes() {
     assert_eq!(w.checks.overview().state, OverviewState::NeverRun);
     let r = w.run().await;
     assert_eq!(r.status, RunStatus::Complete);
-    assert_eq!((r.changes.opened, r.changes.reopened), (2, 0));
+    assert_eq!((r.changes.opened, r.changes.reopened), (3, 0));
     assert_eq!(
         open(&w),
         [
-            (Check::MissingAgent, "i-4".to_string()),
-            (Check::AgentOffline, "i-3".to_string())
+            on("HIDS-001", "i-4"),
+            on("HIDS-002", "i-3"),
+            on("HIDS-004", "the scope"),
         ]
     );
     let o = w.checks.overview();
@@ -239,7 +266,7 @@ async fn the_first_run_reports_coverage_and_no_changes() {
         (Bucket::Unresolved, "several_agents".into())
     );
     assert_eq!(w.bucket("i-6"), (Bucket::Excluded, "not_running".into()));
-    assert_eq!(w.queue.count(), 2);
+    assert_eq!(w.queue.count(), 3);
 }
 
 /// The pilot's case: the HIDS lists agents, but gives no cloud id for any.
@@ -259,13 +286,239 @@ async fn hosts_nobody_can_match_are_not_shown_as_unprotected() {
     assert_eq!((o.totals.counts.unresolved, o.totals.eligible), (5, 5));
     assert_eq!((o.totals.verified, o.totals.percent), (0, None));
     assert_eq!(o.totals.withheld[0].code, "identity_unresolved");
-    assert!(open(&w).is_empty(), "nothing is called missing either");
+    // Nothing is called missing either. The gap is one finding, not five.
+    assert_eq!(open(&w), [on("HIDS-003", "the scope")]);
+    let f = w.scope_finding("HIDS-003").unwrap();
+    assert_eq!(f.latest.reason, "agents_unmatched");
+    assert_eq!(
+        f.latest.facts,
+        [
+            fact("affected", "5/5"),
+            fact(
+                "hint_only",
+                "5: host-i-1 (i-1), host-i-2 (i-2), host-i-3 (i-3), host-i-4 (i-4), host-i-5 (i-5)"
+            ),
+        ]
+    );
+    assert_eq!((f.subject(), w.queue.count()), (CLOUD, 1));
     // No agent at all points at them: that proves nothing as well.
     w.set_hids(vec![w.agent("z", Some("i-99"))]);
     w.run().await;
     let o = w.checks.overview();
     assert_eq!((o.totals.counts.unknown, o.totals.percent), (5, None));
     assert_eq!(o.totals.withheld[0].code, "absence_unproven");
+    let f = w.scope_finding("HIDS-003").unwrap();
+    assert_eq!((f.occurrences.len(), f.current().seen), (1, 2));
+    assert_eq!(f.latest.facts[1].name, "mapping_unproven");
+    // The HIDS reports the ids: fixed.
+    w.set_hids(
+        (1..=5)
+            .map(|n| w.agent(&format!("a-{n}"), Some(&format!("i-{n}"))))
+            .collect(),
+    );
+    assert_eq!(w.run().await.changes.resolved, 1);
+    assert_eq!(w.checks.overview().totals.percent, Some(100.0));
+    let f = w.scope_finding("HIDS-003").unwrap();
+    let closed = f.current().closed.as_ref().unwrap();
+    assert_eq!(closed.how, ClosedHow::Passed);
+}
+
+/// A finding about a scope follows the same rules as one about an instance:
+/// only a comparable run closes it, and nobody can wave it away.
+#[tokio::test]
+async fn a_scope_finding_needs_a_comparable_run_to_close() {
+    let w = World::new();
+    let mut a = w.agents();
+    a[0].heartbeat = None;
+    a[1].state = AgentState::Unknown;
+    w.set_hids(a);
+    w.run().await;
+    let f = w.scope_finding("HIDS-005").unwrap();
+    // Of the instances that have an agent; i-4 has none, i-5 two.
+    assert_eq!(
+        f.latest.facts,
+        [
+            fact("affected", "2/3"),
+            fact("agent_state_unknown", "1: host-i-2 (i-2)"),
+            fact("heartbeat_missing", "1: host-i-1 (i-1)"),
+        ]
+    );
+    assert!(matches!(
+        w.checks.accept(&f.id, "ann", "known"),
+        Err(ChecksError::Conflict(_))
+    ));
+    // The inventory is cut off.
+    w.hids
+        .set(vec![agents(w.agents()), err(ErrorKind::Unreachable)]);
+    w.run().await;
+    let f = w.scope_finding("HIDS-005").unwrap();
+    assert_eq!(f.state, FindingState::Open);
+    assert_eq!(
+        (f.latest.outcome, f.latest.reason.as_str()),
+        (Outcome::Unknown, "hids_incomplete")
+    );
+    // Only the cloud is read: nothing is said about agents.
+    run(&w.checks, &[CLOUD]).await;
+    assert_eq!(w.scope_finding("HIDS-005").unwrap(), f);
+    // No instance is left to ask about: that fixes nothing.
+    let mut v = fleet();
+    for i in &mut v {
+        i.state = InstanceState::Stopped;
+    }
+    w.set_cloud(v);
+    w.set_hids(w.agents());
+    w.run().await;
+    let f = w.scope_finding("HIDS-005").unwrap();
+    assert_eq!(
+        (f.state, f.latest.reason.as_str()),
+        (FindingState::Open, "none_to_check")
+    );
+    w.set_cloud(fleet());
+    w.run().await;
+    let f = w.scope_finding("HIDS-005").unwrap();
+    assert_eq!(f.state, FindingState::Resolved);
+}
+
+/// The evidence of a large scope names some instances and counts the rest.
+#[tokio::test]
+async fn a_scope_finding_names_a_bounded_number_of_instances() {
+    let w = World::new();
+    w.set_cloud((0..30).map(|n| instance(&format!("i-{n:02}"))).collect());
+    w.set_hids(vec![]);
+    w.run().await;
+    let f = w.scope_finding("HIDS-003").unwrap();
+    let list = &f.latest.facts[1].value;
+    assert!(list.starts_with("30: host-i-00 (i-00), "), "{list}");
+    assert!(list.ends_with("host-i-19 (i-19) and 10 more"), "{list}");
+}
+
+/// The state file of the version before findings could be about a scope.
+#[tokio::test]
+async fn an_older_state_file_keeps_its_findings() {
+    let mut w = World::new();
+    w.run().await;
+    let before = w.finding("HIDS-001", "i-4").unwrap();
+    w.restart_with(|v| {
+        v["schema"] = 1.into();
+        let f = v["findings"].as_object_mut().unwrap();
+        f.retain(|_, f| f.get("asset_id").is_some());
+        assert_eq!(f.len(), 2);
+    });
+    assert_eq!(w.finding("HIDS-001", "i-4").unwrap(), before);
+    let r = w.run().await;
+    assert_eq!((r.changes.opened, r.changes.reopened), (1, 0));
+    assert_eq!(w.queue.count(), 3, "the two old ones raise no new alert");
+    // The file now says what is in it, so the older version refuses it.
+    w.restart_with(|v| assert_eq!(v["schema"], 2));
+}
+
+/// What no run looks at again ends, and not as fixed.
+#[tokio::test]
+async fn findings_nobody_checks_any_more_say_so() {
+    let mut w = World::new();
+    w.run().await;
+    let (missing, offline) = (
+        w.finding("HIDS-001", "i-4").unwrap().id,
+        w.finding("HIDS-002", "i-3").unwrap().id,
+    );
+    let how = |w: &World, id: &str| {
+        let f = w.checks.finding(id).unwrap();
+        (f.state, f.current().closed.as_ref().map(|c| c.how))
+    };
+    // The check is gone.
+    w.restart_with(|v| v["findings"][&offline]["check"] = "OLD-007".into());
+    assert_eq!(
+        how(&w, &offline),
+        (FindingState::Retired, Some(ClosedHow::CheckRemoved))
+    );
+    assert_eq!(how(&w, &missing), (FindingState::Open, None));
+    let f = w.checks.finding(&offline).unwrap();
+    assert_eq!(f.title(), "A check this version does not have");
+    // The agent inventory is no longer set up, the cloud still is.
+    let mut v = fleet();
+    v.push(instance("i-7"));
+    w.set_cloud(v);
+    w.run().await;
+    let new = w.finding("CLOUD-001", "i-7").unwrap().id;
+    let builder = |w: &World| {
+        Builder::open(cfg(), w.dir.path())
+            .unwrap()
+            .clock(w.clock.clock())
+    };
+    w.checks = builder(&w)
+        .connector("cloud", "mock", w.cloud.clone())
+        .build()
+        .unwrap();
+    assert_eq!(
+        how(&w, &missing),
+        (FindingState::Retired, Some(ClosedHow::ScopeRemoved))
+    );
+    assert_eq!(how(&w, &new), (FindingState::Open, None));
+    // Then the cloud goes as well.
+    w.checks = builder(&w).build().unwrap();
+    assert_eq!(
+        how(&w, &new),
+        (FindingState::Retired, Some(ClosedHow::ScopeRemoved))
+    );
+    // Set up again and found again: a second occurrence with its history.
+    w.restart();
+    // Those of i-3, i-4 and the scope, and two of i-7, which has no agent.
+    assert_eq!(w.run().await.changes.reopened, 5);
+    let f = w.checks.finding(&missing).unwrap();
+    assert_eq!((f.state, f.occurrences.len()), (FindingState::Open, 2));
+}
+
+#[tokio::test]
+async fn a_pass_by_a_changed_check_is_not_called_fixed() {
+    let mut w = World::new();
+    w.run().await;
+    let id = w.finding("HIDS-001", "i-4").unwrap().id;
+    w.restart_with(|v| v["findings"][&id]["occurrences"][0]["last"]["check_version"] = 0.into());
+    let mut a = w.agents();
+    a.push(w.agent("a-4", Some("i-4")));
+    w.set_hids(a);
+    let r = w.run().await;
+    assert_eq!((r.changes.resolved, r.changes.retired), (0, 1));
+    let f = w.checks.finding(&id).unwrap();
+    assert_eq!(f.state, FindingState::Retired);
+    assert_eq!(
+        f.current().closed.as_ref().unwrap().how,
+        ClosedHow::CheckChanged
+    );
+}
+
+/// Findings are recognized by these across versions.
+#[test]
+fn finding_ids_never_change() {
+    let asset = format!("{CLOUD}/i-4");
+    for (check, id) in [
+        (&MISSING_AGENT, "1096f8bd263a72cbdcc2ebe481bda34f"),
+        (&AGENT_OFFLINE, "15dabe04b3d1f69f4aaf03dde2d79d5e"),
+        (&NEW_INSTANCE, "e8fecc32cd213249d86132163ad56917"),
+        (&PUBLIC_ADDRESS, "16651fc3267874e645b7f9e34d627753"),
+    ] {
+        assert_eq!(finding_id(check, CLOUD, Some(&asset)), id, "{}", check.id);
+    }
+    let ids: BTreeSet<&CheckId> = BUILT_IN.iter().map(|c| &c.id).collect();
+    assert_eq!(ids.len(), BUILT_IN.len());
+}
+
+#[test]
+fn a_check_id_is_short_plain_text() {
+    for (id, ok) in [
+        ("HIDS-001", true),
+        ("AWS-S3-12", true),
+        ("HIDS", false),
+        ("hids-001", false),
+        ("HIDS-", false),
+        ("HIDS 001-A", false),
+        ("A-<B>", false),
+        ("", false),
+    ] {
+        assert_eq!(CheckId::try_from(id.to_string()).is_ok(), ok, "{id:?}");
+    }
+    let long = format!("A-{}", "1".repeat(39));
+    assert!(CheckId::try_from(long).is_err());
 }
 
 /// A share is shown once every eligible instance is settled, and 0 % then
@@ -294,13 +547,11 @@ async fn a_share_needs_every_instance_settled() {
 async fn counts_saved_without_unresolved_still_load() {
     let mut w = World::new();
     w.run().await;
-    let file = w.dir.path().join("checks/state.json");
-    let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    let counts = v["coverage"][CLOUD]["counts"].as_object_mut().unwrap();
-    let n = counts.remove("unresolved").unwrap();
-    counts.insert("unknown".into(), n);
-    std::fs::write(&file, v.to_string()).unwrap();
-    w.restart();
+    w.restart_with(|v| {
+        let counts = v["coverage"][CLOUD]["counts"].as_object_mut().unwrap();
+        let n = counts.remove("unresolved").unwrap();
+        counts.insert("unknown".into(), n);
+    });
     let o = w.checks.overview();
     assert_eq!(
         (o.totals.counts.unresolved, o.totals.counts.unknown),
@@ -313,7 +564,7 @@ async fn counts_saved_without_unresolved_still_load() {
 async fn repeats_and_a_restart_change_nothing() {
     let mut w = World::new();
     w.run().await;
-    let first = w.finding(Check::MissingAgent, "i-4").unwrap();
+    let first = w.finding("HIDS-001", "i-4").unwrap();
     let (case, linked) = w.checks.open_case(&first.id, "ann").unwrap();
     assert!(linked);
     assert_eq!(
@@ -328,7 +579,7 @@ async fn repeats_and_a_restart_change_nothing() {
     }
     w.restart();
     let calls = (w.cloud.calls(), w.hids.calls());
-    let f = w.finding(Check::MissingAgent, "i-4").unwrap();
+    let f = w.finding("HIDS-001", "i-4").unwrap();
     assert_eq!(f.id, first.id);
     assert_eq!(f.occurrences.len(), 1);
     assert_eq!(f.current().seen, 3);
@@ -337,7 +588,7 @@ async fn repeats_and_a_restart_change_nothing() {
         first.latest,
         "the first evidence is kept"
     );
-    assert_eq!(w.queue.count(), 2);
+    assert_eq!(w.queue.count(), 3);
     assert_eq!(w.checks.case_of(&f).unwrap().id, case);
     assert_eq!(w.checks.open_case(&f.id, "ann").unwrap(), (case, false));
     w.checks.overview();
@@ -362,8 +613,8 @@ async fn an_unread_agent_page_makes_nothing_missing_or_fixed() {
     assert_eq!(r.status, RunStatus::Partial);
     assert_eq!(r.changes, Default::default());
     assert_eq!(open(&w), before);
-    assert_eq!(w.queue.count(), 2);
-    let f = w.finding(Check::MissingAgent, "i-4").unwrap();
+    assert_eq!(w.queue.count(), 3);
+    let f = w.finding("HIDS-001", "i-4").unwrap();
     assert_eq!(f.latest.outcome, Outcome::Unknown);
     assert_eq!(f.latest.reason, "hids_incomplete");
     assert_eq!(f.previous.unwrap().outcome, Outcome::Fail);
@@ -375,7 +626,7 @@ async fn an_unread_agent_page_makes_nothing_missing_or_fixed() {
     assert_eq!(o.totals.percent, None);
     assert_eq!(o.totals.withheld[0].code, "hids_not_current");
     assert_eq!(o.warnings[0].code, "source_failed");
-    assert_eq!(o.open_unconfirmed, 2);
+    assert_eq!(o.open_unconfirmed, 3);
     assert_eq!(w.bucket("i-1").0, Bucket::Healthy);
 }
 
@@ -417,7 +668,7 @@ async fn a_denied_cloud_a_cancel_and_age_keep_the_findings() {
     assert_eq!(o.state, OverviewState::Stale);
     assert_eq!(o.totals.percent, None);
     assert_eq!(o.warnings[0].code, "evidence_expired");
-    assert_eq!(open(&w).len(), 2);
+    assert_eq!(open(&w).len(), 3);
     assert_eq!(
         (w.cloud.calls(), w.hids.calls()),
         calls,
@@ -429,14 +680,17 @@ async fn a_denied_cloud_a_cancel_and_age_keep_the_findings() {
 async fn an_installed_agent_resolves_only_its_finding_and_its_loss_reopens_it() {
     let w = World::new();
     w.run().await;
-    let id = w.finding(Check::MissingAgent, "i-4").unwrap().id;
+    let id = w.finding("HIDS-001", "i-4").unwrap().id;
     let (case, _) = w.checks.open_case(&id, "ann").unwrap();
     let mut with = w.agents();
     with.push(w.agent("a-4", Some("i-4")));
     w.set_hids(with);
     let r = w.run().await;
     assert_eq!(r.changes.resolved, 1);
-    assert_eq!(open(&w), [(Check::AgentOffline, "i-3".to_string())]);
+    assert_eq!(
+        open(&w),
+        [on("HIDS-002", "i-3"), on("HIDS-004", "the scope")]
+    );
     let f = w.checks.finding(&id).unwrap();
     let closed = f.current().closed.as_ref().unwrap();
     assert_eq!(closed.how, ClosedHow::Passed);
@@ -449,7 +703,7 @@ async fn an_installed_agent_resolves_only_its_finding_and_its_loss_reopens_it() 
     assert_eq!(f.occurrences.len(), 2);
     assert!(f.occurrences[0].closed.is_some());
     assert_ne!(f.occurrences[0].alert_id, f.occurrences[1].alert_id);
-    assert_eq!(w.queue.count(), 3);
+    assert_eq!(w.queue.count(), 4);
     // It joins its earlier case, unless that is closed.
     assert_eq!(w.checks.open_case(&id, "ann").unwrap(), (case, true));
     assert_eq!(w.queue.opened.load(Ordering::SeqCst), 1);
@@ -460,12 +714,12 @@ async fn an_alert_that_could_not_be_written_is_written_later_once() {
     let mut w = World::new();
     w.queue.broken.store(true, Ordering::SeqCst);
     w.run().await;
-    assert_eq!((open(&w).len(), w.queue.count()), (2, 0));
+    assert_eq!((open(&w).len(), w.queue.count()), (3, 0));
     w.queue.broken.store(false, Ordering::SeqCst);
     w.restart();
-    assert_eq!(w.queue.count(), 2);
+    assert_eq!(w.queue.count(), 3);
     w.restart();
-    assert_eq!(w.queue.count(), 2);
+    assert_eq!(w.queue.count(), 3);
 }
 
 #[tokio::test]
@@ -485,19 +739,13 @@ async fn new_and_newly_exposed_instances_are_reported_until_accepted() {
     assert_eq!(w.bucket("i-7"), (Bucket::Excluded, "in_grace".into()));
     let changes: Vec<_> = open(&w)
         .into_iter()
-        .filter(|(c, _)| matches!(c, Check::NewInstance | Check::PublicAddress))
+        .filter(|(c, _)| c.starts_with("CLOUD-"))
         .collect();
-    assert_eq!(
-        changes,
-        [
-            (Check::NewInstance, "i-7".to_string()),
-            (Check::PublicAddress, "i-1".to_string())
-        ]
-    );
+    assert_eq!(changes, [on("CLOUD-001", "i-7"), on("CLOUD-002", "i-1")]);
     // Seeing it again does not make it normal.
     assert_eq!(w.run().await.changes, Default::default());
     for (c, i) in changes {
-        let id = w.finding(c, &i).unwrap().id;
+        let id = w.finding(&c, &i).unwrap().id;
         assert!(matches!(
             w.checks.accept(&id, "ann", "  "),
             Err(ChecksError::Invalid(_))
@@ -518,7 +766,7 @@ async fn new_and_newly_exposed_instances_are_reported_until_accepted() {
     w.set_cloud(v);
     assert_eq!(w.run().await.changes.reopened, 1);
     // A missing agent cannot be accepted away.
-    let id = w.finding(Check::MissingAgent, "i-4").unwrap().id;
+    let id = w.finding("HIDS-001", "i-4").unwrap().id;
     assert!(matches!(
         w.checks.accept(&id, "ann", "fine"),
         Err(ChecksError::Conflict(_))
@@ -535,13 +783,13 @@ async fn vanished_is_not_fixed_and_terminated_is_retired() {
     w.set_cloud(v);
     let r = w.run().await;
     assert_eq!((r.changes.resolved, r.changes.retired), (0, 1));
-    let f = w.finding(Check::MissingAgent, "i-4").unwrap();
+    let f = w.finding("HIDS-001", "i-4").unwrap();
     assert_eq!(f.state, FindingState::Open);
     assert_eq!(
         (f.latest.outcome, f.latest.reason.as_str()),
         (Outcome::Unknown, "asset_gone")
     );
-    let gone = w.finding(Check::AgentOffline, "i-3").unwrap();
+    let gone = w.finding("HIDS-002", "i-3").unwrap();
     assert_eq!(gone.state, FindingState::Retired);
     assert_eq!(
         gone.current().closed.as_ref().unwrap().how,
@@ -673,14 +921,14 @@ async fn doubt_is_unknown_and_never_missing_or_covered() {
             InstalledUnknown,
         ),
     ];
-    for (reason, change, on, bucket) in cases {
+    for (reason, change, host, bucket) in cases {
         let w = World::new();
         let (mut i, mut a) = (fleet(), w.agents());
         change(&w, &mut i, &mut a);
         w.set_cloud(i);
         w.set_hids(a);
         w.run().await;
-        let got = w.bucket(on);
+        let got = w.bucket(host);
         if reason == "in_grace" {
             // First seen now and launched 23 h ago: still in its grace time.
             assert_eq!(got, (Excluded, reason.into()));
@@ -691,12 +939,24 @@ async fn doubt_is_unknown_and_never_missing_or_covered() {
             w.set_cloud(v);
             w.set_hids(w.agents());
             w.run().await;
-            assert_eq!(w.bucket(on).0, bucket);
+            assert_eq!(w.bucket(host).0, bucket);
             continue;
         }
         assert_eq!(got, (bucket, reason.into()), "{reason}");
-        let missing = open(&w).contains(&(Check::MissingAgent, on.to_string()));
-        assert!(!missing, "{reason}");
+        assert!(!open(&w).contains(&on("HIDS-001", host)), "{reason}");
+        // Whatever is not settled is in the finding of its scope.
+        let said = match bucket {
+            Unknown => Some("HIDS-003"),
+            Unresolved if reason == "hint_only" => Some("HIDS-003"),
+            Unresolved => Some("HIDS-004"),
+            InstalledUnknown => Some("HIDS-005"),
+            _ => None,
+        };
+        if let Some(check) = said {
+            let f = w.scope_finding(check).unwrap();
+            let named = f.latest.facts.iter().find(|f| f.name == reason).unwrap();
+            assert!(named.value.contains(host), "{reason}: {}", named.value);
+        }
     }
 }
 
@@ -736,7 +996,8 @@ async fn a_cloud_only_run_leaves_coverage_alone() {
     let before = open(&w);
     let p = w.checks.preview(&[CLOUD.into()]).unwrap();
     assert_eq!(p.notes[0].code, "hids_not_selected");
-    assert_eq!(p.checks.len(), 2);
+    let ids: Vec<&str> = p.checks.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["CLOUD-001", "CLOUD-002"]);
     let r = run(&w.checks, &[CLOUD]).await;
     assert_eq!(r.outcomes.len(), 2);
     assert_eq!(open(&w), before);
@@ -752,8 +1013,8 @@ async fn a_cloud_only_run_leaves_coverage_alone() {
 async fn closed_findings_are_dropped_in_time_unless_a_case_has_them() {
     let w = World::new();
     w.run().await;
-    let kept = w.finding(Check::MissingAgent, "i-4").unwrap().id;
-    let dropped = w.finding(Check::AgentOffline, "i-3").unwrap().id;
+    let kept = w.finding("HIDS-001", "i-4").unwrap().id;
+    let dropped = w.finding("HIDS-002", "i-3").unwrap().id;
     w.checks.open_case(&kept, "ann").unwrap();
     let mut a = w.agents();
     a[2] = w.agent("a-3", Some("i-3"));
