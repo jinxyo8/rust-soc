@@ -6,7 +6,10 @@ let checksLimit = 200;
 const CHECK_TABS = ["overview", "findings", "assets", "list", "integrations"];
 
 // Shared with the run report, so both say the same. / 與執行報告共用，兩者用語一致。
-const { titles: CHECK_TITLES, reasons: CHECK_REASONS, errors: CHECK_ERRORS, notes: CHECK_NOTES, facts: CHECK_FACTS, closed: CHECK_CLOSED } = CHECK_LABELS;
+const { titles: CHECK_TITLES, reasons: CHECK_REASONS, errors: CHECK_ERRORS, causes: CHECK_CAUSES, stages: CHECK_STAGES, notes: CHECK_NOTES, facts: CHECK_FACTS, closed: CHECK_CLOSED } = CHECK_LABELS;
+// What went wrong, as exactly as the source told. / 發生的問題，依來源所能說明的最精確程度。
+const checkProblem = (e) => CHECK_CAUSES[e.cause] || CHECK_ERRORS[e.kind] || e.kind;
+const CHECK_STAGE_STATES = { ok: ["OK / 正常", "ok"], failed: ["Failed / 失敗", "err"], not_tested: ["Not tested / 未測試", "neutral"] };
 // What a check from a file does with its findings. / 來自檔案的檢查如何處理發現。
 const CHECK_MODES = {
   test: ["Test / 測試", "accent"],
@@ -232,7 +235,7 @@ async function renderChecksOverview(seq) {
     h("td", { title: s.last_complete ? when(s.last_complete.observed_at) : null }, tr, s.last_complete ? relTime(s.last_complete.observed_at) : "—");
     h("td", {}, tr, s.last_complete ? String(s.last_complete.records) : "—");
     const e = s.last_attempt && s.last_attempt.error;
-    h("td", { title: e ? e.detail : null }, tr, e ? CHECK_ERRORS[e.kind] || e.kind : "");
+    h("td", { title: e ? e.detail : null }, tr, e ? checkProblem(e) : "");
   }
   h("h3", {}, box, "Recent runs / 最近的執行");
   if (!runs.length) h("p", { class: "muted" }, box, "None. / 無。");
@@ -287,7 +290,7 @@ async function showRun(id) {
       h("td", {}, tr, s.scope);
       h("td", {}, tr).append(checkTag(CHECK_RUNS, s.status));
       for (const n of [s.requests, s.retries, s.records]) h("td", {}, tr, String(n));
-      h("td", { title: s.error ? s.error.detail : null }, tr, s.error ? CHECK_ERRORS[s.error.kind] || s.error.kind : "");
+      h("td", { title: s.error ? s.error.detail : null }, tr, s.error ? checkProblem(s.error) : "");
     }
     if (r.outcomes.length) {
       const c = tableHead(h("table", {}, h("div", { class: "table-wrap" }, body)), ["Check / 檢查", "Pass / 通過", "Fail / 未通過", "Unknown / 未知", "Not applicable / 不適用"]);
@@ -675,7 +678,7 @@ function renderCheckList() {
 function renderIntegrations() {
   const box = $("checksintegrations"), admin = principal && principal.role === "admin";
   box.replaceChildren();
-  h("p", { class: "muted" }, box, "Connectors are set in the server's config file and read only. A test makes one request and creates no finding. / 連接器在伺服器設定檔中設定，且僅能讀取。測試只會送出一次請求，不會產生發現。");
+  h("p", { class: "muted" }, box, "Connectors are set in the server's config file and read only. A test asks now, reads one page at most and creates no finding. / 連接器在伺服器設定檔中設定，且僅能讀取。測試會當場詢問，最多讀取一頁，不會產生發現。");
   for (const c of checksConnectors) {
     const card = h("div", { class: "subcard" }, box);
     const top = h("div", { class: "row", style: "margin-top:0" }, card);
@@ -683,6 +686,7 @@ function renderIntegrations() {
     h("span", { class: "muted" }, top, c.kind);
     h("span", { class: "tag " + (c.enabled ? "ok" : "neutral") }, top, c.enabled ? "On / 啟用" : "Off / 停用");
     if (c.synthetic) h("span", { class: "tag neutral" }, top, "Made up / 虛構");
+    if (!c.has_credentials) h("span", { class: "tag neutral" }, top, c.kind === "hids_mcp" ? "No token set / 未設定權杖" : "No stored keys / 未儲存金鑰");
     h("span", { class: "muted" }, top, `${c.requests_since_start} request(s) since the server started / 伺服器啟動後 ${c.requests_since_start} 次請求`);
     const t = tableHead(h("table", {}, h("div", { class: "table-wrap" }, card)), ["Account or project / 帳號或專案", "Region or group / 區域或群組", "Operations / 操作", "Covers / 涵蓋", ""]);
     const out = h("div", { role: "status" }, card);
@@ -699,8 +703,12 @@ function renderIntegrations() {
           const r = await api("POST", "/connectors/" + encodeURIComponent(c.id) + "/test", { scope: s.id });
           out.className = r.ok ? "ok" : "err";
           out.replaceChildren();
-          checkNamed(out, s.id, r.ok ? `Works (${r.elapsed_ms} ms) / 正常（${r.elapsed_ms} 毫秒）` : CHECK_ERRORS[r.error.kind] || r.error.kind);
+          checkNamed(out, s.id, r.ok ? `Works (${r.elapsed_ms} ms) / 正常（${r.elapsed_ms} 毫秒）` : checkProblem(r.error));
           out.title = r.error ? r.error.detail : "";
+          if (r.stages) {
+            const list = h("ul", { class: "muted" }, out);
+            for (const s of r.stages) h("li", {}, list).append(h("span", {}, null, CHECK_STAGES[s.stage]), " ", checkTag(CHECK_STAGE_STATES, s.state));
+          }
         } catch (err) { out.className = "err"; out.textContent = err.message; }
         b.disabled = false;
       }, "secondary sm"));

@@ -55,7 +55,7 @@ impl Stdio {
                 .get(secret)
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| {
-                    McpError::Config(format!(
+                    McpError::NoToken(format!(
                         "server {}: secret {secret} (for {var}) is not set",
                         cfg.name
                     ))
@@ -63,7 +63,7 @@ impl Stdio {
             cmd.env(var, v);
         }
         let mut child = cmd.spawn().map_err(|e| {
-            McpError::Transport(format!("server {}: starting {program}: {e}", cfg.name))
+            McpError::Unreachable(format!("server {}: starting {program}: {e}", cfg.name))
         })?;
         let stdout = child.stdout.take().expect("piped");
         let stdin = child.stdin.take().expect("piped");

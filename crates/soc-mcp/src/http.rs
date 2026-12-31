@@ -35,6 +35,7 @@ pub struct Http {
     session: Option<String>,
     next_id: u64,
     max: usize,
+    timeout_secs: u64,
     name: String,
 }
 
@@ -94,6 +95,7 @@ impl Http {
             session: None,
             next_id: 0,
             max,
+            timeout_secs: cfg.timeout_secs,
             name: cfg.name.clone(),
         })
     }
@@ -107,7 +109,7 @@ impl Http {
                     .get(name)
                     .filter(|t| !t.is_empty())
                     .ok_or_else(|| {
-                        ConnError::Broken(McpError::Config(format!(
+                        ConnError::Broken(McpError::NoToken(format!(
                             "server {}: secret {name} is not set",
                             self.name
                         )))
@@ -126,7 +128,7 @@ impl Http {
                     return Ok(Some(t.clone()));
                 }
                 let t = run_token_command(argv).await.map_err(|e| {
-                    ConnError::Broken(McpError::Transport(format!(
+                    ConnError::Broken(McpError::TokenCommand(format!(
                         "server {}: token_command: {e}",
                         self.name
                     )))
@@ -209,12 +211,16 @@ impl Http {
                 req = req.bearer_auth(t);
             }
             let resp = req.send().await.map_err(|e| {
-                broken(format!(
-                    "reaching {}: {}",
-                    self.name,
-                    // reqwest errors name the URL, never the token.
-                    e
-                ))
+                if e.is_timeout() {
+                    return ConnError::Broken(McpError::Timeout(self.timeout_secs));
+                }
+                // reqwest errors name the URL, never the token.
+                let text = format!("reaching {}: {e}", self.name);
+                ConnError::Broken(if e.is_connect() {
+                    McpError::Unreachable(text)
+                } else {
+                    McpError::Transport(text)
+                })
             })?;
             if resp.status() == reqwest::StatusCode::UNAUTHORIZED
                 && attempt == 0
@@ -457,7 +463,7 @@ const MAX_TOKEN: usize = 8192;
 /// and returns the one line it prints. Its error output is not read: it is
 /// not shown to anyone (it could end up in an AI prompt), so a failure
 /// names only the exit status.
-async fn run_token_command(argv: &[String]) -> Result<String, String> {
+pub(crate) async fn run_token_command(argv: &[String]) -> Result<String, String> {
     let (prog, args) = argv.split_first().ok_or("empty")?;
     let mut cmd = tokio::process::Command::new(prog);
     cmd.args(args)

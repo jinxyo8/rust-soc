@@ -23,6 +23,8 @@ Status: accepted, 2026-12-30 (v0.10, stage 1). Not yet tried against a real clou
 
 **Limits.** The HIDS is believed when it lists an agent as online with a fresh heartbeat; that the agent really watches the host is not tested. `covers` is the operator's statement. Google Cloud's operating system is known only from public image licenses, so own images can be *unknown*. Findings are read and written whole, which is fine for tens of thousands of assets and not for millions. One server process per data folder.
 
+**What a HIDS connection error names (v0.12).** Between this server and the HIDS stand a token, an MCP server (the bridge) and a tool, and each has someone else to repair it. An error therefore carries a `cause` beside its kind. The kinds stay as they were, because an older version cannot read a new one in `state.json`; it skips a field it does not know. The connection test goes through token, bridge, tool and answer in this order and reports each as passed, failed or not tested. It asks for the tool list again instead of using the one remembered for ten minutes, which says nothing about now. Whether the HIDS itself or the way to it failed can be told only as far as the bridge says so: a tool that reports a failure is "the HIDS behind it", and a call without an answer names both. No message contains an address, a secret's name or the server's own words.
+
 **Compatibility.** Off unless `[checks] enabled = true`. No change to events, rules or existing API routes; new routes `/connectors`, `/runs`, `/assets`, `/findings`, `/checks/overview`, and an unauthenticated `/health` that says only that the process answers. An older version ignores `data_dir/checks` and does not start with a `[checks]` section in its config.
 
 ## 繁體中文
@@ -45,5 +47,7 @@ Status: accepted, 2026-12-30 (v0.10, stage 1). Not yet tried against a real clou
 **在單一電腦上。** `compose.local.yaml` 以專屬的專案與磁碟區，在 `127.0.0.1` 上執行一個容器。MCP 伺服器的 `allow_docker_host` 允許未加密的 `http://host.docker.internal`，在 Docker Desktop 上該流量不會離開電腦。預設關閉，因為在其他環境中同一名稱可能跨越網路。
 
 **限制。** 只要 HIDS 表示代理在線且心跳新近，就採信其說法；並未測試代理是否真的在監看主機。`covers` 是操作者的聲明。Google Cloud 的作業系統只能從公開映像檔的授權得知，因此自製映像檔可能為「未知」。發現以整份檔案讀寫，適合數萬個資產，不適合數百萬個。每個資料資料夾只能有一個伺服器程序。
+
+**HIDS 連線錯誤會指出什麼（v0.12）。** 本伺服器與 HIDS 之間有權杖、MCP 伺服器（橋接程式）與工具，三者各由不同的人修復。因此錯誤除了類別之外，還帶有 `cause`。類別維持不變，因為較舊版本無法讀取 `state.json` 中的新類別，但會略過不認得的欄位。連線測試依序檢查權杖、橋接程式、工具與回應，並分別回報通過、失敗或未測試。它會重新詢問工具清單，而不使用保留十分鐘的那一份，因為後者無法說明現在的狀況。究竟是 HIDS 本身或通往它的途中失敗，只能依橋接程式所說來判斷：工具回報失敗時視為「其後方的 HIDS」，呼叫沒有回應時則兩者都列出。訊息中不會有位址、金鑰名稱或伺服器的原文。
 
 **相容性。** 除非設定 `[checks] enabled = true`，否則不啟用。事件、規則與既有 API 路由都沒有改變；新增路由 `/connectors`、`/runs`、`/assets`、`/findings`、`/checks/overview`，以及一個不需登入、只表示程序有回應的 `/health`。舊版會忽略 `data_dir/checks`，但設定檔含有 `[checks]` 時舊版無法啟動。

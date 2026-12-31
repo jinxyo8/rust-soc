@@ -12,7 +12,7 @@ use serde_json::Value;
 use soc_mcp::{McpError, Server};
 
 use crate::config::{HeartbeatFormat, HidsMcpConfig};
-use crate::connector::{Connector, ErrorKind, Page, ReadError};
+use crate::connector::{Cause, Connector, ErrorKind, Page, Passed, ReadError, Stage};
 use crate::http::refused;
 use crate::model::*;
 
@@ -113,28 +113,66 @@ fn heartbeat(t: &str, format: HeartbeatFormat) -> Option<DateTime<Utc>> {
     }
 }
 
-/// The error without the server's words.
-fn refusal(e: &McpError, server: &str) -> ReadError {
+/// The error without the server's words. `called`: the bridge had answered
+/// and the tool was there, so the call itself went wrong.
+fn refusal(e: &McpError, called: bool) -> ReadError {
+    use Cause::*;
+    let new = |kind, detail: &str| ReadError::new(kind, detail);
     match e {
-        McpError::Http { status, .. } => refused(*status, None),
+        McpError::NoToken(_) => new(
+            ErrorKind::Credentials,
+            "no token is set for the MCP server, so it was not contacted",
+        )
+        .because(TokenNotSet),
+        McpError::TokenCommand(_) => new(
+            ErrorKind::Credentials,
+            "the program that prints the MCP server's token failed, so the server was not contacted",
+        )
+        .because(TokenCommand),
+        McpError::Http { status, .. } => refused(*status, None).because(match status {
+            401 => TokenRejected,
+            403 => TokenDenied,
+            _ => BridgeFailed,
+        }),
+        McpError::Timeout(_) if called => new(
+            ErrorKind::Timeout,
+            "neither the MCP server nor the HIDS behind it answered the call in time",
+        )
+        .because(AnswerTimeout),
         McpError::Timeout(_) => {
-            ReadError::new(ErrorKind::Timeout, "the MCP server did not answer in time")
+            new(ErrorKind::Timeout, "the MCP server did not answer in time").because(BridgeTimeout)
         }
-        McpError::Transport(_) => ReadError::new(
+        McpError::Unreachable(_) => new(
             ErrorKind::Unreachable,
             "no connection to the MCP server: check that it runs, the network, VPN and TLS trust",
-        ),
-        McpError::Rpc { code, .. } => ReadError::new(
+        )
+        .because(BridgeDown),
+        McpError::Transport(_) => new(
+            ErrorKind::Unreachable,
+            "the connection to the MCP server broke, or its answer cannot be read",
+        )
+        .because(BridgeFailed),
+        McpError::Rpc { code, .. } => new(
             ErrorKind::Provider,
-            format!("the MCP server refused the call (code {code})"),
-        ),
-        McpError::Config(_) | McpError::Refused(_) => ReadError::new(
+            &format!("the MCP server refused the call (code {code})"),
+        )
+        .because(if called { CallRefused } else { BridgeFailed }),
+        McpError::NoTool(_) => new(
             ErrorKind::Config,
-            format!(
-                "the tool cannot be used: it is missing or does not say it is read-only; \
-                 `soc-server mcp tools {server}` shows why"
-            ),
-        ),
+            "the MCP server does not have every tool its `tools` setting names",
+        )
+        .because(ToolMissing),
+        McpError::Refused(_) => new(
+            ErrorKind::Config,
+            "the tool does not say that it only reads, or its description is wrong, so it is not called",
+        )
+        .because(ToolRefused),
+        McpError::Protocol(_) => new(
+            ErrorKind::Config,
+            "the MCP server speaks another version of MCP, or asks for what this server never gives",
+        )
+        .because(BridgeFailed),
+        McpError::Config(_) => new(ErrorKind::Config, "the MCP server's settings do not fit it"),
     }
 }
 
@@ -154,6 +192,31 @@ impl Connector for HidsMcp {
         }]
     }
 
+    fn has_credentials(&self) -> bool {
+        self.server.has_token()
+    }
+
+    fn stages(&self) -> &'static [Stage] {
+        &[Stage::Token, Stage::Bridge, Stage::Tool, Stage::Answer]
+    }
+
+    async fn test(&self, scope: &ScopeInfo, passed: &Passed) -> Result<(), ReadError> {
+        let token = self.server.token_ready().await;
+        token.map_err(|e| refusal(&e, false))?;
+        passed.one_more();
+        // Asked now: what an earlier test or run saw says nothing about today.
+        let tools = self.server.tools_now().await;
+        if matches!(
+            tools,
+            Ok(_) | Err(McpError::NoTool(_) | McpError::Refused(_) | McpError::Config(_))
+        ) {
+            passed.one_more();
+        }
+        tools.map_err(|e| refusal(&e, false))?;
+        passed.one_more();
+        self.page(scope, None).await.map(|_| ())
+    }
+
     async fn page(&self, _: &ScopeInfo, token: Option<&str>) -> Result<Page, ReadError> {
         let mut args = self.cfg.arguments.clone();
         if let Some(t) = token {
@@ -162,16 +225,18 @@ impl Connector for HidsMcp {
             })?;
             args.insert(name.clone(), Value::String(t.into()));
         }
+        // Remembered for ten minutes, so most pages cost no request here.
+        self.server.tools().await.map_err(|e| refusal(&e, false))?;
         let r = self
             .server
             .call(&self.cfg.tool, args)
             .await
-            .map_err(|e| refusal(&e, &self.cfg.server))?;
+            .map_err(|e| refusal(&e, true))?;
         if r.is_error {
-            return Err(ReadError::new(
-                ErrorKind::Provider,
-                "the MCP tool says it failed",
-            ));
+            return Err(
+                ReadError::new(ErrorKind::Provider, "the MCP tool says it failed")
+                    .because(Cause::UpstreamFailed),
+            );
         }
         let v = r
             .json()

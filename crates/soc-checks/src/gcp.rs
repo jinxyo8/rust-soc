@@ -10,7 +10,7 @@ use serde::Deserialize;
 use soc_secrets::Secrets;
 
 use crate::config::GcpConfig;
-use crate::connector::{Connector, CredentialField, ErrorKind, Given, Page, ReadError};
+use crate::connector::{Connector, CredentialField, ErrorKind, Given, Page, Passed, ReadError};
 use crate::http;
 use crate::model::*;
 
@@ -215,7 +215,7 @@ impl Connector for Gcp {
         self.list(scope, token, PAGE).await
     }
 
-    async fn test(&self, scope: &ScopeInfo) -> Result<(), ReadError> {
+    async fn test(&self, scope: &ScopeInfo, _: &Passed) -> Result<(), ReadError> {
         self.list(scope, None, 1).await.map(|_| ())
     }
 }

@@ -75,7 +75,7 @@ A run that the computer's sleep or a stop interrupted ends as failed and is not 
    ```
 
 3. As the admin, store each credential under **Settings, Secrets**, with the name the config gives it. It is encrypted, never shown again, and used from the next request on, without a restart.
-4. Open **Checks, Integrations** and press **Test connection** for each scope: one small read that keeps nothing.
+4. Open **Checks, Integrations** and press **Test connection** for each scope: one small read that keeps nothing. For a HIDS it shows how far it got, step by step: the token is there, the MCP server accepts the connection, the tool may be used, the HIDS gives its agents. A step it did not reach says "Not tested".
 5. Press **Run now**. The dialog lists what will be read, with which operations, before anything is sent.
 
 The config takes the *name* of a secret. A value pasted there is refused at start and not printed.
@@ -257,7 +257,12 @@ The old volume stays until you remove it yourself.
 | The account may not read this | Compare the role with the table above; wait a few minutes after a change |
 | The credentials belong to another AWS account | The keys are of another account than `account`; nothing was read |
 | No connection to the provider | VPN, proxy, or the internal CA (see above) |
-| The tool cannot be used | `soc mcp tools <server>`: the tool is missing or not marked read-only |
+| HIDS: no token is set | Store it under Settings, Secrets, with the name in the server's `token_secret` (or `env_secrets`); nothing was contacted |
+| HIDS: the program that prints the token failed | Run the `token_command` yourself, as the user and in the container the service runs in |
+| HIDS: the MCP server cannot be reached, or did not answer in time | Start the bridge; then the VPN, the address in `url` and the internal CA |
+| HIDS: the MCP server does not accept the token, or does not allow this | Give a new token; or give its account the right to list agents |
+| HIDS: the server does not have the tool, or the tool is not marked read-only | `soc mcp tools <server>` lists its tools. Every name in the server's `tools` must be there and be read-only |
+| HIDS: the tool says the HIDS behind it failed, or no answer came in time | The bridge works. Look at its log and at the HIDS |
 | Read N of M records, cut off, same page twice | The source did not give the whole list; raise its page size or fix the adapter. The last complete reading stays |
 | Many instances "Identity unresolved" or "Not provable", and no percentage | The HIDS gives no cloud instance ids, or not for more than `max_unmapped_percent` of agents. Host names and addresses are shown as hints only |
 | "Sources apart" | The cloud and HIDS were read too far apart in time; select both in one run |
@@ -355,7 +360,7 @@ docker compose -p rust-soc-pilot -f compose.local.yaml down      # 保留資料
    ```
 
 3. 以管理員身分在 **設定 → 金鑰** 儲存每個憑證，名稱與設定檔中所寫的相同。憑證會加密，之後不再顯示，並從下一次請求開始使用，不需重啟。
-4. 開啟 **檢查 → 整合**，對每個範圍按下 **測試連線**：只做一次小量讀取，不保留任何內容。
+4. 開啟 **檢查 → 整合**，對每個範圍按下 **測試連線**：只做一次小量讀取，不保留任何內容。對於 HIDS，會逐步顯示進行到哪裡：已有權杖、MCP 伺服器接受連線、工具可以使用、HIDS 提供代理清單。沒有進行到的步驟會顯示「未測試」。
 5. 按下 **立即執行**。送出任何請求之前，對話框會列出將讀取的範圍與使用的操作。
 
 設定檔只接受密鑰的「名稱」。若誤貼密鑰的值，伺服器會拒絕啟動，且不會印出該值。
@@ -537,7 +542,12 @@ docker compose -p rust-soc-live-restored -f compose.local.yaml up -d
 | 帳號無權讀取 | 將角色與上表比對；變更後請等待數分鐘 |
 | 憑證屬於另一個 AWS 帳號 | 金鑰的帳號與 `account` 不同；沒有讀取任何內容 |
 | 無法連線服務商 | 檢查 VPN、代理伺服器或內部 CA（見上文） |
-| 工具無法使用 | 執行 `soc mcp tools <伺服器>`：工具不存在，或未標示為唯讀 |
+| HIDS：尚未設定權杖 | 在「設定 → 金鑰」中，以伺服器 `token_secret`（或 `env_secrets`）所寫的名稱儲存；過程中沒有連線任何對象 |
+| HIDS：產生權杖的程式失敗 | 以服務的使用者身分，在服務所在的容器內自行執行 `token_command` |
+| HIDS：無法連線到 MCP 伺服器，或未及時回應 | 先啟動橋接程式，再檢查 VPN、`url` 中的位址與內部 CA |
+| HIDS：MCP 伺服器不接受權杖，或不允許此操作 | 提供新的權杖；或讓該帳號有權列出代理 |
+| HIDS：伺服器沒有該工具，或工具未標示為唯讀 | `soc mcp tools <伺服器>` 會列出其工具。伺服器 `tools` 中的每個名稱都必須存在且為唯讀 |
+| HIDS：工具回報其後方的 HIDS 失敗，或未及時回應 | 橋接程式正常。請查看其日誌與 HIDS |
 | 只讀到 M 筆中的 N 筆、被截斷、同一頁出現兩次 | 來源沒有提供完整清單；請加大每頁筆數或修正轉接程式。上一次完整讀取仍會保留 |
 | 許多主機為「身分未確認」或「無法證明」，且沒有百分比 | HIDS 沒有提供雲端執行個體 ID，或超過 `max_unmapped_percent` 的代理沒有。主機名稱與位址只作為提示 |
 | 來源讀取時間相差過大 | 雲端與 HIDS 的讀取時間相距太久；請在同一次執行中選取兩者 |

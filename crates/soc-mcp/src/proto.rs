@@ -176,7 +176,7 @@ fn strings(v: Option<&Value>) -> Vec<String> {
 }
 
 fn speaks_none(sup: &[String]) -> McpError {
-    McpError::Refused(format!(
+    McpError::Protocol(format!(
         "the server speaks MCP {} only; rust-soc speaks {PROTOCOL_VERSION} and {}",
         sup.join(", "),
         LEGACY_VERSIONS.join(", ")
@@ -291,7 +291,7 @@ impl Conn {
             .await?;
         // Checked for every method: rust-soc never gives input.
         if v.get("resultType").and_then(Value::as_str) == Some("input_required") {
-            return Err(ConnError::Mcp(McpError::Refused(
+            return Err(ConnError::Mcp(McpError::Protocol(
                 "the server asked for input (sampling, elicitation or roots), which rust-soc never gives"
                     .into(),
             )));
@@ -387,7 +387,7 @@ async fn initialize(t: &mut Transport) -> Result<Mode, ConnError> {
         .unwrap_or_default()
         .to_string();
     if !LEGACY_VERSIONS.contains(&version.as_str()) {
-        return Err(ConnError::Broken(McpError::Refused(format!(
+        return Err(ConnError::Broken(McpError::Protocol(format!(
             "the server speaks MCP {version:?}; rust-soc speaks {PROTOCOL_VERSION} and {}",
             LEGACY_VERSIONS.join(", ")
         ))));

@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -19,6 +20,9 @@ use crate::model::{Records, ScopeInfo};
 pub struct ReadError {
     pub kind: ErrorKind,
     pub detail: String,
+    /// More exactly than the kind, where the source tells.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<Cause>,
     /// How long the provider asked to wait.
     #[serde(skip)]
     pub retry_after: Option<Duration>,
@@ -50,13 +54,82 @@ pub enum ErrorKind {
     Internal,
 }
 
+/// What went wrong between this server and a HIDS behind an MCP server, the
+/// bridge. Each names what somebody has to look at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cause {
+    /// No token is stored; the bridge was not contacted.
+    TokenNotSet,
+    /// The program that prints the token failed; the bridge was not
+    /// contacted.
+    TokenCommand,
+    /// Nothing answers at the bridge's address.
+    BridgeDown,
+    BridgeTimeout,
+    /// The bridge answered with an error, or with something else than the
+    /// MCP that rust-soc speaks.
+    BridgeFailed,
+    TokenRejected,
+    TokenDenied,
+    ToolMissing,
+    /// It does not say that it only reads, or is not described correctly.
+    ToolRefused,
+    /// The tool was called, and neither it nor the HIDS answered in time.
+    AnswerTimeout,
+    CallRefused,
+    /// The tool answered that it failed: the HIDS behind it.
+    UpstreamFailed,
+}
+
+/// A step of a connection test, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    Token,
+    Bridge,
+    Tool,
+    Answer,
+}
+
+impl Stage {
+    /// What it means that a test ran out of time in this stage.
+    pub fn timed_out(self) -> Cause {
+        match self {
+            Stage::Token => Cause::TokenCommand,
+            Stage::Bridge | Stage::Tool => Cause::BridgeTimeout,
+            Stage::Answer => Cause::AnswerTimeout,
+        }
+    }
+}
+
+/// The stages of one connection test that passed.
+#[derive(Debug, Default)]
+pub struct Passed(AtomicUsize);
+
+impl Passed {
+    pub fn one_more(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn count(&self) -> usize {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
 impl ReadError {
     pub fn new(kind: ErrorKind, detail: impl Into<String>) -> Self {
         Self {
             kind,
             detail: detail.into(),
+            cause: None,
             retry_after: None,
         }
+    }
+
+    pub fn because(mut self, cause: Cause) -> Self {
+        self.cause = Some(cause);
+        self
     }
 
     /// Worth another try. Denied access and bad credentials are not: a
@@ -175,9 +248,15 @@ pub trait Connector: Send + Sync {
     /// Reads one page with one request.
     async fn page(&self, scope: &ScopeInfo, token: Option<&str>) -> Result<Page, ReadError>;
 
+    /// The stages [`Connector::test`] tells apart; empty when it does not.
+    fn stages(&self) -> &'static [Stage] {
+        &[]
+    }
+
     /// The connection test: one bounded read. The default reads the first
-    /// page and drops it.
-    async fn test(&self, scope: &ScopeInfo) -> Result<(), ReadError> {
+    /// page and drops it. A connector with stages counts each in `passed`
+    /// once this test, and no earlier one, showed that it works.
+    async fn test(&self, scope: &ScopeInfo, _passed: &Passed) -> Result<(), ReadError> {
         if self.identifies() {
             self.identify(scope).await
         } else {
