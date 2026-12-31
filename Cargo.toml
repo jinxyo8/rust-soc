@@ -3,7 +3,9 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.9.0"
+# On main this is the next release with "-dev"; the release PR takes that off.
+# 在 main 上為下一個版本加上 "-dev"；發布用的 PR 會移除此後綴。
+version = "0.11.0-dev"
 edition = "2024"
 rust-version = "1.95"
 license = "AGPL-3.0-only"

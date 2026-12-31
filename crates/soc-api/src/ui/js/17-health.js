@@ -1,7 +1,19 @@
 // ---- System Health / 系統健康狀態 ----
+// The commit is told to signed-in users only, so it comes with the health
+// details and not with the page. / 提交僅提供給已登入的使用者，因此隨健康狀態回傳，而不寫在頁面中。
+function showBuild(b) {
+  if (!b) return;
+  const el = $("buildcommit");
+  el.textContent = b.commit ? b.commit.slice(0, 7) : "commit unknown / 提交未知";
+  el.title = b.commit ? `Built from commit ${b.commit} / 建置所用的提交：${b.commit}`
+    : "This build was not told its commit / 此建置未取得提交資訊";
+  el.hidden = false;
+}
+
 async function pollHealthBadge() {
   try {
     const d = await api("GET", "/health");
+    showBuild(d.build);
     const ok = d.status === "ok";
     $("healthdot").className = "dot " + (ok ? "ok" : "degraded");
     $("healthtext").textContent = ok ? "OK / 正常" : "Degraded / 降級";
@@ -41,6 +53,11 @@ async function loadHealth() {
     card("Store errors / 儲存錯誤", d.pipeline ? d.pipeline.store_errors : 0);
     if (d.alerts) card("Alert rules / 告警規則", `${d.alerts.enabled ?? 0} / ${d.alerts.rules ?? 0}`);
     if (d.detections) card("Sigma rules / Sigma 規則", d.detections.rules ?? 0);
+    if (d.build) {
+      showBuild(d.build);
+      card("Version / 版本", d.build.version);
+      card("Build commit / 建置提交", d.build.commit ? d.build.commit.slice(0, 12) : "unknown / 未知");
+    }
     if (d.decoys) card("Decoy rules / 誘餌規則", d.decoys.rules ?? 0);
 
     if (d.pipeline && d.pipeline.last_store_error) {

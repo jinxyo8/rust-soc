@@ -41,6 +41,8 @@ Run everything from the repository folder. You need Docker Desktop (or another D
    docker compose -p rust-soc-pilot -f compose.local.yaml ps
    ```
 
+   **System health** then shows the version and the commit the image was built from. The build reads the commit from this checkout. In a linked git worktree or a copy without `.git` it cannot, and the page says "unknown" unless you build with `SOC_BUILD_COMMIT="$(git rev-parse HEAD)"` set. Changes you have not committed are not noticed.
+
 4. Open <http://127.0.0.1:8080>, sign in, set up MFA, and open **Checks**. The shipped config reads made-up inventories from `config/fixtures`, so the first run works offline. The page marks them as synthetic.
 
 If port 8080 is taken, set `SOC_LOCAL_PORT=8090` for all commands. `127.0.0.1` stays fixed.
@@ -320,6 +322,8 @@ rust-soc 可以在 Mac（或任何 Docker 主機）上當成小型的本機工�
    curl -fsS http://127.0.0.1:8080/health     # {"status":"ok"}
    docker compose -p rust-soc-pilot -f compose.local.yaml ps
    ```
+
+   **系統健康狀態** 會顯示版本與建置映像所用的提交。建置時會從此份原始碼讀取提交；在 linked git worktree 或沒有 `.git` 的副本中無法讀取，除非建置時設定 `SOC_BUILD_COMMIT="$(git rev-parse HEAD)"`，否則頁面顯示「未知」。不會察覺尚未提交的變更。
 
 4. 開啟 <http://127.0.0.1:8080>，登入並設定 MFA，然後開啟 **檢查**。隨附的設定會讀取 `config/fixtures` 中的虛構清單，因此首次執行可離線完成；頁面會標示這是虛構資料。
 

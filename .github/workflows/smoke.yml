@@ -77,6 +77,13 @@ jobs:
           SOC_SYSLOG: 127.0.0.1:5514
           SOC_ADMIN: admin
         run: SOC_INGEST_TOKEN="$SOC_VECTOR_TOKEN" scripts/smoke.sh
+      # The image was built from the files .dockerignore lets in, with no commit
+      # given: it must have found the one checked out here.
+      # 映像僅由 .dockerignore 放行的檔案建置，且未指定提交：必須找到此處取出的提交。
+      - name: The server knows its commit
+        run: |
+          got=$(curl -sf -H "Authorization: Bearer $SOC_API_TOKEN" http://127.0.0.1:8080/api/v1/health | jq -r .build.commit)
+          test "$got" = "$(git rev-parse HEAD)" || { echo "the server says $got"; exit 1; }
       - name: Logs
         if: failure()
         run: docker compose logs --tail 200

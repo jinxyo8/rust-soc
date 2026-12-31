@@ -7,7 +7,12 @@ services:
     restart: unless-stopped
 
   soc:
-    build: .
+    build:
+      context: .
+      args:
+        # Only where .git cannot say it, such as a linked worktree: $(git rev-parse HEAD)
+        # 僅在無法由 .git 得知時設定，例如 linked worktree：$(git rev-parse HEAD)
+        SOC_BUILD_COMMIT: ${SOC_BUILD_COMMIT:-}
     image: rust-soc:local
     depends_on:
       - greptimedb

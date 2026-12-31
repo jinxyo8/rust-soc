@@ -131,7 +131,7 @@
     font-size: 12px;
   }
   #who { display: inline-flex; gap: 5px; align-items: center; flex-wrap: wrap; }
-  #source { font-size: 12px; color: var(--muted); white-space: nowrap; }
+  #source, #buildcommit { font-size: 12px; color: var(--muted); white-space: nowrap; }
   .pill-btn {
     display: inline-flex;
     align-items: center;

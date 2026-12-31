@@ -7,7 +7,12 @@
 # 也沒有任何對外的排程。請單獨使用本檔案，不要與 docker-compose.yml 合併，並固定使用專屬的專案名稱。
 services:
   soc:
-    build: .
+    build:
+      context: .
+      args:
+        # Only where .git cannot say it, such as a linked worktree: $(git rev-parse HEAD)
+        # 僅在無法由 .git 得知時設定，例如 linked worktree：$(git rev-parse HEAD)
+        SOC_BUILD_COMMIT: ${SOC_BUILD_COMMIT:-}
     image: rust-soc:local-pilot
     environment:
       # Encrypts stored credentials and MFA secrets. Keep it outside this

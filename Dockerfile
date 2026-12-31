@@ -26,7 +26,13 @@ FROM chef AS build
 COPY --from=planner /src/recipe.json recipe.json
 RUN cargo chef cook --release --locked -p soc-server --recipe-path recipe.json
 COPY . .
-RUN cargo build --release --locked -p soc-server
+# The commit shown in the web page. Empty: read from the few files of .git that
+# .dockerignore lets in, or "unknown" without them. After the dependency layer,
+# so a new commit does not build the dependencies again.
+# 網頁上顯示的提交。留空時讀取 .dockerignore 放行的少數 .git 檔案，沒有這些檔案則為「未知」。
+# 置於依賴層之後，因此新的提交不會重新編譯依賴。
+ARG SOC_BUILD_COMMIT=
+RUN SOC_BUILD_COMMIT="$SOC_BUILD_COMMIT" cargo build --release --locked -p soc-server
 # The release workflow generates the notices with cargo-about before building.
 RUN test -f THIRD-PARTY-LICENSES.md || echo "Generate with: cargo about generate about.hbs" > THIRD-PARTY-LICENSES.md
 

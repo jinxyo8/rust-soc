@@ -58,6 +58,13 @@ jobs:
           v="${TAG#v}"
           awk -v v="$v" '$0 ~ "^## \\[" v "\\]" {p=1; next} /^## \[/ {p=0} p' CHANGELOG.md | grep -q . \
             || { echo "CHANGELOG.md has no section '## [$v]'"; exit 1; }
+      # Otherwise the server would show another version than the one released.
+      # 否則伺服器顯示的版本會與發布的版本不同。
+      - name: Cargo.toml has its version
+        run: |
+          v="${TAG#v}"
+          grep -qxF "version = \"$v\"" Cargo.toml \
+            || { echo "Cargo.toml says $(grep -m1 '^version = ' Cargo.toml), the tag says $v"; exit 1; }
       # A tag pushed right after a merge waits for main's run.
       - name: CI passed on main
         env:
