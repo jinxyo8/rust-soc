@@ -18,6 +18,8 @@
 //! | POST | `/findings/{id}/case` | analyst | Open its case, or make one |
 //! | POST | `/findings/{id}/accept` | analyst | Accept a change, or confirm a removed instance |
 //! | GET | `/checks/overview` | viewer | Coverage, freshness and warnings |
+//! | GET | `/checks` | viewer | Every check, how it runs and what it waits for |
+//! | PUT | `/checks/{id}` | analyst | Switch a check from a file to test mode, live or off |
 //!
 //! Only `POST /runs` and the connection test reach a provider. Every other
 //! route answers from local state.
@@ -31,7 +33,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use soc_auth::Principal;
 use soc_cases::{CaseService, CaseStatus, NewCase};
+use soc_checks::file::Mode;
 use soc_checks::finding::{CheckId, Finding, FindingState, Severity};
+use soc_checks::model::Instance;
 use soc_checks::service::{CaseRef, CheckAlert, Workflow};
 use soc_checks::store::Asset;
 use soc_checks::{Checks, ChecksError};
@@ -49,6 +53,7 @@ pub(crate) fn read_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(findings))
         .routes(routes!(finding))
         .routes(routes!(overview))
+        .routes(routes!(list))
 }
 
 pub(crate) fn write_routes() -> OpenApiRouter<AppState> {
@@ -60,6 +65,7 @@ pub(crate) fn write_routes() -> OpenApiRouter<AppState> {
         .routes(routes!(withdraw_agent))
         .routes(routes!(open_case))
         .routes(routes!(accept))
+        .routes(routes!(set_mode))
 }
 
 pub(crate) fn admin_routes() -> OpenApiRouter<AppState> {
@@ -556,6 +562,14 @@ struct Owner {
     source: &'static str,
 }
 
+/// Who the `assets` list names for an instance, by its name or a private
+/// address.
+pub fn listed_owner(inventory: &soc_lists::inventory::Inventory, i: &Instance) -> Option<String> {
+    let host = i.name.iter().map(|n| format!("host:{n}"));
+    let ips = i.private_addresses.iter().map(|ip| format!("ip:{ip}"));
+    host.chain(ips).find_map(|e| inventory.context(&e)?.owner)
+}
+
 /// Looks owners up when asked, so a changed list counts at once.
 struct Owners {
     inventory: std::sync::Arc<soc_lists::inventory::Inventory>,
@@ -572,15 +586,10 @@ impl Owners {
 
     fn of(&self, a: &Asset) -> Option<Owner> {
         let i = &a.instance;
-        let host = i.name.iter().map(|n| format!("host:{n}"));
-        let ips = i.private_addresses.iter().map(|ip| format!("ip:{ip}"));
-        let listed = host
-            .chain(ips)
-            .find_map(|e| self.inventory.context(&e)?.owner)
-            .map(|name| Owner {
-                name,
-                source: "inventory",
-            });
+        let listed = listed_owner(&self.inventory, i).map(|name| Owner {
+            name,
+            source: "inventory",
+        });
         listed.or_else(|| {
             Some(Owner {
                 name: i.tags.get(self.tag.as_ref()?)?.clone(),
@@ -611,6 +620,7 @@ fn finding_view(c: &Checks, owners: &Owners, stale: &BTreeSet<String>, f: &Findi
         "latest_outcome": f.latest.outcome,
         "latest_reason": f.latest.reason,
         "synthetic": f.synthetic,
+        "test": c.mode(&f.check) != Mode::Live,
         "stale": stale.contains(&f.scope),
         "case": c.case_of(f),
     })
@@ -782,4 +792,52 @@ async fn accept(
 )]
 async fn overview(State(s): State<AppState>) -> ApiResult<Value> {
     Ok(to_json(service(&s)?.overview()))
+}
+
+/// `refused` names the check files that could not be used, and why.
+#[utoipa::path(
+    get,
+    path = "/checks",
+    tag = "checks",
+    operation_id = "checks_list",
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
+async fn list(State(s): State<AppState>) -> ApiResult<Value> {
+    let (checks, refused) = service(&s)?.list();
+    Ok(Json(json!({ "checks": checks, "refused": refused })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetMode {
+    mode: Mode,
+}
+
+/// `{"mode": "test"}`, `"live"` or `"off"`. Built-in checks are always live.
+#[utoipa::path(
+    put,
+    path = "/checks/{id}",
+    tag = "checks",
+    operation_id = "checks_set_mode",
+    params(("id" = String, Path)),
+    request_body = serde_json::Value,
+    responses((status = "2XX", description = "Success", body = serde_json::Value), (status = "4XX", description = "Refused, with {\"error\": \"...\"}", body = crate::openapi::ErrorBody))
+)]
+async fn set_mode(
+    State(s): State<AppState>,
+    Extension(p): Extension<Principal>,
+    Path(id): Path<String>,
+    Json(b): Json<SetMode>,
+) -> ApiResult<Value> {
+    let c = service(&s)?.clone();
+    let view = {
+        let id = id.clone();
+        blocking(move || c.set_mode(&id, b.mode)).await?
+    };
+    s.audit.record(
+        "checks.check.mode",
+        Some(&p.username),
+        json!({ "id": id, "mode": b.mode }),
+    );
+    Ok(to_json(view))
 }

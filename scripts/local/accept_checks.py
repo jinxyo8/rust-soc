@@ -198,8 +198,10 @@ def main():
         sys.exit("a run did not end")
 
     def findings(state="open"):
-        """{(check, asset name): finding}; no name for one about a whole scope"""
-        return {(f["check"], f["asset_name"]): f for f in vic.get(f"/findings?state={state}")}
+        """{(check, asset name): finding}; no name for one about a whole scope. Without those of
+        checks in test mode."""
+        found = vic.get(f"/findings?state={state}")
+        return {(f["check"], f["asset_name"]): f for f in found if not f["test"]}
 
     def alerts():
         return [x for x in vic.get("/alerts/fired?limit=500") if x["alert"]["rule_id"].startswith("check:")]
@@ -294,12 +296,22 @@ def main():
           and f["occurrences"][0]["first"] == evidence, r["changes"])
     check("one more alert", len(alerts()) == 4, len(alerts()))
 
+    print("\n== a check from a file, on trial and then live")
+    trial = [(f["check"], f["asset_name"]) for f in vic.get("/findings?state=open") if f["test"]]
+    check("in test mode it finds the instance without an owner and raises no alert",
+          trial == [("CLOUD-004", "api-1")] and not vic.get("/checks/overview")["open"].get("CLOUD-004"), trial)
+    s, v = ann.call("PUT", "/checks/CLOUD-004", {"mode": "live"})
+    check("live, its finding gets its alert", s == 200 and v["mode"] == "live" and len(alerts()) == 5, v)
+    s, v = ann.call("PUT", "/checks/HIDS-001", {"mode": "off"})
+    check("a built-in check cannot be switched off", s == 409, s)
+
     print("\n== roles")
     for who, m, path, body in [
         (vic, "POST", "/runs", {"scopes": [CLOUD]}),
         (vic, "POST", f"/findings/{missing}/case", None),
         (vic, "POST", f"/findings/{missing}/accept", {"reason": "x"}),
         (vic, "PUT", "/connectors/fixture-cloud", {"enabled": False}),
+        (vic, "PUT", "/checks/CLOUD-004", {"mode": "off"}),
         (vic, "POST", "/connectors/fixture-cloud/test", {}),
         (ann, "PUT", "/connectors/fixture-cloud", {"enabled": False}),
         (ann, "POST", "/connectors/fixture-cloud/test", {}),

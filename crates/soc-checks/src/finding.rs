@@ -61,18 +61,18 @@ pub enum Severity {
     High,
 }
 
-/// A check this version has.
-#[derive(Debug)]
+/// A check: a built-in one, or the head of one from a file.
+#[derive(Debug, Clone)]
 pub struct CheckDef {
     pub id: CheckId,
     /// Raised when what it concludes from the same records changes.
     pub version: u32,
-    pub title: &'static str,
+    pub title: Cow<'static, str>,
     pub severity: Severity,
     /// It compares instances with an agent inventory.
     pub needs_agents: bool,
     /// The part of its subject the check looks at, for the finding's id.
-    dimension: &'static str,
+    pub(crate) dimension: &'static str,
 }
 
 macro_rules! checks {
@@ -80,12 +80,12 @@ macro_rules! checks {
         $(pub static $name: CheckDef = CheckDef {
             id: CheckId(Cow::Borrowed($id)),
             version: $version,
-            title: $title,
+            title: Cow::Borrowed($title),
             severity: Severity::$severity,
             needs_agents: $agents,
             dimension: $dimension,
         };)*
-        /// Every check, in the order a run lists them.
+        /// Every built-in check, in the order a run lists them.
         pub static BUILT_IN: &[&CheckDef] = &[$(&$name),*];
     };
 }
@@ -151,6 +151,9 @@ pub struct Evidence {
     pub run_id: String,
     pub at: DateTime<Utc>,
     pub check_version: u32,
+    /// Fingerprint of a check from a file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<String>,
     pub outcome: Outcome,
     /// Why, as a fixed code.
     pub reason: String,
@@ -182,7 +185,7 @@ pub enum ClosedHow {
     ConfirmedGone,
     /// It passed, but by a later version of the check than found it.
     CheckChanged,
-    /// This version does not have the check.
+    /// This server does not run the check any more.
     CheckRemoved,
     /// The scope, or the agent inventory that covered it, is no longer set
     /// up.
@@ -228,6 +231,10 @@ pub struct Finding {
     /// None when it is about the scope as a whole.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asset_id: Option<String>,
+    /// How its check is called, when that is not built in: a file can go
+    /// away before its findings do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named: Option<Named>,
     pub state: FindingState,
     pub updated_at: DateTime<Utc>,
     #[serde(default)]
@@ -239,6 +246,21 @@ pub struct Finding {
     pub previous: Option<Evidence>,
     /// Oldest first, never empty.
     pub occurrences: Vec<Occurrence>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Named {
+    pub title: String,
+    pub severity: Severity,
+}
+
+impl Named {
+    fn of(c: &CheckDef) -> Option<Self> {
+        built_in(&c.id).is_none().then(|| Self {
+            title: c.title.to_string(),
+            severity: c.severity,
+        })
+    }
 }
 
 /// What an evaluation did to a finding.
@@ -300,6 +322,7 @@ impl Finding {
             check: check.id.clone(),
             scope: scope.into(),
             asset_id: asset_id.map(Into::into),
+            named: Named::of(check),
             state: FindingState::Open,
             updated_at: e.at,
             synthetic,
@@ -309,11 +332,17 @@ impl Finding {
     }
 
     pub fn title(&self) -> &str {
-        built_in(&self.check).map_or("A check this version does not have", |c| c.title)
+        match (built_in(&self.check), &self.named) {
+            (Some(c), _) => &c.title,
+            (None, Some(n)) => &n.title,
+            (None, None) => "A check this version does not have",
+        }
     }
 
     pub fn severity(&self) -> Severity {
-        built_in(&self.check).map_or(Severity::Low, |c| c.severity)
+        let named = self.named.as_ref().map(|n| n.severity);
+        let severity = built_in(&self.check).map(|c| c.severity).or(named);
+        severity.unwrap_or(Severity::Low)
     }
 
     /// What it is about: the asset, or else the scope.
@@ -329,7 +358,13 @@ impl Finding {
         self.occurrences.last_mut().expect("never empty")
     }
 
-    /// Takes in a new evaluation.
+    /// Takes in a new evaluation by `check`.
+    pub fn check_again(&mut self, check: &CheckDef, e: Evidence) -> Change {
+        self.named = Named::of(check);
+        self.apply(e)
+    }
+
+    /// Takes in what is known of it now.
     pub fn apply(&mut self, e: Evidence) -> Change {
         self.updated_at = e.at;
         self.previous = Some(std::mem::replace(&mut self.latest, e.clone()));
@@ -351,7 +386,11 @@ impl Finding {
             }
             // Another version of the check may only ask less.
             (Outcome::Pass, FindingState::Open)
-                if e.check_version != self.current().last.check_version =>
+                if (e.check_version, &e.definition)
+                    != (
+                        self.current().last.check_version,
+                        &self.current().last.definition,
+                    ) =>
             {
                 self.close(
                     FindingState::Retired,

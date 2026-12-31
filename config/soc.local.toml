@@ -53,6 +53,9 @@ owner_tag = "Owner"
 # To check production only (an instance without the tag counts as unknown):
 # 只檢查正式環境（沒有此標籤的主機視為未知）：
 # environment = { tag = "Environment", values = ["production", "prod"] }
+# Where instances may be; a region stands for its zones. Check CLOUD-007 waits
+# for it. / 主機可位於的區域；區域包含其所有可用區。檢查 CLOUD-007 需要此設定。
+# approved_locations = ["us-east-1"]
 
 # SYNTHETIC data, so the first run works offline. To read real inventories,
 # replace both entries as docs/local-on-demand.md shows, and start with a new

@@ -2304,6 +2304,35 @@
         }
       }
     },
+    "/api/v1/checks": {
+      "get": {
+        "tags": [
+          "checks"
+        ],
+        "summary": "`refused` names the check files that could not be used, and why.",
+        "operationId": "checks_list",
+        "responses": {
+          "2XX": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "4XX": {
+            "description": "Refused, with {\"error\": \"...\"}",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/checks/overview": {
       "get": {
         "tags": [
@@ -2311,6 +2340,53 @@
         ],
         "summary": "Coverage with its denominator, how fresh each source is, and SOC-001\nwarnings. Reads local state only.",
         "operationId": "checks_overview",
+        "responses": {
+          "2XX": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "4XX": {
+            "description": "Refused, with {\"error\": \"...\"}",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/checks/{id}": {
+      "put": {
+        "tags": [
+          "checks"
+        ],
+        "summary": "`{\"mode\": \"test\"}`, `\"live\"` or `\"off\"`. Built-in checks are always live.",
+        "operationId": "checks_set_mode",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {}
+            }
+          },
+          "required": true
+        },
         "responses": {
           "2XX": {
             "description": "Success",

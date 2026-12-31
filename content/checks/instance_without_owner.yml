@@ -1,0 +1,9 @@
+id: CLOUD-004
+version: 1
+title: Instance without an owner
+description: >
+  Nobody is named for this instance: it has no owner tag, and the assets list
+  does not name one for its name or private address. A finding about it has
+  nobody to go to.
+severity: low
+require: owner

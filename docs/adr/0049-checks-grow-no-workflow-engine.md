@@ -20,9 +20,17 @@ Status: accepted, 2026-12-31 (v0.11). This records the direction and its first p
 - *Likely match*: one agent has the instance's network card and a private address of it, and neither side has them in common with anyone else. It has its own count, is not covered, and proves no other instance to be without an agent. An agent on an instance's card that reports another instance's id, as a copied machine does, makes that instance *unresolved* and no longer *missing*.
 - *Confirmed*: an analyst says that this agent runs on that instance, and how they know. It stands in for the cloud id, so all rules for contradicting ids apply to it, and the overview tells how many of the verified ones rest on it. It is bound to what both sides looked like, ends after 90 days or when either changes, and does not come back by itself.
 
-**Not taken.** Confirming all likely matches at once: that would turn "likely" into "verified" with one click and no look. Host names or addresses alone as a likely match: both are reused. One finding per instance for the problems of a scope (noise, and the wrong reader). A share of instances below which a scope finding stays silent: one unmatched production host is still one nobody can vouch for, and there is one finding either way. Closing findings of a scope that is only switched off: its config is still there, so its evidence is old, not gone.
+**Checks as files.** A new check of a simple kind should need no release. A check can be a YAML file that says which instances it asks about and the one thing they must have: an owner, an environment tag, an approved location, or a tag. CLOUD-004, 005 and 007 are written this way and bundled; others come in signed content packs (ADR 0046), in the folder `checks/`.
 
-**Compatibility.** `checks/state.json` has schema 3. An older file is read as it is; a version that knows only an older schema refuses the new one with a message instead of reading it wrong. In the API, `asset_id` of a finding can be `null`, and `how` of a closed occurrence has three more values. The first run after the update can open up to three more findings, and so alerts, per cloud scope.
+- *Data, no program.* A file names no address, holds no expression, and sees only fields a run keeps anyway. Unknown keys refuse it, so a typo cannot quietly loosen a check.
+- *What differs between companies stays in the config.* A check whose setting is missing waits for it and does not run; it would fail every instance otherwise. A tag it asks for must be in `approved_tags`: a pack cannot widen what is kept.
+- *Test mode first.* Findings of a new check are kept and marked, and raise no alert and no count until an analyst switches it to live. The choice survives updates, as for pack rules (ADR 0037).
+- *A changed check is noticed.* Evidence carries a fingerprint of what was asked, settings included. A finding that passes after the file or the approved list changed is retired with `check_changed`, also when the author forgot to raise the version.
+- *A finding keeps its title and severity*, so it can be read after its file is gone.
+
+**Not taken.** An expression language for checks: each kind of requirement has its own reasons and its own way to be unknown, and a general one would leave both to the author. Loading unsigned files from a folder: a pack is one command more, and says who wrote it. Confirming all likely matches at once: that would turn "likely" into "verified" with one click and no look. Host names or addresses alone as a likely match: both are reused. One finding per instance for the problems of a scope (noise, and the wrong reader). A share of instances below which a scope finding stays silent: one unmatched production host is still one nobody can vouch for, and there is one finding either way. Closing findings of a scope that is only switched off: its config is still there, so its evidence is old, not gone.
+
+**Compatibility.** `checks/state.json` has schema 4. An older file is read as it is; a version that knows only an older schema refuses the new one with a message instead of reading it wrong. In the API, `asset_id` of a finding can be `null`, and `how` of a closed occurrence has three more values. The first run after the update can open up to three more findings, and so alerts, per cloud scope.
 
 ## 繁體中文
 
@@ -42,6 +50,14 @@ Status: accepted, 2026-12-31 (v0.11). This records the direction and its first p
 - *可能相符*：恰有一個代理擁有該主機的網路卡與某個私有位址，且雙方都沒有與其他對象相同之處。它有自己的計數，不算已覆蓋，也不能證明其他主機沒有代理。若代理在某主機的網路卡上，卻回報另一台主機的 ID（例如複製的機器），該主機會是「身分未確認」，不再是「缺少代理」。
 - *已確認*：分析師說明此代理執行於該主機，以及如何得知。它代替雲端 ID，因此所有關於 ID 矛盾的規則同樣適用；總覽會說明已驗證的主機中有多少以此為依據。它與雙方當時的樣貌綁定，90 天後或任一方變更時即失效，且不會自動恢復。
 
-**未採用。** 一次確認所有可能相符的主機：那等於一鍵把「可能」變成「已驗證」，卻沒有人看過。僅以主機名稱或位址作為可能相符的依據：兩者都會被重複使用。 為這些問題在每台主機上各建立一項發現（造成雜訊，且對象錯誤）。設定一個比例，低於該比例時不產生範圍發現：只要有一台正式環境主機無法比對，就仍有一台沒有人能保證，而且無論如何都只有一項發現。關閉僅被停用之範圍的發現：其設定仍在，證據只是過舊，並非不存在。
+**以檔案撰寫檢查。** 簡單類型的新檢查不應需要等待新版本。檢查可以是一個 YAML 檔案，說明它針對哪些主機，以及主機必須具備的一項條件：負責單位、環境標籤、核准的區域，或某個標籤。CLOUD-004、005 與 007 即以此方式撰寫並內附；其他檢查可透過已簽章的內容包（ADR 0046）提供，放在 `checks/` 資料夾中。
 
-**相容性。** `checks/state.json` 的結構版本為 3。舊檔案可直接讀取；只認得較舊版本的程式會以訊息拒絕新檔案，而不會錯誤讀取。在 API 中，發現的 `asset_id` 可能為 `null`，已結束紀錄的 `how` 多了三個值。更新後的第一次執行，每個雲端範圍最多可能多出三項發現，因此也會多出告警。
+- *是資料，不是程式。* 檔案不含任何位址或運算式，只看得到執行時本來就會保留的欄位。含有未知鍵值的檔案會被拒絕，因此打錯字不會悄悄放寬檢查。
+- *各公司不同的內容留在設定檔。* 缺少所需設定的檢查會等待而不執行，否則每台主機都會未通過。它所要求的標籤必須在 `approved_tags` 中：內容包無法擴大保留的內容。
+- *先以測試模式執行。* 新檢查的發現會保留並加上標示，在分析師切換為正式之前不會產生告警，也不列入計數。此選擇在更新後仍會保留，與內容包規則相同（ADR 0037）。
+- *檢查有變更時會被察覺。* 證據帶有所問內容（包含設定）的指紋。若發現是在檔案或核准清單變更後才通過，即使作者忘了增加版本，也會以 `check_changed` 標為「已除役」。
+- *發現會保留標題與嚴重性*，因此檔案不在之後仍可閱讀。
+
+**未採用。** 為檢查設計運算式語言：每種條件都有自己的原因，也有自己的「未知」情況，通用語言會把兩者都留給作者處理。從資料夾載入未簽章的檔案：製作內容包只多一個指令，而且能說明作者是誰。一次確認所有可能相符的主機：那等於一鍵把「可能」變成「已驗證」，卻沒有人看過。僅以主機名稱或位址作為可能相符的依據：兩者都會被重複使用。 為這些問題在每台主機上各建立一項發現（造成雜訊，且對象錯誤）。設定一個比例，低於該比例時不產生範圍發現：只要有一台正式環境主機無法比對，就仍有一台沒有人能保證，而且無論如何都只有一項發現。關閉僅被停用之範圍的發現：其設定仍在，證據只是過舊，並非不存在。
+
+**相容性。** `checks/state.json` 的結構版本為 4。舊檔案可直接讀取；只認得較舊版本的程式會以訊息拒絕新檔案，而不會錯誤讀取。在 API 中，發現的 `asset_id` 可能為 `null`，已結束紀錄的 `how` 多了三個值。更新後的第一次執行，每個雲端範圍最多可能多出三項發現，因此也會多出告警。
