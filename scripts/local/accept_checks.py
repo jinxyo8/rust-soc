@@ -219,10 +219,12 @@ def main():
     r = run()
     c = vic.get("/checks/overview")["totals"]
     n = c["counts"]
-    got = [n[k] for k in ("healthy", "offline", "missing", "unknown", "excluded")]
+    got = [n[k] for k in ("healthy", "offline", "missing", "unresolved", "unknown", "excluded")]
     check("run is complete", r["status"] == "complete", r["status"])
-    check("2 healthy, 1 offline, 1 missing, 1 unknown, 1 excluded", got == [2, 1, 1, 1, 1], got)
-    check("3 verified of 5 eligible", (c["verified"], c["eligible"], c["percent"]) == (3, 5, 60.0), c)
+    check("2 healthy, 1 offline, 1 missing, 1 unresolved, 1 excluded", got == [2, 1, 1, 1, 0, 1], got)
+    check("3 verified of 5 eligible, and no percentage while one is unresolved",
+          (c["verified"], c["eligible"], c["percent"]) == (3, 5, None)
+          and [w["code"] for w in c["withheld"]] == ["identity_unresolved"], c)
     first = findings()
     want = {("HIDS-001", "batch-1"), ("HIDS-002", "db-1")}
     check("one HIDS-001, one HIDS-002, no change finding", set(first) == want, set(first))

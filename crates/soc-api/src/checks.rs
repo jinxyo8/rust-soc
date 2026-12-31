@@ -409,7 +409,7 @@ struct AssetsQuery {
     #[serde(default)]
     q: Option<String>,
     /// A coverage state: `healthy`, `offline`, `installed_unknown`,
-    /// `missing`, `unknown`, `undetermined` or `excluded`.
+    /// `missing`, `unresolved`, `unknown`, `undetermined` or `excluded`.
     #[serde(default)]
     coverage: Option<String>,
     #[serde(default)]

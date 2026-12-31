@@ -1122,7 +1122,7 @@
           {
             "name": "coverage",
             "in": "query",
-            "description": "A coverage state: `healthy`, `offline`, `installed_unknown`,\n`missing`, `unknown`, `undetermined` or `excluded`.",
+            "description": "A coverage state: `healthy`, `offline`, `installed_unknown`,\n`missing`, `unresolved`, `unknown`, `undetermined` or `excluded`.",
             "required": false,
             "schema": {
               "type": "string"

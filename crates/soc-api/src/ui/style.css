@@ -680,5 +680,6 @@ button.check-stat:hover { border-color: var(--line-strong); background: var(--ca
 .check-stat strong { font-size: 20px; line-height: 1.2; }
 .check-stat span { font-size: 12px; color: var(--muted); font-weight: 400; }
 .check-share strong { font-size: 28px; margin-right: 8px; }
+.check-old { display: block; color: var(--warn); }
 .check-scopes { display: grid; gap: 6px; margin: 4px 0 12px; }
 .check-scopes label { display: flex; align-items: center; gap: 6px; }

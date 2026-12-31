@@ -15,7 +15,8 @@ const CHECK_BUCKETS = {
   offline: ["Agent offline / 代理離線", "warn"],
   installed_unknown: ["Installed, state unknown / 已安裝，狀態未知", "warn"],
   missing: ["No agent / 無代理", "err"],
-  unknown: ["Unknown / 未知", "accent"],
+  unresolved: ["Identity unresolved / 身分未確認", "accent"],
+  unknown: ["Not provable / 無法證明", "accent"],
   undetermined: ["Scope unclear / 範圍不明", "accent"],
   excluded: ["Not in scope / 不在範圍", "neutral"],
 };
@@ -99,6 +100,8 @@ const CHECK_NOTES = {
   hids_not_current: "The agent inventory is off, missing, incomplete or old / 代理清單已停用、缺少、不完整或過期",
   no_hids: "No agent inventory covers it, so agents are not checked / 沒有代理清單涵蓋它，因此不檢查代理",
   not_compared: "The latest cloud inventory was not compared with the agents / 最新的雲端清單尚未與代理比對",
+  identity_unresolved: "Agents point at some instances, but no cloud identity proves it / 有代理指向部分主機，但沒有雲端身分可證明",
+  absence_unproven: "Some instances have no known agent, and the agent inventory does not prove they have none / 部分主機沒有已知代理，但代理清單無法證明它們沒有",
   hids_not_selected: "No agent inventory that covers it is selected, so agents are not checked / 未選取涵蓋它的代理清單，因此不檢查代理",
   hids_partly_selected: "Another agent inventory covers it too; without it agent checks end as unknown / 另有代理清單涵蓋它；未選取時代理檢查結果為未知",
   baseline: "First complete reading: it becomes the baseline and reports no changes / 首次完整讀取：作為基準，不回報變更",
@@ -201,6 +204,20 @@ function statBox(parent, value, label, onPick) {
   return b;
 }
 
+// The headline. A share is shown only when every eligible instance is settled: "0%" must mean that none has an agent,
+// never that nothing could be matched. / 標題數字：只有在每台適用主機都有定論時才顯示百分比；「0%」必須代表都沒有代理，而不是無法比對。
+function checksShare(line, o) {
+  const t = o.totals, open = t.counts.unresolved + t.counts.unknown, n = t.eligible, v = t.verified;
+  if (!o.coverage.length) { h("span", {}, line, "The inventories were not compared yet. / 尚未比對清單。"); return; }
+  const old = o.coverage.filter((c) => c.stale).map((c) => c.observed_at).sort()[0];
+  if (old) checkNamed(h("span", { class: "check-old" }, line), when(old), "Old result: run again for a current answer / 舊結果，請重新執行以取得目前狀態");
+  if (t.percent !== null) h("strong", {}, line, t.percent + "%");
+  if (!n) h("span", {}, line, "No instance is known to be eligible. / 沒有已知適用的主機。");
+  else if (open && !v) h("span", {}, line, `Coverage cannot be shown: for ${open} of ${n} eligible instances it is not known whether they have an agent. / 無法顯示覆蓋率：${n} 台適用主機中有 ${open} 台無法確認是否有代理。`);
+  else if (open) h("span", {}, line, `At least ${v} of ${n} eligible instances have a verified agent; ${open} could not be settled / ${n} 台適用主機中至少 ${v} 台確認有代理，${open} 台沒有定論`);
+  else h("span", {}, line, `${v} of ${n} eligible instances have a verified agent / ${n} 台適用主機中有 ${v} 台確認有代理`);
+}
+
 async function renderChecksOverview(seq) {
   const o = checksOverview, box = $("checksoverview");
   const runs = await api("GET", "/runs?limit=10");
@@ -214,17 +231,15 @@ async function renderChecksOverview(seq) {
   } else {
     const t = o.totals, c = t.counts;
     h("h3", {}, box, "HIDS coverage / HIDS 覆蓋");
-    const line = h("p", { class: "check-share" }, box);
-    if (t.percent !== null) h("strong", {}, line, t.percent + "%");
-    h("span", {}, line, `${t.verified} of ${t.eligible} eligible instances have a verified agent / ${t.eligible} 台適用主機中有 ${t.verified} 台確認有代理`);
+    checksShare(h("p", { class: "check-share" }, box), o);
     if (t.percent === null && t.withheld.length) {
       const w = h("div", { class: "banner warn" }, box);
-      h("div", {}, w, "No percentage: part of the evidence is missing or old. / 不顯示百分比：部分證據缺少或過期。");
+      h("div", {}, w, "No percentage, because: / 不顯示百分比，原因：");
       for (const x of t.withheld) checkNamed(h("div", {}, w), x.scope, CHECK_NOTES[x.code]);
     }
     const stats = h("div", { class: "check-stats" }, box);
-    for (const k of ["healthy", "offline", "installed_unknown", "missing", "unknown", "undetermined", "excluded"]) {
-      if (c[k] || ["healthy", "offline", "missing", "unknown"].includes(k)) {
+    for (const k of ["healthy", "offline", "installed_unknown", "missing", "unresolved", "unknown", "undetermined", "excluded"]) {
+      if (c[k] || ["healthy", "offline", "missing", "unresolved"].includes(k)) {
         statBox(stats, c[k], CHECK_BUCKETS[k][0], () => { $("casscov").value = k; openChecks("assets"); });
       }
     }
