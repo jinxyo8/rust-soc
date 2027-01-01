@@ -16,13 +16,16 @@ use crate::proto::{
 };
 use crate::{McpError, ServerConfig};
 
+/// A token and when `token_command` printed it.
+pub(crate) type Token = (String, Instant);
+
 enum Auth {
     None,
     Secret(String),
     Command {
         argv: Vec<String>,
         refresh: Duration,
-        token: Option<(String, Instant)>,
+        token: Option<Token>,
     },
 }
 
@@ -49,6 +52,7 @@ impl Http {
         cfg: &ServerConfig,
         secrets: Arc<dyn Secrets>,
         max: usize,
+        token: Option<Token>,
     ) -> crate::Result<Self> {
         let mut builder = reqwest::Client::builder()
             // A redirect would carry the token to another address.
@@ -83,7 +87,7 @@ impl Http {
             (None, false) => Auth::Command {
                 argv: cfg.token_command.clone(),
                 refresh: Duration::from_secs(cfg.token_refresh_minutes * 60),
-                token: None,
+                token,
             },
             (None, true) => Auth::None,
         };

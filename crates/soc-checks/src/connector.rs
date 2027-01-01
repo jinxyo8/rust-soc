@@ -66,6 +66,8 @@ pub enum Cause {
     TokenCommand,
     /// Nothing answers at the bridge's address.
     BridgeDown,
+    /// The bridge is a program on this machine, and it does not start.
+    BridgeNotStarted,
     BridgeTimeout,
     /// The bridge answered with an error, or with something else than the
     /// MCP that rust-soc speaks.

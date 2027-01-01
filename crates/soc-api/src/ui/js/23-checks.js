@@ -3,7 +3,7 @@
 // provider. / 此頁一律讀取本機狀態；只有執行對話框的「開始」與「測試連線」會讓伺服器連線服務商。
 let checksTab = "overview", checksSel = null, checksOverview = null, checksConnectors = [], checksAll = { checks: [], refused: [] }, checksSeq = 0, checksTimer = null;
 let checksLimit = 200;
-const CHECK_TABS = ["overview", "findings", "assets", "list", "integrations"];
+const CHECK_TABS = ["overview", "changes", "findings", "assets", "list", "integrations"];
 
 // Shared with the run report, so both say the same. / 與執行報告共用，兩者用語一致。
 const { titles: CHECK_TITLES, reasons: CHECK_REASONS, errors: CHECK_ERRORS, causes: CHECK_CAUSES, stages: CHECK_STAGES, notes: CHECK_NOTES, facts: CHECK_FACTS, closed: CHECK_CLOSED } = CHECK_LABELS;
@@ -119,6 +119,7 @@ async function probeChecks() {
     const c = await api("GET", "/connectors");
     checksConnectors = c.connectors;
     show("navchecks", c.enabled);
+    show("checkschangestab", c.compare_readings);
   } catch (_) { show("navchecks", false); }
 }
 
@@ -141,6 +142,7 @@ async function loadChecks(subId) {
     for (const { id } of all.checks) if (![...$("cfcheck").options].some((x) => x.value === id)) h("option", {}, $("cfcheck"), id);
     renderChecksHead();
     if (checksTab === "overview") await renderChecksOverview(seq);
+    if (checksTab === "changes") await renderChanges(seq);
     if (checksTab === "findings") await loadFindings(seq);
     if (checksTab === "assets") await loadAssets(seq);
     if (checksTab === "list") renderCheckList();
@@ -673,6 +675,156 @@ function renderCheckList() {
   if (!refused.length) return;
   h("h3", {}, box, "Files that could not be used / 無法使用的檔案");
   for (const r of refused) h("div", { class: "banner warn" }, box, r.origin + ": " + r.error);
+}
+
+// What changed between two saved readings (ADR 0050). / 兩次已儲存讀取之間的變化（ADR 0050）。
+const CHECK_CHANGES = {
+  went_offline: ["Agent went offline / 代理離線", "err"],
+  lost_agent: ["Lost its agent / 失去代理", "err"],
+  identity_unclear: ["Identity became unclear / 身分變得不明", "warn"],
+  new_host: ["New host / 新主機", "accent"],
+  gone: ["No longer listed / 不再列出", "warn"],
+  terminated: ["Terminated / 已終止", "neutral"],
+  other: ["State changed / 狀態變更", "neutral"],
+  now_healthy: ["Healthy now / 現在正常", "ok"],
+};
+// A condition of a pattern: its label, and a value of the inventory if it has one. / 規律的條件：標籤，以及清單中的值（如有）。
+const checkTrait = ({ what, value }) => ({
+  owner: ["Owner / 負責單位", value],
+  network: ["Network / 網路", value],
+  public_address: [value ? "Has a public address / 有公開位址" : "No public address / 沒有公開位址", ""],
+  launched_since: ["Launched since / 建立時間不早於", when(value)],
+  launched_until: ["Launched until / 建立時間不晚於", when(value)],
+})[what] || [what, String(value)];
+let changesPick = { scope: "", before: "", after: "" };
+
+function checkFindingLinks(parent, links) {
+  if (!links.length) h("span", { class: "muted" }, parent, "—");
+  links.forEach((f, n) => {
+    if (n) parent.append(", ");
+    h("a", { title: CHECK_TITLES[f.check] || null }, parent, f.check).onclick = () => openChecks("findings", f.id);
+  });
+}
+
+function checkHostLink(parent, x) {
+  h("a", { title: x.asset_id }, parent, x.name || x.asset_id.split("/").pop()).onclick = () => openChecks("assets", x.asset_id);
+}
+
+async function renderChanges(seq) {
+  const box = $("checkschanges"), scopes = checksConnectors.flatMap((c) => c.scopes).filter((s) => s.kind === "cloud").map((s) => s.id);
+  if (!scopes.length) { box.replaceChildren(h("p", { class: "muted" }, null, "No cloud scope is configured. / 尚未設定雲端範圍。")); return; }
+  const pick = changesPick;
+  if (!scopes.includes(pick.scope)) Object.assign(pick, { scope: scopes[0], before: "", after: "" });
+  const q = new URLSearchParams({ scope: pick.scope });
+  for (const k of ["before", "after"]) if (pick[k]) q.set(k, pick[k]);
+  let r, problem = "";
+  try { r = await api("GET", "/checks/changes?" + q); } catch (e) {
+    if (e instanceof AuthError || !(pick.before || pick.after)) throw e;
+    // A picked reading may be gone or not fit the other: show the newest instead. / 所選讀取可能已移除或無法搭配，改為顯示最新的。
+    problem = e.message;
+    Object.assign(pick, { before: "", after: "" });
+    r = await api("GET", "/checks/changes?scope=" + encodeURIComponent(pick.scope));
+  }
+  if (seq !== checksSeq) return;
+  box.replaceChildren();
+  h("p", { class: "muted" }, box, "Compares two saved readings by the settings of today. It reads this server only and changes no finding. / 以目前的設定比較兩次已儲存的讀取。只讀取本伺服器，不會變更任何發現。");
+  const c = r.comparison, row = h("div", { class: "row" }, box);
+  const sel = (label, values, value, onPick) => {
+    const l = h("label", { class: "muted" }, row, label), s = h("select", {}, h("span", {}, l, " "));
+    for (const [v, text, off] of values) h("option", { value: v, disabled: Boolean(off) }, s, text);
+    s.value = value;
+    s.onchange = () => { onPick(s.value); loadChecks("changes"); };
+  };
+  sel("Scope / 範圍", scopes.map((x) => [x, x]), pick.scope, (v) => { changesPick = { scope: v, before: "", after: "" }; });
+  if (c) {
+    const times = r.readings.map((x) => [x.run_id, when(x.observed_at), x.reason]);
+    sel("From / 從", times, c.before.run_id, (v) => { pick.before = v; pick.after = c.after.run_id; });
+    sel("To / 到", times, c.after.run_id, (v) => { pick.after = v; pick.before = c.before.run_id; });
+  }
+  if (problem) h("div", { class: "err", role: "alert" }, box, problem);
+
+  // Newer readings that cannot be compared come first: silence about them would read as "nothing changed since".
+  // 較新但無法比較的讀取先說明；若不提及，會被誤以為「之後沒有變化」。
+  const newer = c ? r.readings.slice(0, r.readings.findIndex((x) => x.run_id === c.after.run_id)) : r.readings;
+  const unusable = newer.filter((x) => x.reason);
+  if (unusable.length) {
+    const w = h("div", { class: "banner warn" }, box);
+    h("div", {}, w, c ? "What changed after the later reading is not known. These readings are newer, but cannot be compared: / 較新讀取之後的變化無法得知。以下讀取較新，但無法比較：" : "These readings cannot be compared: / 以下讀取無法比較：");
+    for (const x of unusable) checkNamed(h("div", {}, w), [when(x.observed_at), ...(x.lacks || [])].join(" · "), x.reason === "no_hids" ? CHECK_NOTES.no_hids : checkReason(x.reason));
+  }
+  if (!c) {
+    h("p", {}, box, "This needs two readings of the scope, each with all its agent inventories in full. Run the checks again. / 需要此範圍的兩次讀取，且每次都完整讀取其所有代理清單。請再次執行檢查。");
+    return;
+  }
+
+  const n = Object.values(c.by_kind).reduce((a, b) => a + b, 0);
+  h("h3", {}, box, "What changed / 變化");
+  h("p", {}, box, `${n} hosts changed, ${c.unchanged} did not / ${n} 台主機有變化，${c.unchanged} 台沒有`);
+  if (n) {
+    const stats = h("div", { class: "check-stats" }, box);
+    for (const k of Object.keys(CHECK_CHANGES)) if (c.by_kind[k]) statBox(stats, c.by_kind[k], CHECK_CHANGES[k][0]);
+    const t = tableHead(h("table", {}, h("div", { class: "table-wrap" }, box)), ["Change / 變化", "Host / 主機", "Before / 先前", "After / 之後", "Last heartbeat / 最後心跳", "Open findings now / 目前未解決的發現"]);
+    for (const x of c.changes) {
+      const tr = h("tr", {}, t);
+      h("td", {}, tr).append(checkTag(CHECK_CHANGES, x.kind));
+      checkHostLink(h("td", {}, tr), x);
+      for (const s of [x.before, x.after]) {
+        const td = h("td", { title: s ? checkReason(s.reason) : null }, tr);
+        if (s) td.append(checkTag(CHECK_BUCKETS, s.bucket)); else td.append("—");
+      }
+      const beat = (x.after || x.before).heartbeat;
+      h("td", {}, tr, beat ? when(beat) : "—");
+      checkFindingLinks(h("td", {}, tr), x.findings);
+    }
+    if (c.changes.length < n) h("p", { class: "muted" }, box, `Only the first ${c.changes.length} are listed. / 僅列出前 ${c.changes.length} 項。`);
+  }
+
+  h("h3", {}, box, "Went silent together / 同時失去回應");
+  h("p", { class: "muted" }, box, "Agents that went offline since the earlier reading, with last heartbeats within 10 minutes. This does not say why. / 自先前讀取後離線，且最後心跳相距在 10 分鐘內的代理。這並未說明原因。");
+  if (!c.silent_together.length) h("p", {}, box, "None. / 無。");
+  for (const g of c.silent_together) {
+    const p = h("p", {}, box);
+    h("strong", {}, p, `${g.count} hosts / ${g.count} 台主機`);
+    p.append(` · ${when(g.from)} – ${when(g.to)} · `);
+    g.hosts.slice(0, 20).forEach((x, i) => { if (i) p.append(", "); checkHostLink(p, x); });
+    if (g.count > 20) p.append(" …");
+  }
+
+  h("h3", {}, box, "In common / 共同點");
+  h("p", { class: "muted" }, box, "Groups of at least 5 hosts, by owner, network, age and public address, that are nearly all in one state which is rare elsewhere, and more than luck would explain. This does not say why. / 依負責單位、網路、建立時間與公開位址，找出至少 5 台主機、幾乎都處於同一狀態且該狀態在其他主機中少見、且無法以巧合解釋的群組。這並未說明原因。");
+  if (!c.patterns.length) h("p", {}, box, "None found. / 沒有找到。");
+  else {
+    const t = tableHead(h("table", {}, h("div", { class: "table-wrap" }, box)), ["Hosts with / 具有以下條件的主機", "State / 狀態", "In that state / 處於該狀態", "Elsewhere / 其他主機"]);
+    for (const x of c.patterns) {
+      const tr = h("tr", {}, t), td = h("td", {}, tr);
+      for (const y of x.traits) {
+        const [label, value] = checkTrait(y), d = h("div", {}, td);
+        h("span", {}, d, label);
+        if (value) d.append(" " + value);
+      }
+      h("td", {}, tr).append(checkTag(CHECK_BUCKETS, x.state));
+      h("td", {}, tr, `${x.hits} of ${x.of} / ${x.of} 台中 ${x.hits} 台`);
+      h("td", {}, tr, `${x.elsewhere_hits} of ${x.elsewhere_of} / ${x.elsewhere_of} 台中 ${x.elsewhere_hits} 台`);
+    }
+  }
+
+  h("h3", {}, box, "Several open findings / 多項未解決的發現");
+  if (!c.several_findings.length) h("p", {}, box, "No host has more than one. / 沒有主機有多於一項。");
+  else {
+    const t = tableHead(h("table", {}, h("div", { class: "table-wrap" }, box)), ["Host / 主機", "Open findings now / 目前未解決的發現"]);
+    for (const x of c.several_findings) {
+      const tr = h("tr", {}, t);
+      checkHostLink(h("td", {}, tr), x);
+      checkFindingLinks(h("td", {}, tr), x.findings);
+    }
+    if (c.several_findings.length < c.several_findings_count) h("p", { class: "muted" }, box, `Only the first ${c.several_findings.length} are listed. / 僅列出前 ${c.several_findings.length} 項。`);
+  }
+  if (c.scope_findings.length) {
+    const p = h("p", {}, box);
+    h("span", {}, p, "Open for the whole scope: / 整個範圍未解決的發現：");
+    p.append(" ");
+    checkFindingLinks(p, c.scope_findings);
+  }
 }
 
 function renderIntegrations() {

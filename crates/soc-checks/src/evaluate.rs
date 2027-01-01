@@ -554,6 +554,56 @@ fn hids_verdicts(
     }
 }
 
+/// Of the two verdicts, the one that says why an instance is in its bucket.
+fn telling<'a>(bucket: Bucket, missing: &'a Verdict, offline: &'a Verdict) -> &'a Verdict {
+    match bucket {
+        Bucket::Missing | Bucket::Likely | Bucket::Unresolved | Bucket::Unknown => missing,
+        _ => offline,
+    }
+}
+
+/// The coverage of every instance of one reading, as [`evaluate`] works it
+/// out, without recording anything. Confirmations that do not hold in this
+/// reading end in `assets`, which is the caller's copy.
+pub(crate) fn judge(
+    d: &RunData<'_>,
+    cloud: &Snapshot,
+    assets: &mut BTreeMap<String, Asset>,
+) -> Result<(Counts, BTreeMap<String, HidsStatus>), String> {
+    let pairs = (assets.values_mut())
+        .filter_map(|a| Some((&a.instance, a.present, a.confirmation.as_mut()?)));
+    let confirmed = confirmed(pairs, d.complete, d.now);
+    let agents = Agents::new(d.complete, &confirmed);
+    let compared = d.compared(cloud, &agents).map_err(|(_, text)| text)?;
+    let compared = compared.ok_or("No agent inventory covers the scope.")?;
+    let mut counts = Counts::default();
+    let mut out = BTreeMap::new();
+    let Records::Instances(instances) = &cloud.records else {
+        return Err("Not a cloud inventory.".into());
+    };
+    for id in instances.iter().map(Instance::asset_id) {
+        if out.contains_key(&id) {
+            continue;
+        }
+        let ((bucket, missing, offline, refs), _) =
+            hids_verdicts(&assets[&id], &compared, &agents, d.cfg, d.now);
+        counts.add(bucket);
+        let word = refs.iter().any(|r| r.matched_by.contains(&By::Confirmed));
+        counts.confirmed += usize::from(word && missing.outcome == Outcome::Pass);
+        let shown = telling(bucket, &missing, &offline);
+        let status = HidsStatus {
+            bucket,
+            reason: shown.reason.into(),
+            detail: shown.detail.clone(),
+            agents: refs,
+            run_id: d.run_id.into(),
+            observed_at: cloud.observed_at,
+        };
+        out.insert(id, status);
+    }
+    Ok((counts, out))
+}
+
 /// The verdicts of an instance that must have an agent.
 fn coverage_of(
     a: &Asset,
@@ -981,12 +1031,7 @@ pub fn evaluate(s: &mut State, d: &RunData<'_>) -> (Vec<CheckSummary>, Changes) 
                     let word = agents.iter().any(|r| r.matched_by.contains(&By::Confirmed));
                     let matched = missing.outcome == Outcome::Pass;
                     counts.confirmed += usize::from(word && matched);
-                    let shown = match bucket {
-                        Bucket::Missing | Bucket::Likely | Bucket::Unresolved | Bucket::Unknown => {
-                            &missing
-                        }
-                        _ => &offline,
-                    };
+                    let shown = telling(bucket, &missing, &offline);
                     if let Some(c) = scope_check(bucket, shown.reason) {
                         affected.entry(&c.id).or_default().add(shown.reason, i);
                     }

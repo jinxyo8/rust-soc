@@ -5696,7 +5696,7 @@ async fn checks_roles_findings_and_cases() {
     let mut f = fixture(None).await;
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/fixtures");
     let cfg: soc_checks::ChecksConfig = serde_json::from_value(json!({
-        "enabled": true, "owner_tag": "Owner",
+        "enabled": true, "owner_tag": "Owner", "compare_readings": true,
         "connectors": [
             { "id": "cloud", "kind": "fixture_cloud", "provider": "aws", "account": "111122223333",
               "location": "us-east-1", "file": root.join("cloud.json") },
@@ -5820,6 +5820,22 @@ async fn checks_roles_findings_and_cases() {
     }
     assert_eq!(r["status"], "complete", "{r}");
     assert_eq!(r["changes"]["opened"], 3);
+    // A viewer may see what changed; one reading has nothing to compare with.
+    let changes = "/checks/changes?scope=aws/111122223333/us-east-1";
+    let (s, v) = ask(Method::GET, changes, None, &vic).await;
+    assert_eq!((s, &v["comparison"]), (StatusCode::OK, &Value::Null), "{v}");
+    assert_eq!(v["readings"][0]["run_id"], r["id"]);
+    let (s, _) = ask(Method::GET, "/checks/changes?scope=x", None, &vic).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = call(
+        &f.app,
+        Method::GET,
+        &format!("/api/v1{changes}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
     // Its report is a page without scripts, for whoever may read findings.
     let page = |who: Option<&str>| {
         let mut req = Request::get(format!("/api/v1{path}/report"));

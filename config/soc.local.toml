@@ -56,6 +56,9 @@ owner_tag = "Owner"
 # Where instances may be; a region stands for its zones. Check CLOUD-007 waits
 # for it. / 主機可位於的區域；區域包含其所有可用區。檢查 CLOUD-007 需要此設定。
 # approved_locations = ["us-east-1"]
+# A page that shows what changed between two saved readings (ADR 0050).
+# 顯示兩次已儲存讀取之間變化的頁面（ADR 0050）。
+# compare_readings = true
 
 # SYNTHETIC data, so the first run works offline. To read real inventories,
 # replace both entries as docs/local-on-demand.md shows, and start with a new

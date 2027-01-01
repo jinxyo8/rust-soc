@@ -147,6 +147,11 @@ fn refusal(e: &McpError, called: bool) -> ReadError {
             "no connection to the MCP server: check that it runs, the network, VPN and TLS trust",
         )
         .because(BridgeDown),
+        McpError::NotStarted(_) => new(
+            ErrorKind::Unreachable,
+            "the program of the MCP server does not start: check its path and that it may be run",
+        )
+        .because(BridgeNotStarted),
         McpError::Transport(_) => new(
             ErrorKind::Unreachable,
             "the connection to the MCP server broke, or its answer cannot be read",

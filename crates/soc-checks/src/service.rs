@@ -14,6 +14,7 @@ use soc_secrets::{EnvSecrets, Secrets};
 use tokio_util::sync::CancellationToken;
 
 use crate::aws::Aws;
+use crate::compare::{self, Report};
 use crate::config::{ChecksConfig, ConnectorConfig, ConnectorKind};
 use crate::connector::{Connector, CredentialField, ErrorKind, Given, Passed, ReadError, Stage};
 use crate::evaluate::{AgentRef, RunData, evaluate, settings};
@@ -1206,6 +1207,81 @@ impl Checks {
     }
 
     /// Open ones first, then the latest changed.
+    /// What changed in a cloud scope between two saved readings, by run id:
+    /// by default the newest that can be compared and the one before it.
+    /// Reads files, so not for an async worker.
+    pub fn compare(
+        &self,
+        scope: &str,
+        before: Option<&str>,
+        after: Option<&str>,
+    ) -> Result<Report> {
+        let inner = &self.inner;
+        if !inner.cfg.compare_readings {
+            return Err(ChecksError::NotFound(
+                "comparison: set [checks] compare_readings = true in the config file".into(),
+            ));
+        }
+        let info = (inner.scopes.get(scope))
+            .filter(|s| s.kind == ScopeKind::Cloud)
+            .ok_or_else(|| ChecksError::NotFound(format!("cloud scope {scope}")))?;
+        let readings =
+            (inner.store).read(|s| compare::readings(s, scope, &inner.scopes, &inner.cfg));
+        let find = |run: &str| {
+            let n = readings.iter().position(|r| r.run_id == run);
+            let n = n.ok_or_else(|| ChecksError::NotFound(format!("saved reading {run}")))?;
+            match readings[n].reason {
+                None => Ok(n),
+                Some(why) => Err(ChecksError::Conflict(format!(
+                    "the reading of run {run} cannot be compared: {why}"
+                ))),
+            }
+        };
+        let usable = |from: usize| (from..readings.len()).find(|n| readings[*n].reason.is_none());
+        let after = match after {
+            Some(run) => Some(find(run)?),
+            None => usable(0),
+        };
+        let before = match (before, after) {
+            (Some(run), _) => Some(find(run)?),
+            (None, Some(n)) => usable(n + 1),
+            (None, None) => None,
+        };
+        let comparison = match (before, after) {
+            (Some(b), Some(a)) if b <= a => {
+                return Err(ChecksError::Invalid(
+                    "the first reading must be the older one".into(),
+                ));
+            }
+            (Some(b), Some(a)) => {
+                let (b, a) = (&readings[b].run_id, &readings[a].run_id);
+                let known = inner.store.read(|s| compare::known(s, scope, b, a));
+                let load = |run: &str| -> Result<BTreeMap<String, Snapshot>> {
+                    let one = |id: &String| Ok((id.clone(), inner.store.read_snapshot(id, run)?));
+                    known.scopes.iter().map(one).collect()
+                };
+                let (old, new) = (load(b)?, load(a)?);
+                let c = compare::compare(
+                    scope,
+                    &old,
+                    &new,
+                    known,
+                    &inner.scopes,
+                    &inner.cfg,
+                    &*inner.owner,
+                );
+                Some(c.map_err(ChecksError::Conflict)?)
+            }
+            _ => None,
+        };
+        Ok(Report {
+            scope: scope.into(),
+            synthetic: info.synthetic,
+            readings,
+            comparison,
+        })
+    }
+
     pub fn findings(&self) -> Vec<Finding> {
         let mut v: Vec<Finding> = self
             .inner

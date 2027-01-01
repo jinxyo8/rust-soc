@@ -60,9 +60,12 @@ pub enum McpError {
     /// never gives.
     #[error("refused: {0}")]
     Protocol(String),
-    /// Nothing answers at the server's address, or its program does not start.
+    /// Nothing answers at the server's address.
     #[error("{0}")]
     Unreachable(String),
+    /// The server's program does not start.
+    #[error("{0}")]
+    NotStarted(String),
     /// The connection or what came over it failed.
     #[error("{0}")]
     Transport(String),
@@ -705,6 +708,9 @@ pub struct Server {
     cfg: ServerConfig,
     secrets: Arc<dyn Secrets>,
     conn: Mutex<Option<Slot>>,
+    /// What `token_command` gave to [`token_ready`](Self::token_ready), for
+    /// the next connection: the program may ask somebody, so it runs once.
+    ready: std::sync::Mutex<Option<http::Token>>,
     /// Counts connections; a tool check holds for one connection only.
     generations: AtomicU64,
     /// The allowlisted tools, checked, for one connection.
@@ -736,6 +742,7 @@ impl Server {
             cfg,
             secrets,
             conn: Mutex::new(None),
+            ready: Default::default(),
             generations: AtomicU64::new(0),
             tools: Mutex::new(None),
             allow,
@@ -771,12 +778,13 @@ impl Server {
         if self.cfg.token_command.is_empty() {
             return Ok(());
         }
-        http::run_token_command(&self.cfg.token_command)
+        let token = http::run_token_command(&self.cfg.token_command)
             .await
-            .map(|_| ())
             .map_err(|e| {
                 McpError::TokenCommand(format!("server {}: token_command: {e}", self.cfg.name))
-            })
+            })?;
+        *self.ready.lock().unwrap() = Some((token, Instant::now()));
+        Ok(())
     }
 
     /// Sends one request within `timeout_secs`, waiting for the connection,
@@ -814,7 +822,8 @@ impl Server {
                 *guard = None;
             }
             if guard.is_none() {
-                let conn = proto::Conn::open(&self.cfg, self.secrets.clone()).await?;
+                let token = self.ready.lock().unwrap().take();
+                let conn = proto::Conn::open(&self.cfg, self.secrets.clone(), token).await?;
                 let generation = self.generations.fetch_add(1, Ordering::SeqCst) + 1;
                 *guard = Some(Slot { generation, conn });
             }
