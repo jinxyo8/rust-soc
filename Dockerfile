@@ -12,7 +12,7 @@
 # Dependabot (.github/dependabot.yml) proposes newer ones, which bring the
 # distribution's security fixes.
 # 基底映像以摘要固定：標籤可能被改指向其他映像。Dependabot 會提議更新，帶來發行版的安全修補。
-FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS chef
+FROM rust:1-bookworm@sha256:2c873f08f668851095c2df73442a1a3097ba696d5a3ad46b05b52b69cf6b2e19 AS chef
 WORKDIR /src
 COPY rust-toolchain.toml ./
 RUN rustup toolchain install
